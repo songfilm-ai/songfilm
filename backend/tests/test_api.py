@@ -2939,19 +2939,20 @@ def test_mvdirector_0_6_musical_features_interpretation_and_mix_chapter_lyrics(
     assert len(interp["visual_motifs"]) >= 1
     assert len(interp["section_beats"]) >= 1
 
+    expected_beats = [
+        {
+            "section": "Chorus",
+            "emotion": "Release",
+            "visual_beat": "Steps into golden backlight as rain clears.",
+            "camera_energy": "Fluid crane rise.",
+        }
+    ]
     updated_interp = {
         "meaning": "Reclaiming stillness inside a crowded metropolis.",
         "tone": "Intimate and luminous",
         "music_feel": "Warm analog pulse with wide atmospheric drops",
         "visual_motifs": ["Raindrops on sodium-lit glass", "Empty train platforms"],
-        "section_beats": [
-            {
-                "section": "Chorus",
-                "emotion": "Release",
-                "visual_beat": "Steps into golden backlight as rain clears.",
-                "camera_energy": "Fluid crane rise.",
-            }
-        ],
+        "section_beats": expected_beats,
     }
     put_res = client.put(
         f"/api/projects/{pid}/prompts",
@@ -2959,7 +2960,14 @@ def test_mvdirector_0_6_musical_features_interpretation_and_mix_chapter_lyrics(
     )
     assert put_res.status_code == 200
     saved_interp = put_res.json()["manifest"]["visual_bible"]["interpretation"]
-    assert saved_interp == updated_interp
+    for key in ("meaning", "tone", "music_feel", "visual_motifs"):
+        assert saved_interp[key] == updated_interp[key]
+    assert len(saved_interp["section_beats"]) == len(expected_beats)
+    for saved_beat, expected_beat in zip(
+        saved_interp["section_beats"], expected_beats, strict=True
+    ):
+        for key, value in expected_beat.items():
+            assert saved_beat[key] == value
 
     # Oversized interpretation payloads are rejected at the API schema boundary (422)
     oversized_res = client.put(

@@ -65,3 +65,13 @@ test("appendVisualBibleRule preserves existing rules verbatim, returns discrimin
   assert.equal(capped.reason, "limit_reached");
   assert.equal(capped.rules.length, 50);
 });
+
+test("hasVisualBibleRule strips trailing periods in linear time on repeated dots", () => {
+  const adversarial = ".".repeat(50_000) + "x";
+  const trailing = "x" + ".".repeat(50_000);
+  const started = performance.now();
+  assert.equal(hasVisualBibleRule([adversarial], "other"), false);
+  assert.equal(hasVisualBibleRule([trailing], "x"), true);
+  assert.equal(hasVisualBibleRule(["keep lighting"], "keep lighting..."), true);
+  assert.ok(performance.now() - started < 500);
+});

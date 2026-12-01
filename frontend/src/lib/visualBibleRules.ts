@@ -43,8 +43,16 @@ export function normalizeBibleRule(raw: string): string {
     : collapsed;
 }
 
+function stripTrailingDots(text: string): string {
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 46) {
+    end -= 1;
+  }
+  return end === text.length ? text : text.slice(0, end);
+}
+
 function ruleKey(rule: string): string {
-  return cleanBibleRuleText(rule).replace(/\.+$/, "").toLowerCase();
+  return stripTrailingDots(cleanBibleRuleText(rule)).toLowerCase();
 }
 
 export function hasVisualBibleRule(existing: readonly string[], candidate: string): boolean {
