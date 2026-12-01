@@ -377,3 +377,239 @@ def test_apply_shot_fix_routes_in_place_repair_and_preserves_redo_path(
         json={"shot_id": shot_id, "suggested_bible_rule": "r" * 201},
     )
     assert bad_len.status_code == 422
+
+
+def test_chat_clamps_oversized_llm_fix_and_handles_empty_shots_manifest(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid, shot_id = _planned_project_with_stills(client)
+
+    class OversizedLLM:
+        def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
+            del system, content
+            return schema.model_validate(
+                {
+                    "on_topic": True,
+                    "reply": "Prepared an extensive prompt update.",
+                    "suggested_fix": {
+                        "shot_id": shot_id,
+                        "still_prompt": "S" * 12_500,
+                        "motion_prompt": "M" * 12_500,
+                        "setting": "Neon\nRooftop\u202e " + ("X" * 250),
+                        "target_asset": "prompt_only",
+                        "rationale": "R" * 3_500,
+                    },
+                }
+            )
+
+    client.patch(f"/api/projects/{pid}/mode", json={"demo_mode": False, "llm_enabled": True})
+    monkeypatch.setattr("songfilm_api.assistant.build_llm", lambda _cfg: OversizedLLM())
+
+    # auto_apply=True must clamp fields instead of failing with HTTP 500 ValidationError
+    res = client.post(
+        f"/api/projects/{pid}/assistant/chat",
+        json={"message": "Rewrite this shot", "shot_id": shot_id, "auto_apply": True},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["applied"] is True
+    fix = body["message"]["suggested_fix"]
+    assert fix is not None
+    assert len(fix["still_prompt"]) == 10_000
+    assert len(fix["motion_prompt"]) == 10_000
+    assert len(fix["setting"]) == 200
+    assert "\n" not in fix["setting"]
+    assert "\u202e" not in fix["setting"]
+    assert len(fix["rationale"]) == 2000
+
+    # Empty manifest.shots must not raise IndexError when LLM emits a suggested_fix
+    project = service.open_project(pid)
+    with project.edit_manifest() as manifest:
+        manifest.shots = []
+
+    empty_res = client.post(
+        f"/api/projects/{pid}/assistant/chat",
+        json={"message": "Fix shot s999", "auto_apply": False},
+    )
+    assert empty_res.status_code == 200, empty_res.text
+    assert empty_res.json()["message"]["suggested_fix"] is None
+
+
+def test_build_content_blocks_handles_corrupt_images_and_falls_back_cleanly(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid, shot_id = _planned_project_with_stills(client)
+    project = service.open_project(pid)
+
+    bad_sheet_rel = "assets/reference/bad_sheet.png"
+    good_front_rel = "assets/reference/good_front.png"
+    bad_plate_rel = "assets/plates/bad_plate.png"
+    good_sheet_rel = "assets/plates/good_set_sheet.png"
+    (project.root / bad_sheet_rel).parent.mkdir(parents=True, exist_ok=True)
+    (project.root / bad_sheet_rel).write_bytes(b"corrupt")
+    _make_png(project.root / good_front_rel, (180, 60, 60))
+    (project.root / bad_plate_rel).parent.mkdir(parents=True, exist_ok=True)
+    (project.root / bad_plate_rel).write_bytes(b"corrupt")
+    _make_png(project.root / good_sheet_rel, (60, 180, 60))
+
+    orig_image_block = assistant.image_block
+
+    def _flaky_image_block(path: Any) -> Any:
+        if "bad_" in str(path):
+            raise ValueError("corrupt image")
+        return orig_image_block(path)
+
+    monkeypatch.setattr(assistant, "image_block", _flaky_image_block)
+
+    with project.edit_manifest() as manifest:
+        shot = manifest.shot(shot_id)
+        shot.type = ShotType.LIPSYNC
+        shot.setting = "Rainy Alley"
+        manifest.visual_bible.settings = [
+            SetDesign(
+                name="Rainy Alley",
+                description="Wet neon alley",
+                plate=bad_plate_rel,
+                sheet=good_sheet_rel,
+            )
+        ]
+        lead = manifest.character_for(shot.character)
+        lead.references[lead.reference_key(shot.wardrobe)] = ReferenceSet(
+            sheet=bad_sheet_rel,
+            panels={"front": good_front_rel},
+        )
+
+    manifest = project.load_manifest()
+    blocks = assistant._build_content_blocks(
+        project=project,
+        manifest=manifest,
+        shot=manifest.shot(shot_id),
+        history=[],
+        user_message="Inspect continuity.",
+        inspect_media=True,
+    )
+    texts = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+    images = [b for b in blocks if b.get("type") == "image"]
+
+    assert texts.count("LOCKED CHARACTER REFERENCE SHEET") == 1
+    assert texts.count("LOCKED SET PLATE FOR 'Rainy Alley'") == 1
+    # Fallback char front panel + fallback set sheet + generated still = 3 images
+    assert len(images) == 3
+
+
+def test_apply_shot_fix_validates_still_before_mutation_and_appends_bible_rule(
+    client: TestClient,
+) -> None:
+    pid, first_shot_id = _planned_project_with_stills(client)
+    project = service.open_project(pid)
+    manifest = project.load_manifest()
+    shot_without_still = next(s for s in manifest.shots if not s.still.attempts)
+    original_prompt = shot_without_still.still_prompt
+
+    # Repairing a shot with no generated still must fail 400 BEFORE mutating manifest.json
+    res = client.post(
+        f"/api/projects/{pid}/assistant/apply-fix",
+        json={
+            "shot_id": shot_without_still.id,
+            "still_prompt": "Should never be persisted on failed repair",
+            "target_asset": "still",
+            "regenerate_now": True,
+            "repair_instruction": "Fix hand fingers in place.",
+            "suggested_bible_rule": "Should never be appended either.",
+        },
+    )
+    assert res.status_code == 400, res.text
+    reloaded = project.load_manifest()
+    assert reloaded.shot(shot_without_still.id).still_prompt == original_prompt
+    assert "Should never be appended either." not in reloaded.visual_bible.rules
+
+    # Applying a fix with suggested_bible_rule appends (sanitized & deduplicated) to Visual Bible
+    ok = client.post(
+        f"/api/projects/{pid}/assistant/apply-fix",
+        json={
+            "shot_id": first_shot_id,
+            "still_prompt": "Updated prompt with natural skin texture.",
+            "suggested_bible_rule": "  Keep\nnatural\u202e matte skin texture. ",
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    rules = ok.json()["manifest"]["visual_bible"]["rules"]
+    assert "Keep natural matte skin texture." in rules
+    count_before = len(rules)
+
+    # Re-applying duplicate rule (case-insensitive, trailing period) does not duplicate
+    dup = client.post(
+        f"/api/projects/{pid}/assistant/apply-fix",
+        json={
+            "shot_id": first_shot_id,
+            "suggested_bible_rule": "keep natural matte skin texture",
+        },
+    )
+    assert dup.status_code == 200, dup.text
+    assert len(dup.json()["manifest"]["visual_bible"]["rules"]) == count_before
+
+
+def test_bible_rules_only_patch_preserves_approvals_and_sanitizes_controls(
+    client: TestClient,
+) -> None:
+    pid, shot_id = _planned_project_with_stills(client)
+    assert (
+        client.post(
+            f"/api/projects/{pid}/stills/{shot_id}/review",
+            json={"decision": "approve"},
+        ).status_code
+        == 200
+    )
+    service._save_project_meta(
+        pid,
+        stage="videos_review",
+        video_prompts_approved=True,
+        video_approvals={shot_id: "approved"},
+    )
+
+    patch_res = client.patch(
+        f"/api/projects/{pid}/bible",
+        json={
+            "rules": [
+                "  Keep\tconsistent\nkey\x00\u202e lighting. ",
+                "   \n\x00\u202e  ",
+            ]
+        },
+    )
+    assert patch_res.status_code == 200, patch_res.text
+    body = patch_res.json()
+    assert body["manifest"]["visual_bible"]["rules"] == ["Keep consistent key lighting."]
+    assert body["stage"] == "videos_review"
+    assert body["still_approvals"][shot_id] == "approved"
+    assert body["video_approvals"][shot_id] == "approved"
+
+
+def test_local_fallback_sanitizes_direction_and_filters_mid_sentence_negatives(
+    client: TestClient,
+) -> None:
+    pid, shot_id = _planned_project_with_stills(client)
+    project = service.open_project(pid)
+    manifest = project.load_manifest()
+    shot = manifest.shot(shot_id)
+
+    reply_neg = assistant._synthesize_local_co_director_reply(
+        manifest=manifest,
+        shot=shot,
+        user_message="Smooth camera push-in with no flicker and without extra props.",
+    )
+    assert reply_neg.suggested_fix is not None
+    assert "with no flicker" not in (reply_neg.suggested_fix.still_prompt or "").lower()
+    assert "without extra props" not in (reply_neg.suggested_fix.motion_prompt or "").lower()
+
+    reply_ctrl = assistant._synthesize_local_co_director_reply(
+        manifest=manifest,
+        shot=shot,
+        user_message="Change lighting to warm\namber\x00\u202eglow across the skyline",
+    )
+    assert reply_ctrl.suggested_fix is not None
+    still_out = reply_ctrl.suggested_fix.still_prompt or ""
+    assert "\x00" not in still_out
+    assert "\u202e" not in still_out
+    assert "\n" not in still_out

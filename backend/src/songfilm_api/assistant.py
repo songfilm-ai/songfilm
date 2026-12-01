@@ -41,12 +41,15 @@ from songfilm_api import service
 from songfilm_api.config import redact_data_paths
 from songfilm_api.extensions import OperationContext, current_request_context, get_extensions
 from songfilm_api.schemas import (
+    MAX_LIST_ITEMS,
+    MAX_PROMPT_CHARS,
     ApplySuggestedFixRequest,
     AssistantChatRequest,
     AssistantChatResponse,
     ChatMessageOut,
     ProjectDetail,
     SuggestedShotFix,
+    sanitize_single_line_text,
 )
 
 log = logging.getLogger(__name__)
@@ -174,34 +177,27 @@ _CREATIVE_DIRECTION_KEYWORDS = re.compile(
 
 _MAX_BIBLE_RULE_CHARS = 200
 _MAX_REPAIR_INSTRUCTION_CHARS = 2000
+_MAX_SETTING_CHARS = 200
+_MAX_RATIONALE_CHARS = 2000
 _MAX_ATTACHED_IMAGES = 7
 _MAX_CHAR_REF_SHEETS = 2
-_BIDI_CONTROL_CHARS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
 def _sanitize_single_line_text(raw: str | None, *, max_chars: int) -> str | None:
     """Strip control/bidi characters, collapse whitespace, and cap length."""
+    return sanitize_single_line_text(raw, max_chars=max_chars)
+
+
+def _clamp_multiline_text(raw: str | None, *, max_chars: int) -> str | None:
+    """Strip NUL bytes, trim whitespace, and cap length."""
     if raw is None:
         return None
-    normalized = (
-        raw.replace("\r", " ")
-        .replace("\n", " ")
-        .replace("\t", " ")
-        .replace("\x85", " ")
-        .replace("\u2028", " ")
-        .replace("\u2029", " ")
-    )
-    cleaned_chars = [
-        ch
-        for ch in normalized
-        if not (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or ch in _BIDI_CONTROL_CHARS)
-    ]
-    collapsed = " ".join("".join(cleaned_chars).split())
-    if not collapsed:
+    cleaned = raw.replace("\x00", "").strip()
+    if not cleaned:
         return None
-    if len(collapsed) > max_chars:
-        collapsed = collapsed[:max_chars].rstrip()
-    return collapsed or None
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip()
+    return cleaned or None
 
 
 def _sanitize_bible_rule(raw: str | None) -> str | None:
@@ -524,10 +520,14 @@ def _build_content_blocks(
             resolved = _safe_asset_path(project, rel_path)
             if resolved is None or resolved in attached_paths:
                 return False
+            try:
+                img_block = image_block(resolved)
+            except (OSError, ValueError, MVDError):
+                return False
             attached_paths.add(resolved)
             attached_images += 1
             blocks.append(text_block(label))
-            blocks.append(image_block(resolved))
+            blocks.append(img_block)
             return True
 
         if shot.type.shows_singer:
@@ -543,28 +543,35 @@ def _build_content_blocks(
                     ref_set.panel("front"),
                     *ref_set.identity_images(),
                 ]
-                ref_rel = next((p for p in candidate_paths if p), None)
-                if not ref_rel:
-                    continue
                 char_name = char.name or char_id or "Lead"
                 char_tag = f"{char_name} ({char_id})" if char_id and char.name else char_name
                 wardrobe_tag = f", wardrobe={wardrobe_state}" if wardrobe_state else ""
-                if _attach_image(
-                    f"LOCKED CHARACTER REFERENCE SHEET FOR {char_tag}{wardrobe_tag}:",
-                    ref_rel,
-                ):
-                    sheets_attached += 1
+                for ref_rel in candidate_paths:
+                    if not ref_rel:
+                        continue
+                    if _attach_image(
+                        f"LOCKED CHARACTER REFERENCE SHEET FOR {char_tag}{wardrobe_tag}:",
+                        ref_rel,
+                    ):
+                        sheets_attached += 1
+                        break
 
         if shot.setting:
             set_design = manifest.visual_bible.find_set(shot.setting)
             if set_design is not None:
-                plate_rel = set_design.panel(shot.plate_angle) or set_design.sheet
-                if plate_rel:
-                    angle_tag = f", angle={shot.plate_angle}" if shot.plate_angle else ""
-                    _attach_image(
+                angle_tag = f", angle={shot.plate_angle}" if shot.plate_angle else ""
+                for plate_rel in (
+                    set_design.panel(shot.plate_angle),
+                    set_design.plate,
+                    set_design.sheet,
+                ):
+                    if not plate_rel:
+                        continue
+                    if _attach_image(
                         f"LOCKED SET PLATE FOR '{set_design.name}'{angle_tag}:",
                         plate_rel,
-                    )
+                    ):
+                        break
 
         still_attempt = _latest_attempt(shot.still)
         if still_attempt and still_attempt.path:
@@ -583,24 +590,28 @@ def _build_content_blocks(
                         remaining = min(3, _MAX_ATTACHED_IMAGES - attached_images)
                         step = max(1, len(frames) // max(1, remaining))
                         sampled = frames[::step][:remaining]
-                        if sampled:
+                        frame_blocks: list[ContentBlock] = []
+                        for frame in sampled:
+                            try:
+                                frame_blocks.append(image_block(frame))
+                            except (OSError, ValueError, MVDError):
+                                continue
+                        if frame_blocks:
                             blocks.append(
                                 text_block(
                                     f"SAMPLED FRAMES FROM GENERATED VIDEO CLIP FOR {shot.id} "
                                     f"(attempt #{video_attempt.number}):"
                                 )
                             )
-                            for frame in sampled:
-                                blocks.append(image_block(frame))
-                                attached_images += 1
+                            blocks.extend(frame_blocks)
+                            attached_images += len(frame_blocks)
 
     blocks.append(text_block(f"DIRECTOR QUESTION / REQUEST:\n{user_message}"))
     return blocks
 
 
 _NEGATIVE_CLAUSE_RE = re.compile(
-    r"\b(?:don't|dont|do\s+not|never|avoid)\b|"
-    r"^(?:no|without|zero)\b|"
+    r"\b(?:don't|dont|do\s+not|never|avoid|no|without|zero)\b|"
     r"^incorporate\s+director\s+note:",
     re.IGNORECASE,
 )
@@ -1197,13 +1208,16 @@ def _synthesize_local_co_director_reply(
             "Keep camera choreography to one continuous motivated dolly or slow push-in per shot."
         )
 
-    cleaned_user_direction = re.sub(
+    raw_user_direction = re.sub(
         r"^(?:i\s+don'?t\s+like\s+this\s+(?:scene|shot|clip|video|still)[,.]?\s*|"
         r"describe\s+how\s+it\s+looks\s+(?:and\s+)?|"
         r"please\s+|can\s+you\s+|fix\s+(?:it|this\s+shot|this\s+scene)\s*(?:by|to|with)?\s*)+",
         "",
-        user_message.strip(),
+        _sanitize_single_line_text(user_message, max_chars=2000) or "",
         flags=re.IGNORECASE,
+    )
+    cleaned_user_direction = (
+        _sanitize_single_line_text(raw_user_direction, max_chars=2000) or ""
     ).strip(" .")
 
     is_question = cleaned_user_direction.endswith("?") or bool(
@@ -1347,6 +1361,12 @@ def apply_shot_fix(
             detail="Project has no manifest yet. Generate prompts first.",
         )
 
+    cleaned_repair = _sanitize_repair_instruction(req.repair_instruction)
+    cleaned_bible_rule = _sanitize_bible_rule(req.suggested_bible_rule)
+    will_repair_still = (
+        req.regenerate_now and req.target_asset == "still" and cleaned_repair is not None
+    )
+
     still_changed = False
     video_changed = False
     with project.edit_manifest() as manifest:
@@ -1357,6 +1377,14 @@ def apply_shot_fix(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Shot '{req.shot_id}' not found in manifest.",
             ) from exc
+
+        if req.shot_type is not None:
+            service.validate_shot_type_for_style(req.shot_type, project.config.planning.video_style)
+        if will_repair_still and shot.still.active_attempt() is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Shot '{req.shot_id}' does not have a generated still to repair.",
+            )
 
         if req.still_prompt is not None and req.still_prompt.strip():
             cleaned_still = req.still_prompt.strip()
@@ -1375,8 +1403,6 @@ def apply_shot_fix(
             shot.framing = req.framing
             still_changed = True
             video_changed = True
-        if req.shot_type is not None:
-            service.validate_shot_type_for_style(req.shot_type, project.config.planning.video_style)
         if req.shot_type is not None and req.shot_type != shot.type:
             shot.type = req.shot_type
             if req.shot_type is ShotType.BROLL:
@@ -1389,13 +1415,18 @@ def apply_shot_fix(
                 still_changed = True
                 video_changed = True
             shot.setting = cleaned_setting
+        if (
+            cleaned_bible_rule is not None
+            and not _rule_exists_in_bible(manifest, cleaned_bible_rule)
+            and len(manifest.visual_bible.rules) < MAX_LIST_ITEMS
+        ):
+            manifest.visual_bible.rules.append(cleaned_bible_rule)
 
         has_any_stills = any(s.still.attempts for s in manifest.shots)
         stills_only = service.uses_stills_only(manifest, project.config)
 
     if req.regenerate_now:
         note = req.rationale.strip() or "Updated prompt via AI Co-Director."
-        cleaned_repair = _sanitize_repair_instruction(req.repair_instruction)
         if req.target_asset == "video" and not stills_only:
             return service.review_project_video(
                 project_id=project_id,
@@ -1406,7 +1437,7 @@ def apply_shot_fix(
                 regenerate_now=True,
                 clear_director_note=True,
             )
-        if req.target_asset == "still" and cleaned_repair is not None:
+        if will_repair_still and cleaned_repair is not None:
             return service.repair_project_still(
                 project_id=project_id,
                 shot_id=req.shot_id,
@@ -1586,7 +1617,12 @@ def chat_with_co_director(
             )
 
     suggested_fix: SuggestedShotFix | None = None
-    if llm_reply.on_topic and llm_reply.suggested_fix is not None and manifest is not None:
+    if (
+        llm_reply.on_topic
+        and llm_reply.suggested_fix is not None
+        and manifest is not None
+        and manifest.shots
+    ):
         raw_fix = llm_reply.suggested_fix
         fix_shot_id = raw_fix.shot_id
         try:
@@ -1595,13 +1631,14 @@ def chat_with_co_director(
             fix_shot_id = target_shot.id if target_shot else manifest.shots[0].id
         suggested_fix = SuggestedShotFix(
             shot_id=fix_shot_id,
-            still_prompt=raw_fix.still_prompt,
-            motion_prompt=raw_fix.motion_prompt,
+            still_prompt=_clamp_multiline_text(raw_fix.still_prompt, max_chars=MAX_PROMPT_CHARS),
+            motion_prompt=_clamp_multiline_text(raw_fix.motion_prompt, max_chars=MAX_PROMPT_CHARS),
             framing=raw_fix.framing,
             shot_type=raw_fix.shot_type,
-            setting=raw_fix.setting,
+            setting=_sanitize_single_line_text(raw_fix.setting, max_chars=_MAX_SETTING_CHARS),
             target_asset=raw_fix.target_asset,
-            rationale=raw_fix.rationale,
+            rationale=_clamp_multiline_text(raw_fix.rationale, max_chars=_MAX_RATIONALE_CHARS)
+            or "",
             suggested_bible_rule=_sanitize_bible_rule(raw_fix.suggested_bible_rule),
             repair_instruction=_sanitize_repair_instruction(raw_fix.repair_instruction),
         )

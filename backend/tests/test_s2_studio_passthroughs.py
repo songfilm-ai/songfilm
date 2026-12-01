@@ -624,3 +624,205 @@ def test_canary_fallback_when_no_lipsync_closeup(client: TestClient) -> None:
     )
     assert picked is not None
     assert picked.id == expected_id
+
+
+def test_canary_returns_none_and_400_when_no_renderable_stills_and_prefers_hero_over_draft(
+    client: TestClient,
+) -> None:
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    project = service.open_project(pid)
+    with project.edit_manifest() as manifest:
+        for shot in manifest.shots:
+            shot.still.status = AssetStatus.PENDING
+            shot.still.attempts = []
+            shot.still.selected_attempt = None
+            shot.still.accepted_by_reviewer = False
+
+    manifest = project.load_manifest()
+    assert service._select_canary_video_shot(manifest, still_approvals={}) is None
+
+    service._save_project_meta(pid, video_prompts_approved=True, stage="videos_review")
+    res = client.post(f"/api/projects/{pid}/videos/generate", json={"canary": True, "draft": True})
+    assert res.status_code == 400
+    assert "No renderable shot" in res.json()["detail"]
+
+    # Canary takes precedence over draft=True for hero routing
+    assert (
+        service._classify_video_shot_class(
+            manifest,
+            shot_ids=[manifest.shots[0].id],
+            draft=True,
+            canary=True,
+        )
+        == "hero"
+    )
+
+
+def test_driving_video_upload_and_clear_sync_approvals_stage_and_policy(
+    client: TestClient,
+    tmp_path: Path,
+) -> None:
+    from collections.abc import Mapping
+    from contextlib import contextmanager
+
+    from fastapi import HTTPException, status
+
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    shot_id = proj["manifest"]["shots"][0]["id"]
+    valid_mp4 = _make_tiny_mp4(tmp_path / "sync_choreo.mp4", duration=1.0).read_bytes()
+
+    policy_calls: list[tuple[str, dict[str, Any]]] = []
+    deny_clear = False
+
+    class _PolicyHook:
+        def check_policy(
+            self, action: str, payload: Mapping[str, Any], ctx: RequestContext
+        ) -> None:
+            del ctx
+            policy_calls.append((action, dict(payload)))
+            if deny_clear and payload.get("action") == "clear":
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Denied clear")
+
+        @contextmanager
+        def operation_scope(self, op: Any) -> Any:
+            del op
+            yield
+
+        def on_stage_transition(
+            self, project_id: str, old_stage: str, new_stage: str, ctx: RequestContext
+        ) -> None:
+            del project_id, old_stage, new_stage, ctx
+
+    set_extensions(SongFilmExtensions(execution_hook=_PolicyHook()))
+
+    service._save_project_meta(
+        pid,
+        stage="assembled",
+        video_approvals={shot_id: "approved"},
+    )
+    up_res = client.post(
+        f"/api/projects/{pid}/shots/{shot_id}/driving-video",
+        files={"file": ("dance.mp4", valid_mp4, "video/mp4")},
+    )
+    assert up_res.status_code == 200, up_res.text
+    assert up_res.json()["stage"] == "videos_review"
+    assert up_res.json()["video_approvals"][shot_id] == "pending"
+
+    # Policy check blocks clear when hook denies it
+    service._save_project_meta(
+        pid,
+        stage="assembled",
+        video_approvals={shot_id: "approved"},
+    )
+    deny_clear = True
+    denied = client.delete(f"/api/projects/{pid}/shots/{shot_id}/driving-video")
+    assert denied.status_code == 403
+
+    # Allowing clear downgrades assembled -> videos_review and resets approval to pending
+    deny_clear = False
+    del_res = client.delete(f"/api/projects/{pid}/shots/{shot_id}/driving-video")
+    assert del_res.status_code == 200, del_res.text
+    assert del_res.json()["stage"] == "videos_review"
+    assert del_res.json()["video_approvals"][shot_id] == "pending"
+    assert any(
+        action == "upload_inputs" and payload.get("action") == "clear"
+        for action, payload in policy_calls
+    )
+
+
+def test_mvdirector_compat_guards_for_missing_fields_and_layout(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from mvdirector.models import Shot
+
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    shot_id = proj["manifest"]["shots"][0]["id"]
+    valid_mp4 = _make_tiny_mp4(tmp_path / "compat.mp4", duration=1.0).read_bytes()
+
+    # _classify_video_shot_class tolerates Shot-like objects without driving_video / workflow_class
+    legacy_shot = SimpleNamespace(
+        id=shot_id,
+        type=ShotType.LIPSYNC,
+        is_opening_at=lambda _secs: False,
+    )
+    legacy_manifest = SimpleNamespace(shots=[legacy_shot])
+    assert (
+        service._classify_video_shot_class(
+            legacy_manifest,  # type: ignore[arg-type]
+            shot_ids=[shot_id],
+            draft=False,
+            opening_seconds=5.0,
+        )
+        is None
+    )
+
+    # Simulate older mvdirector without driving_video / lock_mouth on Shot.model_fields
+    trimmed_fields = {
+        k: v for k, v in Shot.model_fields.items() if k not in {"driving_video", "lock_mouth"}
+    }
+    monkeypatch.setattr(Shot, "model_fields", trimmed_fields)
+
+    lock_res = client.put(
+        f"/api/projects/{pid}/prompts",
+        json={"shots": [{"id": shot_id, "lock_mouth": True}]},
+    )
+    assert lock_res.status_code == 400
+    assert "newer mvdirector" in lock_res.json()["detail"]
+
+    up_res = client.post(
+        f"/api/projects/{pid}/shots/{shot_id}/driving-video",
+        files={"file": ("dance.mp4", valid_mp4, "video/mp4")},
+    )
+    assert up_res.status_code == 400
+    assert "newer mvdirector" in up_res.json()["detail"]
+
+    del_res = client.delete(f"/api/projects/{pid}/shots/{shot_id}/driving-video")
+    assert del_res.status_code == 400
+    assert "newer mvdirector" in del_res.json()["detail"]
+
+    # Simulate older mvdirector without headless_3panel layout
+    monkeypatch.setattr(
+        service,
+        "_supported_reference_layouts",
+        lambda _cfg: frozenset({"row", "grid", "columns"}),
+    )
+    layout_res = client.post(
+        f"/api/projects/{pid}/references/upload-multi",
+        files=[("files", ("front.png", b"fake", "image/png"))],
+        data={"mode": "direct", "layout": "headless_3panel"},
+    )
+    assert layout_res.status_code == 400
+    assert "newer mvdirector" in layout_res.json()["detail"]
+
+
+def test_turnaround_qc_sidecar_caps_and_sanitizes_issues(client: TestClient) -> None:
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    project = service.open_project(pid)
+    ref_dir = project.reference_dir
+    ref_dir.mkdir(parents=True, exist_ok=True)
+
+    vid = ref_dir / "capped_01.mp4"
+    vid.write_bytes(b"fake-mp4")
+    noisy_issues = [f"Issue #{i}\n\x00\u202e " + ("Z" * 400) for i in range(30)]
+    (ref_dir / "capped_01.mp4.qc.json").write_text(
+        json.dumps({"passed": False, "score": 0.3, "issues": noisy_issues}),
+        encoding="utf-8",
+    )
+
+    res = client.get(f"/api/projects/{pid}")
+    assert res.status_code == 200, res.text
+    qc = res.json()["turnaround_qc"][project.rel(vid)]
+    assert len(qc["issues"]) == 20
+    for issue in qc["issues"]:
+        assert len(issue) <= 300
+        assert "\x00" not in issue
+        assert "\u202e" not in issue
+        assert "\n" not in issue

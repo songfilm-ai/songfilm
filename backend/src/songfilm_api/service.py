@@ -33,7 +33,7 @@ from importlib import metadata as importlib_metadata
 from importlib import resources
 from importlib import util as importlib_util
 from pathlib import Path
-from typing import Any, Literal, ParamSpec, TypeVar, cast
+from typing import Any, Literal, ParamSpec, TypeVar, cast, get_args
 
 import httpx
 import soundfile as sf
@@ -183,6 +183,7 @@ from songfilm_api.schemas import (
     UpdateStudioSettingsRequest,
     VisualBibleUpdate,
     WorkflowCapabilitiesOut,
+    sanitize_single_line_text,
 )
 
 FINAL_RENDER_DIMENSIONS: dict[FinalRenderResolution, tuple[int, int]] = {
@@ -198,6 +199,8 @@ MIN_DRIVING_VIDEO_SECONDS = 0.2
 MAX_DRIVING_VIDEO_SECONDS = 30.0
 _DRIVING_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 _MAX_TURNAROUND_QC_BYTES = 256 * 1024  # 256 KiB
+_MAX_TURNAROUND_QC_ISSUES = 20
+_MAX_TURNAROUND_QC_ISSUE_CHARS = 300
 DEFAULT_VOCALS_REL = "inputs/vocals.wav"
 DEFAULT_LYRICS_REL = "inputs/lyrics.txt"
 # SongFilm targets single-endpoint ComfyUI servers; parallel multi-pod concurrency is disabled.
@@ -1296,19 +1299,20 @@ def _classify_video_shot_class(
         target_shots = list(manifest.shots)
     if not target_shots:
         return "draft" if draft else None
-    if any(bool(s.driving_video) for s in target_shots):
+    if any(bool(getattr(s, "driving_video", None)) for s in target_shots):
         return "driving_video"
-    if draft:
-        return "draft"
     if canary:
         return "hero"
+    if draft:
+        return "draft"
     if all(s.type is ShotType.BROLL for s in target_shots):
         return "broll"
     if opening_seconds is not None and all(
-        s.is_opening_at(opening_seconds) or s.workflow_class == "hero" for s in target_shots
+        s.is_opening_at(opening_seconds) or getattr(s, "workflow_class", "") == "hero"
+        for s in target_shots
     ):
         return "hero"
-    if all(s.workflow_class == "hero" for s in target_shots):
+    if all(getattr(s, "workflow_class", "") == "hero" for s in target_shots):
         return "hero"
     return None
 
@@ -2588,17 +2592,28 @@ def _read_turnaround_qc_sidecar(project: Project, rel_video_path: str) -> Turnar
         issues: list[str] = []
         raw_issues = payload.get("issues")
         if isinstance(raw_issues, list):
-            issues = [item.strip() for item in raw_issues if isinstance(item, str) and item.strip()]
+            for item in raw_issues:
+                if not isinstance(item, str):
+                    continue
+                cleaned = sanitize_single_line_text(item, max_chars=_MAX_TURNAROUND_QC_ISSUE_CHARS)
+                if cleaned:
+                    issues.append(cleaned)
+                    if len(issues) >= _MAX_TURNAROUND_QC_ISSUES:
+                        break
         elif isinstance(payload.get("checks"), list):
             for check in payload["checks"]:
                 if not isinstance(check, dict) or check.get("status") != "failed":
                     continue
                 name = str(check.get("name") or "").strip()
                 detail = str(check.get("detail") or "").strip()
-                if name and detail:
-                    issues.append(f"{name}: {detail}")
-                elif name or detail:
-                    issues.append(name or detail)
+                combined = f"{name}: {detail}" if (name and detail) else (name or detail)
+                cleaned = sanitize_single_line_text(
+                    combined, max_chars=_MAX_TURNAROUND_QC_ISSUE_CHARS
+                )
+                if cleaned:
+                    issues.append(cleaned)
+                    if len(issues) >= _MAX_TURNAROUND_QC_ISSUES:
+                        break
         return TurnaroundQCOut(passed=passed, score=score, issues=issues)
     return None
 
@@ -4719,6 +4734,15 @@ def update_pipeline_settings(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"{field_name} needs a newer mvdirector than the one installed.",
             )
+        if (
+            field_name == "reference_layout"
+            and isinstance(val, str)
+            and val not in _supported_reference_layouts(cfg)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"reference_layout='{val}' needs a newer mvdirector than the one installed.",
+            )
         if getattr(target_obj, attr) != val:
             setattr(target_obj, attr, val)
             changed = True
@@ -5468,7 +5492,8 @@ def update_prompts(
                     bible_dirty = True
             if vb.rules is not None and vb.rules != manifest.visual_bible.rules:
                 manifest.visual_bible.rules = vb.rules
-                bible_dirty = True
+                if vb.model_fields_set != {"rules"}:
+                    bible_dirty = True
             if vb.exclusions is not None:
                 new_exclusions = normalize_exclusions(vb.exclusions)
                 new_cf = {item.casefold() for item in new_exclusions}
@@ -5648,9 +5673,15 @@ def update_prompts(
                 target.sfx_gain_db = item.sfx_gain_db
             if item.sfx_duck_db is not None and item.sfx_duck_db != target.sfx_duck_db:
                 target.sfx_duck_db = item.sfx_duck_db
-            if item.lock_mouth is not None and item.lock_mouth != target.lock_mouth:
-                target.lock_mouth = item.lock_mouth
-                video_dirty_shots.add(target.id)
+            if item.lock_mouth is not None:
+                if "lock_mouth" not in type(target).model_fields:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="lock_mouth needs a newer mvdirector than the one installed.",
+                    )
+                if item.lock_mouth != target.lock_mouth:
+                    target.lock_mouth = item.lock_mouth
+                    video_dirty_shots.add(target.id)
 
         all_shot_ids = [s.id for s in manifest.shots]
         has_any_stills = any(s.still.attempts for s in manifest.shots)
@@ -6079,6 +6110,18 @@ def _parse_seed_angles(raw_angles: Sequence[str] | None, photo_count: int) -> li
     return normalized
 
 
+def _supported_reference_layouts(cfg: ProjectConfig) -> frozenset[str]:
+    """Return reference sheet layouts accepted by the installed ``mvdirector``."""
+    field = type(cfg.reference).model_fields.get("layout")
+    args = get_args(field.annotation) if field is not None else ()
+    if args:
+        return frozenset(str(a) for a in args)
+    aspect_map = getattr(mvd_reference, "_SHEET_LAYOUT_ASPECT", None)
+    if isinstance(aspect_map, Mapping):
+        return frozenset(str(k) for k in aspect_map)
+    return frozenset({"row", "grid", "columns"})
+
+
 @serialized
 def upload_multi_reference_photos(
     project_id: str,
@@ -6112,6 +6155,11 @@ def upload_multi_reference_photos(
         _require_safe_id(clean_state, "wardrobe state id")
     if clean_character is not None:
         _require_safe_id(clean_character, "character id")
+    if layout is not None and layout not in _supported_reference_layouts(project.config):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"layout '{layout}' needs a newer mvdirector than the one installed.",
+        )
 
     valid_uploads = [f for f in files if f is not None and (f.filename or "").strip()]
     if not valid_uploads:
@@ -7619,11 +7667,7 @@ def _select_canary_video_shot(
         return picked
 
     renderable = [s for s in candidates if _is_renderable(s)]
-    picked = _pick_preferring_pending(renderable)
-    if picked is not None:
-        return picked
-
-    return _pick_preferring_pending(candidates)
+    return _pick_preferring_pending(renderable)
 
 
 @serialized
@@ -8826,6 +8870,16 @@ def _validate_driving_video(video_path: Path) -> None:
         )
 
 
+def _invalidate_shot_video_approval(
+    meta: Mapping[str, Any],
+    shot_id: str,
+) -> tuple[str, dict[str, str]]:
+    video_approvals = dict(meta["video_approvals"])
+    video_approvals[shot_id] = "pending"
+    next_stage = "videos_review" if meta["stage"] == "assembled" else str(meta["stage"])
+    return next_stage, video_approvals
+
+
 @serialized
 def upload_shot_driving_video(
     project_id: str,
@@ -8850,7 +8904,7 @@ def upload_shot_driving_video(
             detail=f"Unsupported driving video format '{ext or raw_name}'. Allowed: {allowed}.",
         )
 
-    _ = get_project_row(project_id)
+    meta = get_project_row(project_id)
     get_extensions().execution_hook.check_policy(
         "upload_inputs",
         {"project_id": project_id, "kind": "driving_video", "shot_id": shot_id},
@@ -8864,12 +8918,23 @@ def upload_shot_driving_video(
         )
     manifest = project.load_manifest()
     try:
-        old_driving_rel = manifest.shot(shot_id).driving_video
+        shot_before = manifest.shot(shot_id)
     except KeyError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Shot '{shot_id}' not found.",
         ) from exc
+    if "driving_video" not in type(shot_before).model_fields:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="driving_video needs a newer mvdirector than the one installed.",
+        )
+    if "lock_mouth" not in type(shot_before).model_fields:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="lock_mouth needs a newer mvdirector than the one installed.",
+        )
+    old_driving_rel = shot_before.driving_video
 
     inputs_dir = project.root / "inputs"
     driving_dir = inputs_dir / "driving_videos"
@@ -8921,8 +8986,13 @@ def upload_shot_driving_video(
         shot.driving_video = project.rel(target_path)
         shot.lock_mouth = bool(lock_mouth)
 
+    next_stage, video_approvals = _invalidate_shot_video_approval(meta, shot_id)
     project.storage.push()
-    _save_project_meta(project_id)
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        video_approvals=video_approvals,
+    )
     return build_project_detail(project_id)
 
 
@@ -8930,7 +9000,12 @@ def upload_shot_driving_video(
 def clear_shot_driving_video(project_id: str, shot_id: str) -> ProjectDetail:
     """Remove an attached per-shot choreography driving video."""
     _require_safe_id(shot_id, "shot id")
-    _ = get_project_row(project_id)
+    meta = get_project_row(project_id)
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {"project_id": project_id, "kind": "driving_video", "shot_id": shot_id, "action": "clear"},
+        current_request_context(),
+    )
     project = open_project(project_id)
     if not project.state.has_manifest():
         raise HTTPException(
@@ -8946,6 +9021,11 @@ def clear_shot_driving_video(project_id: str, shot_id: str) -> ProjectDetail:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Shot '{shot_id}' not found.",
             ) from exc
+        if "driving_video" not in type(shot).model_fields:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="driving_video needs a newer mvdirector than the one installed.",
+            )
         old_driving_rel = shot.driving_video
         shot.driving_video = None
 
@@ -8959,8 +9039,13 @@ def clear_shot_driving_video(project_id: str, shot_id: str) -> ProjectDetail:
             ):
                 old_path.unlink(missing_ok=True)
 
+    next_stage, video_approvals = _invalidate_shot_video_approval(meta, shot_id)
     project.storage.push()
-    _save_project_meta(project_id)
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        video_approvals=video_approvals,
+    )
     return build_project_detail(project_id)
 
 

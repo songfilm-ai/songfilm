@@ -1083,22 +1083,15 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
                     target.number !== null ? `Candidate #${target.number}` : "Sheet"
                   }${target.kind === "seed" ? " (from photos)" : ""}`
                 : `Unsorted #${idx + 1}`;
-              return (
-                <button
-                  key={candPath}
-                  type="button"
-                  disabled={Boolean(busy) || isLocked || isVideoFile}
-                  onClick={() => {
-                    if (!isLocked && !isVideoFile) void handleLockRef(candPath);
-                  }}
-                  className={`rounded-xl overflow-hidden border-2 text-left transition bg-[#12110F] ${
-                    isLocked
-                      ? "border-[#1FB6A6] cursor-default"
-                      : isVideoFile
-                        ? "border-[#2E2B26] cursor-default"
-                        : "border-[#2E2B26] hover:border-[#F0A500]/70 cursor-pointer"
-                  }`}
-                >
+              const cardClassName = `rounded-xl overflow-hidden border-2 text-left transition bg-[#12110F] ${
+                isLocked
+                  ? "border-[#1FB6A6] cursor-default"
+                  : isVideoFile
+                    ? "border-[#2E2B26] cursor-default"
+                    : "border-[#2E2B26] hover:border-[#F0A500]/70 cursor-pointer"
+              }`;
+              const cardContent = (
+                <>
                   <div className="aspect-[16/7] bg-[#191714] overflow-hidden relative">
                     {isVideoFile ? (
                       <video
@@ -1150,6 +1143,23 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
                       )}
                     </span>
                   </div>
+                </>
+              );
+              return isVideoFile || isLocked ? (
+                <div key={candPath} className={cardClassName}>
+                  {cardContent}
+                </div>
+              ) : (
+                <button
+                  key={candPath}
+                  type="button"
+                  disabled={Boolean(busy)}
+                  onClick={() => {
+                    void handleLockRef(candPath);
+                  }}
+                  className={cardClassName}
+                >
+                  {cardContent}
                 </button>
               );
             })}

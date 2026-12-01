@@ -221,9 +221,19 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
 
   const handleSaveBibleRule = async (msgId: string, rule: string) => {
     setError(null);
-    const { rules, added } = appendVisualBibleRule(existingBibleRules, rule);
-    if (!added) {
+    const { rules, reason } = appendVisualBibleRule(existingBibleRules, rule);
+    if (reason === "duplicate") {
       setSavedRuleMsgIds((prev) => ({ ...prev, [msgId]: true }));
+      return;
+    }
+    if (reason === "limit_reached") {
+      setError(
+        "Visual Bible already has the maximum of 50 rules. Remove an existing rule before saving another."
+      );
+      return;
+    }
+    if (reason !== "added") {
+      setError("Suggested Visual Bible rule is empty or invalid.");
       return;
     }
     setSavingRuleMsgId(msgId);
@@ -453,6 +463,12 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
                 (fix?.suggested_bible_rule &&
                   hasVisualBibleRule(existingBibleRules, fix.suggested_bible_rule))
             );
+            const targetShot = fix ? shots.find((s) => s.id === fix.shot_id) || null : null;
+            const canRepairStill = Boolean(
+              fix?.repair_instruction &&
+                project.prompts_approved &&
+                (targetShot?.still?.attempts?.length ?? 0) > 0
+            );
             const isBusy = isApplying || isRepairing;
 
             return (
@@ -565,7 +581,7 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
                         {isApplied ? "Prompt Updated" : "Apply Prompt Fix"}
                       </button>
 
-                      {fix.repair_instruction && project.prompts_approved && (
+                      {canRepairStill && (
                         <button
                           type="button"
                           disabled={isBusy}

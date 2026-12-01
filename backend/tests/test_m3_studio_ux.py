@@ -86,8 +86,9 @@ def test_repair_still_endpoint_demo_mode_singer_and_broll(
             workload: WorkloadKind,
             shot_ids: list[str] | None,
             ctx: RequestContext,
+            shot_class: str | None = None,
         ) -> ComfyEndpointProvider | None:
-            del project_id, project, demo_mode, ctx
+            del project_id, project, demo_mode, ctx, shot_class
             recorded_comfy.append((workload, shot_ids))
             return DemoComfyProvider()
 

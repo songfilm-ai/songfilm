@@ -10,7 +10,7 @@ import {
   normalizeBibleRule,
 } from "../.test-dist/visualBibleRules.js";
 
-test("normalizeBibleRule strips control/bidi chars, collapses whitespace, and caps length", () => {
+test("normalizeBibleRule strips control/bidi chars, collapses whitespace, and caps by code points", () => {
   assert.equal(normalizeBibleRule("  \n\t\r\u0000\u202e "), "");
   assert.equal(
     normalizeBibleRule("  Render\tmatte\nskin\u0007\u202e  texture. \r\n"),
@@ -18,6 +18,13 @@ test("normalizeBibleRule strips control/bidi chars, collapses whitespace, and ca
   );
   const longRule = "A".repeat(240);
   assert.equal(normalizeBibleRule(longRule).length, 200);
+
+  // Surrogate pairs (emoji) must never be split into lone surrogates at the 200-char boundary
+  const withEmojiAtBoundary = "A".repeat(199) + "🎬" + "B".repeat(10);
+  const sliced = normalizeBibleRule(withEmojiAtBoundary);
+  assert.equal(Array.from(sliced).length, 200);
+  assert.equal(sliced, "A".repeat(199) + "🎬");
+  assert.equal(sliced.isWellFormed(), true);
 });
 
 test("hasVisualBibleRule matches case-insensitively and ignores trailing periods", () => {
@@ -27,27 +34,34 @@ test("hasVisualBibleRule matches case-insensitively and ignores trailing periods
   assert.equal(hasVisualBibleRule(existing, "   "), false);
 });
 
-test("appendVisualBibleRule appends cleanly, deduplicates existing rules, and respects max cap", () => {
-  const existing = ["Keep motivated rim lighting."];
+test("appendVisualBibleRule preserves existing rules verbatim, returns discriminated reason, and respects max cap", () => {
+  const longExisting = "Keep motivated rim lighting across all rooftop cuts: " + "R".repeat(240);
+  const existing = [longExisting];
   const first = appendVisualBibleRule(existing, "Render matte skin texture with visible pores.");
   assert.equal(first.added, true);
+  assert.equal(first.reason, "added");
   assert.deepEqual(first.rules, [
-    "Keep motivated rim lighting.",
+    longExisting,
     "Render matte skin texture with visible pores.",
   ]);
+  // Existing >200-char rule was preserved verbatim without truncation
+  assert.equal(first.rules[0].length, longExisting.length);
   // Original array not mutated
   assert.equal(existing.length, 1);
 
-  const dup = appendVisualBibleRule(first.rules, "keep motivated rim lighting");
+  const dup = appendVisualBibleRule(first.rules, "render matte skin texture with visible pores");
   assert.equal(dup.added, false);
+  assert.equal(dup.reason, "duplicate");
   assert.deepEqual(dup.rules, first.rules);
 
   const blank = appendVisualBibleRule(first.rules, " \n\t ");
   assert.equal(blank.added, false);
+  assert.equal(blank.reason, "invalid");
   assert.deepEqual(blank.rules, first.rules);
 
   const full = Array.from({ length: 50 }, (_, idx) => `Rule ${idx + 1}`);
   const capped = appendVisualBibleRule(full, "Rule 51");
   assert.equal(capped.added, false);
+  assert.equal(capped.reason, "limit_reached");
   assert.equal(capped.rules.length, 50);
 });

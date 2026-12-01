@@ -74,6 +74,31 @@ def _accept_optional_do_not_show_alias(data: Any) -> Any:
 _BIDI_CONTROL_CHARS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
+def sanitize_single_line_text(raw: str | None, *, max_chars: int | None = None) -> str | None:
+    """Strip NUL/C0/C1/newline/bidi controls, collapse whitespace, and optionally cap length."""
+    if raw is None:
+        return None
+    normalized = (
+        raw.replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\t", " ")
+        .replace("\x85", " ")
+        .replace("\u2028", " ")
+        .replace("\u2029", " ")
+    )
+    cleaned_chars = [
+        ch
+        for ch in normalized
+        if not (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or ch in _BIDI_CONTROL_CHARS)
+    ]
+    collapsed = " ".join("".join(cleaned_chars).split())
+    if not collapsed:
+        return None
+    if max_chars is not None and len(collapsed) > max_chars:
+        collapsed = collapsed[:max_chars].rstrip()
+    return collapsed or None
+
+
 def validate_exclusions_list(value: Any) -> list[str]:
     cleaned = normalize_exclusions(value)
     if len(cleaned) > MAX_LIST_ITEMS:
@@ -423,6 +448,18 @@ class VisualBibleUpdate(StrictSchema):
     def _clean_exclusions(cls, value: Any) -> list[str] | None:
         return None if value is None else validate_exclusions_list(value)
 
+    @field_validator("rules")
+    @classmethod
+    def _clean_rules(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for item in value:
+            sanitized = sanitize_single_line_text(item, max_chars=1000)
+            if sanitized:
+                cleaned.append(sanitized)
+        return cleaned
+
     @field_validator("props")
     @classmethod
     def _unique_prop_ids(cls, value: list[PropDesign] | None) -> list[PropDesign] | None:
@@ -741,8 +778,8 @@ class AssistantChatRequest(StrictSchema):
 
 class ApplySuggestedFixRequest(StrictSchema):
     shot_id: str = Field(min_length=1, max_length=64)
-    still_prompt: str | None = Field(default=None, max_length=4000)
-    motion_prompt: str | None = Field(default=None, max_length=4000)
+    still_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    motion_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
     framing: Framing | None = None
     shot_type: ShotType | None = None
     setting: str | None = Field(default=None, max_length=200)

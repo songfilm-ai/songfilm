@@ -10,12 +10,20 @@
 const MAX_BIBLE_RULE_CHARS = 200;
 const MAX_BIBLE_RULES = 50;
 
-export function normalizeBibleRule(raw: string): string {
+export type AppendVisualBibleRuleReason = "added" | "duplicate" | "limit_reached" | "invalid";
+
+export interface AppendVisualBibleRuleResult {
+  rules: string[];
+  added: boolean;
+  reason: AppendVisualBibleRuleReason;
+}
+
+function cleanBibleRuleText(raw: string): string {
   const withoutControls = Array.from(
     raw.replace(/[\r\n\t\u0085\u2028\u2029]/g, " ")
   )
     .filter((ch) => {
-      const code = ch.charCodeAt(0);
+      const code = ch.codePointAt(0) ?? 0;
       if (code < 32 || (code >= 0x7f && code <= 0x9f)) return false;
       if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) {
         return false;
@@ -23,19 +31,24 @@ export function normalizeBibleRule(raw: string): string {
       return true;
     })
     .join("");
-  const collapsed = withoutControls.trim().replace(/\s+/g, " ");
+  return withoutControls.trim().replace(/\s+/g, " ");
+}
+
+export function normalizeBibleRule(raw: string): string {
+  const collapsed = cleanBibleRuleText(raw);
   if (!collapsed) return "";
-  return collapsed.length > MAX_BIBLE_RULE_CHARS
-    ? collapsed.slice(0, MAX_BIBLE_RULE_CHARS).trimEnd()
+  const codePoints = Array.from(collapsed);
+  return codePoints.length > MAX_BIBLE_RULE_CHARS
+    ? codePoints.slice(0, MAX_BIBLE_RULE_CHARS).join("").trimEnd()
     : collapsed;
 }
 
 function ruleKey(rule: string): string {
-  return normalizeBibleRule(rule).replace(/\.+$/, "").toLowerCase();
+  return cleanBibleRuleText(rule).replace(/\.+$/, "").toLowerCase();
 }
 
 export function hasVisualBibleRule(existing: readonly string[], candidate: string): boolean {
-  const target = ruleKey(candidate);
+  const target = ruleKey(normalizeBibleRule(candidate));
   if (!target) return false;
   return existing.some((item) => ruleKey(item) === target);
 }
@@ -43,30 +56,33 @@ export function hasVisualBibleRule(existing: readonly string[], candidate: strin
 export function appendVisualBibleRule(
   existing: readonly string[],
   candidate: string
-): { rules: string[]; added: boolean } {
+): AppendVisualBibleRuleResult {
   const cleanedCandidate = normalizeBibleRule(candidate);
   const next: string[] = [];
   const seen = new Set<string>();
 
   for (const item of existing) {
-    const cleaned = normalizeBibleRule(item);
+    const cleaned = cleanBibleRuleText(item);
     if (!cleaned) continue;
-    const key = ruleKey(cleaned);
+    const key = ruleKey(item);
     if (!seen.has(key)) {
       seen.add(key);
-      next.push(cleaned);
+      next.push(item);
     }
   }
 
   if (!cleanedCandidate) {
-    return { rules: next, added: false };
+    return { rules: next, added: false, reason: "invalid" };
   }
 
   const candidateKey = ruleKey(cleanedCandidate);
-  if (seen.has(candidateKey) || next.length >= MAX_BIBLE_RULES) {
-    return { rules: next, added: false };
+  if (seen.has(candidateKey)) {
+    return { rules: next, added: false, reason: "duplicate" };
+  }
+  if (next.length >= MAX_BIBLE_RULES) {
+    return { rules: next, added: false, reason: "limit_reached" };
   }
 
   next.push(cleanedCandidate);
-  return { rules: next, added: true };
+  return { rules: next, added: true, reason: "added" };
 }

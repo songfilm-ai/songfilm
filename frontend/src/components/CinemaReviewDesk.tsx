@@ -1573,10 +1573,17 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                           <Trash2 className="w-3 h-3" /> Remove
                         </button>
                       ) : (
-                        <label className="text-[#2DD4BF] hover:text-[#6CE5D7] font-semibold cursor-pointer inline-flex items-center gap-1">
+                        <label
+                          className={`font-semibold inline-flex items-center gap-1 ${
+                            generationRunning
+                              ? "text-[#7D766D] opacity-50 cursor-not-allowed"
+                              : "text-[#2DD4BF] hover:text-[#6CE5D7] cursor-pointer"
+                          }`}
+                        >
                           <Upload className="w-3 h-3" /> Upload driving video
                           <input
                             type="file"
+                            disabled={generationRunning}
                             accept=".mp4,.mov,.webm,.mkv,video/mp4,video/quicktime,video/webm,video/x-matroska"
                             className="hidden"
                             onChange={async (e) => {
