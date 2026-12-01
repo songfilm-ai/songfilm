@@ -2308,8 +2308,12 @@ def _build_optional_llm_config(
 
 
 def _apply_studio_aux_llms(config: ProjectConfig, stored: studio_settings.StudioSettings) -> None:
-    """Copy Studio-wide Vision QC LLM and native audio-listening defaults into ``config``."""
+    """Copy Studio-wide Vision QC LLM, max_tokens, and native audio-listening defaults into ``config``."""
     config.planning.audio_listen = stored.audio_listen
+    if stored.llm_max_tokens is not None:
+        config.llm.max_tokens = stored.llm_max_tokens
+    elif config.llm.max_tokens == 8000:
+        config.llm.max_tokens = None
     eff_env = studio_settings.build_llm_environ(stored)
     if stored.qc_llm_provider:
         try:

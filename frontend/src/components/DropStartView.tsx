@@ -95,9 +95,12 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       ? "unlimited"
       : String(project?.max_lipsync_share ?? 0.45)
   );
-  const [phraseDp, setPhraseDp] = useState(Boolean(project?.pipeline_settings?.phrase_dp_slicing));
+  const [phraseDp, setPhraseDp] = useState(
+    project?.pipeline_settings?.phrase_dp_slicing ?? Boolean(project?.inputs.has_vocals)
+  );
   const [preferVocalOnset, setPreferVocalOnset] = useState(
-    Boolean(project?.pipeline_settings?.prefer_vocal_onset)
+    project?.pipeline_settings?.prefer_vocal_onset ??
+      (Boolean(project?.inputs.has_vocals) && (project?.video_style ?? "lipsync") === "lipsync")
   );
   const [showMore, setShowMore] = useState(false);
   // Whether a new project would render for real (a video generator is connected). Null until
@@ -148,8 +151,12 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
         ? "unlimited"
         : String(project?.max_lipsync_share ?? 0.45)
     );
-    setPhraseDp(Boolean(project?.pipeline_settings?.phrase_dp_slicing));
-    setPreferVocalOnset(Boolean(project?.pipeline_settings?.prefer_vocal_onset));
+    const hasVocals = Boolean(project?.inputs.has_vocals);
+    const nextVideoStyle = project?.video_style ?? "lipsync";
+    setPhraseDp(project?.pipeline_settings?.phrase_dp_slicing ?? hasVocals);
+    setPreferVocalOnset(
+      project?.pipeline_settings?.prefer_vocal_onset ?? (hasVocals && nextVideoStyle === "lipsync")
+    );
   }, [project?.id]);
 
   const dictation = useSpeechDictation((transcript) => {

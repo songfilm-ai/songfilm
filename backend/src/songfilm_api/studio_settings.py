@@ -174,6 +174,7 @@ class StudioSettings:
     llm_model: str | None = "gemma3:12b"
     llm_base_url: str | None = None
     llm_stream: bool = False
+    llm_max_tokens: int | None = None
     qc_llm_provider: LlmProviderType | None = None
     qc_llm_model: str | None = None
     qc_llm_base_url: str | None = None

@@ -172,6 +172,7 @@ class UpdateProjectModeRequest(StrictSchema):
     llm_base_url: str | None = Field(default=None, max_length=500)
     llm_enabled: bool | None = None
     llm_stream: bool | None = None
+    llm_max_tokens: int | None = Field(default=None, ge=256, le=200000)
     auto_optimize: bool = True
     lipsync_backend: Literal["mediapipe", "stable_syncnet"] | None = None
     mix_config: MixConfigUpdate | None = None
@@ -878,6 +879,7 @@ class PipelineSettings(BaseModel):
     vocals: VocalsMode = "auto"
     closeup_face_panel: bool = False
     llm_stream: bool = False
+    llm_max_tokens: int | None = None
     phrase_dp_slicing: bool = False
     prefer_vocal_onset: bool = False
     min_clip_seconds: float = Field(default=2.5, gt=0.0, le=30.0, allow_inf_nan=False)
@@ -954,6 +956,7 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     vocals: VocalsMode | None = None
     closeup_face_panel: bool | None = None
     llm_stream: bool | None = None
+    llm_max_tokens: int | None = Field(default=None, ge=256, le=200000)
     phrase_dp_slicing: bool | None = None
     prefer_vocal_onset: bool | None = None
     broll_min_clip_seconds: float | None = Field(default=None, gt=0.0, le=8.0, allow_inf_nan=False)
@@ -1165,6 +1168,7 @@ class StudioSettingsOut(BaseModel):
     llm_model: str | None = None
     llm_base_url: str | None = None
     llm_stream: bool = False
+    llm_max_tokens: int | None = None
 
     qc_llm_provider: LlmProviderName | None = None
     qc_llm_model: str | None = None
@@ -1206,6 +1210,7 @@ class UpdateStudioSettingsRequest(StrictSchema):
     llm_model: str | None = Field(default=None, max_length=200)
     llm_base_url: str | None = Field(default=None, max_length=500)
     llm_stream: bool | None = None
+    llm_max_tokens: int | None = Field(default=None, ge=256, le=200000)
 
     qc_llm_provider: LlmProviderName | Literal[""] | None = None
     qc_llm_model: str | None = Field(default=None, max_length=200)
@@ -1346,6 +1351,7 @@ class ProjectDetail(BaseModel):
     llm_base_url: str | None = None
     llm_enabled: bool = False
     llm_stream: bool = False
+    llm_max_tokens: int | None = None
     lipsync_backend: Literal["mediapipe", "stable_syncnet"] = "mediapipe"
     mix_config: MixConfig = Field(default_factory=MixConfig)
     cached_segments_count: int = 0
