@@ -8,6 +8,7 @@ import {
   configureApiClient,
   getApiClientConfig,
   mergeRequestHeaders,
+  normalizeBaseUrl,
   resetApiClientConfig,
   resolveApiUrl,
   resolveProjectFileUrl,
@@ -91,4 +92,16 @@ test("resolveStudioFeatures keeps OSS defaults and clamps defaultDemoMode when a
     allowDemoMode: true,
     defaultDemoMode: false,
   });
+});
+
+test("normalizeBaseUrl strips trailing slashes in linear time on adversarial inputs", () => {
+  assert.equal(normalizeBaseUrl("https://api.example.test///"), "https://api.example.test");
+  assert.equal(normalizeBaseUrl("///"), "");
+  assert.equal(normalizeBaseUrl(""), "");
+
+  const input = `${"/".repeat(50_000)}x`;
+  const start = performance.now();
+  assert.equal(normalizeBaseUrl(input), input);
+  assert.equal(normalizeBaseUrl(`https://api.example.test${"/".repeat(50_000)}`), "https://api.example.test");
+  assert.ok(performance.now() - start < 50);
 });

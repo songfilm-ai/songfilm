@@ -182,3 +182,22 @@ test("leading hyphen or underscore character IDs are ignored by extractStoryElem
   });
   assert.deepEqual(boundUnderscore.characters, []);
 });
+
+test("extractStoryElements slugifies fallback character IDs in linear time on repeated hyphens", () => {
+  const start = performance.now();
+  const elements = extractStoryElements({
+    character: { name: `${"-".repeat(50_000)}hero${"-".repeat(50_000)}` },
+    characters: {},
+    visual_bible: { props: [], settings: [] },
+  });
+  assert.equal(elements.length, 1);
+  assert.equal(elements[0].id, "hero");
+
+  const allHyphens = extractStoryElements({
+    character: { name: "-".repeat(50_000) },
+    characters: {},
+    visual_bible: { props: [], settings: [] },
+  });
+  assert.equal(allHyphens[0].id, "lead");
+  assert.ok(performance.now() - start < 50);
+});

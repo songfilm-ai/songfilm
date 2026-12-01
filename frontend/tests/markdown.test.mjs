@@ -103,3 +103,15 @@ test("empty and whitespace-only input yields no blocks; CRLF is handled", () => 
   assert.deepEqual(parseMarkdown("  \n\t\n"), []);
   assert.equal(parseMarkdown("# t\r\ntext\r\n").length, 2);
 });
+
+test("parseMarkdown heading matching runs in linear time on repeated spaces", () => {
+  const paddedHeading = `#${"  ".repeat(25_000)}Title`;
+  const adversarial = `#${"  ".repeat(25_000)}a\u2028b`;
+  const start = performance.now();
+  assert.deepEqual(parseMarkdown(paddedHeading), [
+    { kind: "heading", level: 1, children: [{ kind: "text", text: "Title" }] },
+  ]);
+  const [nonHeading] = parseMarkdown(adversarial);
+  assert.equal(nonHeading.kind, "paragraph");
+  assert.ok(performance.now() - start < 50);
+});

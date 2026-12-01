@@ -27,3 +27,14 @@ test("shot lists collapse to one prefix", () => {
   assert.equal(shotList(["s001", "custom"]), "Shot 1, custom");
   assert.equal(shotList([]), "");
 });
+
+test("shotLabel and shotList run in linear time on strings starting with s and many zeros", () => {
+  const nonMatching = `s${"0".repeat(50_000)}x`;
+  const allZeros = `s${"0".repeat(50_000)}`;
+  const start = performance.now();
+  assert.equal(shotLabel(nonMatching), nonMatching);
+  assert.equal(shotLabel(allZeros), "Shot 0");
+  assert.equal(shotList([allZeros, "s007"]), "Shots 0, 7");
+  assert.equal(shotList([nonMatching]), nonMatching);
+  assert.ok(performance.now() - start < 50);
+});

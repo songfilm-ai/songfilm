@@ -6,8 +6,22 @@
  * Pure helpers for normalizing and editing Global Exclusions ("Never Show").
  */
 
+function stripTrailingExclusionPunct(value: string): string {
+  let end = value.length;
+  while (end > 0) {
+    const ch = value.charCodeAt(end - 1);
+    if (ch === 46 /* "." */ || ch === 59 /* ";" */ || ch === 44 /* "," */) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 function normalizeExclusionItem(raw: string): string {
-  return raw.trim().replace(/\s+/g, " ").replace(/[.;,]+$/g, "").trim();
+  const collapsed = raw.trim().replace(/\s+/g, " ");
+  return stripTrailingExclusionPunct(collapsed).trim();
 }
 
 export function parseExclusionsInput(raw: string): string[] {

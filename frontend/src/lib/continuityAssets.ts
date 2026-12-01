@@ -64,15 +64,22 @@ export interface PlateCandidateClassification {
 }
 
 const VALID_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
-const VALID_IMAGE_EXT_RE = /\.(png|jpe?g|webp)$/i;
 const VALID_SEED_ANGLE_SET = new Set<string>(SEED_ANGLE_OPTIONS);
 
-function isSupportedImageFile(file: { name: string; type?: string }): boolean {
+export function safeSeedImageMimeType(file: { name: string; type?: string }): string | null {
   const mime = (file.type || "").trim().toLowerCase();
   if (mime && VALID_IMAGE_TYPES.has(mime)) {
-    return true;
+    return mime;
   }
-  return VALID_IMAGE_EXT_RE.test((file.name || "").trim());
+  const lowerName = (file.name || "").trim().toLowerCase();
+  if (lowerName.endsWith(".png")) return "image/png";
+  if (lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg")) return "image/jpeg";
+  if (lowerName.endsWith(".webp")) return "image/webp";
+  return null;
+}
+
+function isSupportedImageFile(file: { name: string; type?: string }): boolean {
+  return safeSeedImageMimeType(file) !== null;
 }
 
 export function defaultSeedAnglesForCount(
@@ -193,13 +200,19 @@ export function orderedPlatePanels(
 }
 
 export function plateSlug(name: string): string {
-  return (
-    name
-      .normalize("NFC")
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}\p{M}]+/gu, "_")
-      .replace(/^_+|_+$/g, "") || "set"
-  );
+  const replaced = name
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, "_");
+  let start = 0;
+  let end = replaced.length;
+  while (start < end && replaced.charCodeAt(start) === 95 /* "_" */) {
+    start += 1;
+  }
+  while (end > start && replaced.charCodeAt(end - 1) === 95 /* "_" */) {
+    end -= 1;
+  }
+  return replaced.slice(start, end) || "set";
 }
 
 export function classifyPlateCandidate(
