@@ -31,17 +31,28 @@ export function friendlyName(id: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+function parseShotNumber(id: string): string | undefined {
+  const m = /^s(\d+)$/i.exec(id.trim());
+  if (!m) return undefined;
+  const digits = m[1];
+  let firstNonZero = 0;
+  while (firstNonZero < digits.length - 1 && digits.charCodeAt(firstNonZero) === 48 /* "0" */) {
+    firstNonZero += 1;
+  }
+  return digits.slice(firstNonZero);
+}
+
 /** `s004` → `Shot 4`. Ids that do not follow the `s<number>` pattern are shown as they are. */
 export function shotLabel(id: string): string {
-  const m = /^s0*(\d+)$/i.exec(id.trim());
-  return m ? `Shot ${m[1]}` : id;
+  const num = parseShotNumber(id);
+  return num !== undefined ? `Shot ${num}` : id;
 }
 
 /** A comma-separated list of shot ids as plain labels: `s002, s003` → `Shots 2, 3`. */
 export function shotList(ids: string[]): string {
   if (ids.length === 0) return "";
-  const nums = ids.map((id) => /^s0*(\d+)$/i.exec(id.trim())?.[1]);
-  if (nums.every((n) => n !== undefined)) {
+  const nums = ids.map(parseShotNumber);
+  if (nums.every((n): n is string => n !== undefined)) {
     return `${ids.length === 1 ? "Shot" : "Shots"} ${nums.join(", ")}`;
   }
   return ids.map(shotLabel).join(", ");
