@@ -189,6 +189,14 @@ FINAL_RENDER_DIMENSIONS: dict[FinalRenderResolution, tuple[int, int]] = {
     "1080p": (1920, 1080),
 }
 logger = logging.getLogger(__name__)
+_LOG_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
+
+
+def _sanitize_log_value(value: object) -> str:
+    """Remove CR/LF and control characters from values written to logs."""
+    cleaned = str(value).replace("\r", "").replace("\n", "")
+    return _LOG_CONTROL_CHARS_RE.sub("", cleaned)
+
 
 MAX_LYRICS_BYTES = 50 * 1024  # 50 KB
 MAX_TRACKLIST_BYTES = 100 * 1024  # 100 KB
@@ -659,7 +667,10 @@ def _publish_run_event(project_id: str, event: dict[str, Any], ctx: RequestConte
     try:
         get_extensions().event_publisher.publish_run_event(project_id, event, ctx)
     except Exception:
-        logger.warning("EventPublisher.publish_run_event failed for project %s", project_id)
+        logger.warning(
+            "EventPublisher.publish_run_event failed for project %s",
+            _sanitize_log_value(project_id),
+        )
 
 
 def _publish_project_event(
@@ -673,8 +684,8 @@ def _publish_project_event(
     except Exception:
         logger.warning(
             "EventPublisher.publish_project_event(%s) failed for project %s",
-            event_type,
-            project_id,
+            _sanitize_log_value(event_type),
+            _sanitize_log_value(project_id),
         )
 
 
@@ -691,9 +702,9 @@ def _notify_stage_transition(
     except Exception:
         logger.warning(
             "ExecutionHook.on_stage_transition(%s -> %s) failed for project %s",
-            old_stage,
-            new_stage,
-            project_id,
+            _sanitize_log_value(old_stage),
+            _sanitize_log_value(new_stage),
+            _sanitize_log_value(project_id),
         )
     _publish_project_event(
         project_id,
@@ -4956,7 +4967,7 @@ def _ensure_isolated_vocals_for_lipsync(
         logger.warning(
             "Project %s is using an unseparated mix copy as vocals.wav (demucs not installed); "
             "lip-sync and vocal window detection may be degraded.",
-            project_id,
+            _sanitize_log_value(project_id),
         )
         return False
     mix_path = project.path(project.config.inputs.mix)
@@ -4982,12 +4993,15 @@ def _ensure_isolated_vocals_for_lipsync(
         logger.warning(
             "Automatic Demucs vocal separation failed for project %s (%s); "
             "continuing with existing vocals.wav.",
-            project_id,
-            exc,
+            _sanitize_log_value(project_id),
+            _sanitize_log_value(exc),
         )
         return False
     marker.unlink(missing_ok=True)
-    logger.info("Separated isolated vocals.wav via Demucs for project %s", project_id)
+    logger.info(
+        "Separated isolated vocals.wav via Demucs for project %s",
+        _sanitize_log_value(project_id),
+    )
     return True
 
 
@@ -6950,7 +6964,11 @@ def _record_still_choice(project: Project, shot_id: str) -> None:
     try:
         atomic_write(project.root / _STILL_CHOICES_FILE, json.dumps(choices, indent=2))
     except (MVDError, OSError) as exc:
-        logger.debug("Could not record still choice for %s: %s", shot_id, exc)
+        logger.debug(
+            "Could not record still choice for %s: %s",
+            _sanitize_log_value(shot_id),
+            _sanitize_log_value(exc),
+        )
 
 
 def _clear_still_choices(project: Project) -> None:
@@ -7903,7 +7921,10 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
         job.finished_at = _utc_now_ms()
         _save_final_render_job(project_id, job)
     except Exception as exc:
-        logger.exception("Offline final render failed for project %s", project_id)
+        logger.exception(
+            "Offline final render failed for project %s",
+            _sanitize_log_value(project_id),
+        )
         if video_snapshot:
             with suppress(Exception):
                 _restore_unfinished_video_state(open_project(project_id), video_snapshot)
@@ -8139,7 +8160,10 @@ def _run_autopilot_job(
         job.finished_at = _utc_now_ms()
         _save()
     except Exception as exc:
-        logger.exception("Autopilot run failed for project %s", project_id)
+        logger.exception(
+            "Autopilot run failed for project %s",
+            _sanitize_log_value(project_id),
+        )
         job.status = "failed"
         job.current_shot_id = None
         job.error = (

@@ -31,3 +31,11 @@ test("removeExclusionItem removes item at valid index and handles out-of-range s
   assert.deepEqual(removeExclusionItem(list, -1), ["a", "b", "c"]);
   assert.deepEqual(removeExclusionItem(list, 5), ["a", "b", "c"]);
 });
+
+test("addExclusionItems and parseExclusionsInput run in linear time on long repeated punctuation", () => {
+  const dotted = `${".".repeat(50_000)}x`;
+  const trailing = `no logos${".".repeat(50_000)}`;
+  const start = performance.now();
+  assert.deepEqual(addExclusionItems([dotted, trailing], ",".repeat(50_000)), [dotted, "no logos"]);
+  assert.ok(performance.now() - start < 50);
+});

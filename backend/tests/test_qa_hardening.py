@@ -924,3 +924,37 @@ def test_auto_optimize_and_runtime_credentials_gate_secrets_by_origin(
         assert scoped.config.comfy.headers == {"Authorization": "Bearer secret-comfy-token"}
         assert scoped.config.comfy.api_key_comfy_org == "secret-org-key"
         assert scoped.config.llm.api_key_env == "MVD_LLM_KEY"
+
+
+def test_sanitize_log_value_strips_line_breaks_and_control_chars(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Log sanitization prevents CRLF / ANSI / Unicode line-separator log injection."""
+    assert service._sanitize_log_value("proj_123") == "proj_123"
+    assert (
+        service._sanitize_log_value("proj_1\r\nFAKE ERROR\x1b[31m\x00\u2028\u2029tail")
+        == "proj_1FAKE ERROR[31mtail"
+    )
+
+    class _BoomPublisher:
+        def publish_project_event(
+            self, project_id: str, event_type: str, payload: object, ctx: object
+        ) -> None:
+            raise RuntimeError("boom")
+
+    class _StubExtensions:
+        event_publisher = _BoomPublisher()
+
+    monkeypatch.setattr(service, "get_extensions", lambda: _StubExtensions())
+    with caplog.at_level("WARNING", logger=service.logger.name):
+        service._publish_project_event(
+            "proj\r\ninjected", "stage\nchanged", {}, service.RequestContext()
+        )
+
+    assert caplog.records
+    message = caplog.records[-1].getMessage()
+    assert "\n" not in message
+    assert "\r" not in message
+    assert "projinjected" in message
+    assert "stagechanged" in message
