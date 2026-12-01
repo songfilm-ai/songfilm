@@ -1,0 +1,1564 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Pydantic request and response schemas for the SongFilm API."""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from mvdirector.config import MixConfig
+from mvdirector.models import (
+    Analysis,
+    ContinuityMode,
+    Framing,
+    Manifest,
+    PlateAngle,
+    ProjectMode,
+    PropDesign,
+    SetDesign,
+    ShotType,
+    StemRole,
+    TrackProfile,
+    VideoStyle,
+    WardrobeState,
+    accept_do_not_show_alias,
+    normalize_exclusions,
+    validate_safe_id,
+)
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializationInfo,
+    StringConstraints,
+    ValidationInfo,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
+
+# Generous caps: LLM prompts and art bibles can be long, but payloads must stay bounded.
+MAX_PROMPT_CHARS = 10_000
+MAX_DIRECTOR_GUIDANCE_CHARS = 50_000
+MAX_TRACKLIST_CHARS = 100_000
+MAX_LIST_ITEMS = 50
+
+ProjectStage = Literal[
+    "inputs",
+    "prompts_review",
+    "stills_review",
+    "video_prompts_review",
+    "videos_review",
+    "assembled",
+]
+
+
+class StrictSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+def _accept_optional_do_not_show_alias(data: Any) -> Any:
+    """Fold ``do_not_show`` into ``exclusions`` while preserving ``None`` when omitted/null."""
+    if not isinstance(data, dict) or "do_not_show" not in data:
+        return data
+    if data["do_not_show"] is None:
+        updated = dict(data)
+        updated.pop("do_not_show")
+        return updated
+    return accept_do_not_show_alias(data)
+
+
+# Unicode bidirectional embedding/override/isolate controls (Trojan-Source style spoofing).
+_BIDI_CONTROL_CHARS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def validate_exclusions_list(value: Any) -> list[str]:
+    cleaned = normalize_exclusions(value)
+    if len(cleaned) > MAX_LIST_ITEMS:
+        raise ValueError(f"At most {MAX_LIST_ITEMS} exclusion items are allowed.")
+    for item in cleaned:
+        if "\x00" in item:
+            raise ValueError("Exclusion items must not contain NUL bytes.")
+        if len(item) > 200:
+            raise ValueError("Each exclusion item must be at most 200 characters.")
+    return cleaned
+
+
+# --- Projects -----------------------------------------------------------------
+
+
+def _reject_title_control_chars(value: str) -> str:
+    # Titles flow into project.yaml, render filenames, and every project list in the UI;
+    # NUL, C0/C1 control characters (including YAML NEL \x85), Unicode line/paragraph
+    # separators, and bidi overrides only enable spoofed or broken titles.
+    if any(
+        ord(ch) < 32
+        or 0x7F <= ord(ch) <= 0x9F
+        or ch in ("\u2028", "\u2029")
+        or ch in _BIDI_CONTROL_CHARS
+        for ch in value
+    ):
+        raise ValueError("Project title must not contain control or bidi override characters.")
+    return value
+
+
+class CreateProjectRequest(StrictSchema):
+    title: str = Field(min_length=1, max_length=120)
+    mode: ProjectMode = ProjectMode.STANDARD
+    music_style: str = Field(default="", max_length=2000)
+    director_guidance: str = Field(default="", max_length=MAX_DIRECTOR_GUIDANCE_CHARS)
+    exclusions: list[str] = Field(default_factory=list, max_length=MAX_LIST_ITEMS)
+    demo_mode: bool = True
+    video_style: VideoStyle = VideoStyle.LIPSYNC
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_alias(cls, data: Any) -> Any:
+        return accept_do_not_show_alias(data)
+
+    @field_validator("exclusions", mode="before")
+    @classmethod
+    def _clean_exclusions(cls, value: Any) -> list[str]:
+        return validate_exclusions_list(value)
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        return _reject_title_control_chars(value)
+
+
+class RenameProjectRequest(StrictSchema):
+    title: str = Field(min_length=1, max_length=120)
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        return _reject_title_control_chars(value)
+
+
+class MixHudConfigUpdate(StrictSchema):
+    enabled: bool | None = None
+    show_title: bool | None = None
+    watermark: str | None = Field(default=None, max_length=200)
+    show_spectrum: bool | None = None
+    position: Literal["bottom_left", "bottom_right", "top_left", "top_right"] | None = None
+
+
+class MixConfigUpdate(StrictSchema):
+    default_segment_seconds: float | None = Field(
+        default=None, ge=30.0, le=1800.0, allow_inf_nan=False
+    )
+    visual_source: Literal["clips", "stills"] | None = None
+    clips_per_segment: int | None = Field(default=None, ge=1, le=6)
+    clip_seconds: float | None = Field(default=None, ge=4.0, le=8.0, allow_inf_nan=False)
+    xfade_seconds: float | None = Field(default=None, ge=0.25, le=3.0, allow_inf_nan=False)
+    chapter_fade_seconds: float | None = Field(default=None, ge=0.0, le=5.0, allow_inf_nan=False)
+    beat_pulse: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    chapters_sidecar: bool | None = None
+    hud: MixHudConfigUpdate | None = None
+
+
+class UpdateProjectModeRequest(StrictSchema):
+    demo_mode: bool
+    mode: ProjectMode | None = None
+    auto_tune: bool | None = None
+    comfy_url: str | None = None
+    llm_provider: Literal["anthropic", "openai", "gemini", "ollama", "openai_compatible"] | None = (
+        None
+    )
+    llm_model: str | None = None
+    llm_base_url: str | None = Field(default=None, max_length=500)
+    llm_enabled: bool | None = None
+    llm_stream: bool | None = None
+    auto_optimize: bool = True
+    lipsync_backend: Literal["mediapipe", "stable_syncnet"] | None = None
+    mix_config: MixConfigUpdate | None = None
+
+
+class AudioPolishRequest(StrictSchema):
+    preset: Literal["streaming", "punchy", "warm"] = "streaming"
+
+
+class UpdateStyleReferenceRequest(StrictSchema):
+    description: str = Field(default="", max_length=2000)
+
+
+class UpdateTextInputsRequest(StrictSchema):
+    lyrics: str = Field(default="", max_length=50000)
+    music_style: str = Field(default="", max_length=2000)
+    director_guidance: str = Field(default="", max_length=MAX_DIRECTOR_GUIDANCE_CHARS)
+    exclusions: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    tracklist_text: str | None = Field(default=None, max_length=MAX_TRACKLIST_CHARS)
+    tracklist_format: Literal["txt", "json", "yaml", "cue"] | None = None
+    mode: ProjectMode | None = None
+    auto_tune: bool | None = None
+    mix_config: MixConfigUpdate | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_alias(cls, data: Any) -> Any:
+        return _accept_optional_do_not_show_alias(data)
+
+    @field_validator("exclusions", mode="before")
+    @classmethod
+    def _clean_exclusions(cls, value: Any) -> list[str] | None:
+        return None if value is None else validate_exclusions_list(value)
+
+
+class PatchInputsRequest(StrictSchema):
+    lyrics: str | None = Field(default=None, max_length=50000)
+    music_style: str | None = Field(default=None, max_length=2000)
+    director_guidance: str | None = Field(default=None, max_length=MAX_DIRECTOR_GUIDANCE_CHARS)
+    exclusions: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    tracklist_text: str | None = Field(default=None, max_length=MAX_TRACKLIST_CHARS)
+    tracklist_format: Literal["txt", "json", "yaml", "cue"] | None = None
+    mode: ProjectMode | None = None
+    auto_tune: bool | None = None
+    mix_config: MixConfigUpdate | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_alias(cls, data: Any) -> Any:
+        return _accept_optional_do_not_show_alias(data)
+
+    @field_validator("exclusions", mode="before")
+    @classmethod
+    def _clean_exclusions(cls, value: Any) -> list[str] | None:
+        return None if value is None else validate_exclusions_list(value)
+
+
+class PrepareProjectRequest(StrictSchema):
+    overwrite: bool = True
+    separate_drums: bool = False
+
+
+class TuneProjectRequest(StrictSchema):
+    apply: bool = False
+    force: bool = False
+
+
+class BriefRequest(StrictSchema):
+    idea: str = Field(min_length=3, max_length=4000)
+    vibe: str | None = Field(default=None, max_length=500)
+    duration: int | None = Field(default=30, ge=10, le=600)
+    exclusions: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_alias(cls, data: Any) -> Any:
+        return _accept_optional_do_not_show_alias(data)
+
+    @field_validator("exclusions", mode="before")
+    @classmethod
+    def _clean_exclusions(cls, value: Any) -> list[str] | None:
+        return None if value is None else validate_exclusions_list(value)
+
+
+def _reject_bool_for_number(value: Any, info: ValidationInfo) -> Any:
+    """Reject Python/JSON booleans for numeric fields instead of coercing True/False to 1/0."""
+    if isinstance(value, bool):
+        raise ValueError(f"{info.field_name} must be a number, not a boolean.")
+    return value
+
+
+class PlanProjectRequest(StrictSchema):
+    force: bool = False
+    mode: ProjectMode | None = None
+    max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    apply_tuning: bool = False
+    auto_tune: bool | None = None
+    video_style: VideoStyle | None = None
+    vocals: Literal["auto", "solo", "multi"] | None = None
+    phrase_dp_slicing: bool | None = None
+    prefer_vocal_onset: bool | None = None
+    broll_min_clip_seconds: float | None = Field(default=None, gt=0.0, le=8.0, allow_inf_nan=False)
+    audio_listen: Literal["auto", "always", "never"] | None = None
+    exclusions: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_alias(cls, data: Any) -> Any:
+        return _accept_optional_do_not_show_alias(data)
+
+    @field_validator("exclusions", mode="before")
+    @classmethod
+    def _clean_exclusions(cls, value: Any) -> list[str] | None:
+        return None if value is None else validate_exclusions_list(value)
+
+    @field_validator("max_lipsync_share", "broll_min_clip_seconds", mode="before")
+    @classmethod
+    def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_for_number(value, info)
+
+
+class ShotPromptUpdate(StrictSchema):
+    id: str = Field(min_length=1, max_length=64)
+    type: ShotType | None = None
+    framing: Framing | None = None
+    setting: str | None = Field(default=None, max_length=200)
+    wardrobe: str | None = Field(default=None, max_length=64)
+    characters: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    props: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    still_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    motion_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    allow_cuts: bool | None = None
+    continuity: ContinuityMode | None = None
+    plate_angle: PlateAngle | None = None
+    camera_path_zoom: float | None = Field(default=None, gt=1.0, le=3.0, allow_inf_nan=False)
+    sfx_gain_db: float | None = Field(default=None, ge=-40.0, le=24.0, allow_inf_nan=False)
+    sfx_duck_db: float | None = Field(default=None, ge=-40.0, le=0.0, allow_inf_nan=False)
+
+    @field_validator("characters")
+    @classmethod
+    def _clean_characters(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            item = raw.strip()
+            if not item:
+                raise ValueError("Character IDs must not be blank.")
+            if len(item) > 64:
+                raise ValueError("Character ID must be at most 64 characters.")
+            validate_safe_id(item, "character id")
+            if item not in seen:
+                seen.add(item)
+                cleaned.append(item)
+        return cleaned
+
+    @field_validator("props")
+    @classmethod
+    def _clean_props(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            if "\x00" in raw:
+                raise ValueError("Prop entries must not contain NUL bytes.")
+            item = " ".join(raw.split())
+            if not item:
+                raise ValueError("Prop entries must not be blank.")
+            if len(item) > 200:
+                raise ValueError("Prop entries must be at most 200 characters.")
+            key = item.casefold()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(item)
+        return cleaned
+
+
+class WorldFactInput(StrictSchema):
+    entity: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    attribute: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
+    ]
+    value: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    start_shot: int = Field(default=0, ge=0, le=10_000)
+    irreversible: bool = False
+
+
+class MixChapterUpdate(StrictSchema):
+    id: str = Field(min_length=1, max_length=64)
+    title: str | None = Field(default=None, max_length=200)
+    artist: str | None = Field(default=None, max_length=200)
+    environment: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    palette: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    lighting: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    motion_style: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+
+
+ShortText = Annotated[str, StringConstraints(max_length=200)]
+MediumText = Annotated[str, StringConstraints(max_length=2000)]
+PromptText = Annotated[str, StringConstraints(max_length=MAX_PROMPT_CHARS)]
+
+
+class SectionBeatIn(StrictSchema):
+    section: ShortText
+    emotion: MediumText = ""
+    visual_beat: MediumText = ""
+    camera_energy: MediumText = ""
+
+
+class SongInterpretationIn(StrictSchema):
+    meaning: PromptText = ""
+    tone: PromptText = ""
+    music_feel: PromptText = ""
+    visual_motifs: list[Annotated[str, StringConstraints(max_length=1000)]] = Field(
+        default_factory=list, max_length=MAX_LIST_ITEMS
+    )
+    section_beats: list[SectionBeatIn] = Field(default_factory=list, max_length=MAX_LIST_ITEMS)
+
+
+class VisualBibleUpdate(StrictSchema):
+    interpretation: SongInterpretationIn | None = None
+    concept: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    style: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    palette: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    lighting: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    negative_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    character_name: str | None = Field(default=None, max_length=200)
+    character_appearance: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    character_invariants: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    wardrobe: list[WardrobeState] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    settings: list[SetDesign] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    props: list[PropDesign] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    world_facts: list[WorldFactInput] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    exclusions: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    rules: list[Annotated[str, StringConstraints(max_length=1000)]] | None = Field(
+        default=None, max_length=MAX_LIST_ITEMS
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_alias(cls, data: Any) -> Any:
+        return _accept_optional_do_not_show_alias(data)
+
+    @field_validator("exclusions", mode="before")
+    @classmethod
+    def _clean_exclusions(cls, value: Any) -> list[str] | None:
+        return None if value is None else validate_exclusions_list(value)
+
+    @field_validator("props")
+    @classmethod
+    def _unique_prop_ids(cls, value: list[PropDesign] | None) -> list[PropDesign] | None:
+        if value is None:
+            return None
+        seen: set[str] = set()
+        for prop in value:
+            key = prop.id.casefold()
+            if key in seen:
+                raise ValueError(f"Duplicate prop id '{prop.id}' in visual_bible.props.")
+            seen.add(key)
+        return value
+
+
+class UpdatePromptsRequest(StrictSchema):
+    visual_bible: VisualBibleUpdate | None = None
+    chapters: list[MixChapterUpdate] = Field(default_factory=list, max_length=200)
+    shots: list[ShotPromptUpdate] = Field(default_factory=list, max_length=500)
+    # ``ProjectDetail.plan_id`` the edits were made against. When given and the project has
+    # been re-planned since, the update is rejected with 409 instead of overwriting the new
+    # plan with a stale draft. Omit it for edits that don't depend on a particular plan.
+    base_plan_id: str | None = Field(default=None, max_length=200)
+
+
+class GenerateReferenceRequest(StrictSchema):
+    state: str | None = None
+    character: str | None = None
+    count: int = Field(default=2, ge=1, le=8)
+
+
+class LockReferenceRequest(StrictSchema):
+    image_path: str = Field(min_length=1, max_length=300)
+    state: str | None = None
+    character: str | None = None
+    single: bool = False
+
+
+class GeneratePlatesRequest(StrictSchema):
+    set_name: str | None = None
+    count: int = Field(default=2, ge=1, le=6)
+    style_ref_path: str | None = Field(default=None, max_length=300)
+    use_style_ref: bool = True
+
+
+class CropBoxSchema(StrictSchema):
+    x1: int = Field(ge=0)
+    y1: int = Field(ge=0)
+    x2: int = Field(gt=0)
+    y2: int = Field(gt=0)
+
+
+class DetectedBandMemberOut(BaseModel):
+    index: int
+    face_box: CropBoxSchema
+    crop_box: CropBoxSchema
+    suggested_id: str
+    suggested_name: str
+
+
+class DetectBandMembersResponse(BaseModel):
+    upload_id: str
+    group_image_path: str
+    image_width: int
+    image_height: int
+    members: list[DetectedBandMemberOut] = Field(default_factory=list)
+    warning: str | None = None
+
+
+class BandMemberCommit(StrictSchema):
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    crop_box: CropBoxSchema
+    is_primary: bool = False
+    appearance: str | None = Field(default=None, max_length=2000)
+    invariants: str | None = Field(default=None, max_length=1000)
+
+
+class CommitBandMembersRequest(StrictSchema):
+    upload_id: str = Field(min_length=16, max_length=16)
+    members: list[BandMemberCommit] = Field(min_length=1, max_length=16)
+
+
+class LockPlateRequest(StrictSchema):
+    image_path: str = Field(min_length=1, max_length=300)
+    set_name: str = Field(min_length=1, max_length=200)
+
+
+class GeneratePropsRequest(StrictSchema):
+    prop: str | None = Field(default=None, max_length=64)
+    count: int = Field(default=2, ge=1, le=6)
+
+    @field_validator("prop")
+    @classmethod
+    def _clean_prop_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_safe_id(cleaned, "prop id")
+
+
+class LockPropRequest(StrictSchema):
+    image_path: str = Field(min_length=1, max_length=300)
+    prop: str = Field(min_length=1, max_length=64)
+
+    @field_validator("prop")
+    @classmethod
+    def _clean_prop_id(cls, value: str) -> str:
+        return validate_safe_id(value.strip(), "prop id")
+
+
+class CoverageFindingOut(BaseModel):
+    noun: str
+    count: int
+    sections: list[str] = Field(default_factory=list)
+    shot_ids: list[str] = Field(default_factory=list)
+    suggested_command: str = ""
+    entity_kind: Literal["prop", "set", "character"] = "prop"
+    declared: bool = False
+    locked: bool = False
+
+
+class AssetCoverageLintOut(BaseModel):
+    findings: list[CoverageFindingOut] = Field(default_factory=list)
+
+
+class GeneratePlateTurnaroundRequest(StrictSchema):
+    count: int = Field(default=1, ge=1, le=6)
+    lock: bool = True
+    inset: float = Field(default=0.012, ge=0.0, lt=0.2, allow_inf_nan=False)
+
+
+class GenerateDraftGridRequest(StrictSchema):
+    section: str | None = Field(default=None, max_length=120)
+    shots: list[str] | None = Field(default=None, max_length=100)
+    layout: Literal["auto", "2x2", "3x2"] = "auto"
+    mode: Literal["sheet", "stills", "r2v", "both"] = "stills"
+    draft: bool = True
+    overwrite: bool = False
+    apply_to_shots: bool = True
+    run_qc: bool = False
+
+    @field_validator("section")
+    @classmethod
+    def _clean_section(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("Section name must not contain NUL bytes.")
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class GenerateStillsRequest(StrictSchema):
+    shot_ids: list[str] | None = None
+    chapter_id: str | None = Field(default=None, max_length=64)
+    chapters: list[str] | None = None
+    skip_preflight: bool = True
+    draft: bool = False
+
+
+class GenerateVideosRequest(StrictSchema):
+    shot_ids: list[str] | None = None
+    chapter_id: str | None = Field(default=None, max_length=64)
+    chapters: list[str] | None = None
+    draft: bool = True
+
+
+class ApproveBatchRequest(StrictSchema):
+    chapters: list[str] | None = None
+
+
+class ChooseTakeRequest(StrictSchema):
+    """Use one of a shot's earlier takes (including ones QC rejected) instead of the current one."""
+
+    kind: Literal["still", "video"]
+    attempt: int = Field(ge=1, le=10_000)
+
+
+class ShotDecisionRequest(StrictSchema):
+    decision: Literal["approve", "reject"]
+    note: str = Field(default="", max_length=2000)
+    prompt_override: str | None = Field(default=None, max_length=4000)
+    regenerate_now: bool = True
+    draft: bool = True
+
+    @field_validator("note")
+    @classmethod
+    def _reject_nul_in_note(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Review note must not contain NUL bytes.")
+        return value
+
+
+class RepairStillRequest(StrictSchema):
+    instruction: str = Field(default="", max_length=2000)
+    prompt_override: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    attempts: int | None = Field(default=None, ge=1, le=5)
+    draft: bool = False
+
+    @field_validator("instruction", "prompt_override")
+    @classmethod
+    def _reject_nul_bytes(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("Repair instructions and prompt overrides must not contain NUL bytes.")
+        return value
+
+
+class AssembleRequest(StrictSchema):
+    force: bool = False
+    draft: bool = True
+    chapters: list[str] | None = None
+    rebuild_cache: bool = False
+
+
+FinalRenderResolution = Literal["720p", "1080p"]
+FinalRenderStatus = Literal["queued", "running", "completed", "failed"]
+
+
+class StartFinalRenderRequest(StrictSchema):
+    resolution: FinalRenderResolution = "720p"
+    force_upscale: bool = Field(
+        default=False,
+        description=(
+            "Upscale every clip again, even ones whose earlier upscale is still valid. "
+            "Off by default: a re-render only upscales clips that are new or have changed."
+        ),
+    )
+
+
+class FinalRenderJob(BaseModel):
+    status: FinalRenderStatus
+    resolution: FinalRenderResolution
+    width: int
+    height: int
+    mode: Literal["upscale", "regenerate"]
+    force_upscale: bool = False
+    completed_shots: int = 0
+    total_shots: int = 0
+    current_shot_id: str | None = None
+    output_path: str | None = None
+    error: str | None = None
+    started_at: str
+    finished_at: str | None = None
+
+
+AutopilotStatus = Literal["queued", "running", "paused", "completed", "failed"]
+
+
+class StartAutopilotRequest(StrictSchema):
+    draft: bool = True
+    video_style: VideoStyle | None = None
+    mode: ProjectMode | None = None
+
+
+class AutopilotJob(BaseModel):
+    status: AutopilotStatus
+    draft: bool = True
+    current_step: str = "queued"
+    step_index: int = 0
+    total_steps: int = 6
+    completed_shots: int = 0
+    total_shots: int = 0
+    current_shot_id: str | None = None
+    output_path: str | None = None
+    error: str | None = None
+    started_at: str
+    finished_at: str | None = None
+
+
+class LiveProgressOut(BaseModel):
+    """Live per-project ComfyUI & stage generation progress (served non-blocking from memory)."""
+
+    active: bool = False
+    operation: str | None = None
+    label: str | None = None
+    shot_id: str | None = None
+    attempt: int | None = None
+    completed_items: int = 0
+    total_items: int = 0
+    comfy_state: str | None = None
+    step: int | None = None
+    total_steps: int | None = None
+    percent: float | None = None
+    overall_percent: float | None = None
+    node: str | None = None
+    queue_position: int | None = None
+    elapsed_seconds: float = 0.0
+    message: str | None = None
+
+
+# --- AI Co-Director Assistant -------------------------------------------------
+
+
+class SuggestedShotFix(BaseModel):
+    shot_id: str
+    still_prompt: str | None = None
+    motion_prompt: str | None = None
+    framing: Framing | None = None
+    shot_type: ShotType | None = None
+    setting: str | None = None
+    target_asset: Literal["still", "video", "prompt_only"] = "prompt_only"
+    rationale: str = ""
+
+
+class AssistantChatRequest(StrictSchema):
+    message: str = Field(min_length=1, max_length=4000)
+    shot_id: str | None = Field(default=None, max_length=64)
+    inspect_media: bool = True
+    auto_apply: bool = False
+
+
+class ApplySuggestedFixRequest(StrictSchema):
+    shot_id: str = Field(min_length=1, max_length=64)
+    still_prompt: str | None = Field(default=None, max_length=4000)
+    motion_prompt: str | None = Field(default=None, max_length=4000)
+    framing: Framing | None = None
+    shot_type: ShotType | None = None
+    setting: str | None = Field(default=None, max_length=200)
+    target_asset: Literal["still", "video", "prompt_only"] = "prompt_only"
+    regenerate_now: bool = False
+    rationale: str = Field(default="", max_length=2000)
+
+
+class ChatMessageOut(BaseModel):
+    id: str
+    role: Literal["user", "assistant"]
+    content: str
+    shot_id: str | None = None
+    suggested_fix: SuggestedShotFix | None = None
+    created_at: str
+
+
+class AssistantChatResponse(BaseModel):
+    message: ChatMessageOut
+    on_topic: bool = True
+    applied: bool = False
+    project: ProjectDetail
+
+
+# --- Responses ----------------------------------------------------------------
+
+
+class StemPackItem(BaseModel):
+    id: str
+    name: str
+    role: StemRole
+    path: str
+
+
+class InputsStatus(BaseModel):
+    has_mix: bool = False
+    mix_path: str | None = None
+    has_vocals: bool = False
+    has_drums: bool = False
+    has_lyrics: bool = False
+    has_style: bool = False
+    has_tracklist: bool = False
+    tracklist_path: str | None = None
+    tracklist_text: str = ""
+    lyrics_text: str = ""
+    style_text: str = ""
+    music_style: str = ""
+    director_guidance: str = ""
+    exclusions: list[str] = Field(default_factory=list)
+    style_references: list[str] = Field(default_factory=list)
+    style_reference_descriptions: dict[str, str] = Field(default_factory=dict)
+    style_reference_notes: str = ""
+    max_style_ref_images: int = 10
+    stems: list[StemPackItem] = Field(default_factory=list)
+    audio_polished: bool = False
+    audio_polish_preset: Literal["streaming", "punchy", "warm"] | None = None
+    # Integrated loudness of the pre-polish original and the current polished mix,
+    # used to loudness-match the Original / Polished A/B comparison.
+    audio_original_lufs: float | None = None
+    audio_polished_lufs: float | None = None
+    # Timestamp of the last polish pass so the A/B player cache-busts only on polish changes.
+    audio_polished_at: str | None = None
+
+
+class ComposedShotPrompts(BaseModel):
+    shot_id: str
+    composed_still_prompt: str
+    composed_motion_prompt: str
+
+
+class ProjectSummary(BaseModel):
+    id: str
+    title: str
+    mode: ProjectMode = ProjectMode.STANDARD
+    music_style: str
+    director_guidance: str
+    demo_mode: bool
+    stage: ProjectStage
+    prompts_approved: bool
+    video_prompts_approved: bool
+    shot_count: int = 0
+    chapter_count: int = 0
+    final_render_status: FinalRenderStatus | None = None
+    autopilot_status: AutopilotStatus | None = None
+    created_at: str
+    updated_at: str
+
+
+TransitionMode = Literal["cut", "blend", "whip", "flash"]
+ColorGradePreset = Literal["none", "portra_dusk", "cinestill_night", "faded_pastel", "neutral_film"]
+LipsyncFallbackMode = Literal["performance", "broll"]
+VocalsMode = Literal["auto", "solo", "multi"]
+AudioListenMode = Literal["auto", "always", "never"]
+VideoEncoder = Literal["libx264", "auto", "h264_nvenc", "h264_videotoolbox"]
+ReferenceNotation = Literal["prose", "tags"]
+LlmErrorKind = Literal["", "auth", "quota", "rate_limit", "not_found", "unreachable", "error"]
+MixVisualSource = Literal["clips", "stills"]
+MixLoopBlend = Literal["xfade", "smoothstep"]
+MixHudPosition = Literal["bottom_left", "bottom_right", "top_left", "top_right"]
+ComfyAuthType = Literal["none", "bearer", "basic", "header"]
+LlmProviderName = Literal["anthropic", "openai", "gemini", "ollama", "openai_compatible"]
+
+
+class OptionalLlmConfig(StrictSchema):
+    """Per-project auxiliary LLM configuration (Vision QC or native audio listening pass)."""
+
+    provider: LlmProviderName
+    model: str | None = Field(default=None, max_length=200)
+    base_url: str | None = Field(default=None, max_length=500)
+    stream: bool = False
+
+    @field_validator("model", "base_url", mode="before")
+    @classmethod
+    def _clean_optional_text(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(f"{info.field_name} must be a string.")
+        if any(
+            ord(ch) < 32
+            or 0x7F <= ord(ch) <= 0x9F
+            or ch in ("\u2028", "\u2029")
+            or ch in _BIDI_CONTROL_CHARS
+            for ch in value
+        ):
+            raise ValueError(
+                f"{info.field_name} must not contain control or bidi override characters."
+            )
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class PipelineSettings(BaseModel):
+    """mvdirector 0.8+ audio/sync, finishing, QC/retry, and ComfyUI pipeline settings."""
+
+    # Planning & slicing
+    vocals: VocalsMode = "auto"
+    closeup_face_panel: bool = False
+    llm_stream: bool = False
+    phrase_dp_slicing: bool = False
+    prefer_vocal_onset: bool = False
+    min_clip_seconds: float = Field(default=2.5, gt=0.0, le=30.0, allow_inf_nan=False)
+    broll_min_clip_seconds: float | None = Field(default=None, gt=0.0, le=8.0, allow_inf_nan=False)
+    audio_listen: AudioListenMode = "auto"
+    audio_llm: OptionalLlmConfig | None = None
+    max_props: int = Field(default=3, ge=0, le=30)
+    opening_seconds: float = Field(default=8.0, ge=0.0, le=3600.0, allow_inf_nan=False)
+    pin_character_details: bool = True
+    # Audio & lip-sync precision
+    audio_vae_offset_seconds: float = Field(default=0.0, ge=-0.25, le=0.25, allow_inf_nan=False)
+    audio_mirror_pad: bool = False
+    sync_delay_compensation: bool = False
+    lipsync_min_confidence: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    desync_face_fraction_min: float = Field(default=0.05, ge=0.0, le=1.0, allow_inf_nan=False)
+    # Assembly finishing & encoding
+    transition: TransitionMode = "cut"
+    transition_seconds: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    color_grade: ColorGradePreset = "none"
+    film_grain: float = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
+    color_drift_correction: bool = False
+    strip_metadata: bool = True
+    encoder: VideoEncoder = "libx264"
+    assembly_workers: int = Field(default=1, ge=1, le=8)
+    assembly_intercut: bool = False
+    assembly_intercut_min_intensity: float = Field(
+        default=0.70, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    assembly_intercut_anticipation_frames: int = Field(default=1, ge=0, le=3)
+    # QC & retry policies
+    qc_llm: OptionalLlmConfig | None = None
+    vision_identity: bool = True
+    vision_spec: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    vision_artifacts: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    vision_character: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    vision_blind_observer: bool = False
+    opening_threshold_margin: float = Field(default=0.0, ge=0.0, le=0.3, allow_inf_nan=False)
+    opening_extra_attempts: int = Field(default=2, ge=0, le=20)
+    keep_still_on_video_fail: bool = True
+    max_still_restarts: int = Field(default=1, ge=0, le=10)
+    in_place_repair: bool = False
+    lipsync_fallback_mode: LipsyncFallbackMode = "performance"
+    smart_cutaway_rescue: bool = False
+    smart_cutaway_max_correlation: float = Field(default=0.25, ge=0.0, le=1.0, allow_inf_nan=False)
+    # None when the installed mvdirector predates the setting (it then cannot be changed).
+    keep_vision_passing_lipsync: bool | None = None
+    # ComfyUI infrastructure & distilled workflows
+    cleanup_after_download: bool | None = None
+    reference_notation: ReferenceNotation = "prose"
+    lipsync_workflow: str | None = None
+    upscale_workflow: str | None = None
+    i2v_fps: int | None = Field(default=None, ge=1, le=60)
+    nag_enabled: bool = False
+    cache_enabled: bool = False
+    dedup_uploads: bool = False
+    sort_batch_for_cache: bool = False
+    min_free_vram_gb: float | None = Field(default=None, ge=0.5, le=256.0, allow_inf_nan=False)
+    max_prompt_chars: int | None = Field(default=None, ge=120, le=8000)
+    # Long-Form Mix / WeaveShift settings
+    mix_visual_source: MixVisualSource = "clips"
+    mix_clips_per_segment: int = Field(default=3, ge=1, le=6)
+    mix_clip_seconds: float = Field(default=6.0, ge=2.0, le=12.0, allow_inf_nan=False)
+    mix_xfade_seconds: float = Field(default=1.0, ge=0.0, le=4.0, allow_inf_nan=False)
+    mix_loop_blend: MixLoopBlend = "xfade"
+    mix_beat_pulse: float = Field(default=0.35, ge=0.0, le=1.0, allow_inf_nan=False)
+    mix_hud_enabled: bool = True
+    mix_hud_show_title: bool = True
+    mix_hud_watermark: str = Field(default="", max_length=120)
+    mix_hud_show_spectrum: bool = True
+    mix_hud_position: MixHudPosition = "bottom_left"
+
+
+class UpdatePipelineSettingsRequest(StrictSchema):
+    vocals: VocalsMode | None = None
+    closeup_face_panel: bool | None = None
+    llm_stream: bool | None = None
+    phrase_dp_slicing: bool | None = None
+    prefer_vocal_onset: bool | None = None
+    broll_min_clip_seconds: float | None = Field(default=None, gt=0.0, le=8.0, allow_inf_nan=False)
+    audio_listen: AudioListenMode | None = None
+    audio_llm: OptionalLlmConfig | None = None
+    max_props: int | None = Field(default=None, ge=0, le=30)
+    opening_seconds: float | None = Field(default=None, ge=0.0, le=3600.0, allow_inf_nan=False)
+    pin_character_details: bool | None = None
+    audio_vae_offset_seconds: float | None = Field(
+        default=None, ge=-0.25, le=0.25, allow_inf_nan=False
+    )
+    audio_mirror_pad: bool | None = None
+    sync_delay_compensation: bool | None = None
+    lipsync_min_confidence: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    desync_face_fraction_min: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    transition: TransitionMode | None = None
+    transition_seconds: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    color_grade: ColorGradePreset | None = None
+    film_grain: float | None = Field(default=None, ge=0.0, le=25.0, allow_inf_nan=False)
+    color_drift_correction: bool | None = None
+    strip_metadata: bool | None = None
+    encoder: VideoEncoder | None = None
+    assembly_workers: int | None = Field(default=None, ge=1, le=8)
+    assembly_intercut: bool | None = None
+    assembly_intercut_min_intensity: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    assembly_intercut_anticipation_frames: int | None = Field(default=None, ge=0, le=3)
+    qc_llm: OptionalLlmConfig | None = None
+    vision_identity: bool | None = None
+    vision_spec: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    vision_artifacts: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    vision_character: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    vision_blind_observer: bool | None = None
+    opening_threshold_margin: float | None = Field(
+        default=None, ge=0.0, le=0.3, allow_inf_nan=False
+    )
+    opening_extra_attempts: int | None = Field(default=None, ge=0, le=20)
+    keep_still_on_video_fail: bool | None = None
+    max_still_restarts: int | None = Field(default=None, ge=0, le=10)
+    in_place_repair: bool | None = None
+    lipsync_fallback_mode: LipsyncFallbackMode | None = None
+    smart_cutaway_rescue: bool | None = None
+    smart_cutaway_max_correlation: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    keep_vision_passing_lipsync: bool | None = None
+    cleanup_after_download: bool | None = None
+    reference_notation: ReferenceNotation | None = None
+    lipsync_workflow: str | None = Field(default=None, max_length=140)
+    upscale_workflow: str | None = Field(default=None, max_length=140)
+    i2v_fps: int | None = Field(default=None, ge=1, le=60)
+    nag_enabled: bool | None = None
+    cache_enabled: bool | None = None
+    dedup_uploads: bool | None = None
+    sort_batch_for_cache: bool | None = None
+    min_free_vram_gb: float | None = Field(default=None, ge=0.5, le=256.0, allow_inf_nan=False)
+    max_prompt_chars: int | None = Field(default=None, ge=120, le=8000)
+    mix_visual_source: MixVisualSource | None = None
+    mix_clips_per_segment: int | None = Field(default=None, ge=1, le=6)
+    mix_clip_seconds: float | None = Field(default=None, ge=2.0, le=12.0, allow_inf_nan=False)
+    mix_xfade_seconds: float | None = Field(default=None, ge=0.0, le=4.0, allow_inf_nan=False)
+    mix_loop_blend: MixLoopBlend | None = None
+    mix_beat_pulse: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    mix_hud_enabled: bool | None = None
+    mix_hud_show_title: bool | None = None
+    mix_hud_watermark: str | None = Field(default=None, max_length=120)
+    mix_hud_show_spectrum: bool | None = None
+    mix_hud_position: MixHudPosition | None = None
+
+    @field_validator(
+        "broll_min_clip_seconds",
+        "max_props",
+        "opening_seconds",
+        "opening_threshold_margin",
+        "opening_extra_attempts",
+        "max_still_restarts",
+        "audio_vae_offset_seconds",
+        "lipsync_min_confidence",
+        "desync_face_fraction_min",
+        "transition_seconds",
+        "film_grain",
+        "assembly_workers",
+        "assembly_intercut_min_intensity",
+        "assembly_intercut_anticipation_frames",
+        "vision_spec",
+        "vision_artifacts",
+        "vision_character",
+        "smart_cutaway_max_correlation",
+        "i2v_fps",
+        "min_free_vram_gb",
+        "max_prompt_chars",
+        "mix_clips_per_segment",
+        "mix_clip_seconds",
+        "mix_xfade_seconds",
+        "mix_beat_pulse",
+        mode="before",
+    )
+    @classmethod
+    def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_for_number(value, info)
+
+
+class BroadcastAudioReportOut(BaseModel):
+    integrated_lufs: float
+    true_peak_dbtp: float
+    splice_clicks: list[float] = Field(default_factory=list)
+    problems: list[str] = Field(default_factory=list)
+    summary: str = ""
+    clean: bool = True
+
+
+class AudioPolishResultOut(BaseModel):
+    preset: Literal["streaming", "punchy", "warm"]
+    preset_label: str
+    before: BroadcastAudioReportOut | None = None
+    after: BroadcastAudioReportOut | None = None
+    project: ProjectDetail
+
+
+class ExtraStatusOut(BaseModel):
+    name: str
+    installed: bool
+    purpose: str
+
+
+class OllamaProbeOut(BaseModel):
+    url: str
+    reachable: bool
+    models: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
+class ComfyProbeOut(BaseModel):
+    url: str
+    reachable: bool
+    devices: list[str] = Field(default_factory=list)
+    vram_total_gb: float | None = None
+    vram_free_gb: float | None = None
+    comfy_version: str | None = None
+    error: str | None = None
+
+
+class EnvironmentReportOut(BaseModel):
+    python_version: str
+    platform_label: str
+    ffmpeg_ok: bool
+    ffprobe_ok: bool
+    tools_ok: bool
+    ffmpeg_version: str | None = None
+    ffmpeg_compatible: bool = True
+    ffmpeg_error: str | None = None
+    available_encoders: list[str] = Field(default_factory=list)
+    extras: list[ExtraStatusOut] = Field(default_factory=list)
+    ollama: OllamaProbeOut
+    comfy: ComfyProbeOut
+
+
+class ComfyWiringIssueOut(BaseModel):
+    label: str
+    detail: str
+
+
+class ComfyWiringReportOut(BaseModel):
+    url: str
+    reachable: bool
+    node_count: int | None = None
+    comfy_error: str | None = None
+    workflows_ok: list[str] = Field(default_factory=list)
+    missing_exports: list[str] = Field(default_factory=list)
+    issues: list[ComfyWiringIssueOut] = Field(default_factory=list)
+    ok: bool = False
+
+
+class AutoOptimizeRequest(StrictSchema):
+    comfy_url: str | None = Field(default=None, max_length=500)
+    llm_enabled: bool | None = None
+    apply: bool = False
+    respect_existing: bool = False
+
+
+class PullOllamaModelRequest(StrictSchema):
+    model: str = Field(min_length=1, max_length=200)
+    base_url: str | None = Field(default=None, max_length=500)
+
+
+class PullOllamaModelResponse(BaseModel):
+    ok: bool
+    model: str
+    detail: str
+
+
+class StudioSettingsOut(BaseModel):
+    comfy_url: str | None = None
+    comfy_auth_type: ComfyAuthType = "none"
+    comfy_username: str | None = None
+    comfy_header_name: str | None = None
+    allowed_comfy_hosts: list[str] = Field(default_factory=list)
+    env_allowed_comfy_hosts: list[str] = Field(default_factory=list)
+
+    has_comfy_password: bool = False
+    has_comfy_token: bool = False
+    has_comfy_org_api_key: bool = False
+    env_comfy_org_api_key: bool = False
+
+    llm_provider: LlmProviderName = "ollama"
+    llm_model: str | None = None
+    llm_base_url: str | None = None
+    llm_stream: bool = False
+
+    qc_llm_provider: LlmProviderName | None = None
+    qc_llm_model: str | None = None
+    qc_llm_base_url: str | None = None
+    qc_llm_stream: bool = False
+
+    audio_listen: AudioListenMode = "auto"
+    audio_llm_provider: LlmProviderName | None = None
+    audio_llm_model: str | None = None
+    audio_llm_base_url: str | None = None
+    audio_llm_stream: bool = False
+
+    has_anthropic_api_key: bool = False
+    env_anthropic_api_key: bool = False
+    has_openai_api_key: bool = False
+    env_openai_api_key: bool = False
+    has_gemini_api_key: bool = False
+    env_gemini_api_key: bool = False
+    has_openai_compatible_api_key: bool = False
+    env_openai_compatible_api_key: bool = False
+    still_price_usd: float | None = None
+    video_price_per_second_usd: float | None = None
+    whisper_model: (
+        Literal["large-v3-turbo", "large-v3", "medium", "small", "base", "tiny"] | None
+    ) = None
+
+
+class UpdateStudioSettingsRequest(StrictSchema):
+    comfy_url: str | None = Field(default=None, max_length=500)
+    comfy_auth_type: ComfyAuthType | None = None
+    comfy_username: str | None = Field(default=None, max_length=200)
+    comfy_password: str | None = Field(default=None, max_length=500)
+    comfy_token: str | None = Field(default=None, max_length=2000)
+    comfy_header_name: str | None = Field(default=None, max_length=128)
+    comfy_org_api_key: str | None = Field(default=None, max_length=2000)
+    allowed_comfy_hosts: list[str] | None = Field(default=None, max_length=32)
+
+    llm_provider: LlmProviderName | None = None
+    llm_model: str | None = Field(default=None, max_length=200)
+    llm_base_url: str | None = Field(default=None, max_length=500)
+    llm_stream: bool | None = None
+
+    qc_llm_provider: LlmProviderName | Literal[""] | None = None
+    qc_llm_model: str | None = Field(default=None, max_length=200)
+    qc_llm_base_url: str | None = Field(default=None, max_length=500)
+    qc_llm_stream: bool | None = None
+
+    audio_listen: AudioListenMode | None = None
+    audio_llm_provider: LlmProviderName | Literal[""] | None = None
+    audio_llm_model: str | None = Field(default=None, max_length=200)
+    audio_llm_base_url: str | None = Field(default=None, max_length=500)
+    audio_llm_stream: bool | None = None
+
+    anthropic_api_key: str | None = Field(default=None, max_length=2000)
+    openai_api_key: str | None = Field(default=None, max_length=2000)
+    gemini_api_key: str | None = Field(default=None, max_length=2000)
+    openai_compatible_api_key: str | None = Field(default=None, max_length=2000)
+
+    still_price_usd: float | None = Field(default=None, ge=0.0, le=10_000.0, allow_inf_nan=False)
+    video_price_per_second_usd: float | None = Field(
+        default=None, ge=0.0, le=10_000.0, allow_inf_nan=False
+    )
+    whisper_model: (
+        Literal["large-v3-turbo", "large-v3", "medium", "small", "base", "tiny", ""] | None
+    ) = None
+
+    @field_validator("still_price_usd", "video_price_per_second_usd", mode="before")
+    @classmethod
+    def _no_bool_prices(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_for_number(value, info)
+
+
+class CostEstimateOut(BaseModel):
+    pricing_configured: bool = False
+    still_price_usd: float | None = None
+    video_price_per_second_usd: float | None = None
+    base_usd: float = 0.0
+    expected_usd: float = 0.0
+    p90_usd: float = 0.0
+    remaining_base_usd: float = 0.0
+    remaining_expected_usd: float = 0.0
+    remaining_p90_usd: float = 0.0
+    retry_overhead: float = 1.35
+    p90_multiplier: float = 1.75
+    settled_count: int = 0
+    retry_overhead_source: Literal["project", "default"] = "default"
+    shot_count: int = 0
+    total_video_seconds: float = 0.0
+    pending_stills: int = 0
+    pending_videos: int = 0
+    pending_video_seconds: float = 0.0
+    mean_attempts_per_passed: float = 0.0
+    human_reject_rate: float = 0.0
+    total_rejections: int = 0
+
+
+class TestLlmRequest(StrictSchema):
+    provider: LlmProviderName | None = None
+    model: str | None = Field(default=None, max_length=200)
+    base_url: str | None = Field(default=None, max_length=500)
+    api_key: str | None = Field(default=None, max_length=2000)
+    stream: bool | None = None
+    check_vision: bool = True
+
+
+class TestLlmResponse(BaseModel):
+    ok: bool
+    provider: str
+    model: str
+    json_ok: bool = False
+    json_detail: str = ""
+    json_error_kind: LlmErrorKind = ""
+    json_seconds: float = 0.0
+    vision: str = "skipped"
+    vision_detail: str = ""
+    vision_error_kind: LlmErrorKind = ""
+    vision_seconds: float = 0.0
+
+
+class CleanupPlanOut(BaseModel):
+    superseded_count: int = 0
+    orphaned_count: int = 0
+    file_count: int = 0
+    size_bytes: int = 0
+    files: list[str] = Field(default_factory=list)
+    deleted: bool = False
+
+
+class InterruptComfyResponse(BaseModel):
+    interrupted: bool
+    demo_mode: bool = False
+    detail: str = ""
+
+
+class TuneAdjustmentOut(BaseModel):
+    key: str
+    current: Any
+    recommended: Any
+    reason: str
+    applied: bool = True
+
+
+class WorkflowCapabilitiesOut(BaseModel):
+    """Detected mvdirector v0.8.0b2 ComfyUI workflow capabilities for a project."""
+
+    r2v_lipsync: bool = False
+    r2v_i2v: bool = False
+    upscale_configured: bool = False
+    upscale_ready: bool = False
+    upscale_latent_refine: bool = False
+    available_workflows: list[str] = Field(default_factory=list)
+
+
+class ProjectDetail(BaseModel):
+    id: str
+    title: str
+    mode: ProjectMode = ProjectMode.STANDARD
+    auto_tune: bool = True
+    music_style: str
+    director_guidance: str
+    exclusions: list[str] = Field(default_factory=list)
+    demo_mode: bool
+    stage: ProjectStage
+    prompts_approved: bool
+    video_prompts_approved: bool
+    still_approvals: dict[str, str]
+    video_approvals: dict[str, str]
+    last_events: list[dict[str, Any]]
+    assembled_video_path: str | None = None
+    final_render: FinalRenderJob | None = None
+    autopilot: AutopilotJob | None = None
+    max_lipsync_share: float | None = 0.45
+    video_style: VideoStyle = VideoStyle.LIPSYNC
+    pipeline_settings: PipelineSettings = Field(default_factory=PipelineSettings)
+    workflow_capabilities: WorkflowCapabilitiesOut = Field(default_factory=WorkflowCapabilitiesOut)
+    comfy_url: str = ""
+    llm_provider: str = "ollama"
+    llm_model: str = "gemma3:12b"
+    llm_base_url: str | None = None
+    llm_enabled: bool = False
+    llm_stream: bool = False
+    lipsync_backend: Literal["mediapipe", "stable_syncnet"] = "mediapipe"
+    mix_config: MixConfig = Field(default_factory=MixConfig)
+    cached_segments_count: int = 0
+    chapters_sidecar_path: str | None = None
+    youtube_chapters_text: str | None = None
+    youtube_chapters_warnings: list[str] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+    inputs: InputsStatus
+    analysis: Analysis | None = None
+    manifest: Manifest | None = None
+    # Identifies the plan the manifest came from; changes on every (re-)plan. Echo it back as
+    # ``UpdatePromptsRequest.base_plan_id`` so an edit made against an older plan is refused.
+    plan_id: str | None = None
+    # Shot id -> when a reviewer last picked that shot's still from its other takes (ISO time).
+    # Clips made before then were made from a different frame.
+    still_chosen_at: dict[str, str] = Field(default_factory=dict)
+    composed_prompts: dict[str, ComposedShotPrompts] = Field(default_factory=dict)
+    reference_candidates: list[str] = Field(default_factory=list)
+    plate_candidates: list[str] = Field(default_factory=list)
+    prop_candidates: list[str] = Field(default_factory=list)
+    opening_shot_ids: list[str] = Field(default_factory=list)
+    qc_report_markdown: str | None = None
+
+    @field_serializer("manifest", when_used="json")
+    def _serialize_manifest(
+        self, value: Manifest | None, _info: SerializationInfo
+    ) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        data = value.model_dump(mode="json")
+        opening_seconds = self.pipeline_settings.opening_seconds
+        shots_by_id = {s.id: s for s in value.shots}
+        for shot_dict in data.get("shots", []):
+            shot_obj = shots_by_id.get(shot_dict.get("id"))
+            if shot_obj is not None:
+                shot_dict["is_opening"] = shot_obj.is_opening_at(opening_seconds)
+        return data
+
+
+class TuneResultOut(BaseModel):
+    profile: TrackProfile
+    adjustments: list[TuneAdjustmentOut] = Field(default_factory=list)
+    applied_to_yaml: bool = False
+    report: str = ""
+    project: ProjectDetail
+
+
+class AutoOptimizeResultOut(BaseModel):
+    cache_enabled: bool
+    dedup_uploads: bool
+    sort_batch_for_cache: bool
+    min_free_vram_gb: float | None = None
+    vision_blind_observer: bool
+    in_place_repair: bool
+    probed_vram_total_gb: float | None = None
+    probed_vram_free_gb: float | None = None
+    comfy_reachable: bool = False
+    applied: bool = False
+    project: ProjectDetail | None = None
+
+
+class PrepareResultOut(BaseModel):
+    tempo_bpm: float
+    duration: float
+    vocal_windows: int
+    transcribed_words: int
+    inferred_with_llm: bool
+    project: ProjectDetail
+
+
+ShortsProfileName = Literal["single_song", "short_medium_mix", "full_mix"]
+ShortsAspectRatioName = Literal["9:16", "16:9"]
+ShortsReframeModeName = Literal["crop", "blur_pad"]
+ShortsSourceKindName = Literal["auto", "final_master", "draft_preview"]
+ShortsCategoryName = Literal[
+    "drop",
+    "vocal_hook",
+    "bridge",
+    "switch_up",
+    "emotional_lyric",
+    "seamless_loop",
+    "visual_breakdown",
+    "seamless_transition",
+    "peak_drop",
+    "tracklist_reveal",
+    "vibe_anchor",
+    "hidden_gem",
+    "mini_medley",
+    "beat_matched_handoff",
+    "mood_shift",
+    "opening_anchor",
+    "closing_anchor",
+    "highlight",
+]
+
+
+class ShortSegmentOut(BaseModel):
+    start: float
+    end: float
+    label: str = ""
+    chapter_id: str | None = None
+
+
+class ShortSegmentSpec(StrictSchema):
+    start: float = Field(ge=0.0, allow_inf_nan=False)
+    end: float = Field(gt=0.0, allow_inf_nan=False)
+    label: str = Field(default="", max_length=120)
+    chapter_id: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_seg(self) -> ShortSegmentSpec:
+        if self.end - self.start < 2.0:
+            raise ValueError("Segment end must be at least 2.0 seconds after start.")
+        if self.chapter_id is not None:
+            self.chapter_id = validate_safe_id(self.chapter_id, "chapter id")
+        return self
+
+
+class ShortsProfileInfoOut(BaseModel):
+    id: ShortsProfileName
+    label: str
+    min_clips: int
+    max_clips: int
+    scale_max_clips: int
+    default_clips: int
+    min_seconds: float
+    max_seconds: float
+    default_reframe: ShortsReframeModeName
+    rollout_pacing: str
+    strategy_summary: str
+
+
+class PlannedShortOut(BaseModel):
+    id: str
+    title: str
+    category: ShortsCategoryName
+    category_label: str
+    reason: str
+    start: float
+    end: float
+    duration: float
+    score: float
+    section: str | None = None
+    chapter_ids: list[str] = Field(default_factory=list)
+    lyric_excerpt: str | None = None
+    hook_text: str | None = None
+    bar_count: int | None = None
+    is_loop: bool = False
+    rollout_day: int = 1
+    segments: list[ShortSegmentOut] = Field(default_factory=list)
+
+
+class ShortClipOut(PlannedShortOut):
+    aspect_ratio: ShortsAspectRatioName
+    reframe_mode: ShortsReframeModeName
+    video_path: str
+    thumbnail_path: str | None = None
+    created_at: str
+
+
+class PlanShortsRequest(StrictSchema):
+    clip_count: int | None = Field(default=None, ge=1, le=16)
+    min_duration: float | None = Field(default=None, ge=5.0, le=59.0, allow_inf_nan=False)
+    max_duration: float | None = Field(default=None, ge=5.0, le=59.0, allow_inf_nan=False)
+    profile_override: ShortsProfileName | None = None
+    source: ShortsSourceKindName = "auto"
+
+
+class CustomShortClipSpec(StrictSchema):
+    start: float = Field(ge=0.0, allow_inf_nan=False)
+    end: float = Field(gt=0.0, allow_inf_nan=False)
+    title: str = Field(min_length=1, max_length=160)
+    category: ShortsCategoryName = "highlight"
+    reason: str = Field(default="", max_length=400)
+    section: str | None = Field(default=None, max_length=80)
+    chapter_ids: list[str] = Field(default_factory=list, max_length=8)
+    lyric_excerpt: str | None = Field(default=None, max_length=200)
+    hook_text: str | None = Field(default=None, max_length=200)
+    bar_count: int | None = Field(default=None, ge=1, le=128)
+    is_loop: bool = False
+    rollout_day: int = Field(default=1, ge=1, le=90)
+    segments: list[ShortSegmentSpec] = Field(default_factory=list, max_length=8)
+
+    @model_validator(mode="after")
+    def _validate_span(self) -> CustomShortClipSpec:
+        if self.end - self.start < 2.0:
+            raise ValueError("Clip end must be at least 2.0 seconds after start.")
+        self.chapter_ids = [validate_safe_id(ch_id, "chapter id") for ch_id in self.chapter_ids]
+        return self
+
+
+class GenerateShortsRequest(PlanShortsRequest):
+    aspect_ratio: ShortsAspectRatioName = "9:16"
+    reframe_mode: ShortsReframeModeName | None = None
+    clips: list[CustomShortClipSpec] | None = Field(default=None, min_length=1, max_length=16)
+
+
+class ShortsPlanOut(BaseModel):
+    source_kind: Literal["final_master", "draft_preview"]
+    source_video_path: str
+    source_duration: float
+    profile: ShortsProfileInfoOut
+    clips: list[PlannedShortOut] = Field(default_factory=list)
+
+
+class ShortsStateOut(BaseModel):
+    available: bool
+    source_kind: Literal["final_master", "draft_preview"] | None = None
+    source_video_path: str | None = None
+    source_duration: float | None = None
+    profile: ShortsProfileInfoOut | None = None
+    aspect_ratio: ShortsAspectRatioName | None = None
+    reframe_mode: ShortsReframeModeName | None = None
+    generated_at: str | None = None
+    clips: list[ShortClipOut] = Field(default_factory=list)

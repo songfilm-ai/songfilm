@@ -1,0 +1,109 @@
+# Configuration Reference
+
+SongFilm has no hardcoded hosts, ports, secrets, or filesystem paths. Everything that varies between machines or deployments is read from environment variables. Every variable is optional for local Demo Mode.
+
+- **Backend** variables are read when the process starts. Set them in your shell (`export VAR=...` on macOS/Linux, `$env:VAR = "..."` in Windows PowerShell), or copy [`backend/.env.example`](../backend/.env.example) to `backend/.env` and load it before starting `uvicorn` (see `.env.example` for both bash and PowerShell snippets).
+- **Frontend** variables are read by Vite from the shell or from `frontend/.env` / `frontend/.env.local`. Start from [`frontend/.env.example`](../frontend/.env.example).
+
+---
+
+## Backend (`backend/`)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `SONGFILM_DATA_DIR` | `backend/data/` | Directory holding the SQLite database (`songfilm.db`) and every project workspace (`projects/<project_id>/`). Use an absolute path outside the source tree in production. |
+| `SONGFILM_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated browser origins that may call the API. Add your UI origin when the UI and API are hosted on different origins. |
+| `SONGFILM_MAX_UPLOAD_MB` | `1024` | Maximum size of a single uploaded file (audio, stem pack `.zip`, or style reference image — images are also capped at 50 MiB in memory), in megabytes. Must be a positive integer. |
+| `SONGFILM_MAX_REQUEST_MB` | *(derived)* | Maximum total size of one multipart upload request (several files at once), in megabytes, enforced while the body streams in so oversized or never-ending uploads are cut off before they fill the disk. Defaults to `max(4 × SONGFILM_MAX_UPLOAD_MB, min(64 × SONGFILM_MAX_UPLOAD_MB, 2048)) + 64`, enough for a full `/inputs` upload or a 64-file stem pack. JSON bodies are separately capped at 32 MiB. Must be a positive integer. |
+| `SONGFILM_MAX_STYLE_REF_IMAGES` | `10` | Maximum number of optional style reference images allowed per project. Must be a positive integer. |
+| `SONGFILM_STATIC_DIR` | *(unset)* | Path to a built `frontend/dist/`. When set, the API also serves the UI (and its client-side routes) so a single process or container hosts the whole app. The Docker image sets this to `/app/static`. |
+| `SONGFILM_ALLOWED_COMFY_HOSTS` | `127.0.0.1,localhost` | Comma-separated hosts that a user may set as a project's `comfy_url` even though they resolve to loopback or private addresses. Prefix an entry with `.` to allow a domain suffix (e.g. `.gpu.internal`). Public hosts are always allowed; cloud metadata hosts are always blocked. |
+| `SONGFILM_WHISPER_MODEL` | `large-v3-turbo` | `faster-whisper` model size used by Live Mode `mvd prepare` (`POST /api/projects/{id}/prepare`). |
+| `SONGFILM_STEM_MODEL` | `htdemucs` | Demucs stem-separation model used by Live Mode `mvd prepare`. |
+| `SONGFILM_STEM_DEVICE` | `auto` | Compute device for Demucs stem separation (`auto`, `cpu`, `cuda`, or `mps`). |
+| `SONGFILM_AUDIO_INTEL_MODE` | `local` | Controls optional audio-native LLM refinement during `mvd prepare` (`local` or `off`). Inactive unless `SONGFILM_AUDIO_LLM_BASE_URL` and `SONGFILM_AUDIO_LLM_MODEL` are also set. |
+| `SONGFILM_AUDIO_LLM_BASE_URL` | *(unset)* | Optional OpenAI-compatible `http://` or `https://` base URL (e.g. `http://127.0.0.1:8080/v1`) accepting `input_audio` blocks for audio-grounded style/lyric refinement. Falls back silently if unsupported. |
+| `SONGFILM_AUDIO_LLM_MODEL` | *(unset)* | Model name sent to `SONGFILM_AUDIO_LLM_BASE_URL` (required when `SONGFILM_AUDIO_LLM_BASE_URL` is set). |
+| `SONGFILM_AUDIO_LLM_API_KEY` | *(unset)* | Optional bearer token for `SONGFILM_AUDIO_LLM_BASE_URL`. Use `https://` for non-loopback endpoints. |
+| `SONGFILM_LOCAL_LTX_GGUF` | `false` | Opt-in (`true`/`1`) local Apple Silicon / low-VRAM adapter (`LocalLtxGgufComfyProvider`) that rewrites LTX-2.5 ComfyUI graphs to Q4 GGUF weights, caps resolution, tightens `VAEDecodeTiled`, and calls `/free` before video jobs. Keep `false` when targeting remote/cloud GPUs. |
+| `SONGFILM_LOCAL_LTX_UNET_GGUF` | `ltx-2.5-22b-distilled-Q4_K_M.gguf` | GGUF UNet filename used when `SONGFILM_LOCAL_LTX_GGUF=true`. |
+| `SONGFILM_LOCAL_LTX_CLIP_GGUF` | `gemma4-12b-with-proj-ltx-2.5-Q4_K_M.gguf` | GGUF CLIP filename used when `SONGFILM_LOCAL_LTX_GGUF=true`. |
+| `SONGFILM_LOCAL_LTX_MAX_EDGE` | `768` | Maximum longer-edge pixel dimension for LTX video inputs when `SONGFILM_LOCAL_LTX_GGUF=true`. Must be a positive integer. |
+| `SONGFILM_ALLOW_DEMUCS` | `false` | Opt-in flag enabling neural vocal separation (`vocal_method="demucs"` / `"auto"`) in the WeaveShift Audio Mix Studio. Requires `demucs` and `torch` installed in the backend environment. |
+| `SONGFILM_MAX_MIX_TRACK_DURATION_SEC` | `7200` | Maximum duration (in seconds) allowed for a single uploaded Audio Mix Studio track (default 2 hours). |
+| `SONGFILM_MAX_SETLIST_TOTAL_DURATION_SEC` | `14400` | Maximum combined duration (in seconds) across all tracks in a single Audio Mix Studio setlist plan (default 4 hours). |
+
+A malformed integer, device, mode, or URL value (for example `SONGFILM_MAX_UPLOAD_MB=abc` or `SONGFILM_AUDIO_LLM_BASE_URL=file:///etc/passwd`) stops the server at startup with an error that names the variable.
+
+### Variables consumed by `mvdirector` (Live Mode only)
+
+Projects in **Live Mode** call a real ComfyUI server and a language model through [`mvdirector`](https://github.com/sherwinlu/mvdirector). Demo Mode needs none of these.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `COMFY_URL` | `http://127.0.0.1:8188` | ComfyUI server used by projects that have not set an explicit `comfy_url`. |
+| `ANTHROPIC_API_KEY` | *(none)* | Key for the `anthropic` LLM provider (`pip install "mvdirector[anthropic]"`). By default `mvdirector 0.8.0b4` uses local `ollama` (`gemma3:12b`). |
+| `OPENAI_API_KEY` / `GEMINI_API_KEY` / `GOOGLE_API_KEY` | *(none)* | Keys for the `openai` and `gemini` providers. Switch planner or dedicated Vision QC providers per studio (`PATCH /api/settings`) or per project (`PATCH /api/projects/{id}/mode`, `PATCH /api/projects/{id}/settings`). |
+
+See the [mvdirector documentation](https://github.com/sherwinlu/mvdirector#readme) for the full list, including `MVD_ALLOWED_ENV_VARS` and the `ollama` / `openai_compatible` providers.
+
+### Studio-Wide Defaults (`PATCH /api/settings`)
+
+Saved under `SONGFILM_DATA_DIR` and applied to newly created projects (editable in **Studio Settings**):
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `qc_llm` (`provider`, `model`, `base_url`, `api_key_env`) | *(inherits primary LLM)* | Dedicated Vision QC model routing (e.g., Gemini Flash for Vision QC while Claude/GPT plans). |
+| `vision_spec` / `vision_artifacts` / `vision_character` | *(mvdirector defaults)* | Top-level hard-minimum QC shorthands applied to both image and video gates. |
+| `audio_listen` / `audio_llm` | `"auto"` / *(optional)* | Native MP3 listening pass before planning (reuses an audio-capable `qc_llm` when available). |
+| `still_price_usd` / `video_price_per_second_usd` | `null` | Optional local cost rates enabling first-pass vs. rejection-adjusted expected cost cards (`GET /api/projects/{id}/cost-estimate`). |
+
+### Per-project settings
+
+Each project workspace contains an `mvdirector` `project.yaml`. SongFilm writes these Studio defaults when a project is created, and you can edit them via `PATCH /api/projects/{id}/settings`:
+
+| Setting | Studio value | Why |
+| --- | --- | --- |
+| `mode` | `"standard"` or `"mix"` | Selects single-song lip-sync/narrative pipeline vs. 30–90+ minute long-form mix pipeline (`mix` config section). |
+| `auto_tune` | `true` | Automatically adapts `project.yaml` settings to the detected `TrackProfile` during `mvd analyze` / `mvd tune`. |
+| `video.max_clip_seconds` | `4.0` (`6.0` in Mix Mode) | Shorter clips make each review iteration faster (`STUDIO_MAX_CLIP_SECONDS` in `service.py`). |
+| `video.broll_min_clip_seconds` | *(optional)* | Allows faster high-intensity instrumental B-roll cuts while sung lip-sync shots stay readable. |
+| `video.assembly_intercut` / `encoder` / `assembly_workers` | `false` / `"libx264"` / `1` | Beat-locked assembly intercutting, HW H.264 encoders (`auto`, `h264_videotoolbox`, `h264_nvenc`), and parallel FFmpeg workers (1–8). |
+| `planning.max_props` | `3` (`0..30`) | Controls maximum Visual Bible hero props and N-slot prop reference binding. |
+| `planning.opening_seconds` / `retry.opening_extra_attempts` | `8.0` / `2` | Gives opening-hook shots extra retry budget, stricter QC margin, and opening-first review ordering. |
+| `retry.keep_still_on_video_fail` / `planning.pin_character_details` | `true` / `true` | Preserves approved stills across video retries and keeps character invariants pinned in prompts. |
+| `llm.provider` / `llm.model` | `"ollama"` / `"gemma3:12b"` | Zero-cost local vision LLM default in `mvdirector 0.8.0b4`. |
+| `qc.lipsync_backend` | `"stable_syncnet"` for new Live projects when PyTorch is installed (`backend[syncnet]`), else `"mediapipe"` | Selects neural StableSyncNet lip-sync scoring or MediaPipe mouth-vs-loudness correlation. Lip-sync QC never triggers retries except on an mvdirector without decoy scoring, where SyncNet blocks a take below `qc.video.lipsync_min`. MediaPipe flags a low score for review. SyncNet also scores each clip against its vocal shifted out of time and flags it when the real vocal doesn't beat every shifted copy. A SyncNet project on a host without PyTorch runs on MediaPipe. |
+| `qc.video.lipsync_decoy_shifts` | `[0.6, 0.9, 1.2, 1.5]` for SyncNet projects, `[]` for MediaPipe (needs mvdirector with decoy scoring) | Circular vocal shifts (seconds) used as decoys. A saved non-empty list is kept. `decoy_best` and `decoy_margin` are recorded on each take's `lipsync` check. |
+| `retry.keep_vision_passing_lipsync` | `true` (mvdirector default; needs a recent mvdirector) | When a singing shot runs out of retries and its best take failed only lip-sync QC while passing Vision QC, keep that take and queue it for review instead of applying `retry.lipsync_fallback_mode`. Settings → **Keep Good Singing Takes**. |
+| `comfy.cleanup_after_download` | `true` (mvdirector default; needs a recent mvdirector) | Delete each job from ComfyUI's history once its output is saved locally. SongFilm does not set `comfy.output_dir`, so files in ComfyUI's output folder are left alone. Settings → **Clean Up ComfyUI After Download**. |
+| `comfy.poll_interval` | `0` in Demo Mode, mvdirector's default in Live Mode | Demo renders are synchronous. |
+| `qc.on_missing_dependency` | `skip` in Demo Mode, `fail` in Live Mode | Synthetic demo media cannot pass face/lip-sync checks. |
+
+---
+
+## Frontend (`frontend/`)
+
+| Variable | Scope | Default | Description |
+| --- | --- | --- | --- |
+| `SONGFILM_UI_PORT` | Dev server | `5173` | Port for `npm run dev`. |
+| `SONGFILM_API_PROXY_TARGET` | Dev server | `http://127.0.0.1:8000` | Backend URL that the Vite dev server proxies `/api/*` to. |
+| `VITE_API_BASE_URL` | Build time (bundled) | *(empty: same origin)* | Origin of the backend when the built UI is served from a different host, e.g. `https://api.example.com`. Leave empty when a reverse proxy serves the UI and routes `/api` to the backend. |
+
+> [!NOTE]
+> Only `VITE_*` variables are embedded in the browser bundle. Never put secrets in them.
+
+---
+
+## Deployment notes
+
+SongFilm is developed and tested as a single-node application. For anything beyond local use:
+
+1. **Remember there is no authentication.** Bind to loopback or put an authenticating reverse proxy / VPN in front. Set `SONGFILM_DATA_DIR` explicitly and back it up: it holds both the database and the generated media.
+2. **Build the UI** with `npm run build` and serve `frontend/dist/` as static files.
+3. **Serve both behind one HTTPS origin** (recommended). Route `/api/*` to `uvicorn songfilm_api.main:app` and everything else to `frontend/dist/`. No CORS or `VITE_API_BASE_URL` is needed in that layout. If you host them separately, set `VITE_API_BASE_URL` at build time and add the UI origin to `SONGFILM_CORS_ORIGINS`.
+4. **Use HTTPS** if the app is reachable over a network, since nothing in the API is authenticated or encrypted on its own.
+5. **Start with a single worker process.** Generation requests run synchronously inside the HTTP request (a Live Mode render can take minutes), so raise your proxy's read timeout accordingly. Mutations to one project are serialized inside the process (a second request waits for the first), and writers in other processes are rejected with `409 Conflict` by `mvdirector`'s project lock.
+6. **Install `ffmpeg` and `ffprobe`** on the host's `PATH`. Non-WAV uploads (and WAVs at other sample rates) are converted with `ffmpeg`; without it those uploads fail with `503`. The Docker image ships it.
+
+See [`SECURITY.md`](../SECURITY.md) for the threat model and [Architecture & System Design](architecture-and-design.md) for how the pieces fit together.

@@ -1,0 +1,33 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  addExclusionItems,
+  parseExclusionsInput,
+  removeExclusionItem,
+} from "../.test-dist/exclusions.js";
+
+test("parseExclusionsInput splits delimiters, collapses whitespace, and dedupes case-insensitively", () => {
+  const parsed = parseExclusionsInput("no modern   smartphones, No Logos; no logos.\n  subtitles;\n");
+  assert.deepEqual(parsed, ["no modern smartphones", "No Logos", "subtitles"]);
+});
+
+test("parseExclusionsInput returns empty list for blank input", () => {
+  assert.deepEqual(parseExclusionsInput("   \n , ; "), []);
+});
+
+test("addExclusionItems preserves existing order and avoids duplicates", () => {
+  const existing = ["no logos", "crowd faces"];
+  const next = addExclusionItems(existing, "No Logos, modern cars; daylight");
+  assert.deepEqual(next, ["no logos", "crowd faces", "modern cars", "daylight"]);
+});
+
+test("removeExclusionItem removes item at valid index and handles out-of-range safely", () => {
+  const list = ["a", "b", "c"];
+  assert.deepEqual(removeExclusionItem(list, 1), ["a", "c"]);
+  assert.deepEqual(removeExclusionItem(list, -1), ["a", "b", "c"]);
+  assert.deepEqual(removeExclusionItem(list, 5), ["a", "b", "c"]);
+});

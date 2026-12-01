@@ -1,0 +1,72 @@
+name: Bug report
+description: Something in SongFilm failed or behaved unexpectedly.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please **do not** report security vulnerabilities here; see SECURITY.md instead.
+  - type: input
+    id: version
+    attributes:
+      label: SongFilm version or commit
+      description: Release tag or `git rev-parse --short HEAD`.
+    validations:
+      required: true
+  - type: input
+    id: mvdirector
+    attributes:
+      label: mvdirector version or commit
+      description: Output of `pip show mvdirector | grep Version`, or the commit hash of your checkout.
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Engine mode
+      options: [Demo Mode, Live Mode]
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Where did it happen?
+      options:
+        - Sign in / accounts
+        - "Stage 1: Track, stems & lyrics"
+        - "Stage 2: Prompts"
+        - "Stage 3: Stills"
+        - "Stage 4: Videos"
+        - "Stage 5: Final assembly"
+        - AI Co-Director
+        - Installation / setup
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Create a project in Demo Mode
+        2. Click "Load Sample Track & Stems"
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Backend logs and browser console output
+      description: Remove any tokens, API keys, or personal data.
+      render: text
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: e.g. macOS 15, Python 3.13, Node 20, Chrome 131, ComfyUI 0.3.x

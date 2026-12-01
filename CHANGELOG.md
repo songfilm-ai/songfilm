@@ -1,0 +1,100 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Until 1.0, minor versions may contain breaking changes.
+
+## [0.9.0] - 2026-11-30
+
+### Added
+
+- **First-run friendly studio:** the start screen is now three numbered steps (*Add your song → Choose a look → Make the video*), with plain-language style choices (Singer performance, Story, Mood visuals), one optional description box, and everything else (lyrics, music description, things to avoid, reference images, track polish, long-mix mode) folded under **More options**. A **Preview mode** notice explains when no video generator is connected, with a button to connect one. Every later step opens with a guide bar ("Step 4 of 6 · Storyboard": what it is, what to do, what comes next), the header uses plain step names (Your Song, Shot Plan, Characters & Places, Storyboard, Video Clips, Finish), and buttons and headings across the steps drop pipeline jargon. Finish folds color, sound check and encoder options behind one toggle. No API or mvdirector changes; fonts and colors are unchanged.
+- **Settings for new mvdirector options:** Settings gains **Keep Good Singing Takes** (`retry.keep_vision_passing_lipsync`: a singing shot that ran out of retries keeps its best take for review when that take failed only lip-sync QC and passed Vision QC, instead of falling back to a non-singing shot) and **Clean Up ComfyUI After Download** (`comfy.cleanup_after_download`: delete each job from ComfyUI's history once its output is saved). Both are on by default in mvdirector. With an mvdirector that predates them, the toggles are hidden, the API reports them as `null`, and setting one returns 400. Demo Mode's built-in ComfyUI stand-in now honors the history delete.
+- **Re-renders resume instead of starting over:** the final render no longer upscales every clip again. With an mvdirector that fingerprints its upscales (`AssetState.upscaled_key`), only clips that are new or whose workflow, size, fps, seed or take changed are upscaled, so a re-render after one fix takes minutes instead of hours. `POST /api/projects/{id}/final-render` accepts `force_upscale: true` to redo every clip. With an older mvdirector the render behaves as before.
+- **Upscale readiness warnings:** the Stage 6B final-render card now shows a warning, and Settings an amber badge, when a live project has no usable upscale workflow (none selected, or its bindings file cannot be loaded), explaining that the final render will regenerate every clip at full resolution instead. The FlashVSR v1.1 workflow used with this lives in the studio workflows folder (`flashvsr_upscale.bindings.json`).
+- **More realistic time-left estimate:** the progress bar no longer divides total elapsed time by finished items. It times each item from when the previous one finished, leaves out the first item (model load and cold start), uses the median of the most recent items, counts the item in progress by how long it has run, and shows a range ("about 20 to 30 min left") once it has a real pace. It says "estimating time left…" instead of guessing, and handles items that finish together and pages reopened mid-run (`frontend/src/lib/etaEstimate.ts`).
+- **Stop GPU feedback:** after a stop is accepted, the button stays on "Stopping…" and the status line reports how long ago the stop was requested, because ComfyUI only stops between steps and a long step can keep running for a minute or more. If the run carries on, with a retry of the same shot or with the next shot, it says so and lets you stop again.
+- **Pre-spend coverage lint, Hero Props, opening-hook priority & rejection-aware cost comparison:**
+  - Added `GET /api/projects/{id}/assets/lint`, `POST /api/projects/{id}/props/{generate,lock}`, `VisualBibleUpdate.props`, `PipelineSettings.max_props`, Hero Props management in `CastAndWorldView.tsx`, and `CoverageLintCard.tsx` with one-click *"Create prop"* creation.
+  - Added opening-hook configuration (`opening_seconds`, `opening_extra_attempts`, `opening_threshold_margin`), `Shot.is_opening`, `Opening` badges, and opening-first review queue ordering (`frontend/src/lib/reviewQueue.ts`).
+  - Added optional studio pricing rates (`StudioSettings.still_price_usd`, `video_price_per_second_usd`), `GET /api/projects/{id}/cost-estimate`, and `CostComparisonCard.tsx` displaying first-pass vs. rejection-adjusted expected cost and p90 range.
+- **Keep-still, character-pinning & upload metadata hygiene:**
+  - Wired `keep_still_on_video_fail` and `pin_character_details` across `PipelineSettings`, `service.py`, and `SettingsModal.tsx`.
+  - Enforced unconditional FFmpeg metadata stripping (`-map_metadata -1 -fflags +bitexact -vn`) on all uploaded audio (including `mix_service.py` with `.wave` muxer support) alongside PNG EXIF stripping.
+- **`mvdirector 0.8.0b4` studio upgrade:**
+  - **Split Vision QC LLM & threshold shorthands:** Studio defaults (`PATCH /api/settings`) and per-project settings (`PATCH /api/projects/{id}/settings`) now support routing Vision QC to a separate faster/cheaper model (`qc_llm`), with inline connection testing and top-level `vision_spec` / `vision_artifacts` / `vision_character` threshold shorthands that propagate to both image and video QC gates.
+  - **Native audio listening pass (`audio_listen`, `audio_llm`):** exposes `auto` / `always` / `never` native MP3 listening pass settings and an optional audio-capable LLM override in Studio and Project settings (plus `POST /api/projects/{id}/plan`), automatically reusing a Gemini `qc_llm` when configured.
+  - **Beat-locked assembly intercut & hardware/parallel encoding:** Stage 5 Finishing & Post-Processing now exposes `assembly_intercut` (with min-intensity and beat-anticipation controls), FFmpeg `encoder` selection (`libx264`, `auto`, `h264_videotoolbox`, `h264_nvenc`), and parallel `assembly_workers` (1–8), while `GET /api/environment` reports verified host H.264 encoders (`available_encoders`).
+  - **Vision face identity toggle, B-roll pacing floor & distilled workflow knobs:** exposes `vision_identity` (with tooltip noting the extra VLM call on MediaPipe), `broll_min_clip_seconds` (in Stage 1, `POST /api/projects/{id}/plan`, and Advanced Settings), `i2v_fps`, and `nag_enabled`, and keeps planning/assembly-only `video.*` toggles out of `_analysis_fingerprint()` so changing them never triggers needless audio re-analysis.
+- **MPL-2.0 Licensing**: Added the Mozilla Public License 2.0 (`LICENSE`), package metadata (`backend/pyproject.toml`, `frontend/package.json`), three-line MPL-2.0 source file notices, and `backend/tests/test_license_headers.py` enforcement.
+- **Song Interpretation, Acoustic Musical Features & Mix Chapter Lyrics (`mvdirector 0.6.0`)**: Surfaces `Analysis.musical_features` (`MusicalFeatures`: key/mode, brightness, percussiveness, dynamic range, onset density), editable `VisualBible.interpretation` (`SongInterpretation` + `SectionBeat` arc) in Stage 2 and `PUT /api/projects/{id}/prompts`, per-chapter `lyrics` excerpts in Long-Form Mix Mode (`AnalyzedChapter.lyrics`), and feeds musical features + song interpretation/section beats into the AI Co-Director.
+- **Long-Form Mix Mode (`mvdirector 0.5.0+`, `mode: "mix"`)**: Create and produce continuous 60–90+ minute DJ sets, album mixes, and ambient streams with tracklist/cue sheet upload & editing (`.json` including WeaveShift setlist exports, `.yaml`, `.cue`, `.txt`), windowed per-chapter analysis, per-chapter visual theme editing (`MixChapter`: `title`, `artist`, `environment`, `palette`, `lighting`, `motion_style`), seamless loop units (`clips` or `stills` with camera drift & beat pulse), Now-Playing HUD overlays, incremental segment caching (`assets/segments/`), chapter-targeted generation/approval/assembly, and YouTube `.chapters.txt` sidecars.
+- **Track Profiling & Auto-Tuning (`mvdirector 0.5.0`, `POST /api/projects/{id}/tune` & `auto_tune`)**: Automatically detects song characteristics (`TrackProfile`: languages & multilingual code-switching, solo/duet/group/instrumental vocal mode, rap/fast vocals, drop/chop intensity contrast, extreme vocals, non-4/4 meter) and previews or applies optimal `project.yaml` parameter adjustments.
+- **Single-File Audio Preparation (`mvdirector 0.4.0+`, `POST /api/projects/{id}/prepare`)**: Separates vocal and optional drum stems from a single mix track, transcribes word-timestamped lyrics (`inputs/word_timestamps.json`), and infers initial lyrics and style notes (with `DemoStemSeparator` and `DemoTranscriber` in Demo Mode and Demucs + faster-whisper in Live Mode).
+- **Duet Vocal Diarization & Neural Lip-Sync (`mvdirector 0.4.0+`)**: Exposes `Analysis.vocal_turns`, per-shot active `singers`, duet `audio_slice.mute_spans`, and selectable `qc.lipsync_backend` (`mediapipe` or `stable_syncnet`).
+- Project community and operational docs: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, GitHub issue/PR templates, and a CI workflow for backend and frontend checks.
+- [`docs/configuration.md`](docs/configuration.md), a reference for every environment variable plus deployment notes, with `backend/.env.example` and `frontend/.env.example` templates.
+- `SONGFILM_MAX_UPLOAD_MB` backend setting. Malformed values stop the server at startup with a clear error.
+- `SONGFILM_UI_PORT` and `SONGFILM_API_PROXY_TARGET` for the Vite dev server, and a build-time `VITE_API_BASE_URL` for hosting the UI and API on different origins.
+- Storage cleanup endpoints (`GET`/`POST /api/projects/{id}/cleanup`) and a Stage 5 cleanup panel wrapping `mvdirector 0.2+`'s `mvd clean`.
+- Singing-to-camera share control (`max_lipsync_share`) on `POST /api/projects/{id}/plan` and Stage 1, exposing `mvdirector 0.3+`'s `planning.max_lipsync_share`.
+- **Suno & DAW multi-stem pack ingestion (`mvdirector 0.7+`):** `POST`/`DELETE /api/projects/{id}/inputs/stems` and a Stage 1 multi-stem pack uploader accepting `.zip` archives or multiple `.wav`/`.mp3`/`.flac` stems, delegating hardened extraction and canonical role classification to `mvdirector.audio.stem_pack`, routing lead vocals/drums/synthesized mix automatically, and displaying `Analysis.stems` and `Analysis.musical_features` in Stage 2 and the AI Co-Director.
+- **Non-lipsync standard-mode video styles (`mvdirector 0.7+`):** `video_style` (`lipsync`, `narrative`, `visual`) on project creation, `POST /api/projects/{id}/plan`, Stage 1, Stage 2, Stage 3, Demo Mode, and the AI Co-Director, allowing `narrative` and characterless `visual` projects to run without vocals or lyrics and hiding character/reference UI for `visual` projects.
+- **`mvdirector 0.8.0b1` studio upgrade:**
+  - **Pipeline Settings API (`PATCH /api/projects/{id}/settings`) & UI:** exposes phrase-aware DP slicing (`phrase_dp_slicing`), vocal-onset cut shifting (`prefer_vocal_onset`), VAE audio shift & mirror tail padding, lip-sync delay compensation, RGB color grade presets (`portra_dusk`, `cinestill_night`, `faded_pastel`, `neutral_film`), film grain, beat-preserving `xfade` transitions (`blend`, `whip`, `flash`), `continue`-seam color-drift correction, metadata stripping, two-pass blind-observer VLM QC, targeted in-place still repair, smart cutaway rescue, and ComfyUI caching/upload-dedup/VRAM-floor/prompt-budget controls across Stage 1, Stage 5, and Engine Settings.
+  - **Structural Cues, Alignment Diagnostics & Broadcast Audio QA:** surfaces `Analysis.cues`, Camelot key notation, `Analysis.alignment_warnings`, and ITU-R BS.1770-4 LUFS / 4× True Peak / splice-click `Analysis.broadcast_qa` in Stage 2, Stage 5, and the AI Co-Director, plus an on-demand `GET /api/projects/{id}/audio-qc` endpoint.
+  - **Visual Continuity, World-State Ledger & Diegetic SFX:** adds `VisualBible.world_facts` editing and per-shot `continuity` (`cut` / `reframe` / `continue`) & `camera_path_zoom` in Stage 2, `POST`/`DELETE /api/projects/{id}/shots/{shot_id}/sfx` for per-shot diegetic SFX/foley with gain & song ducking in Stage 4, and `GET /api/environment` (`mvd setup --check-only`) diagnostics with SSRF validation.
+  - Maps `ComfyResourceError` (insufficient GPU VRAM) to HTTP `503`.
+- Lip-sync fallback (`fallback_from`) and advisory lip-sync review badges in Stage 4, plus fallback/review context in the AI Co-Director.
+- Single-user mode: authentication was removed (no accounts, JWTs, or `/api/auth/*`); an automatic SQLite migration drops the legacy `users` table and `projects.user_id` column.
+- Multi-stage `Dockerfile` and optional `SONGFILM_STATIC_DIR` so one container serves the UI and API.
+- `frontend` unit tests (`npm test`) for the Markdown parser and draft-merge helpers, using Node's built-in runner.
+- Delete-project confirmation modal; `Escape` and `role="dialog"` on both project modals.
+- Markdown rendering (tables, code, lists, emphasis) in Co-Director replies and the QC report.
+
+### Changed
+
+- **Lip-sync QC blocks only with SyncNet:** Live Mode no longer forces `qc.video.lipsync_blocking: true` on the MediaPipe backend. Its mouth-vs-loudness score ranked each take's own vocal at chance against other shots' vocals (55 singing takes from one music video), so blocking on it burned InfiniteTalk retries and replaced good singing takes with silent fallbacks. Low MediaPipe scores now queue the shot for review ("Check lip-sync"). The `stable_syncnet` backend still blocks. Existing projects pick this up at run time without their `project.yaml` being rewritten.
+- **New Live projects default to SyncNet lip-sync QC when PyTorch is installed:** On the same 55 takes, SyncNet ranked each take's own vocal above other shots' vocals at a 0.82 mean rank percentile (MediaPipe: 0.51, chance). PyTorch is the new optional `syncnet` extra (`pip install -e "backend[syncnet]"`), and the Docker image installs CPU PyTorch by default (`--build-arg SYNCNET=0` builds without it). Without PyTorch, new projects use MediaPipe, and a SyncNet project runs its lip-sync QC on MediaPipe instead of failing. Projects going Live from Demo Mode get the same default; existing Live projects keep their saved backend.
+- **SyncNet lip-sync QC is advisory, with decoy scoring:** With an mvdirector that supports `qc.video.lipsync_decoy_shifts`, SyncNet projects score each clip against its vocal circularly shifted by 0.6, 0.9, 1.2 and 1.5 s. A take is flagged "Check lip-sync" when the real vocal doesn't beat every shifted copy, but it is never re-rendered for it. On the 55 takes the rule passed 75% of right vocals and 29% of wrong ones (vs 76% of wrong ones at the plain 0.40 threshold), and 96% of takes a person had confirmed in sync. It's advisory until reviews show it's worth the re-renders. On older mvdirector releases, SyncNet keeps blocking at `lipsync_min`.
+- **Final render is 1080p in the UI:** the 720p / 1080p toggle on the final-render card is gone and the card always renders 1080p. The API still accepts both resolutions.
+- Upgraded engine dependency to **`mvdirector>=0.6.0`** (`v0.6.0`) across `backend/pyproject.toml`, `Dockerfile`, and `.circleci/config.yml`, and updated the default LLM provider/model to `ollama` (`gemma3:12b`).
+- Documentation now uses portable, repository-relative setup commands instead of machine-specific absolute paths.
+- Demo Mode `enrich_demo_manifest` now provides three distinct sets and leaves `wardrobe` unset on `broll` cutaways to match `mvdirector 0.3+`.
+- The backend version is defined once in `songfilm_api/__init__.py` and reused by the package metadata and the OpenAPI schema.
+- Live Mode now uses `mvdirector`'s default ComfyUI poll interval instead of a duplicated literal.
+- `mvdirector>=0.8.0b1` is now declared as the minimum supported engine version.
+- The default `SONGFILM_CORS_ORIGINS` no longer includes the unused `http://localhost:3000`.
+
+### Fixed
+
+- **Final render left shots stuck as pending:** a full-resolution regeneration resets every shot's video to `pending`, and a run that stopped early (interrupt or GPU failure) never restored them, so a later upscale skipped them. Shots the run did not finish now get their previous state back.
+- **Upscale final render started when it could not succeed:** SongFilm's approvals can say "approved" while mvdirector still has a shot's video `pending`; the upscale pass skips such shots silently and assembly then fails. The render now stops up front with a 409 naming the shots.
+- **Upload DoS:** request bodies are now bounded while they stream in (`SONGFILM_MAX_REQUEST_MB` for multipart, 32 MiB for JSON). Previously Starlette spooled an entire multipart body to disk before the per-file `SONGFILM_MAX_UPLOAD_MB` check ran, so an oversized or never-ending upload could fill the disk.
+- **SSRF:** the cloud-metadata blocklist for `llm_base_url` could be bypassed with IPv4-mapped IPv6 (`[::ffff:169.254.169.254]`), trailing-dot names (`metadata.google.internal.`), decimal/hex IPs, or other link-local metadata addresses (`169.254.170.2`). Both `llm_base_url` and `comfy_url` (including allowlisted hosts) now share one normalizing, DNS-aware check.
+- **Auth seam:** `/api/mix/*` routes skipped the `AuthProvider` dependency used by `/api/projects` and `/api/settings`, so deployments that plug in authentication left the Audio Mix API (including `send-to-video`, which creates and imports into projects) unauthenticated.
+- **Autopilot pause race:** a paused run keeps finishing its current step; restarting Autopilot (or deleting the project) in that window let two workers run at once and the old worker overwrite the new run's status. Restart/delete now return `409` until the old worker exits, and post-pause progress saves no longer flip the status back to `running`.
+- Project titles reject NUL/control characters and Unicode bidi override characters (`422`).
+- A missing `ffmpeg` now returns `503` from Shorts rendering and audio polish (previously `500`), matching audio uploads and the documented contract.
+- Multipart `exclusions`/`do_not_show` form fields now reuse the JSON schemas' validation (`validate_exclusions_list`) instead of a drifting copy.
+
+- Concurrent requests to one project (for example approving several shots at once) could overwrite each other's approvals; mutations are now serialized per project.
+- Unsaved prompt edits in Stage 2 and Stage 4A were discarded whenever fresh server data arrived (for example after a Co-Director reply). Only untouched fields are refreshed now.
+- `PATCH /api/projects/{id}/mode` returned `500` for a `comfy_url` with an out-of-range port, and accepted non-numeric ports on allowlisted hosts; both are `400` now.
+- The Co-Director refused legitimate direction such as "make it darker" or "warmer please" as off-topic.
+- Path-traversal and hidden-file gaps in the file server and the reference/plate lock endpoints (`403`); symlinks that leave the allowed folders are rejected.
+- Audio replacement is atomic, so a failed conversion no longer corrupts the existing track; a missing `ffmpeg` returns `503`.
+- Prompt and multipart text fields were unbounded; they are size-capped now. Oversized lyrics no longer leave audio half-applied.
+- Whitespace-only project titles are rejected.
+- Switching projects mid-request could show stale data or another project's drafts.
+- Stage 4B no longer opens dozens of simultaneous video range requests (`preload="none"` with posters).
+- Documentation still described accounts, JWTs, and tenant isolation after authentication was removed.
+
+## [0.1.0]
+
+### Added
+
+- Initial SongFilm studio: FastAPI + SQLite backend wrapping `mvdirector`, React + Vite frontend, five-stage human-in-the-loop workflow, Demo Mode provider, AI Co-Director, and end-to-end tests.
+
+[0.9.0]: https://github.com/songfilm-ai/songfilm/releases/tag/v0.9.0
+[0.1.0]: https://github.com/songfilm-ai/songfilm/releases/tag/v0.1.0

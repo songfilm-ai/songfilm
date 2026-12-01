@@ -1,0 +1,296 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Tests for studio-wide connection defaults, write-only credentials, and LLM connection tests."""
+
+from __future__ import annotations
+
+import base64
+import os
+import stat
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from mvdirector.llm.check import LLMCheckResult
+
+from songfilm_api import service, studio_settings
+from songfilm_api.config import get_settings
+from songfilm_api.extensions import OperationContext
+
+
+def test_studio_settings_roundtrip_and_secret_redaction(client: TestClient) -> None:
+    initial = client.get("/api/settings")
+    assert initial.status_code == 200
+    body = initial.json()
+    assert body["comfy_auth_type"] == "none"
+    assert body["has_comfy_password"] is False
+    assert body["has_anthropic_api_key"] is False
+
+    # Save LAN host + LAN ComfyUI URL + Basic Auth + Comfy.org key + LLM keys in one request
+    resp = client.patch(
+        "/api/settings",
+        json={
+            "allowed_comfy_hosts": ["192.168.1.50", ".ts.net"],
+            "comfy_url": "http://192.168.1.50:8188",
+            "comfy_auth_type": "basic",
+            "comfy_username": "director",
+            "comfy_password": "super-secret-password",
+            "comfy_org_api_key": "comfyui-secret-org-key",
+            "llm_provider": "openai_compatible",
+            "llm_model": "qwen2.5vl:7b",
+            "llm_base_url": "http://127.0.0.1:1234/v1",
+            "anthropic_api_key": "sk-ant-secret",
+            "openai_api_key": "sk-openai-secret",
+            "gemini_api_key": "AIza-gemini-secret",
+            "openai_compatible_api_key": "compat-secret-key",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    raw_text = resp.text
+    for secret in (
+        "super-secret-password",
+        "comfyui-secret-org-key",
+        "sk-ant-secret",
+        "sk-openai-secret",
+        "AIza-gemini-secret",
+        "compat-secret-key",
+    ):
+        assert secret not in raw_text
+
+    saved = resp.json()
+    assert saved["comfy_url"] == "http://192.168.1.50:8188"
+    assert saved["allowed_comfy_hosts"] == ["192.168.1.50", ".ts.net"]
+    assert saved["comfy_auth_type"] == "basic"
+    assert saved["comfy_username"] == "director"
+    assert saved["has_comfy_password"] is True
+    assert saved["has_comfy_org_api_key"] is True
+    assert saved["llm_provider"] == "openai_compatible"
+    assert saved["llm_model"] == "qwen2.5vl:7b"
+    assert saved["llm_base_url"] == "http://127.0.0.1:1234/v1"
+    assert saved["has_anthropic_api_key"] is True
+    assert saved["has_openai_api_key"] is True
+    assert saved["has_gemini_api_key"] is True
+    assert saved["has_openai_compatible_api_key"] is True
+
+    # File permissions must be owner-only (0o600) on POSIX
+    settings_file = get_settings().data_dir / "studio_settings.json"
+    assert settings_file.is_file()
+    if os.name == "posix":
+        assert stat.S_IMODE(settings_file.stat().st_mode) == 0o600
+
+    # Basic Auth header is built properly
+    headers = studio_settings.build_comfy_headers()
+    expected_basic = base64.b64encode(b"director:super-secret-password").decode("ascii")
+    assert headers == {"Authorization": f"Basic {expected_basic}"}
+
+    # Omitting secrets keeps them; passing "" clears them
+    partial = client.patch(
+        "/api/settings",
+        json={
+            "llm_model": "llama3.2-vision",
+            "anthropic_api_key": "",
+            "comfy_password": "",
+        },
+    )
+    assert partial.status_code == 200
+    after = partial.json()
+    assert after["llm_model"] == "llama3.2-vision"
+    assert after["has_anthropic_api_key"] is False
+    assert after["has_comfy_password"] is False
+    assert after["has_openai_api_key"] is True
+    assert after["has_comfy_org_api_key"] is True
+
+
+def test_studio_settings_auth_header_variants(client: TestClient) -> None:
+    resp = client.patch(
+        "/api/settings",
+        json={"comfy_auth_type": "bearer", "comfy_token": "tok-123"},
+    )
+    assert resp.status_code == 200
+    assert studio_settings.build_comfy_headers() == {"Authorization": "Bearer tok-123"}
+
+    resp2 = client.patch(
+        "/api/settings",
+        json={"comfy_auth_type": "header", "comfy_header_name": "X-Comfy-Key"},
+    )
+    assert resp2.status_code == 200
+    assert studio_settings.build_comfy_headers() == {"X-Comfy-Key": "tok-123"}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"allowed_comfy_hosts": ["169.254.169.254"]},
+        {"allowed_comfy_hosts": ["metadata.google.internal"]},
+        {"comfy_url": "http://169.254.169.254/latest/meta-data"},
+        {"comfy_url": "http://user:pass@127.0.0.1:8188"},
+        {"llm_base_url": "http://169.254.169.254/v1"},
+        {"llm_base_url": "http://user:pass@localhost:11434"},
+        {"comfy_header_name": "Bad Header\r\nX-Injected: 1"},
+        {"anthropic_api_key": "bad\nkey"},
+    ],
+)
+def test_studio_settings_security_validation(client: TestClient, payload: dict[str, Any]) -> None:
+    resp = client.patch("/api/settings", json=payload)
+    assert resp.status_code == 400
+
+
+def test_scoped_project_injects_and_restores_studio_credentials(client: TestClient) -> None:
+    client.patch(
+        "/api/settings",
+        json={
+            "allowed_comfy_hosts": ["192.168.1.77"],
+            "comfy_url": "http://192.168.1.77:8188",
+            "comfy_auth_type": "bearer",
+            "comfy_token": "live-bearer-tok",
+            "comfy_org_api_key": "org-key-xyz",
+            "llm_provider": "openai_compatible",
+            "llm_model": "qwen-vl",
+            "llm_base_url": "http://127.0.0.1:1234/v1",
+            "openai_compatible_api_key": "compat-tok",
+        },
+    )
+
+    created = client.post("/api/projects", json={"title": "Live Studio Test", "demo_mode": False})
+    assert created.status_code == 201, created.text
+    proj_data = created.json()
+    assert proj_data["comfy_url"] == "http://192.168.1.77:8188"
+    assert proj_data["llm_provider"] == "openai_compatible"
+    assert proj_data["llm_model"] == "qwen-vl"
+    assert proj_data["llm_base_url"] == "http://127.0.0.1:1234/v1"
+
+    # Secrets must NEVER be written into project.yaml
+    project_yaml = (Path(get_settings().projects_dir) / proj_data["id"] / "project.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "live-bearer-tok" not in project_yaml
+    assert "org-key-xyz" not in project_yaml
+    assert "compat-tok" not in project_yaml
+
+    # Inside scoped_project (Live Mode), credentials are injected in memory and restored on exit
+    project = service.open_project(proj_data["id"], read_only=True)
+    op = OperationContext(
+        operation="stills",
+        project_id=proj_data["id"],
+        ctx=service.current_request_context(),
+        demo_mode=False,
+    )
+    with service.scoped_project(project, op) as scoped:
+        assert scoped.config.comfy.headers.get("Authorization") == "Bearer live-bearer-tok"
+        assert scoped.config.comfy.api_key_comfy_org == "org-key-xyz"
+        assert scoped.config.llm.api_key_env == "MVD_LLM_KEY"
+    assert "Authorization" not in project.config.comfy.headers
+    assert project.config.comfy.api_key_comfy_org is None
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "engine_fn"),
+    [
+        ("references/generate", {"count": 1}, "generate_reference_candidates"),
+        ("plates/generate", {"count": 1, "use_style_ref": False}, "generate_plates"),
+    ],
+)
+def test_live_generation_sends_studio_comfy_auth(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    body: dict[str, Any],
+    engine_fn: str,
+) -> None:
+    """Reference sheets and set plates must reach ComfyUI with the Studio's auth header.
+
+    Regression: both called ``execution_hook.operation_scope`` directly instead of
+    ``scoped_project``, so a password-protected pod answered 401 on /system_stats.
+    """
+    client.patch(
+        "/api/settings",
+        json={
+            "allowed_comfy_hosts": ["192.168.1.77"],
+            "comfy_url": "http://192.168.1.77:8188",
+            "comfy_auth_type": "bearer",
+            "comfy_token": "live-bearer-tok",
+        },
+    )
+    created = client.post("/api/projects", json={"title": "Live Auth", "demo_mode": False})
+    assert created.status_code == 201, created.text
+    pid = created.json()["id"]
+
+    seen: dict[str, Any] = {}
+
+    def fake_engine(project: Any, **_: Any) -> list[Path]:
+        seen["headers"] = dict(project.config.comfy.headers)
+        return []
+
+    monkeypatch.setattr(service.mvd_api, engine_fn, fake_engine)
+    resp = client.post(f"/api/projects/{pid}/{path}", json=body)
+    assert resp.status_code == 200, resp.text
+    assert seen["headers"].get("Authorization") == "Bearer live-bearer-tok"
+
+
+@pytest.mark.parametrize(("provider", "expected"), [("gemini", 20), ("ollama", 8)])
+def test_new_live_project_llm_batch_size_follows_studio_provider(
+    client: TestClient, provider: str, expected: int
+) -> None:
+    """Regression: the local-Ollama cap of 8 shots/request ran before the Studio provider was
+    applied, so every hosted-LLM project planned in 8-shot batches (12 calls for 92 shots)."""
+    from mvdirector.project import Project
+
+    resp = client.patch("/api/settings", json={"llm_provider": provider, "llm_model": "m"})
+    assert resp.status_code == 200, resp.text
+    created = client.post("/api/projects", json={"title": "Batch", "demo_mode": False})
+    assert created.status_code == 201, created.text
+    cfg = Project.open(service._project_root(created.json()["id"])).config
+    assert cfg.llm.provider == provider
+    assert cfg.llm.shots_per_request == expected
+
+
+def test_apply_llm_batch_size_restores_leftover_local_cap() -> None:
+    from mvdirector.config import ProjectConfig
+
+    cfg = ProjectConfig()
+    cfg.llm.provider = "gemini"
+    cfg.llm.shots_per_request = 8  # leftover from the old ordering bug
+    service._apply_llm_batch_size(cfg)
+    assert cfg.llm.shots_per_request == 20
+
+    cfg.llm.shots_per_request = 12  # any other value is a deliberate choice
+    service._apply_llm_batch_size(cfg)
+    assert cfg.llm.shots_per_request == 12
+
+    cfg.llm.provider = "ollama"
+    service._apply_llm_batch_size(cfg)
+    assert cfg.llm.shots_per_request == 8
+
+
+def test_llm_connection_endpoint(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        service.mvd_api,
+        "verify_llm_config",
+        lambda cfg, check_vision=True, environ=None: LLMCheckResult(
+            json_ok=True,
+            json_detail="",
+            json_error_kind="",
+            json_seconds=0.42,
+            vision="ok",
+            vision_detail="",
+            vision_error_kind="",
+            vision_seconds=0.81,
+        ),
+    )
+
+    resp = client.post(
+        "/api/settings/test-llm",
+        json={"provider": "ollama", "model": "gemma3:12b", "check_vision": True},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["json_ok"] is True
+    assert body["json_error_kind"] == ""
+    assert body["vision"] == "ok"
+    assert body["vision_error_kind"] == ""
+    assert body["provider"] == "ollama"
+    assert body["model"] == "gemma3:12b"

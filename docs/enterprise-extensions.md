@@ -1,0 +1,137 @@
+# Enterprise & Multi-Tenant Extension Seams
+
+SongFilm is licensed under the [Mozilla Public License 2.0](../LICENSE). Open-source SongFilm remains single-user and local by default (SQLite, local workspaces, in-process locks, daemon threads, no authentication).
+
+To build a multi-tenant or enterprise product in a separate private repository **without forking or modifying MPL-2.0 files**, import `songfilm_api` (backend) and `songfilm-ui` (frontend) and plug into the extension seams below.
+
+---
+
+## 1. Backend Extension Seams (`songfilm_api.extensions`)
+
+All backend extension protocols and their local single-user defaults live in [`backend/src/songfilm_api/extensions.py`](../backend/src/songfilm_api/extensions.py) and are re-exported from `songfilm_api`.
+
+| Seam | Default (OSS) | Multi-Tenant / Enterprise Role |
+| --- | --- | --- |
+| `AuthProvider` | `AnonymousAuthProvider` (`tenant_id="default"`) | Authenticate requests (JWT/OIDC/session cookie) and return a validated `RequestContext(tenant_id, user_id, roles, metadata)`. Bound automatically on every `/api/projects/*` route via FastAPI router dependency. |
+| `MetadataStore` | `SQLiteMetadataStore` | Store studio project metadata, approvals, final render status, and Co-Director chat history in PostgreSQL/MySQL with strict `tenant_id` scoping. |
+| `WorkspaceProvider` | `LocalWorkspaceProvider` | Namespace ephemeral workspaces (`<base>/<tenant_id>/<project_id>`), wire `mvdirector.Project` with DB `StateStore` + S3/R2 `AssetStorage`, purge object-storage prefixes on delete, and serve media via signed redirect URLs (`build_file_response`). |
+| `LockProvider` | `LocalLockProvider` (tenant-keyed `RLock`) | Replace in-process locks with distributed per-project or per-shot leases (Redis / PostgreSQL advisory locks with TTL and fencing epochs). |
+| `ComfyProviderResolver` | `DefaultComfyProviderResolver` | Route workloads (`reference`, `plates`, `still`, `video`, `upscale`) to separate GPU worker pools, sticky warm workers, or hybrid cloud video APIs. |
+| `LLMProviderResolver` | `None` (uses `mvdirector.llm.build_llm`) | Intercept SongFilm's direct LLM/VLM calls (`co_director`, `style_refs`) for per-tenant token metering, RPM/TPM queuing, and fallback models. |
+| `ProjectScoper` | `None` | Wrap a `Project` with ephemeral runtime config for a billable operation (e.g. leasing an on-demand RunPod vLLM endpoint for `plan`, Vision QC in `stills`/`videos`, and `assistant_chat` without mutating `project.yaml`). |
+| `JobRunner` | `ThreadJobRunner` (context-propagating daemon thread) | Enqueue long-running offline final renders onto Celery, Redis/RQ, Temporal, or Cloud Tasks instead of running in-process threads. |
+| `EventPublisher` | `NoOpEventPublisher` | Stream live `RunEvent` dicts and project lifecycle events (`stage_changed`, `final_render_updated`) to Redis Pub/Sub for SSE/WebSocket push and observability. |
+| `ExecutionHook` | `NoOpExecutionHook` | Enforce hosted policies (`create_project`, `update_mode`, `upload_inputs`, `start_final_render`), wrap billable stages in `operation_scope()` for reserve-to-settle credit ledgers and concurrency caps, and react to `on_stage_transition()` (e.g., pre-warming the video GPU pool when a project enters `stills_review`). |
+
+### Composing the FastAPI App
+
+Pass your `SongFilmExtensions`, additional routers (auth, billing, SSE streams, job cancellation), custom lifespan, and middleware/exception-handler configuration to `create_app()`:
+
+```python
+from contextlib import asynccontextmanager
+from fastapi import APIRouter, FastAPI
+from songfilm_api import Settings, SongFilmExtensions
+from songfilm_api.main import create_app
+
+@asynccontextmanager
+async def enterprise_lifespan(app: FastAPI):
+    # Initialize Postgres pool, Redis client, telemetry, etc.
+    yield
+
+app = create_app(
+    settings=Settings(),
+    extensions=SongFilmExtensions(
+        auth_provider=MyJwtAuthProvider(),
+        metadata_store=MyPostgresMetadataStore(pool),
+        workspace_provider=MyR2WorkspaceProvider(r2_client),
+        lock_provider=MyRedisLockProvider(redis),
+        comfy_provider_resolver=MyPooledComfyRouter(pools),
+        llm_provider_resolver=MyMeteredLLMResolver(limiter),
+        job_runner=MyCeleryJobRunner(celery_app),
+        event_publisher=MyRedisEventPublisher(redis),
+        execution_hook=MyCreditLedgerHook(ledger),
+    ),
+    extra_routers=[auth_router, billing_router, sse_router],
+    extra_lifespan=enterprise_lifespan,
+    configure_app=register_enterprise_middleware,
+    title="SongFilm Cloud API",
+)
+```
+
+`extra_routers` and `configure_app` run **before** the optional static SPA catch-all route (`/{full_path:path}`), so enterprise endpoints are never shadowed.
+
+### Security Invariants
+
+- **`RequestContext.tenant_id`** is validated on construction with `mvdirector.models.validate_safe_id` (rejecting path traversal, slashes, whitespace, and dotfiles).
+- **`update_mode` policy gate**: `ExecutionHook.check_policy("update_mode", ...)` runs *before* URL validation or config persistence so hosted deployments can block tenant-supplied `comfy_url` / `llm_*` overrides with `403 Forbidden`.
+- **Media authorization**: `serve_project_file()` verifies project access through `MetadataStore.get_project(project_id, ctx)` before calling `WorkspaceProvider.build_file_response()`.
+- **`StateStore`-agnostic checks**: SongFilm checks `project.state.has_manifest()` and `project.load_analysis()` instead of assuming local `manifest.json` / `analysis.json` files.
+
+---
+
+## 2. Frontend Extension Seams (`frontend/src/`)
+
+[`frontend/src/index.ts`](../frontend/src/index.ts) exports the studio root (`App` / `SongFilmStudio`), stage components, API client configuration hooks, and React composition context:
+
+### API Client Configuration (`configureApiClient`)
+
+Call `configureApiClient()` once before rendering the studio to attach auth headers, session cookies, signed media URL builders, or global `401`/`402` error handlers:
+
+```tsx
+import { configureApiClient } from "songfilm-ui";
+
+configureApiClient({
+  baseUrl: "https://api.example.com",
+  credentials: "include",
+  getHeaders: async () => ({
+    Authorization: `Bearer ${await auth.getAccessToken()}`,
+    "X-Tenant-Id": tenantStore.currentTenantId,
+  }),
+  onError: (err) => {
+    if (err.status === 401) auth.redirectToLogin();
+    if (err.status === 402) billing.openUpgradeModal(err.message);
+  },
+  buildFileUrl: (projectId, relativePath, cacheBust) =>
+    signMediaUrl(projectId, relativePath, cacheBust),
+});
+```
+
+### Studio Features, UI Slots, and Live Subscriptions (`StudioConfig` / `StudioProvider`)
+
+Render `<SongFilmStudio config={...} />` (or wrap with `<StudioProvider config={...}>`) to customize branding, hide local-only engine settings, inject enterprise chrome, stream real-time updates, and trigger GPU pre-warming on stage transitions:
+
+```tsx
+import { SongFilmStudio } from "songfilm-ui";
+
+export function EnterpriseStudioShell() {
+  return (
+    <SongFilmStudio
+      config={{
+        brandName: "SongFilm Cloud",
+        brandSubtitle: "Managed Multi-Tenant Studio",
+        features: {
+          showEngineSettings: false,
+          allowDemoMode: false,
+          defaultDemoMode: false,
+        },
+        slots: {
+          headerRight: <AccountAndCreditsMenu />,
+          sidebarTop: <TenantSwitcher />,
+          sidebarBottom: <PlanUsageCard />,
+          projectBanner: (project) => <GpuQueueBanner project={project} />,
+        },
+        subscribeToProject: (projectId, { onRefreshRequested }) => {
+          const es = new EventSource(`/api/enterprise/projects/${projectId}/events`);
+          es.addEventListener("run_event", () => onRefreshRequested());
+          return () => es.close();
+        },
+        onStageChange: (project, step) => {
+          if (step === "stills") {
+            void fetch(`/api/enterprise/projects/${project.id}/prewarm-video`, { method: "POST" });
+          }
+        },
+      }}
+    />
+  );
+}
+```

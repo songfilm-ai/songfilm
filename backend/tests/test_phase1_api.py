@@ -1,0 +1,259 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Tests for Phase 1 studio APIs: prepare, autopilot, mix/WeaveShift mode, and auto-optimization."""
+
+from __future__ import annotations
+
+import io
+import json
+import time
+
+import numpy as np
+import soundfile as sf
+from fastapi.testclient import TestClient
+
+from songfilm_api import service
+
+
+def _wav_bytes(duration_s: float = 4.0, sr: int = 22050) -> bytes:
+    t = np.linspace(0.0, duration_s, int(duration_s * sr), endpoint=False, dtype=np.float32)
+    wave = 0.25 * np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)
+    buf = io.BytesIO()
+    sf.write(buf, wave, sr, format="WAV")
+    return buf.getvalue()
+
+
+def test_prepare_audio_one_file_and_validation(client: TestClient) -> None:
+    created = client.post("/api/projects", json={"title": "One File Song", "demo_mode": True})
+    assert created.status_code == 201, created.text
+    project_id = created.json()["id"]
+
+    # Rejects unsupported extension.
+    bad = client.post(
+        f"/api/projects/{project_id}/prepare",
+        files={"file": ("notes.txt", b"not audio", "text/plain")},
+    )
+    assert bad.status_code == 400
+
+    # Valid audio populates mix, vocals, and starter lyrics in Demo Mode.
+    ok = client.post(
+        f"/api/projects/{project_id}/prepare",
+        files={"file": ("track.wav", _wav_bytes(3.0), "audio/wav")},
+    )
+    assert ok.status_code == 200, ok.text
+    body = ok.json()
+    assert body["inputs"]["has_mix"] is True
+    assert body["inputs"]["has_vocals"] is True
+    assert body["inputs"]["has_lyrics"] is True
+
+
+def test_update_mode_auto_optimizes_local_vs_remote_comfy(client: TestClient, monkeypatch) -> None:
+    created = client.post("/api/projects", json={"title": "Opt Test", "demo_mode": True})
+    assert created.status_code == 201
+    project_id = created.json()["id"]
+
+    # Local ComfyUI -> dedup_uploads=False, cache_enabled=True, sort_batch_for_cache=True.
+    local_res = client.patch(
+        f"/api/projects/{project_id}/mode",
+        json={
+            "demo_mode": False,
+            "comfy_url": "http://127.0.0.1:8188",
+            "llm_provider": "ollama",
+            "llm_model": "gemma3:12b",
+        },
+    )
+    assert local_res.status_code == 200, local_res.text
+    ps_local = local_res.json()["pipeline_settings"]
+    assert ps_local["dedup_uploads"] is False
+    assert ps_local["cache_enabled"] is True
+    assert ps_local["sort_batch_for_cache"] is True
+    assert ps_local["in_place_repair"] is True
+
+    # Remote ComfyUI -> dedup_uploads=True automatically.
+    monkeypatch.setattr(service, "_validate_comfy_url", lambda raw: raw.rstrip("/"))
+    remote_res = client.patch(
+        f"/api/projects/{project_id}/mode",
+        json={
+            "demo_mode": False,
+            "comfy_url": "https://gpu.example.com:8188",
+            "llm_provider": "ollama",
+            "llm_model": "gemma3:12b",
+        },
+    )
+    assert remote_res.status_code == 200, remote_res.text
+    assert remote_res.json()["pipeline_settings"]["dedup_uploads"] is True
+
+    # auto_optimize=False preserves existing dedup_uploads setting.
+    no_opt = client.patch(
+        f"/api/projects/{project_id}/mode",
+        json={
+            "demo_mode": False,
+            "comfy_url": "http://127.0.0.1:8188",
+            "auto_optimize": False,
+        },
+    )
+    assert no_opt.status_code == 200, no_opt.text
+    assert no_opt.json()["pipeline_settings"]["dedup_uploads"] is True
+
+
+def test_weaveshift_tracklist_and_mix_settings(client: TestClient) -> None:
+    created = client.post(
+        "/api/projects",
+        json={"title": "Velvet Horizon", "demo_mode": True, "mode": "standard"},
+    )
+    assert created.status_code == 201
+    project_id = created.json()["id"]
+
+    # Rejects unsupported format.
+    bad_ext = client.post(
+        f"/api/projects/{project_id}/inputs/tracklist",
+        files={"file": ("setlist.exe", b"nope", "application/octet-stream")},
+    )
+    assert bad_ext.status_code == 400
+
+    # Rejects malformed JSON tracklist.
+    bad_json = client.post(
+        f"/api/projects/{project_id}/inputs/tracklist",
+        files={"file": ("setlist.json", b"{not valid json", "application/json")},
+    )
+    assert bad_json.status_code == 400
+
+    # Valid WeaveShift JSON setlist switches project to mix mode.
+    setlist = {
+        "title": "Velvet Horizon",
+        "source": "weaveshift",
+        "tracks": [
+            {"start": "00:00", "title": "Opening Horizon", "bpm": 120.0},
+            {"start": "00:05", "title": "Kinetic Pulse", "bpm": 124.0},
+        ],
+    }
+    ok = client.post(
+        f"/api/projects/{project_id}/inputs/tracklist",
+        files={
+            "file": (
+                "setlist.json",
+                json.dumps(setlist).encode("utf-8"),
+                "application/json",
+            )
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    detail = ok.json()
+    assert detail["mode"] == "mix"
+    assert detail["inputs"]["has_tracklist"] is True
+    assert detail["inputs"]["tracklist_path"] == "inputs/tracklist.json"
+
+    # Update Mix HUD & loop settings via PATCH /settings.
+    upd = client.patch(
+        f"/api/projects/{project_id}/settings",
+        json={
+            "mix_visual_source": "stills",
+            "mix_loop_blend": "smoothstep",
+            "mix_beat_pulse": 0.5,
+            "mix_hud_watermark": "VELVET VOL 2",
+            "mix_hud_show_spectrum": False,
+        },
+    )
+    assert upd.status_code == 200, upd.text
+    ps = upd.json()["pipeline_settings"]
+    assert ps["mix_visual_source"] == "stills"
+    assert ps["mix_loop_blend"] == "smoothstep"
+    assert ps["mix_beat_pulse"] == 0.5
+    assert ps["mix_hud_watermark"] == "VELVET VOL 2"
+    assert ps["mix_hud_show_spectrum"] is False
+
+    # Clear tracklist.
+    cleared = client.delete(f"/api/projects/{project_id}/inputs/tracklist")
+    assert cleared.status_code == 200
+    assert cleared.json()["inputs"]["has_tracklist"] is False
+
+
+def test_autopilot_end_to_end_and_validation(client: TestClient) -> None:
+    created = client.post("/api/projects", json={"title": "Autopilot Song", "demo_mode": True})
+    assert created.status_code == 201
+    project_id = created.json()["id"]
+
+    # Rejects autopilot when no audio mix exists yet.
+    no_audio = client.post(f"/api/projects/{project_id}/autopilot", json={"draft": True})
+    assert no_audio.status_code == 400
+
+    # Load sample inputs and run 1-click Autopilot.
+    sample = client.post(f"/api/projects/{project_id}/inputs/sample")
+    assert sample.status_code == 200
+
+    started = client.post(f"/api/projects/{project_id}/autopilot", json={"draft": True})
+    assert started.status_code == 202, started.text
+    assert started.json()["autopilot"]["status"] in ("queued", "running", "completed")
+
+    # Poll until autopilot completes.
+    deadline = time.monotonic() + 30.0
+    final_body = started.json()
+    while time.monotonic() < deadline:
+        polled = client.get(f"/api/projects/{project_id}")
+        assert polled.status_code == 200
+        final_body = polled.json()
+        ap = final_body.get("autopilot")
+        if ap and ap["status"] in ("completed", "failed", "paused"):
+            break
+        time.sleep(0.15)
+
+    assert final_body["autopilot"]["status"] == "completed", final_body["autopilot"]
+    assert final_body["assembled_video_path"]
+    assert final_body["autopilot"]["output_path"] == final_body["assembled_video_path"]
+
+    # Pause endpoint works cleanly on an idle/completed project without error.
+    paused = client.post(f"/api/projects/{project_id}/autopilot/pause")
+    assert paused.status_code == 200
+
+
+def test_live_progress_endpoint_tracks_comfy_steps(client: TestClient) -> None:
+    from mvdirector.comfy.client import ComfyProgress
+
+    from songfilm_api import service
+
+    created = client.post("/api/projects", json={"title": "Progress Test", "demo_mode": True})
+    assert created.status_code == 201
+    project_id = created.json()["id"]
+
+    # Idle state returns active=False cleanly.
+    idle = client.get(f"/api/projects/{project_id}/progress")
+    assert idle.status_code == 200
+    assert idle.json()["active"] is False
+
+    # Active tracked generation with ComfyUI step progress reports exact % and message.
+    with service._track_live_progress(
+        project_id,
+        operation="stills",
+        label="Generating storyboard stills",
+        total_items=4,
+        shot_id="s001",
+    ):
+        service._update_comfy_progress(
+            project_id,
+            ComfyProgress(
+                prompt_id="p-99",
+                state="running",
+                step=12,
+                total_steps=20,
+                percent=60.0,
+                node="14",
+                elapsed_seconds=8.5,
+            ),
+        )
+        live = client.get(f"/api/projects/{project_id}/progress")
+        assert live.status_code == 200
+        body = live.json()
+        assert body["active"] is True
+        assert body["shot_id"] == "s001"
+        assert body["step"] == 12
+        assert body["total_steps"] == 20
+        assert body["percent"] == 60.0
+        assert body["overall_percent"] == 15.0  # 0.6 / 4 items = 15%
+        assert "Step 12/20 (60%)" in body["message"]
+
+    # After exiting the context, progress resets to idle.
+    after = client.get(f"/api/projects/{project_id}/progress")
+    assert after.status_code == 200
+    assert after.json()["active"] is False

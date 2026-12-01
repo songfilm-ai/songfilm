@@ -1,0 +1,926 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Regression tests for the white/black-box QA, stress, and security audit findings."""
+
+from __future__ import annotations
+
+import json
+import socket
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi import HTTPException, Request
+from fastapi.testclient import TestClient
+
+from songfilm_api import body_limit, service, studio_settings
+from songfilm_api.config import Settings, set_settings
+from songfilm_api.extensions import RequestContext, SongFilmExtensions, set_extensions
+from songfilm_api.main import create_app
+
+# --- Request body limits (uploads were fully spooled before the size check) --------------------
+
+
+def test_max_request_bytes_defaults_and_env_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("SONGFILM_MAX_REQUEST_MB", raising=False)
+    mib = 1024 * 1024
+    # Default 1024 MB per file: 4 files' worth beats the 2 GiB stem-pack cap.
+    assert Settings(data_dir=tmp_path).max_request_bytes == (4 * 1024 + 64) * mib
+    # Small per-file limit: a full 64-file stem pack still fits in one request.
+    assert Settings(data_dir=tmp_path, max_upload_mb=20).max_request_bytes == (64 * 20 + 64) * mib
+    assert Settings(data_dir=tmp_path, max_upload_mb=100).max_request_bytes == (2048 + 64) * mib
+
+    monkeypatch.setenv("SONGFILM_MAX_REQUEST_MB", "300")
+    assert Settings(data_dir=tmp_path).max_request_bytes == 300 * mib
+    for bad in ("0", "-1", "abc"):
+        monkeypatch.setenv("SONGFILM_MAX_REQUEST_MB", bad)
+        with pytest.raises(ValueError, match="SONGFILM_MAX_REQUEST_MB"):
+            Settings(data_dir=tmp_path)
+
+
+def _create_project(client: TestClient, title: str = "QA") -> str:
+    res = client.post("/api/projects", json={"title": title, "demo_mode": True})
+    assert res.status_code == 201, res.text
+    return str(res.json()["id"])
+
+
+def test_oversized_multipart_rejected_by_declared_length(
+    client: TestClient, tmp_path: Path
+) -> None:
+    set_settings(Settings(data_dir=tmp_path / "songfilm_data", max_upload_mb=1, max_request_mb=2))
+    pid = _create_project(client)
+    res = client.post(
+        f"/api/projects/{pid}/inputs",
+        files={"mix": ("mix.wav", b"\0" * (3 * 1024 * 1024), "audio/wav")},
+    )
+    assert res.status_code == 413
+    assert "2 MB limit" in res.json()["detail"]
+    # Nothing was written into the project inputs.
+    assert not (service._project_root(pid) / "inputs" / "mix.wav").exists()
+
+
+def test_streamed_multipart_body_is_cut_off_at_the_limit(
+    client: TestClient, tmp_path: Path
+) -> None:
+    set_settings(Settings(data_dir=tmp_path / "songfilm_data", max_upload_mb=1, max_request_mb=2))
+    pid = _create_project(client)
+
+    def endless_upload() -> Iterator[bytes]:
+        yield (
+            b'--XX\r\nContent-Disposition: form-data; name="mix"; filename="mix.wav"\r\n'
+            b"Content-Type: audio/wav\r\n\r\n"
+        )
+        chunk = b"\0" * 65536
+        for _ in range(256):  # 16 MiB, well past the 2 MiB request cap
+            yield chunk
+
+    res = client.post(
+        f"/api/projects/{pid}/inputs",
+        content=endless_upload(),
+        headers={"content-type": "multipart/form-data; boundary=XX"},
+    )
+    # The middleware's message (not the per-file one) proves the streamed total was enforced.
+    # (TestClient buffers generator bodies client-side, so ``produced`` can't show the cutoff.)
+    assert res.status_code == 413
+    assert "Request body exceeds the 2 MB limit" in res.json()["detail"]
+    assert not (service._project_root(pid) / "inputs" / "mix.wav").exists()
+
+
+def test_streamed_json_body_is_cut_off_at_the_limit(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(body_limit, "MAX_NON_MULTIPART_BODY_BYTES", 4096)
+
+    def big_json() -> Iterator[bytes]:
+        yield b'{"title": "'
+        for _ in range(64):
+            yield b"a" * 1024
+        yield b'"}'
+
+    res = client.post(
+        "/api/projects", content=big_json(), headers={"content-type": "application/json"}
+    )
+    assert res.status_code == 413
+    # The raw-body /prepare endpoint is bounded too.
+    pid = _create_project(client)
+    res = client.post(
+        f"/api/projects/{pid}/prepare",
+        content=b"x" * 8192,
+        headers={"content-type": "text/plain"},
+    )
+    assert res.status_code == 413
+    # Normal-sized requests are unaffected.
+    assert client.get(f"/api/projects/{pid}").status_code == 200
+
+
+def test_body_limit_413_keeps_cors_headers(client: TestClient, tmp_path: Path) -> None:
+    set_settings(Settings(data_dir=tmp_path / "songfilm_data", max_request_mb=1))
+    pid = _create_project(client)
+    res = client.post(
+        f"/api/projects/{pid}/inputs",
+        files={"mix": ("mix.wav", b"\0" * (2 * 1024 * 1024), "audio/wav")},
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert res.status_code == 413
+    assert res.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+
+# --- Cloud metadata SSRF blocklist bypasses -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://[::ffff:169.254.169.254]/v1",
+        "http://[::ffff:a9fe:a9fe]/v1",
+        "http://[2002:a9fe:a9fe::1]/v1",
+        "http://metadata.google.internal./v1",
+        "http://METADATA.GOOGLE.INTERNAL/v1",
+        "http://2852039166/v1",
+        "http://0xa9fea9fe/v1",
+        "http://169.254.170.2/v2/credentials",
+        "http://[fd00:ec2::254]/",
+        "http://[fe80::1]:11434",
+    ],
+)
+def test_llm_base_url_metadata_spellings_are_blocked(client: TestClient, url: str) -> None:
+    assert client.patch("/api/settings", json={"llm_base_url": url}).status_code == 400
+    pid = _create_project(client)
+    res = client.patch(f"/api/projects/{pid}/mode", json={"demo_mode": False, "llm_base_url": url})
+    assert res.status_code == 400
+    res = client.post("/api/settings/test-llm", json={"provider": "ollama", "base_url": url})
+    assert res.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "url", ["http://127.0.0.1:11434", "http://localhost:11434", "http://0.0.0.0:11434"]
+)
+def test_llm_base_url_local_servers_still_allowed(client: TestClient, url: str) -> None:
+    res = client.patch("/api/settings", json={"llm_base_url": url})
+    assert res.status_code == 200, res.text
+
+
+def test_llm_base_url_dns_name_resolving_to_metadata_is_blocked(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
+        if host == "rebind.example.test":
+            if kwargs.get("flags", 0) & socket.AI_NUMERICHOST:
+                raise socket.gaierror(socket.EAI_NONAME, "not numeric")
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))]
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    res = client.patch("/api/settings", json={"llm_base_url": "http://rebind.example.test/v1"})
+    assert res.status_code == 400
+
+
+def test_allowlisted_comfy_host_resolving_to_metadata_is_blocked(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
+        if host == "gpu.lab.internal":
+            if kwargs.get("flags", 0) & socket.AI_NUMERICHOST:
+                raise socket.gaierror(socket.EAI_NONAME, "not numeric")
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))]
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    assert (
+        client.patch("/api/settings", json={"allowed_comfy_hosts": [".lab.internal"]}).status_code
+        == 200
+    )
+    res = client.patch("/api/settings", json={"comfy_url": "http://gpu.lab.internal:8188"})
+    assert res.status_code == 400
+    assert "metadata" in res.json()["detail"]
+
+
+def test_allowed_hosts_reject_metadata_aliases(client: TestClient) -> None:
+    for host in ("metadata", "instance-data", "fd00:ec2::254", "metadata.google.internal."):
+        res = client.patch("/api/settings", json={"allowed_comfy_hosts": [host]})
+        assert res.status_code == 400, host
+    assert not studio_settings.is_metadata_host("comfy.lab.internal")
+
+
+# --- Project title validation ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("title", ["a\u0000b", "bell\u0007", "‮‮", "x⁦y", "x\x7f"])
+def test_project_title_rejects_control_and_bidi_chars(client: TestClient, title: str) -> None:
+    res = client.post("/api/projects", json={"title": title, "demo_mode": True})
+    assert res.status_code == 422
+
+
+def test_project_title_allows_unicode(client: TestClient) -> None:
+    res = client.post("/api/projects", json={"title": "Été 🎵 שלום", "demo_mode": True})
+    assert res.status_code == 201
+
+
+# --- Autopilot pause / restart race ---------------------------------------------------------
+
+
+def test_paused_autopilot_worker_cannot_clobber_or_overlap_a_new_run(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = _create_project(client, "Autopilot Race")
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_generate_stills = service.generate_project_stills
+
+    def slow_generate_stills(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert release.wait(30), "test never released the stills step"
+        return real_generate_stills(*args, **kwargs)
+
+    monkeypatch.setattr(service, "generate_project_stills", slow_generate_stills)
+
+    started = client.post(f"/api/projects/{pid}/autopilot", json={"draft": True})
+    assert started.status_code == 202, started.text
+    assert entered.wait(30)
+
+    paused = client.post(f"/api/projects/{pid}/autopilot/pause")
+    assert paused.json()["autopilot"]["status"] == "paused"
+
+    # The worker is still inside the stills step: a restart or delete must wait for it.
+    restart = client.post(f"/api/projects/{pid}/autopilot", json={"draft": True})
+    assert restart.status_code == 409
+    assert "still finishing" in restart.json()["detail"]
+    assert client.delete(f"/api/projects/{pid}").status_code == 409
+
+    release.set()
+    deadline = time.monotonic() + 30
+    while service._autopilot_worker_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not service._autopilot_worker_alive(pid)
+
+    # The step that finished after the pause never flipped the status back to "running".
+    ap = client.get(f"/api/projects/{pid}").json()["autopilot"]
+    assert ap["status"] == "paused"
+
+    monkeypatch.setattr(service, "generate_project_stills", real_generate_stills)
+    resumed = client.post(f"/api/projects/{pid}/autopilot", json={"draft": True})
+    assert resumed.status_code == 202, resumed.text
+    deadline = time.monotonic() + 60
+    status_value = ""
+    while time.monotonic() < deadline:
+        status_value = client.get(f"/api/projects/{pid}").json()["autopilot"]["status"]
+        if status_value in ("completed", "failed", "paused"):
+            break
+        time.sleep(0.1)
+    assert status_value == "completed"
+    while service._autopilot_worker_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert client.delete(f"/api/projects/{pid}").status_code == 204
+
+
+# --- Audio Mix API skipped the AuthProvider ---------------------------------------------------
+
+
+class _RequireTokenAuth:
+    def authenticate(self, request: Request) -> RequestContext:
+        if request.headers.get("Authorization") != "Bearer ok":
+            raise HTTPException(status_code=401, detail="Missing credentials.")
+        return RequestContext(tenant_id="tenant_a", user_id="u1")
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("get", "/api/mix/capabilities"),
+        ("get", "/api/mix/profiles/builtin"),
+        ("get", "/api/mix/jobs"),
+        ("post", "/api/mix/tracks/sample"),
+        ("post", "/api/mix/jobs/job_x/send-to-video"),
+        ("delete", "/api/mix/tracks/trk_x"),
+    ],
+)
+def test_mix_routes_require_the_auth_provider(tmp_path: Path, method: str, path: str) -> None:
+    app = create_app(
+        settings=Settings(data_dir=tmp_path / "data"),
+        extensions=SongFilmExtensions(auth_provider=_RequireTokenAuth()),
+    )
+    try:
+        with TestClient(app) as tc:
+            assert getattr(tc, method)(path).status_code == 401
+            authed = getattr(tc, method)(path, headers={"Authorization": "Bearer ok"})
+            assert authed.status_code != 401
+    finally:
+        set_extensions(None)
+        set_settings(None)
+
+
+# --- Static SPA route crashed on NUL / overlong paths ---------------------------------------
+
+
+def test_spa_route_handles_nul_and_overlong_paths(tmp_path: Path) -> None:
+    static = tmp_path / "dist"
+    (static / "assets").mkdir(parents=True)
+    (static / "index.html").write_text("<!doctype html><title>spa</title>", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("nope", encoding="utf-8")
+    app = create_app(settings=Settings(data_dir=tmp_path / "data", static_dir=static))
+    try:
+        with TestClient(app, raise_server_exceptions=False) as tc:
+            for path in ("/%00", "/a%00b/c", "/" + "x" * 5000, "/..%2Fsecret.txt"):
+                res = tc.get(path)
+                assert res.status_code == 200, path
+                assert "<title>spa</title>" in res.text
+            assert tc.get("/api/nope").status_code == 404
+    finally:
+        set_extensions(None)
+        set_settings(None)
+
+
+# --- Branch review: shared exclusions rules and ffmpeg-missing contract ---------------------
+
+
+@pytest.mark.parametrize(
+    ("form_value", "fragment"),
+    [
+        ('["ok", "' + "x" * 201 + '"]', "at most 200 characters"),
+        ('["a\\u0000b"]', "NUL"),
+        ("[1, 2]", "must contain strings"),
+        ("[not json", "Invalid JSON array"),
+    ],
+)
+def test_multipart_exclusions_share_json_schema_rules(
+    client: TestClient, form_value: str, fragment: str
+) -> None:
+    pid = _create_project(client)
+    res = client.post(f"/api/projects/{pid}/inputs", data={"exclusions": form_value})
+    assert res.status_code == 422
+    assert fragment in res.json()["detail"]
+
+
+def test_multipart_exclusions_item_cap_matches_json(client: TestClient) -> None:
+    from songfilm_api.schemas import MAX_LIST_ITEMS
+
+    pid = _create_project(client)
+    too_many = ", ".join(f"item{i}" for i in range(MAX_LIST_ITEMS + 1))
+    res = client.post(f"/api/projects/{pid}/inputs", data={"exclusions": too_many})
+    assert res.status_code == 422
+    json_res = client.patch(
+        f"/api/projects/{pid}/inputs",
+        json={"exclusions": [f"item{i}" for i in range(MAX_LIST_ITEMS + 1)]},
+    )
+    assert json_res.status_code == 422
+    ok = client.post(f"/api/projects/{pid}/inputs", data={"exclusions": "modern cars, logos"})
+    assert ok.status_code == 200
+    assert ok.json()["exclusions"] == ["modern cars", "logos"]
+
+
+@pytest.mark.parametrize("module_name", ["shorts", "audio_polish"])
+def test_missing_ffmpeg_is_503(monkeypatch: pytest.MonkeyPatch, module_name: str) -> None:
+    import importlib
+    import subprocess
+
+    module = importlib.import_module(f"songfilm_api.{module_name}")
+
+    def no_ffmpeg(*_args: Any, **_kwargs: Any) -> Any:
+        raise FileNotFoundError("ffmpeg")
+
+    monkeypatch.setattr(subprocess, "run", no_ffmpeg)
+    with pytest.raises(HTTPException) as excinfo:
+        module._run_ffmpeg(["-version"])
+    assert excinfo.value.status_code == 503
+
+
+# --- PR #23 QA audit regression tests -------------------------------------------------------
+
+
+def _setup_polished_mix(client: TestClient) -> tuple[str, Path, bytes]:
+    pid = _create_project(client)
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    root = service._project_root(pid)
+    mix = root / "inputs" / "mix.wav"
+    original_bytes = mix.read_bytes()
+    (root / "inputs" / ".mix_original.wav").write_bytes(original_bytes)
+    (root / "inputs" / ".polish_meta.json").write_text(
+        json.dumps(
+            {
+                "preset": "streaming",
+                "original_lufs": -18.5,
+                "polished_lufs": -14.0,
+                "polished_at": "2026-11-26T12:00:00.000001+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return pid, root, original_bytes
+
+
+def test_polish_original_concurrent_revert_never_500s_and_supports_ranges(
+    client: TestClient,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    pid, root, original_bytes = _setup_polished_mix(client)
+
+    # Verify headers, Range 206, and unsatisfiable Range 416.
+    ok = client.get(f"/api/projects/{pid}/inputs/polish/original")
+    assert ok.status_code == 200
+    assert ok.content == original_bytes
+    assert ok.headers.get("x-content-type-options") == "nosniff"
+    assert ok.headers.get("cache-control") == "no-cache"
+    assert ok.headers.get("accept-ranges") == "bytes"
+
+    partial = client.get(
+        f"/api/projects/{pid}/inputs/polish/original", headers={"Range": "bytes=0-15"}
+    )
+    assert partial.status_code == 206
+    assert partial.content == original_bytes[:16]
+    assert partial.headers.get("content-range") == f"bytes 0-15/{len(original_bytes)}"
+
+    oob = client.get(
+        f"/api/projects/{pid}/inputs/polish/original",
+        headers={"Range": f"bytes={len(original_bytes) + 10}-"},
+    )
+    assert oob.status_code == 416
+
+    # Concurrency race: 8 rounds of 6 concurrent GETs racing against 1 POST /revert.
+    statuses: list[int] = []
+    for _ in range(8):
+        (root / "inputs" / ".mix_original.wav").write_bytes(original_bytes)
+        (root / "inputs" / ".polish_meta.json").write_text(
+            json.dumps({"preset": "streaming", "polished_at": "2026-11-26T12:00:00+00:00"}),
+            encoding="utf-8",
+        )
+        with ThreadPoolExecutor(max_workers=7) as pool:
+            get_futs = [
+                pool.submit(client.get, f"/api/projects/{pid}/inputs/polish/original")
+                for _ in range(6)
+            ]
+            rev_fut = pool.submit(client.post, f"/api/projects/{pid}/inputs/polish/revert")
+            rev_res = rev_fut.result()
+            assert rev_res.status_code == 200
+            for fut in get_futs:
+                resp = fut.result()
+                statuses.append(resp.status_code)
+                if resp.status_code == 200:
+                    assert resp.content == original_bytes
+                    assert resp.headers.get("x-content-type-options") == "nosniff"
+    assert all(code in (200, 404) for code in statuses), statuses
+
+
+def test_polish_original_uses_workspace_provider_while_files_blocks_dotfile(
+    client: TestClient,
+) -> None:
+    from fastapi import Response
+    from fastapi.responses import RedirectResponse
+
+    from songfilm_api.extensions import LocalWorkspaceProvider, get_extensions
+
+    pid, _root, _orig = _setup_polished_mix(client)
+    calls: list[tuple[str, str]] = []
+
+    class _SpyWorkspaceProvider(LocalWorkspaceProvider):
+        def build_file_response(
+            self, project_id: str, relative_path: str, ctx: RequestContext
+        ) -> Response:
+            calls.append((project_id, relative_path))
+            return RedirectResponse(
+                url=f"https://cdn.example.test/{project_id}/{relative_path}",
+                status_code=307,
+            )
+
+    prev = get_extensions()
+    set_extensions(SongFilmExtensions(workspace_provider=_SpyWorkspaceProvider()))
+    try:
+        # Generic /files endpoint still refuses the dotfile BEFORE WorkspaceProvider runs.
+        blocked = client.get(f"/api/projects/{pid}/files/inputs/.mix_original.wav")
+        assert blocked.status_code == 403
+        assert calls == []
+
+        # Dedicated polish/original route delegates through WorkspaceProvider.build_file_response.
+        served = client.get(f"/api/projects/{pid}/inputs/polish/original", follow_redirects=False)
+        assert served.status_code == 307
+        assert served.headers.get("x-content-type-options") == "nosniff"
+        assert served.headers.get("cache-control") == "no-cache"
+        assert calls == [(pid, "inputs/.mix_original.wav")]
+    finally:
+        set_extensions(prev)
+
+
+def test_live_progress_does_not_overcount_shot_retries_but_still_counts_references(
+    client: TestClient,
+) -> None:
+    from mvdirector.comfy.client import ComfyProgress
+
+    pid = _create_project(client)
+    with service._track_live_progress(
+        pid, operation="stills", label="Generating stills", total_items=3
+    ):
+        for attempt in (1, 2, 3):
+            service._update_comfy_progress(
+                pid, ComfyProgress(prompt_id=f"p{attempt}", state="running", percent=50.0)
+            )
+            service._update_comfy_progress(
+                pid, ComfyProgress(prompt_id=f"p{attempt}", state="done", percent=100.0)
+            )
+            snap = service.get_project_progress(pid)
+            assert snap.completed_items == 0, f"retry attempt {attempt} over-counted"
+            assert snap.overall_percent is None or snap.overall_percent <= 35.0
+        service._update_live_progress_from_event(
+            pid, {"kind": "asset_passed", "shot_id": "s01", "attempt": 3}
+        )
+        passed = service.get_project_progress(pid)
+        assert passed.completed_items == 1
+        assert passed.overall_percent is not None and passed.overall_percent >= 33.0
+
+    # Reference sheets have no per-shot run events and still count ComfyUI done transitions.
+    with service._track_live_progress(
+        pid, operation="references", label="Generating reference sheets", total_items=2
+    ):
+        service._update_comfy_progress(
+            pid, ComfyProgress(prompt_id="r1", state="running", percent=50.0)
+        )
+        service._update_comfy_progress(
+            pid, ComfyProgress(prompt_id="r1", state="done", percent=100.0)
+        )
+        assert service.get_project_progress(pid).completed_items == 1
+
+    # final_render stops counting ComfyUI done as soon as a run event arrives.
+    with service._track_live_progress(
+        pid, operation="final_render", label="Rendering master", total_items=2
+    ):
+        service._update_live_progress_from_event(
+            pid, {"kind": "attempt_started", "shot_id": "s01", "attempt": 1}
+        )
+        service._update_comfy_progress(
+            pid, ComfyProgress(prompt_id="f1", state="running", percent=50.0)
+        )
+        service._update_comfy_progress(
+            pid, ComfyProgress(prompt_id="f1", state="done", percent=100.0)
+        )
+        assert service.get_project_progress(pid).completed_items == 0
+
+
+def test_analysis_fingerprint_skips_external_symlinks(client: TestClient, tmp_path: Path) -> None:
+    pid = _create_project(client)
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    project = service.open_project(pid)
+    outside = tmp_path / "external_secret.txt"
+    outside.write_text("v1", encoding="utf-8")
+    link = project.root / "inputs" / "linked.txt"
+    link.symlink_to(outside)
+
+    fp1 = service._analysis_fingerprint(project)
+    outside.write_text("v2-mutated-outside-root", encoding="utf-8")
+    fp2 = service._analysis_fingerprint(project)
+    assert fp1 == fp2
+
+
+def test_workflow_class_types_and_polish_status_reject_symlinks_and_escapes(
+    client: TestClient, tmp_path: Path
+) -> None:
+    from songfilm_api import audio_polish
+
+    pid = _create_project(client)
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    project = service.open_project(pid)
+    root = project.root
+
+    # 1. _workflow_class_types refuses external workflows_dir and symlinked bindings/graphs.
+    ext_wf = tmp_path / "ext_wf"
+    ext_wf.mkdir()
+    (ext_wf / "evil.api.json").write_text(
+        json.dumps({"1": {"class_type": "LTXVTest", "inputs": {}}}), encoding="utf-8"
+    )
+    (ext_wf / "evil.bindings.json").write_text(
+        json.dumps({"workflow": "evil.api.json"}), encoding="utf-8"
+    )
+    cfg = project.config.model_copy(deep=True)
+    cfg.comfy.workflows_dir = str(ext_wf)
+    cfg.comfy.workflows["i2v"] = "evil.bindings.json"
+    assert service._workflow_class_types(root, cfg, "i2v") == set()
+
+    # Symlinked bindings file inside project workflows/ is also rejected.
+    wf_dir = root / "workflows"
+    wf_dir.mkdir(exist_ok=True)
+    (wf_dir / "sym.bindings.json").symlink_to(ext_wf / "evil.bindings.json")
+    cfg2 = project.config.model_copy(deep=True)
+    cfg2.comfy.workflows_dir = "workflows"
+    cfg2.comfy.workflows["i2v"] = "sym.bindings.json"
+    assert service._workflow_class_types(root, cfg2, "i2v") == set()
+
+    # 2. audio_polish.read_polish_status refuses symlinked .polish_meta.json and .mix_original.wav.
+    ext_meta = tmp_path / "outside_meta.json"
+    ext_meta.write_text(
+        json.dumps({"preset": "punchy", "original_lufs": -19.0, "polished_lufs": -11.0}),
+        encoding="utf-8",
+    )
+    ext_wav = tmp_path / "outside.wav"
+    ext_wav.write_bytes(b"RIFF0000WAVE")
+
+    backup = root / "inputs" / ".mix_original.wav"
+    meta = root / "inputs" / ".polish_meta.json"
+    backup.write_bytes(b"RIFF0000WAVE")
+    meta.symlink_to(ext_meta)
+    assert audio_polish.read_polish_status(project)["polished"] is False
+    assert audio_polish.read_polish_status(project)["preset"] is None
+
+    meta.unlink()
+    backup.unlink()
+    backup.symlink_to(ext_wav)
+    meta.write_text(json.dumps({"preset": "streaming"}), encoding="utf-8")
+    assert audio_polish.read_polish_status(project)["polished"] is False
+
+
+def test_fresh_candidate_seeds_stays_within_signed_32bit_bounds(client: TestClient) -> None:
+    pid = _create_project(client)
+    project = service.open_project(pid)
+    max_allowed = (2**31) - service._CANDIDATE_REROLL_STRIDE
+    for initial in (0, 42, 2_000_000_000, (2**31) - 1):
+        project.config.seed = initial
+        for _ in range(50):
+            with service._fresh_candidate_seeds(project):
+                rerolled = project.config.seed
+                assert 0 <= rerolled < max_allowed
+                assert rerolled != initial
+            assert project.config.seed == initial
+
+
+def test_chat_with_co_director_tolerates_unset_env_placeholders(client: TestClient) -> None:
+    import yaml
+
+    pid = _create_project(client)
+    cfg_path = service._project_root(pid) / "project.yaml"
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw.setdefault("comfy", {})["headers"] = {"Authorization": "Bearer ${MVD_UNSET_SECRET_999}"}
+    cfg_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    assert client.get(f"/api/projects/{pid}").status_code == 200
+    chat = client.post(
+        f"/api/projects/{pid}/assistant/chat",
+        json={"message": "How do I tighten framing on shot s001?"},
+    )
+    assert chat.status_code == 200, chat.text
+
+
+def test_polish_inputs_status_exposes_mix_path_and_stable_polished_at(
+    client: TestClient,
+) -> None:
+    pid, _root, _orig = _setup_polished_mix(client)
+    detail1 = client.get(f"/api/projects/{pid}").json()
+    assert detail1["inputs"]["mix_path"] == "inputs/mix.wav"
+    assert detail1["inputs"]["audio_polished_at"] == "2026-11-26T12:00:00.000001+00:00"
+
+    # Unrelated text input save bumps updated_at but leaves audio_polished_at untouched.
+    saved = client.put(
+        f"/api/projects/{pid}/inputs/text",
+        json={"lyrics": "Updated lyrics", "music_style": "Indie", "director_guidance": "Warm"},
+    )
+    assert saved.status_code == 200
+    assert saved.json()["inputs"]["audio_polished_at"] == detail1["inputs"]["audio_polished_at"]
+
+
+def test_ensure_isolated_vocals_skips_symlink_marker_and_catches_runtime_error(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mvdirector.models import VideoStyle
+
+    pid = _create_project(client)
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    project = service.open_project(pid)
+    marker = project.root / "inputs" / ".vocals_from_mix"
+
+    # Symlinked marker is ignored even when demucs is present.
+    ext_marker = tmp_path / "ext_marker"
+    ext_marker.write_text("1", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    marker.symlink_to(ext_marker)
+
+    called = {"count": 0}
+
+    class _ExplodingSeparator:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def separate(self, *_args: Any, **_kwargs: Any) -> None:
+            called["count"] += 1
+            raise RuntimeError("CUDA OOM")
+
+    monkeypatch.setattr(service.importlib_util, "find_spec", lambda name: object())
+    monkeypatch.setattr(service.mvd_stems, "DemucsSeparator", _ExplodingSeparator)
+
+    assert (
+        service._ensure_isolated_vocals_for_lipsync(
+            project, demo_mode=False, effective_style=VideoStyle.LIPSYNC, project_id=pid
+        )
+        is False
+    )
+    assert called["count"] == 0
+
+    # Real marker + RuntimeError falls back cleanly instead of crashing planning.
+    marker.unlink()
+    marker.write_text("1", encoding="utf-8")
+    assert (
+        service._ensure_isolated_vocals_for_lipsync(
+            project, demo_mode=False, effective_style=VideoStyle.LIPSYNC, project_id=pid
+        )
+        is False
+    )
+    assert called["count"] == 1
+    assert marker.is_file()
+
+
+def test_environment_probe_does_not_forward_comfy_auth_to_different_origin(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stored ComfyUI auth headers must only be sent to the configured ComfyUI origin."""
+    r = client.patch(
+        "/api/settings",
+        json={
+            "comfy_url": "http://127.0.0.1:8188",
+            "comfy_auth_type": "bearer",
+            "comfy_token": "secret-comfy-token",
+        },
+    )
+    assert r.status_code == 200
+
+    captured_headers: list[dict[str, str] | None] = []
+    real_inspect = service.mvd_api.inspect_environment
+
+    def _spy_inspect(*, comfy_url=None, comfy_headers=None, ollama_url=None):  # type: ignore[no-untyped-def]
+        captured_headers.append(comfy_headers)
+        return real_inspect(comfy_url=None, comfy_headers=None, ollama_url=None)
+
+    monkeypatch.setattr(service.mvd_api, "inspect_environment", _spy_inspect)
+
+    # Probing a DIFFERENT port/origin must NOT forward the stored Bearer token.
+    assert client.get("/api/environment?comfy_url=http://127.0.0.1:9999").status_code == 200
+    assert captured_headers[-1] is None
+
+    # Probing the SAME stored origin (or omitting comfy_url) DOES forward the stored token.
+    assert client.get("/api/environment?comfy_url=http://127.0.0.1:8188").status_code == 200
+    assert captured_headers[-1] == {"Authorization": "Bearer secret-comfy-token"}
+    assert client.get("/api/environment").status_code == 200
+    assert captured_headers[-1] == {"Authorization": "Bearer secret-comfy-token"}
+
+
+def test_test_llm_does_not_forward_stored_key_to_different_origin(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /api/settings/test-llm must not send stored MVD_LLM_KEY to an overridden base_url."""
+    from types import SimpleNamespace
+
+    r = client.patch(
+        "/api/settings",
+        json={
+            "llm_provider": "openai_compatible",
+            "llm_base_url": "http://127.0.0.1:9999/v1",
+            "llm_model": "my-model",
+            "openai_compatible_api_key": "secret-llm-key",
+        },
+    )
+    assert r.status_code == 200
+
+    captured: list[tuple[str | None, str | None]] = []
+
+    def _spy_verify(cfg, *, check_vision=False, environ=None):  # type: ignore[no-untyped-def]
+        captured.append((cfg.api_key_env, (environ or {}).get("MVD_LLM_KEY")))
+        return SimpleNamespace(
+            json_ok=True,
+            json_detail="ok",
+            json_error_kind="",
+            json_seconds=0.01,
+            vision="skipped",
+            vision_detail="",
+            vision_error_kind="",
+            vision_seconds=0.0,
+        )
+
+    monkeypatch.setattr(service.mvd_api, "verify_llm_config", _spy_verify)
+
+    # Different origin without explicit api_key -> stored MVD_LLM_KEY must be stripped.
+    res_other = client.post(
+        "/api/settings/test-llm",
+        json={
+            "provider": "openai_compatible",
+            "model": "other",
+            "base_url": "http://127.0.0.1:8888/v1",
+            "check_vision": False,
+        },
+    )
+    assert res_other.status_code == 200
+    assert captured[-1] == (None, None)
+
+    # Same stored origin -> stored MVD_LLM_KEY is forwarded.
+    res_same = client.post(
+        "/api/settings/test-llm",
+        json={
+            "provider": "openai_compatible",
+            "model": "my-model",
+            "base_url": "http://127.0.0.1:9999/v1",
+            "check_vision": False,
+        },
+    )
+    assert res_same.status_code == 200
+    assert captured[-1] == ("MVD_LLM_KEY", "secret-llm-key")
+
+
+def test_llm_base_url_rejects_env_placeholders_and_pull_ollama_rejects_control_chars(
+    client: TestClient,
+) -> None:
+    res_env = client.patch("/api/settings", json={"llm_base_url": "http://${HOME}:8188"})
+    assert res_env.status_code == 400
+
+    for bad_model in ("gemma3:12b\r\nX-Injected: 1", "gemma3\x00:12b", "gemma3\u202e:12b"):
+        res_pull = client.post(
+            "/api/settings/pull-ollama-model",
+            json={"model": bad_model},
+        )
+        assert res_pull.status_code == 400
+
+
+def test_mix_sanitize_upload_filename_rejects_control_and_bidi_chars() -> None:
+    from fastapi import HTTPException
+
+    from songfilm_api.mix_service import _sanitize_upload_filename
+
+    for bad_name in ("evil\r\nX-Hdr: 1.wav", "bad\x00name.wav", "bad\u202ename.wav"):
+        with pytest.raises(HTTPException) as exc_info:
+            _sanitize_upload_filename(bad_name)
+        assert exc_info.value.status_code == 422
+
+
+def test_auto_optimize_and_runtime_credentials_gate_secrets_by_origin(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stored ComfyUI headers, comfy_org_api_key, and MVD_LLM_KEY must not leak across origins."""
+    r = client.patch(
+        "/api/settings",
+        json={
+            "comfy_url": "http://127.0.0.1:8188",
+            "comfy_auth_type": "bearer",
+            "comfy_token": "secret-comfy-token",
+            "comfy_org_api_key": "secret-org-key",
+            "llm_provider": "openai_compatible",
+            "llm_base_url": "http://127.0.0.1:11434/v1",
+            "openai_compatible_api_key": "secret-llm-key",
+        },
+    )
+    assert r.status_code == 200
+
+    proj = client.post("/api/projects", json={"title": "Origin Gate Test", "demo_mode": False})
+    assert proj.status_code in (200, 201)
+    pid = proj.json()["id"]
+
+    # 1. auto-optimize with an overridden comfy_url must not leak stored ComfyUI headers.
+    captured_headers: list[dict[str, str] | None] = []
+
+    def _spy_probe(url: str, *, headers=None, timeout: float = 3.0):  # type: ignore[no-untyped-def]
+        captured_headers.append(headers)
+        return None
+
+    monkeypatch.setattr(service.mvd_setup, "probe_comfy", _spy_probe)
+    assert (
+        client.post(
+            f"/api/projects/{pid}/auto-optimize",
+            json={"comfy_url": "http://127.0.0.1:9999", "apply": False},
+        ).status_code
+        == 200
+    )
+    assert captured_headers[-1] is None
+
+    assert (
+        client.post(
+            f"/api/projects/{pid}/auto-optimize",
+            json={"comfy_url": "http://127.0.0.1:8188", "apply": False},
+        ).status_code
+        == 200
+    )
+    assert captured_headers[-1] == {"Authorization": "Bearer secret-comfy-token"}
+
+    # 2. _apply_studio_runtime_credentials must not attach comfy_org_api_key or MVD_LLM_KEY
+    #    when the project points at a different origin.
+    project_obj = service.open_project(pid)
+    project_obj.config.comfy.base_url = "http://127.0.0.1:9999"
+    project_obj.config.comfy.api_key_comfy_org = None
+    project_obj.config.llm.provider = "openai_compatible"
+    project_obj.config.llm.base_url = "http://127.0.0.1:7777/v1"
+    project_obj.config.llm.api_key_env = None
+    with service._apply_studio_runtime_credentials(project_obj, demo_mode=False) as scoped:
+        assert scoped.config.comfy.headers == {}
+        assert scoped.config.comfy.api_key_comfy_org is None
+        assert scoped.config.llm.api_key_env is None
+
+    # Same origin DOES receive all three credentials.
+    project_obj.config.comfy.base_url = "http://127.0.0.1:8188"
+    project_obj.config.llm.base_url = "http://127.0.0.1:11434/v1"
+    with service._apply_studio_runtime_credentials(project_obj, demo_mode=False) as scoped:
+        assert scoped.config.comfy.headers == {"Authorization": "Bearer secret-comfy-token"}
+        assert scoped.config.comfy.api_key_comfy_org == "secret-org-key"
+        assert scoped.config.llm.api_key_env == "MVD_LLM_KEY"

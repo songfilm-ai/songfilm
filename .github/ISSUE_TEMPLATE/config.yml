@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/songfilm-ai/songfilm/security/advisories/new
+    about: Please do not open a public issue for security problems.
+  - name: Generation engine (mvdirector) issues
+    url: https://github.com/sherwinlu/mvdirector/issues
+    about: Planning, ComfyUI bindings, QC scoring, and assembly bugs belong in mvdirector.

@@ -1,0 +1,9503 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Core studio orchestration service wrapping mvdirector.api."""
+
+from __future__ import annotations
+
+import contextvars
+import functools
+import hashlib
+import importlib.util
+import inspect
+import ipaddress
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import urllib.parse
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import asdict
+from datetime import UTC, datetime
+from importlib import metadata as importlib_metadata
+from importlib import resources
+from importlib import util as importlib_util
+from pathlib import Path
+from typing import Any, Literal, ParamSpec, TypeVar, cast
+
+import httpx
+import soundfile as sf
+import yaml
+from fastapi import HTTPException, Response, UploadFile, status
+from mvdirector import api as mvd_api
+from mvdirector import media as mvd_media
+from mvdirector import mix_assemble
+from mvdirector import setup as mvd_setup
+from mvdirector import tuning as mvd_tuning
+from mvdirector.audio import analysis as mvd_audio_analysis
+from mvdirector.audio import stem_pack as mvd_stem_pack
+from mvdirector.audio import stems as mvd_stems
+from mvdirector.audio import tracklist as mvd_tracklist
+from mvdirector.audio.tracklist import (
+    SUPPORTED_TRACKLIST_SUFFIXES,
+    format_youtube_chapters,
+    load_tracklist,
+)
+from mvdirector.comfy.client import ComfyClient, ComfyProgress
+from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
+from mvdirector.comfy.workflow import WorkflowTemplate
+from mvdirector.config import (
+    CONFIG_FILENAME,
+    DEFAULT_LLM_PROVIDER,
+    ComfyConfig,
+    ImageQCConfig,
+    LLMConfig,
+    MixConfig,
+    ProjectConfig,
+    VideoQCConfig,
+)
+from mvdirector.errors import DependencyMissing, MVDError
+from mvdirector.generation import plates as mvd_plates
+from mvdirector.generation import reference as mvd_reference
+from mvdirector.generation.runner import RunEvent, load_templates
+from mvdirector.llm.http import redact_url
+from mvdirector.models import (
+    Analysis,
+    AssetKind,
+    AssetState,
+    AssetStatus,
+    Character,
+    ContinuityMode,
+    Framing,
+    Manifest,
+    ProjectMode,
+    Review,
+    ReviewDecision,
+    SectionBeat,
+    Shot,
+    ShotType,
+    SongInterpretation,
+    VideoStyle,
+    WorldFact,
+    normalize_exclusions,
+    validate_safe_id,
+)
+from mvdirector.planning import prompts as mvd_prompts
+from mvdirector.project import Project
+from mvdirector.qc import factory as qc_factory
+from mvdirector.review.policy import is_ready as mvd_shot_is_ready
+from mvdirector.review.policy import uses_stills_only
+from mvdirector.store import atomic_write
+from PIL import Image
+from pydantic import ValidationError
+
+from songfilm_api import audio_polish, band_photo, ffmpeg_check, shorts, studio_settings, style_refs
+from songfilm_api.audio_intel import AudioIntelResult, analyze_audio_with_llm
+from songfilm_api.config import get_settings, redact_data_paths
+from songfilm_api.demo import (
+    DEMO_WORKFLOWS_MAP,
+    LIVE_WORKFLOWS_MAP,
+    DemoStemSeparator,
+    DemoTranscriber,
+    _DemoComfyServer,
+    enrich_demo_manifest,
+    ensure_demo_workflows,
+    synthesize_demo_inputs,
+    synthesize_demo_mix_inputs,
+)
+from songfilm_api.extensions import (
+    OperationContext,
+    RequestContext,
+    WorkloadKind,
+    current_request_context,
+    get_extensions,
+    open_local_project,
+    resolve_local_project_file,
+    validate_servable_relative_path,
+)
+from songfilm_api.local_ltx import LocalLtxGgufComfyProvider
+from songfilm_api.schemas import (
+    MAX_DIRECTOR_GUIDANCE_CHARS,
+    AssetCoverageLintOut,
+    AudioListenMode,
+    AudioPolishResultOut,
+    AutoOptimizeRequest,
+    AutoOptimizeResultOut,
+    AutopilotJob,
+    BandMemberCommit,
+    BroadcastAudioReportOut,
+    CleanupPlanOut,
+    ComfyProbeOut,
+    ComfyWiringIssueOut,
+    ComfyWiringReportOut,
+    ComposedShotPrompts,
+    CostEstimateOut,
+    CoverageFindingOut,
+    CropBoxSchema,
+    DetectBandMembersResponse,
+    DetectedBandMemberOut,
+    EnvironmentReportOut,
+    ExtraStatusOut,
+    FinalRenderJob,
+    FinalRenderResolution,
+    GenerateDraftGridRequest,
+    GenerateShortsRequest,
+    InputsStatus,
+    InterruptComfyResponse,
+    LiveProgressOut,
+    MixConfigUpdate,
+    OllamaProbeOut,
+    OptionalLlmConfig,
+    PipelineSettings,
+    PlannedShortOut,
+    PlanShortsRequest,
+    PrepareResultOut,
+    ProjectDetail,
+    ProjectSummary,
+    PullOllamaModelRequest,
+    PullOllamaModelResponse,
+    ShortClipOut,
+    ShortSegmentOut,
+    ShortsPlanOut,
+    ShortsProfileInfoOut,
+    ShortsStateOut,
+    StemPackItem,
+    StudioSettingsOut,
+    TestLlmRequest,
+    TestLlmResponse,
+    TuneAdjustmentOut,
+    TuneResultOut,
+    UpdatePipelineSettingsRequest,
+    UpdatePromptsRequest,
+    UpdateStudioSettingsRequest,
+    VisualBibleUpdate,
+    WorkflowCapabilitiesOut,
+)
+
+FINAL_RENDER_DIMENSIONS: dict[FinalRenderResolution, tuple[int, int]] = {
+    "720p": (1280, 720),
+    "1080p": (1920, 1080),
+}
+logger = logging.getLogger(__name__)
+
+MAX_LYRICS_BYTES = 50 * 1024  # 50 KB
+MAX_TRACKLIST_BYTES = 100 * 1024  # 100 KB
+DEFAULT_VOCALS_REL = "inputs/vocals.wav"
+DEFAULT_LYRICS_REL = "inputs/lyrics.txt"
+# SongFilm targets single-endpoint ComfyUI servers; parallel multi-pod concurrency is disabled.
+ENFORCED_COMFY_MAX_CONCURRENCY = 1
+# Shorter than mvdirector's default clip length so each Studio review iteration renders faster.
+STUDIO_MAX_CLIP_SECONDS = 4.0
+# Live mode polls ComfyUI at mvdirector's own default cadence; Demo mode never waits.
+LIVE_POLL_INTERVAL_SECONDS: float = ComfyConfig.model_fields["poll_interval"].default
+
+_DEMO_QC_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_DEMO_QC_ACTIVE", default=False
+)
+_QC_PATCH_LOCK = threading.Lock()
+_QC_PATCH_INSTALLED = False
+
+
+def _utc_now_ms() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def serialized(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Serialize mutating operations on a single project (first arg: ``project_id``).
+
+    Delegates mutual exclusion to ``get_extensions().lock_provider`` so local deployments use a
+    re-entrant per-project lock and multi-worker deployments can plug in a distributed lease.
+    Read-only requests are never locked.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        project_id = str(args[0] if args else kwargs["project_id"])
+        ctx = current_request_context()
+        with get_extensions().lock_provider.acquire(project_id, ctx):
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+_LIVE_PROGRESS_LOCK = threading.Lock()
+_LIVE_PROGRESS: dict[str, dict[str, Any]] = {}
+
+
+def _format_progress_message(state: dict[str, Any]) -> str | None:
+    comfy_state = state.get("comfy_state")
+    step = state.get("step")
+    total_steps = state.get("total_steps")
+    pct = state.get("percent")
+    node = state.get("node")
+    queue_pos = state.get("queue_position")
+    elapsed = float(state.get("elapsed_seconds") or 0.0)
+
+    if comfy_state == "queued":
+        if isinstance(queue_pos, int) and queue_pos > 0:
+            return f"Queued #{queue_pos} in ComfyUI · {int(elapsed)}s"
+        return f"Queued in ComfyUI · {int(elapsed)}s"
+    if comfy_state == "downloading":
+        return "Downloading generated output from ComfyUI..."
+    if comfy_state == "done":
+        return "Completed ComfyUI generation"
+    if isinstance(step, int) and isinstance(total_steps, int) and total_steps > 0:
+        pct_str = f"{int(round(pct))}%" if isinstance(pct, (int, float)) else ""
+        node_str = f" · Node {node}" if node else ""
+        return f"Step {step}/{total_steps} ({pct_str}){node_str}"
+    if comfy_state == "running":
+        node_str = f" (Node {node})" if node else ""
+        return f"Running on GPU{node_str} · {int(elapsed)}s"
+    return state.get("label")
+
+
+def _update_comfy_progress(project_id: str, progress: ComfyProgress) -> None:
+    with _LIVE_PROGRESS_LOCK:
+        entry = _LIVE_PROGRESS.get(project_id)
+        if entry is None:
+            entry = {
+                "active": True,
+                "operation": "comfy",
+                "label": "Generating with ComfyUI",
+                "shot_id": None,
+                "attempt": None,
+                "completed_items": 0,
+                "total_items": 1,
+                "started_at": time.monotonic(),
+            }
+            _LIVE_PROGRESS[project_id] = entry
+        # Batches without per-shot run events (reference sheets, set plates) advance one item
+        # each time a ComfyUI job finishes; shot runs count via _update_live_progress_from_event.
+        if (
+            progress.state == "done"
+            and entry.get("comfy_state") != "done"
+            and not entry.get("job_counted")
+        ):
+            total = int(entry.get("total_items") or 0)
+            done = int(entry.get("completed_items") or 0) + 1
+            entry["completed_items"] = min(done, total) if total > 0 else done
+        entry["comfy_state"] = progress.state
+        if progress.step is not None:
+            entry["step"] = progress.step
+        if progress.total_steps is not None:
+            entry["total_steps"] = progress.total_steps
+        if progress.percent is not None:
+            entry["percent"] = progress.percent
+        elif progress.state == "queued":
+            entry["percent"] = 0.0
+        if progress.node is not None:
+            entry["node"] = progress.node
+        entry["queue_position"] = progress.queue_position
+        entry["elapsed_seconds"] = progress.elapsed_seconds
+
+
+def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> None:
+    with _LIVE_PROGRESS_LOCK:
+        entry = _LIVE_PROGRESS.get(project_id)
+        if entry is None:
+            return
+        # Once an operation emits run events, shot-based tracking owns completed_items so
+        # ComfyUI job-done callbacks on QC retries never inflate or regress the counter.
+        entry["job_counted"] = True
+        shot_id = event.get("shot_id")
+        if isinstance(shot_id, str) and shot_id and entry.get("shot_id") != shot_id:
+            entry["shot_id"] = shot_id
+            entry["step"] = None
+            entry["total_steps"] = None
+            entry["percent"] = 0.0
+            entry["node"] = None
+            entry["queue_position"] = None
+        attempt = event.get("attempt")
+        if isinstance(attempt, int) and attempt > 0:
+            entry["attempt"] = attempt
+        kind = str(event.get("kind") or "")
+        if kind == "asset_restarted":
+            entry["comfy_state"] = "restarting"
+            entry["percent"] = 0.0
+            return
+        if entry.get("comfy_state") == "restarting":
+            entry["comfy_state"] = "running"
+        # mvdirector's RunEvent kinds: a shot's asset is finished when it passes QC or runs out
+        # of attempts (``asset_passed`` / ``asset_exhausted``). The short names are kept for
+        # other runners. Each shot counts once, so a later retry can't double-count it.
+        if kind in _FINISHED_EVENT_KINDS:
+            finished: set[str] = entry.setdefault("finished_shots", set())
+            key = shot_id if isinstance(shot_id, str) and shot_id else f"#{len(finished)}"
+            if key not in finished:
+                finished.add(key)
+                total = int(entry.get("total_items") or 0)
+                done = len(finished)
+                entry["completed_items"] = min(done, total) if total > 0 else done
+                entry["percent"] = 0.0
+
+
+_FINISHED_EVENT_KINDS = frozenset(
+    {"asset_passed", "asset_exhausted", "pass", "passed", "done", "cached", "exhausted"}
+)
+_EVENT_COUNTED_OPERATIONS = frozenset(
+    {"stills", "videos", "review_still", "repair_still", "review_video"}
+)
+
+
+@contextmanager
+def _track_live_progress(
+    project_id: str,
+    *,
+    operation: str,
+    label: str,
+    total_items: int = 1,
+    shot_id: str | None = None,
+    comfy_state: str | None = "queued",
+    count_comfy_jobs: bool | None = None,
+) -> Iterator[None]:
+    """Publish an operation's progress for ``GET /progress``.
+
+    Pass ``comfy_state=None`` for work that doesn't run on ComfyUI (e.g. planning), so the
+    status line shows ``label`` instead of "Queued in ComfyUI".
+    """
+    use_comfy_job_count = (
+        count_comfy_jobs
+        if count_comfy_jobs is not None
+        else (operation not in _EVENT_COUNTED_OPERATIONS and comfy_state is not None)
+    )
+    with _LIVE_PROGRESS_LOCK:
+        _LIVE_PROGRESS[project_id] = {
+            "active": True,
+            "operation": operation,
+            "label": label,
+            "shot_id": shot_id,
+            "attempt": None,
+            "completed_items": 0,
+            "total_items": max(1, total_items),
+            "comfy_state": comfy_state,
+            "job_counted": not use_comfy_job_count,
+            "step": None,
+            "total_steps": None,
+            "percent": 0.0,
+            "node": None,
+            "queue_position": None,
+            "elapsed_seconds": 0.0,
+            "started_at": time.monotonic(),
+        }
+    try:
+        yield
+    finally:
+        with _LIVE_PROGRESS_LOCK:
+            _LIVE_PROGRESS.pop(project_id, None)
+
+
+def _set_live_progress_stage(project_id: str, *, label: str, completed_items: int) -> None:
+    """Move a tracked multi-stage operation (see ``_track_live_progress``) to its next stage."""
+    with _LIVE_PROGRESS_LOCK:
+        entry = _LIVE_PROGRESS.get(project_id)
+        if entry is None:
+            return
+        entry["label"] = label
+        total = int(entry.get("total_items") or 1)
+        entry["completed_items"] = max(0, min(completed_items, total))
+
+
+#: Stages reported while planning, in order (``completed_items`` = index of the current one).
+PLAN_STAGE_COUNT = 3
+
+
+_SAFE_WORKFLOW_FILENAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,120}\.(?:api|bindings)\.json$")
+
+
+def _is_loopback_url(url: str | None) -> bool:
+    if not url:
+        return False
+    try:
+        host = (urllib.parse.urlparse(url.strip()).hostname or "").lower()
+    except ValueError:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _unload_local_ollama_models(ollama_base_url: str) -> None:
+    """Ask a loopback Ollama server to unload resident models before ComfyUI claims memory."""
+    base = ollama_base_url.strip().rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    if not _is_loopback_url(base):
+        return
+    try:
+        with httpx.Client(timeout=2.0) as http:
+            ps_resp = http.get(f"{base}/api/ps")
+            if ps_resp.status_code != 200:
+                return
+            models = ps_resp.json().get("models") or []
+            for entry in models:
+                name = entry.get("name") or entry.get("model")
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                http.post(
+                    f"{base}/api/generate",
+                    json={"model": name, "keep_alive": 0},
+                )
+    except Exception as exc:  # noqa: BLE001 - best-effort local memory handoff
+        logger.debug("Skipping local Ollama unload (%s): %s", base, exc)
+
+
+#: LTX video models render at half size on a 32-px latent grid and upscale 2x, so generation
+#: sizes must be multiples of 64. Otherwise clips come back a different shape (a 640x360 draft
+#: returns 640x320) and fail the dimensions QC on every retry.
+_LTX_SIZE_MULTIPLE = 64
+
+
+def _workflow_class_types(root: Path, config: ProjectConfig, role: str) -> set[str]:
+    """ComfyUI node class types used by the project's workflow for ``role`` (empty if unknown)."""
+    name = config.comfy.workflows.get(role)
+    if not name or name.startswith("demo_"):
+        return set()
+    try:
+        root_resolved = root.resolve()
+        wf_dir_raw = root / config.comfy.workflows_dir
+        if wf_dir_raw.is_symlink():
+            return set()
+        wf_dir = wf_dir_raw.resolve()
+        if not wf_dir.is_relative_to(root_resolved):
+            return set()
+        bindings_raw = wf_dir / name
+        if bindings_raw.is_symlink():
+            return set()
+        bindings_path = bindings_raw.resolve()
+        if not bindings_path.is_relative_to(root_resolved) or not bindings_path.is_file():
+            return set()
+        bindings_doc = json.loads(bindings_path.read_text(encoding="utf-8"))
+        if not isinstance(bindings_doc, dict):
+            return set()
+        graph_rel = bindings_doc.get("workflow")
+        if not isinstance(graph_rel, str) or not graph_rel:
+            return set()
+        graph_raw = bindings_path.parent / graph_rel
+        if graph_raw.is_symlink():
+            return set()
+        graph_path = graph_raw.resolve()
+        if not graph_path.is_relative_to(root_resolved) or not graph_path.is_file():
+            return set()
+        graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+    if not isinstance(graph, dict):
+        return set()
+    return {str(node.get("class_type", "")) for node in graph.values() if isinstance(node, dict)}
+
+
+def _apply_workflow_size_grid(root: Path, config: ProjectConfig) -> None:
+    """Snap generation sizes to LTX's grid when a video workflow is LTX-based.
+
+    Only replaces mvdirector's default (``size_multiple: 1``), so a value someone chose is kept.
+    """
+    if config.video.size_multiple != 1:
+        return
+    uses_ltx = any(
+        class_type.upper().startswith("LTX")
+        for role in ("i2v", "lipsync")
+        for class_type in _workflow_class_types(root, config, role)
+    )
+    if uses_ltx:
+        config.video.size_multiple = _LTX_SIZE_MULTIPLE
+
+
+def _is_unmodified_mvdirector_template(path: Path) -> bool:
+    """True when ``path`` is byte-identical to mvdirector's bundled starter workflow file.
+
+    ``mvd_api.init_project`` copies placeholder ``*.bindings.json`` examples (node ids like
+    6/7/3 that match no real export) into every new project. Those are safe to replace with
+    the Studio's tuned copies; anything the user edited in the project is not.
+    """
+    try:
+        bundled = resources.files("mvdirector") / "templates" / "workflows" / path.name
+        if not bundled.is_file():
+            return False
+        return path.read_bytes() == bundled.read_bytes()
+    except (OSError, ModuleNotFoundError, TypeError):
+        return False
+
+
+#: Local Ollama models handle at most this many shots per planning request reliably.
+_LOCAL_LLM_SHOTS_PER_REQUEST = 8
+
+
+def _apply_llm_batch_size(config: ProjectConfig) -> None:
+    """Size planning LLM batches for the project's provider.
+
+    Local Ollama models are capped at 8 shots per request. Hosted providers (Gemini, Anthropic,
+    OpenAI, ...) use mvdirector's default (20), which cuts a 90-shot plan from 12 sequential
+    LLM calls to 5. SongFilm never exposes this setting, so a value of exactly 8 on a hosted
+    provider is a leftover of the local cap (e.g. a project created before the Studio provider
+    was applied) and is restored.
+    """
+    if config.llm.provider == DEFAULT_LLM_PROVIDER:
+        config.llm.shots_per_request = min(
+            config.llm.shots_per_request, _LOCAL_LLM_SHOTS_PER_REQUEST
+        )
+    elif config.llm.shots_per_request == _LOCAL_LLM_SHOTS_PER_REQUEST:
+        config.llm.shots_per_request = LLMConfig.model_fields["shots_per_request"].default
+
+
+def _seed_studio_workflows(project_root: Path) -> None:
+    """Copy shared Studio ComfyUI workflows (<data_dir>/workflows/*.json) into a project.
+
+    A Studio file is copied when the project lacks it, or when the project only has
+    mvdirector's untouched placeholder example of it. Files the user changed in the project
+    are kept.
+    """
+    shared_dir = get_settings().data_dir / "workflows"
+    if not shared_dir.is_dir() or shared_dir.is_symlink():
+        return
+    dst_dir = project_root / "workflows"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for src in sorted(shared_dir.iterdir()):
+        if src.is_symlink() or not src.is_file():
+            continue
+        if src.name.startswith("demo_") or not _SAFE_WORKFLOW_FILENAME_RE.match(src.name):
+            continue
+        dst = dst_dir / src.name
+        if dst.is_symlink():
+            continue
+        if not dst.exists() or (
+            _is_unmodified_mvdirector_template(dst) and dst.read_bytes() != src.read_bytes()
+        ):
+            shutil.copy2(src, dst)
+
+
+class _ProgressTrackingComfyProvider:
+    """Wrap a ``ComfyEndpointProvider`` so every leased client reports live progress."""
+
+    def __init__(self, project_id: str, inner: ComfyEndpointProvider) -> None:
+        self._project_id = project_id
+        self._inner = inner
+
+    @contextmanager
+    def lease(self, project: Project) -> Iterator[ComfyClient]:
+        local_ollama = (
+            project.config.llm.enabled
+            and project.config.llm.provider == "ollama"
+            and _is_loopback_url(project.config.comfy.base_url)
+            and _is_loopback_url(project.config.llm.base_url or "http://127.0.0.1:11434")
+        )
+        if local_ollama:
+            _unload_local_ollama_models(project.config.llm.base_url or "http://127.0.0.1:11434")
+        with self._inner.lease(project) as client:
+            client.set_progress_callback(
+                lambda prog: _update_comfy_progress(self._project_id, prog)
+            )
+            try:
+                yield client
+            finally:
+                client.set_progress_callback(None)
+                if local_ollama:
+                    client.free_memory(unload_models=True, free_memory=True)
+
+
+def get_project_progress(project_id: str) -> LiveProgressOut:
+    """Return current live ComfyUI generation progress without blocking on project locks."""
+    _ = get_project_row(project_id)
+    with _LIVE_PROGRESS_LOCK:
+        raw = _LIVE_PROGRESS.get(project_id)
+        if not raw or not raw.get("active"):
+            return LiveProgressOut(active=False)
+        state = dict(raw)
+
+    started_at = float(state.get("started_at") or time.monotonic())
+    elapsed = max(float(state.get("elapsed_seconds") or 0.0), time.monotonic() - started_at)
+    state["elapsed_seconds"] = round(elapsed, 1)
+
+    total_items = int(state.get("total_items") or 0)
+    completed_items = int(state.get("completed_items") or 0)
+    job_pct = state.get("percent")
+    overall_pct: float | None = None
+    if total_items > 1:
+        frac = (float(job_pct) / 100.0) if isinstance(job_pct, (int, float)) else 0.0
+        overall_pct = round(min(99.0, ((completed_items + frac) / total_items) * 100.0), 1)
+    elif isinstance(job_pct, (int, float)):
+        overall_pct = round(float(job_pct), 1)
+
+    return LiveProgressOut(
+        active=True,
+        operation=state.get("operation"),
+        label=state.get("label"),
+        shot_id=state.get("shot_id"),
+        attempt=state.get("attempt"),
+        completed_items=completed_items,
+        total_items=total_items,
+        comfy_state=state.get("comfy_state"),
+        step=state.get("step"),
+        total_steps=state.get("total_steps"),
+        percent=round(float(job_pct), 1) if isinstance(job_pct, (int, float)) else None,
+        overall_percent=overall_pct,
+        node=state.get("node"),
+        queue_position=state.get("queue_position"),
+        elapsed_seconds=state["elapsed_seconds"],
+        message=_format_progress_message(state),
+    )
+
+
+def _publish_run_event(project_id: str, event: dict[str, Any], ctx: RequestContext) -> None:
+    _update_live_progress_from_event(project_id, event)
+    try:
+        get_extensions().event_publisher.publish_run_event(project_id, event, ctx)
+    except Exception:
+        logger.warning("EventPublisher.publish_run_event failed for project %s", project_id)
+
+
+def _publish_project_event(
+    project_id: str,
+    event_type: str,
+    payload: Mapping[str, Any],
+    ctx: RequestContext,
+) -> None:
+    try:
+        get_extensions().event_publisher.publish_project_event(project_id, event_type, payload, ctx)
+    except Exception:
+        logger.warning(
+            "EventPublisher.publish_project_event(%s) failed for project %s",
+            event_type,
+            project_id,
+        )
+
+
+def _notify_stage_transition(
+    project_id: str,
+    old_stage: str,
+    new_stage: str,
+    ctx: RequestContext,
+) -> None:
+    if old_stage == new_stage:
+        return
+    try:
+        get_extensions().execution_hook.on_stage_transition(project_id, old_stage, new_stage, ctx)
+    except Exception:
+        logger.warning(
+            "ExecutionHook.on_stage_transition(%s -> %s) failed for project %s",
+            old_stage,
+            new_stage,
+            project_id,
+        )
+    _publish_project_event(
+        project_id,
+        "stage_changed",
+        {"old_stage": old_stage, "new_stage": new_stage},
+        ctx,
+    )
+
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "100.100.100.200",
+        "metadata.google.internal",
+        "metadata",
+        "instance-data",
+        "0.0.0.0",
+    }
+)
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    check_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ip_obj
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            check_ip = ip_obj.ipv4_mapped
+        elif ip_obj.sixtofour is not None:
+            check_ip = ip_obj.sixtofour
+        elif ip_obj.teredo is not None:
+            return _is_disallowed_ip(ip_obj.teredo[0]) or _is_disallowed_ip(ip_obj.teredo[1])
+    if isinstance(check_ip, ipaddress.IPv4Address) and check_ip in _CGNAT_NET:
+        return True
+    return bool(
+        check_ip.is_private
+        or check_ip.is_loopback
+        or check_ip.is_link_local
+        or check_ip.is_multicast
+        or check_ip.is_reserved
+        or check_ip.is_unspecified
+        or not check_ip.is_global
+    )
+
+
+def _validate_comfy_url(
+    raw_url: str,
+    *,
+    extra_allowed_hosts: list[str] | None = None,
+) -> str:
+    cleaned = raw_url.strip()
+    if "${" in cleaned or any(c.isspace() or ord(c) < 32 for c in cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "comfy_url must not contain whitespace, control characters, or "
+                "environment variable placeholders."
+            ),
+        )
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+        port = parsed.port  # Raises ValueError for non-numeric / out-of-range ports.
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="comfy_url is malformed (check the host and port).",
+        ) from exc
+    if port == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="comfy_url port must be between 1 and 65535.",
+        )
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="comfy_url must be a valid http:// or https:// URL.",
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="comfy_url must not contain embedded credentials.",
+        )
+    if parsed.query or parsed.fragment:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="comfy_url must not contain query parameters or fragments.",
+        )
+    host = parsed.hostname.lower()
+    if host in _BLOCKED_METADATA_HOSTS or studio_settings.is_metadata_host(host):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"comfy_url host '{host}' is not permitted.",
+        )
+    allowed_hosts = studio_settings.effective_allowed_comfy_hosts(extra_allowed_hosts)
+    is_allowlisted = any(
+        host == allowed or (allowed.startswith(".") and host.endswith(allowed))
+        for allowed in allowed_hosts
+    )
+    if is_allowlisted:
+        # Allowlisting permits private/loopback targets, never cloud metadata endpoints.
+        if studio_settings.is_metadata_host(host, resolve=True):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"comfy_url host '{host}' resolves to a cloud metadata address.",
+            )
+        return cleaned
+
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if _is_disallowed_ip(ip_literal):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"comfy_url IP '{host}' is private, loopback, or link-local and not in "
+                    "SONGFILM_ALLOWED_COMFY_HOSTS."
+                ),
+            )
+        return cleaned
+
+    try:
+        addr_infos = socket.getaddrinfo(
+            host, port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM
+        )
+    except socket.gaierror as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Could not resolve comfy_url host '{host}'.",
+        ) from exc
+
+    for info in addr_infos:
+        sockaddr = info[4]
+        resolved_str = str(sockaddr[0])
+        try:
+            resolved_ip = ipaddress.ip_address(resolved_str)
+        except ValueError:
+            continue
+        if _is_disallowed_ip(resolved_ip):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"comfy_url host '{host}' resolves to non-public IP '{resolved_str}' "
+                    "and is not in SONGFILM_ALLOWED_COMFY_HOSTS."
+                ),
+            )
+    return cleaned
+
+
+def _files_identical(path_a: Path, path_b: Path) -> bool:
+    if not path_a.is_file() or not path_b.is_file():
+        return False
+    try:
+        if path_a.stat().st_size != path_b.stat().st_size:
+            return False
+        return (
+            hashlib.sha256(path_a.read_bytes()).digest()
+            == hashlib.sha256(path_b.read_bytes()).digest()
+        )
+    except OSError:
+        return False
+
+
+def _require_safe_id(value: str, label: str = "id") -> str:
+    try:
+        return validate_safe_id(value, label)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+def _project_root(project_id: str) -> Path:
+    return get_extensions().workspace_provider.project_root(project_id, current_request_context())
+
+
+def open_project(project_id: str, *, read_only: bool = False) -> Project:
+    """Open an ``mvdirector.Project`` through the active :class:`WorkspaceProvider`."""
+    return get_extensions().workspace_provider.open_project(
+        project_id,
+        current_request_context(),
+        read_only=read_only,
+    )
+
+
+def _vocals_rel(config: ProjectConfig) -> str:
+    """Return the configured relative vocals path or the default when unset (instrumental)."""
+    raw = (config.inputs.vocals or "").strip()
+    return raw or DEFAULT_VOCALS_REL
+
+
+def _lyrics_rel(config: ProjectConfig) -> str:
+    """Return the configured relative lyrics path or the default when unset (instrumental)."""
+    raw = (config.inputs.lyrics or "").strip()
+    return raw or DEFAULT_LYRICS_REL
+
+
+def _enforce_single_comfy_concurrency(config: ProjectConfig) -> None:
+    """Force ``comfy.max_concurrency`` to 1 (single-endpoint ComfyUI only)."""
+    config.comfy.max_concurrency = ENFORCED_COMFY_MAX_CONCURRENCY
+
+
+# Circular vocal shifts (seconds) for SyncNet decoy scoring: each clears the 0.25 s lag window.
+LIPSYNC_DECOY_SHIFTS: tuple[float, ...] = (0.6, 0.9, 1.2, 1.5)
+# Accessed by name: mvdirector releases before decoy scoring do not have the field.
+_DECOY_SHIFTS_FIELD = "lipsync_decoy_shifts"
+
+
+def lipsync_decoys_supported() -> bool:
+    """True when the installed mvdirector has ``qc.video.lipsync_decoy_shifts`` (decoy scoring)."""
+    return _DECOY_SHIFTS_FIELD in VideoQCConfig.model_fields
+
+
+def _apply_lipsync_gating(config: ProjectConfig) -> None:
+    """Set how lip-sync QC gates a take for the project's backend.
+
+    - MediaPipe: advisory, no decoys. Its mouth-vs-loudness score does not separate in-sync from
+      out-of-sync singing (on 55 singing takes of one music video, each take's own vocal ranked at
+      chance against the other shots' vocals), so blocking on it burned retries and turned good
+      singing takes into silent fallbacks.
+    - SyncNet with decoy scoring (mvdirector with ``lipsync_decoy_shifts``): advisory, with decoys
+      on (only shifts longer than ``lipsync_max_lag_seconds``). A take is flagged for review
+      unless its real vocal beats the same vocal shifted out of time. On that project the rule
+      passed 75% of right vocals and 29% of wrong ones, against 76% of wrong ones at the plain
+      0.40 threshold, but it is unproven enough that a flag costs a review, not a re-render. A
+      non-empty ``lipsync_decoy_shifts`` already saved is kept.
+    - SyncNet on an mvdirector without decoy scoring: blocks at ``lipsync_min``, as before.
+    """
+    video = config.qc.video
+    syncnet = config.qc.lipsync_backend == "stable_syncnet"
+    if not lipsync_decoys_supported():
+        video.lipsync_blocking = syncnet
+        return
+    if syncnet:
+        if not getattr(video, _DECOY_SHIFTS_FIELD):
+            # mvdirector rejects a shift inside the lag window when it loads project.yaml, and
+            # setattr skips that check, so a project with a raised lag keeps only the larger ones.
+            setattr(
+                video,
+                _DECOY_SHIFTS_FIELD,
+                [s for s in LIPSYNC_DECOY_SHIFTS if s > video.lipsync_max_lag_seconds],
+            )
+    else:
+        setattr(video, _DECOY_SHIFTS_FIELD, [])
+    video.lipsync_blocking = False
+
+
+def syncnet_available() -> bool:
+    """True when PyTorch is installed, so mvdirector's StableSyncNet scorer can load."""
+    return importlib.util.find_spec("torch") is not None
+
+
+def default_lipsync_backend() -> Literal["mediapipe", "stable_syncnet"]:
+    """Lip-sync QC backend for new Live projects: SyncNet when PyTorch is installed.
+
+    On the same 55 singing takes, SyncNet ranked each take's own vocal above other shots' vocals
+    at a 0.82 mean rank percentile; MediaPipe's mouth-vs-loudness score ranked it at chance.
+    """
+    return "stable_syncnet" if syncnet_available() else "mediapipe"
+
+
+def _apply_runtime_lipsync_backend(config: ProjectConfig) -> None:
+    """Run a SyncNet project on MediaPipe when PyTorch is missing, instead of failing the run."""
+    if config.qc.lipsync_backend == "stable_syncnet" and not syncnet_available():
+        logger.warning(
+            "qc.lipsync_backend is stable_syncnet but PyTorch is not installed; using MediaPipe "
+            "lip-sync QC for this run. Install the backend with the 'syncnet' extra to use SyncNet."
+        )
+        config.qc.lipsync_backend = "mediapipe"
+    _apply_lipsync_gating(config)
+
+
+def _effective_comfy_max_concurrency(project: Project) -> int:
+    """Return ``ENFORCED_COMFY_MAX_CONCURRENCY`` in OSS, or the scoper's value when registered."""
+    if get_extensions().project_scoper is None:
+        return ENFORCED_COMFY_MAX_CONCURRENCY
+    raw = project.config.comfy.max_concurrency
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < ENFORCED_COMFY_MAX_CONCURRENCY:
+        return ENFORCED_COMFY_MAX_CONCURRENCY
+    return raw
+
+
+class _HeaderInjectingTransport(httpx.BaseTransport):
+    """Wrap an httpx transport to attach Studio ComfyUI auth headers when missing."""
+
+    def __init__(self, extra_headers: Mapping[str, str]) -> None:
+        self._inner = httpx.HTTPTransport()
+        self._extra_headers = dict(extra_headers)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        existing_lower = {k.lower() for k in request.headers}
+        for key, value in self._extra_headers.items():
+            if key.lower() not in existing_lower:
+                request.headers[key] = value
+        return self._inner.handle_request(request)
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+def _same_studio_comfy_origin(
+    stored: studio_settings.StudioSettings,
+    target_url: str | None,
+    *,
+    is_override: bool = False,
+) -> bool:
+    """True when ``target_url`` is allowed to receive stored Studio ComfyUI credentials."""
+    if is_override:
+        return studio_settings.same_url_origin(target_url, stored.comfy_url)
+    return not stored.comfy_url or studio_settings.same_url_origin(target_url, stored.comfy_url)
+
+
+def _studio_comfy_headers_for_url(
+    stored: studio_settings.StudioSettings,
+    target_url: str | None,
+    *,
+    is_override: bool = False,
+) -> dict[str, str]:
+    """Return stored Studio ComfyUI auth headers only when ``target_url`` matches its origin."""
+    if not _same_studio_comfy_origin(stored, target_url, is_override=is_override):
+        return {}
+    return studio_settings.build_comfy_headers(stored)
+
+
+def _same_studio_llm_origin(
+    stored: studio_settings.StudioSettings,
+    base_url: str | None,
+    *,
+    is_override: bool = False,
+) -> bool:
+    """True when ``base_url`` is allowed to receive the stored Studio ``MVD_LLM_KEY``."""
+    if not base_url or not base_url.strip():
+        return True
+    stored_urls = tuple(
+        u
+        for u in (stored.llm_base_url, stored.qc_llm_base_url, stored.audio_llm_base_url)
+        if u and u.strip()
+    )
+    if not stored_urls:
+        return not is_override
+    return any(studio_settings.same_url_origin(base_url, candidate) for candidate in stored_urls)
+
+
+@contextmanager
+def _apply_studio_runtime_credentials(project: Project, *, demo_mode: bool) -> Iterator[Project]:
+    """Inject studio-wide ComfyUI auth/keys and LLM defaults in-memory for Live Mode runs."""
+    orig_max_concurrency = project.config.comfy.max_concurrency
+    orig_lipsync_blocking = project.config.qc.video.lipsync_blocking
+    orig_lipsync_backend = project.config.qc.lipsync_backend
+    orig_decoy_shifts = list(getattr(project.config.qc.video, _DECOY_SHIFTS_FIELD, []))
+    _enforce_single_comfy_concurrency(project.config)
+    if demo_mode:
+        # Demo Mode must never invoke external LLMs (neither primary, split Vision QC, nor audio).
+        orig_llm_enabled = project.config.llm.enabled
+        orig_qc_llm = project.config.qc.llm
+        orig_vision_enabled = project.config.qc.vision_enabled
+        orig_audio_listen = project.config.planning.audio_listen
+        orig_audio_llm = project.config.planning.audio_llm
+        project.config.llm.enabled = False
+        project.config.qc.llm = None
+        project.config.qc.vision_enabled = False
+        project.config.planning.audio_listen = "never"
+        project.config.planning.audio_llm = None
+        try:
+            yield project
+        finally:
+            project.config.comfy.max_concurrency = orig_max_concurrency
+            project.config.llm.enabled = orig_llm_enabled
+            project.config.qc.llm = orig_qc_llm
+            project.config.qc.vision_enabled = orig_vision_enabled
+            project.config.planning.audio_listen = orig_audio_listen
+            project.config.planning.audio_llm = orig_audio_llm
+        return
+    stored = studio_settings.load_studio_settings()
+    orig_headers = dict(project.config.comfy.headers)
+    orig_comfy_org = project.config.comfy.api_key_comfy_org
+    orig_api_key_env = project.config.llm.api_key_env
+    orig_llm_base_url = project.config.llm.base_url
+    orig_qc_api_key_env = project.config.qc.llm.api_key_env if project.config.qc.llm else None
+    orig_audio_api_key_env = (
+        project.config.planning.audio_llm.api_key_env if project.config.planning.audio_llm else None
+    )
+    orig_whisper_model = project.config.prepare.whisper_model
+    try:
+        same_comfy_origin = _same_studio_comfy_origin(stored, project.config.comfy.base_url)
+        studio_headers = _studio_comfy_headers_for_url(stored, project.config.comfy.base_url)
+        for key, value in studio_headers.items():
+            if not any(
+                existing.lower() == key.lower() for existing in project.config.comfy.headers
+            ):
+                project.config.comfy.headers[key] = value
+        if (
+            same_comfy_origin
+            and not project.config.comfy.api_key_comfy_org
+            and stored.comfy_org_api_key
+        ):
+            project.config.comfy.api_key_comfy_org = stored.comfy_org_api_key
+        if stored.openai_compatible_api_key:
+            for llm_cfg in (
+                project.config.llm,
+                project.config.qc.llm,
+                project.config.planning.audio_llm,
+            ):
+                if (
+                    llm_cfg is not None
+                    and llm_cfg.provider == "openai_compatible"
+                    and not llm_cfg.api_key_env
+                    and _same_studio_llm_origin(stored, llm_cfg.base_url)
+                ):
+                    llm_cfg.api_key_env = "MVD_LLM_KEY"
+        if (
+            not project.config.llm.base_url
+            and stored.llm_base_url
+            and project.config.llm.provider == stored.llm_provider
+        ):
+            project.config.llm.base_url = stored.llm_base_url
+        if stored.whisper_model:
+            project.config.prepare.whisper_model = stored.whisper_model
+        # Projects created before MediaPipe went advisory still store lipsync_blocking: true, and
+        # a SyncNet project opened on a host without PyTorch runs on MediaPipe instead of failing.
+        _apply_runtime_lipsync_backend(project.config)
+        yield project
+    finally:
+        project.config.comfy.max_concurrency = orig_max_concurrency
+        project.config.qc.video.lipsync_blocking = orig_lipsync_blocking
+        project.config.qc.lipsync_backend = orig_lipsync_backend
+        if lipsync_decoys_supported():
+            setattr(project.config.qc.video, _DECOY_SHIFTS_FIELD, orig_decoy_shifts)
+        project.config.comfy.headers = orig_headers
+        project.config.comfy.api_key_comfy_org = orig_comfy_org
+        project.config.llm.api_key_env = orig_api_key_env
+        project.config.llm.base_url = orig_llm_base_url
+        project.config.prepare.whisper_model = orig_whisper_model
+        if project.config.qc.llm is not None:
+            project.config.qc.llm.api_key_env = orig_qc_api_key_env
+        if project.config.planning.audio_llm is not None:
+            project.config.planning.audio_llm.api_key_env = orig_audio_api_key_env
+
+
+#: Spacing between re-rolled candidate seed ranges. mvdirector derives each candidate's seed as
+#: ``config.seed`` + a per-character/state/scene offset (well under this) + the candidate index.
+_CANDIDATE_REROLL_STRIDE = 10_000
+_CANDIDATE_REROLL_SLOTS = 100_000
+#: Upper bound on rerolled base seeds so ``seed + offset`` always stays < 2**31 (signed 32-bit).
+_CANDIDATE_SEED_LIMIT = (2**31) - _CANDIDATE_REROLL_STRIDE
+
+
+@contextmanager
+def _fresh_candidate_seeds(project: Project) -> Iterator[None]:
+    """Give one "generate candidates" request its own seed range; restore ``config.seed`` after.
+
+    mvdirector seeds candidate batches deterministically from ``config.seed``. Without this,
+    clicking generate again for the same character outfit, set, or turnaround re-sends identical
+    ComfyUI jobs, ComfyUI answers from its cache, and the "new" candidates are byte-for-byte
+    the previous ones (including the sheet the user just locked from them). Only the in-memory
+    config changes; project.yaml keeps the user's seed.
+    """
+    original = project.config.seed
+    offset = _CANDIDATE_REROLL_STRIDE * (1 + secrets.randbelow(_CANDIDATE_REROLL_SLOTS))
+    project.config.seed = (original + offset) % _CANDIDATE_SEED_LIMIT
+    try:
+        yield
+    finally:
+        project.config.seed = original
+
+
+@contextmanager
+def scoped_project(project: Project, op: OperationContext) -> Iterator[Project]:
+    """Enter ``execution_hook.operation_scope`` and optional ``project_scoper.scope``."""
+    ext = get_extensions()
+    with (
+        ext.execution_hook.operation_scope(op),
+        _apply_studio_runtime_credentials(project, demo_mode=op.demo_mode) as authed,
+    ):
+        if ext.project_scoper is not None:
+            with ext.project_scoper.scope(authed, op) as scoped:
+                yield scoped
+        else:
+            yield authed
+
+
+def _write_project_config(
+    root: Path,
+    config: ProjectConfig,
+    *,
+    explicit_comfy_url: bool = False,
+) -> None:
+    cfg_path = root / CONFIG_FILENAME
+    preserved_base_url: str | None = None
+    preserved_headers: dict[str, str] = {}
+    if cfg_path.is_file():
+        try:
+            existing_raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(existing_raw, dict):
+                raw_comfy = existing_raw.get("comfy")
+                if isinstance(raw_comfy, dict):
+                    raw_url = raw_comfy.get("base_url")
+                    if not explicit_comfy_url and isinstance(raw_url, str) and "${" in raw_url:
+                        preserved_base_url = raw_url
+                    raw_headers = raw_comfy.get("headers")
+                    if isinstance(raw_headers, dict):
+                        for k, v in raw_headers.items():
+                            if isinstance(k, str) and isinstance(v, str) and "${" in v:
+                                preserved_headers[k] = v
+        except (OSError, yaml.YAMLError):
+            preserved_base_url = None
+            preserved_headers = {}
+
+    _enforce_single_comfy_concurrency(config)
+    dumped = config.model_dump(mode="json")
+    if isinstance(dumped.get("comfy"), dict):
+        if preserved_base_url is not None:
+            dumped["comfy"]["base_url"] = preserved_base_url
+        if preserved_headers:
+            headers = dumped["comfy"].get("headers")
+            if not isinstance(headers, dict):
+                headers = {}
+                dumped["comfy"]["headers"] = headers
+            for k, v in preserved_headers.items():
+                headers[k] = v
+    text = yaml.safe_dump(dumped, sort_keys=False)
+    atomic_write(cfg_path, text)
+
+
+def _install_demo_qc_wrappers() -> None:
+    """Install thread/context-isolated wrappers around qc_factory analyzers once."""
+    global _QC_PATCH_INSTALLED
+    if _QC_PATCH_INSTALLED:
+        return
+    with _QC_PATCH_LOCK:
+        if _QC_PATCH_INSTALLED:
+            return
+
+        def _wrap(orig_cls: type[Any]) -> type[Any]:
+            class _GuardedAnalyzer(orig_cls):  # type: ignore[valid-type,misc]
+                def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+                    if _DEMO_QC_ACTIVE.get():
+                        raise DependencyMissing("Skipped in Demo Mode (synthetic media)")
+                    return super().__new__(cls)
+
+            _GuardedAnalyzer.__name__ = orig_cls.__name__
+            return _GuardedAnalyzer
+
+        qc_factory.MediaPipeFaceAnalyzer = _wrap(qc_factory.MediaPipeFaceAnalyzer)  # type: ignore[misc,assignment]
+        qc_factory.MediaPipeMouthTracker = _wrap(qc_factory.MediaPipeMouthTracker)  # type: ignore[misc,assignment]
+        qc_factory.InsightFaceAnalyzer = _wrap(qc_factory.InsightFaceAnalyzer)  # type: ignore[misc,assignment]
+        qc_factory.StableSyncNetScorer = _wrap(qc_factory.StableSyncNetScorer)  # type: ignore[misc,assignment]
+        _QC_PATCH_INSTALLED = True
+
+
+@contextmanager
+def _demo_qc_context(demo_mode: bool) -> Iterator[None]:
+    """In demo mode, skip face/mouth hardware analyzers using a thread-local ContextVar."""
+    if not demo_mode:
+        yield
+        return
+    _install_demo_qc_wrappers()
+    token = _DEMO_QC_ACTIVE.set(True)
+    try:
+        yield
+    finally:
+        _DEMO_QC_ACTIVE.reset(token)
+
+
+def _comfy_provider(
+    project_id: str,
+    project: Project,
+    *,
+    demo_mode: bool,
+    workload: WorkloadKind,
+    shot_ids: list[str] | None = None,
+) -> ComfyEndpointProvider:
+    resolved = get_extensions().comfy_provider_resolver.resolve(
+        project_id,
+        project,
+        demo_mode=demo_mode,
+        workload=workload,
+        shot_ids=shot_ids,
+        ctx=current_request_context(),
+    )
+    if resolved is None and not demo_mode and get_settings().local_ltx_gguf:
+        resolved = LocalLtxGgufComfyProvider()
+    return _ProgressTrackingComfyProvider(project_id, resolved or StaticComfyProvider())
+
+
+def get_project_row(project_id: str) -> dict[str, Any]:
+    safe_proj = _require_safe_id(project_id, "project id")
+    row = get_extensions().metadata_store.get_project(safe_proj, current_request_context())
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project '{project_id}' not found.",
+        )
+    return row
+
+
+def _save_project_meta(
+    project_id: str,
+    *,
+    title: str | None = None,
+    stage: str | None = None,
+    music_style: str | None = None,
+    director_guidance: str | None = None,
+    exclusions: Sequence[str] | None = None,
+    demo_mode: bool | None = None,
+    prompts_approved: bool | None = None,
+    video_prompts_approved: bool | None = None,
+    still_approvals: dict[str, str] | None = None,
+    video_approvals: dict[str, str] | None = None,
+    last_events: list[dict[str, Any]] | None = None,
+    assembled_video_path: str | None = None,
+) -> dict[str, Any]:
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    old_stage = str(meta["stage"])
+    now = _utc_now_ms()
+    new_stage = stage if stage is not None else old_stage
+    fields: dict[str, Any] = {
+        "stage": new_stage,
+        "music_style": music_style if music_style is not None else meta["music_style"],
+        "director_guidance": (
+            director_guidance if director_guidance is not None else meta["director_guidance"]
+        ),
+        "demo_mode": demo_mode if demo_mode is not None else meta["demo_mode"],
+        "prompts_approved": (
+            prompts_approved if prompts_approved is not None else meta["prompts_approved"]
+        ),
+        "video_prompts_approved": (
+            video_prompts_approved
+            if video_prompts_approved is not None
+            else meta["video_prompts_approved"]
+        ),
+        "still_approvals": (
+            still_approvals if still_approvals is not None else meta["still_approvals"]
+        ),
+        "video_approvals": (
+            video_approvals if video_approvals is not None else meta["video_approvals"]
+        ),
+        "last_events": last_events if last_events is not None else meta["last_events"],
+        "assembled_video_path": (
+            assembled_video_path
+            if assembled_video_path is not None
+            else meta["assembled_video_path"]
+        ),
+        "updated_at": now,
+    }
+    if title is not None:
+        fields["title"] = title
+    if exclusions is not None and "exclusions" in meta:
+        fields["exclusions"] = normalize_exclusions(list(exclusions))
+    updated = get_extensions().metadata_store.update_project(project_id, fields, ctx)
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project '{project_id}' not found.",
+        )
+    if new_stage != old_stage:
+        _notify_stage_transition(project_id, old_stage, new_stage, ctx)
+    return updated
+
+
+def _apply_mix_config_update(config: ProjectConfig, patch: MixConfigUpdate | None) -> bool:
+    """Apply partial MixConfig updates and validate invariants (xfade_seconds < clip_seconds/2)."""
+    if patch is None:
+        return False
+    raw = config.mix.model_dump(mode="json")
+    patch_data = patch.model_dump(exclude_none=True)
+    if not patch_data:
+        return False
+    hud_patch = patch_data.pop("hud", None)
+    raw.update(patch_data)
+    if isinstance(hud_patch, dict) and isinstance(raw.get("hud"), dict):
+        raw["hud"].update(hud_patch)
+    try:
+        validated = MixConfig.model_validate(raw)
+    except ValidationError as exc:
+        msg = "; ".join(err.get("msg", str(err)) for err in exc.errors())
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg) from exc
+    if validated == config.mix:
+        return False
+    config.mix = validated
+    if config.mode is ProjectMode.MIX:
+        config.video.max_clip_seconds = max(config.video.max_clip_seconds, config.mix.clip_seconds)
+    return True
+
+
+def create_project(
+    title: str,
+    music_style: str = "",
+    director_guidance: str = "",
+    exclusions: Sequence[str] = (),
+    demo_mode: bool = True,
+    mode: ProjectMode = ProjectMode.STANDARD,
+    video_style: VideoStyle = VideoStyle.LIPSYNC,
+) -> ProjectDetail:
+    cleaned_title = title.strip()
+    if not cleaned_title:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project title cannot be blank.",
+        )
+    cleaned_exclusions = normalize_exclusions(list(exclusions))
+    ctx = current_request_context()
+    ext = get_extensions()
+    ext.execution_hook.check_policy(
+        "create_project",
+        {
+            "title": cleaned_title,
+            "demo_mode": demo_mode,
+            "mode": mode.value,
+            "video_style": video_style.value,
+        },
+        ctx,
+    )
+    project_id = f"proj_{uuid.uuid4().hex[:12]}"
+    root = _project_root(project_id)
+    root.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        mvd_api.init_project(root, mode=mode)
+        demo_workflows = ensure_demo_workflows(root)
+
+        project = open_project(project_id)
+        config = project.config
+        config.title = cleaned_title
+        config.mode = mode
+        config.planning.video_style = video_style
+        config.inputs.exclusions = cleaned_exclusions
+        has_studio_comfy_url = False
+        if mode is ProjectMode.MIX:
+            # Leave inputs.tracklist unset until the user uploads/edits one or loads sample
+            # mix inputs, so uploading standalone mix audio defaults to automatic segmentation.
+            starter_tracklist = root / "inputs" / "tracklist.json"
+            starter_tracklist.unlink(missing_ok=True)
+            config.inputs.tracklist = None
+            config.video.max_clip_seconds = max(STUDIO_MAX_CLIP_SECONDS, config.mix.clip_seconds)
+        else:
+            config.video.max_clip_seconds = STUDIO_MAX_CLIP_SECONDS
+        if demo_mode:
+            config.comfy.workflows = demo_workflows
+            config.qc.on_missing_dependency = "skip"
+            config.llm.enabled = False
+            config.comfy.poll_interval = 0.0
+        else:
+            stored = studio_settings.load_studio_settings()
+            _seed_studio_workflows(root)
+            config.comfy.workflows = dict(LIVE_WORKFLOWS_MAP)
+            config.qc.face_backend = "mediapipe"
+            config.qc.lipsync_backend = default_lipsync_backend()
+            _apply_lipsync_gating(config)
+            config.qc.on_missing_dependency = "fail"
+            config.llm.enabled = True
+            config.comfy.poll_interval = LIVE_POLL_INTERVAL_SECONDS
+            if stored.comfy_url:
+                config.comfy.base_url = _validate_comfy_url(stored.comfy_url)
+                has_studio_comfy_url = True
+            if stored.llm_provider:
+                config.llm.provider = stored.llm_provider
+            if stored.llm_model:
+                config.llm.model = stored.llm_model
+            if stored.llm_base_url:
+                config.llm.base_url = stored.llm_base_url
+            config.llm.stream = bool(stored.llm_stream)
+            _apply_studio_aux_llms(config, stored)
+            # After the Studio provider is applied, so a hosted LLM isn't held to the local cap.
+            _apply_llm_batch_size(config)
+            _apply_workflow_size_grid(root, config)
+        _write_project_config(root, config, explicit_comfy_url=has_studio_comfy_url)
+
+        project.write_text(
+            config.inputs.style,
+            style_refs.compose_style_document(
+                music_style, director_guidance, exclusions=cleaned_exclusions
+            ),
+        )
+        project.storage.push()
+
+        now = _utc_now_ms()
+        ext.metadata_store.create_project(
+            {
+                "id": project_id,
+                "title": cleaned_title,
+                "music_style": music_style.strip(),
+                "director_guidance": director_guidance.strip(),
+                "exclusions": cleaned_exclusions,
+                "demo_mode": demo_mode,
+                "stage": "inputs",
+                "prompts_approved": False,
+                "video_prompts_approved": False,
+                "still_approvals": {},
+                "video_approvals": {},
+                "last_events": [],
+                "assembled_video_path": None,
+                "created_at": now,
+                "updated_at": now,
+            },
+            ctx,
+        )
+    except Exception:
+        ext.workspace_provider.delete_workspace(project_id, ctx)
+        raise
+    return build_project_detail(project_id)
+
+
+def list_projects() -> list[ProjectSummary]:
+    ctx = current_request_context()
+    metas = get_extensions().metadata_store.list_projects(ctx)
+    summaries: list[ProjectSummary] = []
+    for meta in metas:
+        explicit_shot_count = meta.get("shot_count")
+        shot_count = (
+            explicit_shot_count
+            if isinstance(explicit_shot_count, int)
+            else len(meta["still_approvals"])
+        )
+        chapter_count = 0
+        proj_mode = ProjectMode.STANDARD
+        has_cfg_mode = False
+        root = _project_root(meta["id"])
+        if (root / CONFIG_FILENAME).is_file():
+            with suppress(Exception):
+                proj_mode = _open_project_for_read(root).config.mode
+                has_cfg_mode = True
+        if (root / "manifest.json").is_file():
+            try:
+                raw_manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+                if isinstance(raw_manifest, dict):
+                    if isinstance(raw_manifest.get("shots"), list) and shot_count == 0:
+                        shot_count = len(raw_manifest["shots"])
+                    if isinstance(raw_manifest.get("chapters"), list):
+                        chapter_count = len(raw_manifest["chapters"])
+                    if not has_cfg_mode and raw_manifest.get("mode") in ("standard", "mix"):
+                        proj_mode = ProjectMode(raw_manifest["mode"])
+            except (OSError, ValueError):
+                pass
+        final_render_raw = meta.get("final_render")
+        final_render_status = (
+            final_render_raw.get("status") if isinstance(final_render_raw, dict) else None
+        )
+        autopilot_raw = meta.get("autopilot")
+        autopilot_status = autopilot_raw.get("status") if isinstance(autopilot_raw, dict) else None
+        proj_mode = ProjectMode.STANDARD
+        try:
+            cfg_path = _project_root(meta["id"]) / CONFIG_FILENAME
+            if cfg_path.is_file():
+                raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(raw_cfg, dict) and raw_cfg.get("mode") == ProjectMode.MIX.value:
+                    proj_mode = ProjectMode.MIX
+        except (OSError, ValueError, yaml.YAMLError):
+            proj_mode = ProjectMode.STANDARD
+        summaries.append(
+            ProjectSummary(
+                id=meta["id"],
+                title=meta["title"],
+                mode=proj_mode,
+                music_style=meta["music_style"],
+                director_guidance=meta["director_guidance"],
+                demo_mode=meta["demo_mode"],
+                stage=meta["stage"],
+                prompts_approved=meta["prompts_approved"],
+                video_prompts_approved=meta["video_prompts_approved"],
+                shot_count=shot_count,
+                chapter_count=chapter_count,
+                final_render_status=final_render_status,
+                autopilot_status=autopilot_status,
+                created_at=meta["created_at"],
+                updated_at=meta["updated_at"],
+            )
+        )
+    return summaries
+
+
+@serialized
+def rename_project(project_id: str, title: str) -> ProjectDetail:
+    cleaned_title = title.strip()
+    if not cleaned_title:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project title cannot be blank.",
+        )
+    ctx = current_request_context()
+    get_project_row(project_id)
+    get_extensions().execution_hook.check_policy(
+        "rename_project",
+        {"project_id": project_id, "title": cleaned_title},
+        ctx,
+    )
+    project = open_project(project_id)
+    project.config.title = cleaned_title
+    _write_project_config(_project_root(project_id), project.config)
+    project.storage.push()
+    _save_project_meta(project_id, title=cleaned_title)
+    return build_project_detail(project_id)
+
+
+@serialized
+def delete_project(project_id: str) -> None:
+    ctx = current_request_context()
+    ext = get_extensions()
+    meta = get_project_row(project_id)
+    existing = meta.get("final_render")
+    if isinstance(existing, dict) and existing.get("status") in ("queued", "running"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Wait for the offline final render to finish before deleting this project.",
+        )
+    existing_ap = meta.get("autopilot")
+    if isinstance(existing_ap, dict) and existing_ap.get("status") in ("queued", "running"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Pause Autopilot before deleting this project.",
+        )
+    if _autopilot_worker_alive(project_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Autopilot is still finishing its current step. Try again in a moment.",
+        )
+    ext.metadata_store.delete_project(project_id, ctx)
+    ext.workspace_provider.delete_workspace(project_id, ctx)
+    ext.lock_provider.release_project(project_id, ctx)
+
+
+_SAFE_BINDINGS_FILENAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,120}\.bindings\.json$")
+_MAX_BINDINGS_BYTES = 256 * 1024
+_R2V_REFERENCE_PARAMS = (
+    "reference_image",
+    "reference_face",
+    "reference_profile",
+    "reference_three_quarter",
+    "reference_image_2",
+    "set_image",
+)
+
+
+def _validate_workflow_bindings_filename(project: Project, filename: str, label: str) -> str:
+    """Validate a project workflow bindings filename inside ``workflows_dir`` (no symlinks)."""
+    cleaned = filename.strip()
+    if (
+        not _SAFE_BINDINGS_FILENAME_RE.match(cleaned)
+        or ".." in cleaned
+        or cleaned.startswith("demo_")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid {label} workflow bindings filename: {filename!r}.",
+        )
+    wf_dir = project.path(project.config.comfy.workflows_dir)
+    if wf_dir.is_symlink() or not wf_dir.is_dir():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project workflows directory is invalid or symlinked.",
+        )
+    target = wf_dir / cleaned
+    if target.is_symlink() or not target.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Workflow bindings file '{cleaned}' was not found in the project's "
+                "workflows folder."
+            ),
+        )
+    try:
+        resolved_root = project.root.resolve()
+        resolved_dir = wf_dir.resolve()
+        resolved_target = target.resolve()
+    except OSError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Could not resolve workflow bindings file '{cleaned}': {exc}",
+        ) from exc
+    if not resolved_dir.is_relative_to(resolved_root) or not resolved_target.is_relative_to(
+        resolved_dir
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Workflow bindings file '{cleaned}' escapes the workflows directory.",
+        )
+    return cleaned
+
+
+def _has_distinct_ref_target(
+    tpl: WorkflowTemplate | None,
+    param: str,
+    *,
+    exclude_param: str | None = None,
+) -> bool:
+    """Return True if ``tpl`` binds ``param`` to a target distinct from ``exclude_param``."""
+    if tpl is None or not tpl.accepts(param):
+        return False
+    targets = {(t.node, t.field) for t in tpl.bindings.inputs.get(param, ())}
+    if not targets:
+        return False
+    if exclude_param is None:
+        return True
+    excluded = {(t.node, t.field) for t in tpl.bindings.inputs.get(exclude_param, ())}
+    return bool(targets - excluded)
+
+
+def _read_bindings_inputs(
+    project: Project, rel_name: str
+) -> dict[str, set[tuple[str, str]]] | None:
+    """Safely inspect a workflow bindings file's ``inputs`` mapping without ``.api.json``."""
+    cleaned = rel_name.strip()
+    if not _SAFE_BINDINGS_FILENAME_RE.match(cleaned) or ".." in cleaned:
+        return None
+    wf_dir = project.path(project.config.comfy.workflows_dir)
+    path = wf_dir / cleaned
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        if not path.resolve().is_relative_to(wf_dir.resolve()):
+            return None
+        if path.stat().st_size > _MAX_BINDINGS_BYTES:
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("inputs"), dict):
+        return None
+    parsed: dict[str, set[tuple[str, str]]] = {}
+    for key, entries in raw["inputs"].items():
+        if not isinstance(key, str) or not isinstance(entries, list):
+            continue
+        targets: set[tuple[str, str]] = set()
+        for item in entries:
+            if isinstance(item, dict):
+                node = item.get("node")
+                field_name = item.get("field")
+                if isinstance(node, str) and isinstance(field_name, str):
+                    targets.add((node, field_name))
+        if targets:
+            parsed[key] = targets
+    return parsed
+
+
+def _bindings_support_r2v(inputs: dict[str, set[tuple[str, str]]] | None) -> bool:
+    if not inputs:
+        return False
+    excluded = inputs.get("image", set())
+    for param in _R2V_REFERENCE_PARAMS:
+        targets = inputs.get(param)
+        if targets and (targets - excluded):
+            return True
+    return False
+
+
+def _inspect_workflow_capabilities(project: Project) -> WorkflowCapabilitiesOut:
+    """Detect R2V video, latent-refine upscale, and available workflows for a project."""
+    workflows_map = project.config.comfy.workflows
+    wf_dir = project.path(project.config.comfy.workflows_dir)
+    available: list[str] = []
+    if wf_dir.is_dir() and not wf_dir.is_symlink():
+        for entry in sorted(wf_dir.iterdir()):
+            if (
+                not entry.is_symlink()
+                and entry.is_file()
+                and not entry.name.startswith("demo_")
+                and _SAFE_BINDINGS_FILENAME_RE.match(entry.name)
+            ):
+                available.append(entry.name)
+
+    lipsync_inputs = (
+        _read_bindings_inputs(project, workflows_map["lipsync"])
+        if "lipsync" in workflows_map
+        else None
+    )
+    i2v_inputs = (
+        _read_bindings_inputs(project, workflows_map["i2v"]) if "i2v" in workflows_map else None
+    )
+
+    upscale_configured = "upscale" in workflows_map
+    upscale_ready = False
+    upscale_latent_refine = False
+    if upscale_configured:
+        upscale_inputs = _read_bindings_inputs(project, workflows_map["upscale"])
+        if upscale_inputs:
+            upscale_latent_refine = any(
+                k in upscale_inputs for k in ("audio", "image", "negative_prompt")
+            )
+        with suppress(MVDError):
+            loaded = load_templates(project, ["upscale"])
+            upscale_tpl = loaded.get("upscale")
+            if upscale_tpl is not None:
+                upscale_ready = True
+                upscale_latent_refine = (
+                    upscale_tpl.accepts("audio")
+                    or upscale_tpl.accepts("image")
+                    or upscale_tpl.accepts("negative_prompt")
+                )
+
+    return WorkflowCapabilitiesOut(
+        r2v_lipsync=_bindings_support_r2v(lipsync_inputs),
+        r2v_i2v=_bindings_support_r2v(i2v_inputs),
+        upscale_configured=upscale_configured,
+        upscale_ready=upscale_ready,
+        upscale_latent_refine=upscale_latent_refine,
+        available_workflows=available,
+    )
+
+
+def _preview_is_param_free(
+    tpl: WorkflowTemplate,
+    used_params: set[str],
+    used_targets: set[tuple[str, str]],
+    param: str,
+) -> bool:
+    if param in used_params or not tpl.accepts(param):
+        return False
+    targets = {(t.node, t.field) for t in tpl.bindings.inputs.get(param, ())}
+    return bool(targets) and targets.isdisjoint(used_targets)
+
+
+def _has_preview_plate(
+    project: Project,
+    manifest: Manifest,
+    shot: Shot,
+    tpl: WorkflowTemplate | None,
+    *,
+    require_shows_singer: bool = False,
+    exclude_param: str | None = None,
+) -> bool:
+    """Mirror ``ShotRunner._plate_for`` across single plates and multi-angle turnaround panels."""
+    if tpl is not None:
+        if not _has_distinct_ref_target(tpl, "set_image", exclude_param=exclude_param):
+            return False
+    elif exclude_param is not None:
+        return False
+    if require_shows_singer and not shot.type.shows_singer:
+        return False
+    scene = manifest.visual_bible.find_set(shot.setting)
+    if scene is None:
+        return False
+    angle = mvd_plates.select_plate_angle(shot, scene)
+    candidates: list[str] = []
+    if angle and angle in scene.panels:
+        candidates.append(scene.panels[angle])
+    if scene.plate:
+        candidates.append(scene.plate)
+    if "wide" in scene.panels:
+        candidates.append(scene.panels["wide"])
+    candidates.extend(scene.panels.values())
+    return any(project.path(rel).is_file() for rel in dict.fromkeys(candidates))
+
+
+def _preview_bound_reference_pairs(
+    project: Project,
+    manifest: Manifest,
+    shot: Shot,
+    tpl: WorkflowTemplate | None,
+    *,
+    plate_attached: bool,
+    exclude_param: str | None = None,
+) -> list[tuple[str, str]]:
+    """Mirror ``ShotRunner._collect_reference_paths`` ``(param, role)`` pairs."""
+    if tpl is None:
+        return []
+    bound_refs: list[tuple[str, str]] = []
+    used_targets: set[tuple[str, str]] = set()
+
+    def _can_bind(param: str) -> bool:
+        if not _has_distinct_ref_target(tpl, param, exclude_param=exclude_param):
+            return False
+        targets = tpl.bindings.inputs.get(param, ())
+        return bool(targets) and not any((t.node, t.field) in used_targets for t in targets)
+
+    def _append_ref(param: str, role: str) -> None:
+        bound_refs.append((param, role))
+        for target in tpl.bindings.inputs.get(param, ()):
+            used_targets.add((target.node, target.field))
+
+    def _append_set_plate() -> None:
+        if plate_attached and _can_bind("set_image"):
+            _append_ref("set_image", "set_image")
+
+    if shot.type.shows_singer:
+        character = manifest.shot_character(shot)
+        reference = character.reference_for(shot.wardrobe)
+        front = reference.panel("front") if reference else None
+        face_rel = reference.panel("face") if reference else None
+        raw_prompt = shot.still.prompt_override or shot.still_prompt
+        is_rear_view = shot.type is not ShotType.LIPSYNC and mvd_prompts.is_rear_view_prompt(
+            raw_prompt
+        )
+        is_profile_view = shot.type is ShotType.PERFORMANCE and mvd_prompts.is_profile_view_prompt(
+            raw_prompt
+        )
+        is_hands_detail = (
+            shot.type is ShotType.PERFORMANCE
+            and shot.framing is Framing.CLOSE_UP
+            and mvd_prompts.is_hands_detail_prompt(raw_prompt)
+        )
+        avoid_frontal_face = is_rear_view or is_profile_view or is_hands_detail
+        front_path: Path | None = None
+
+        def _first_existing_panel(ref_set: Any, names: tuple[str, ...]) -> str | None:
+            if ref_set is None:
+                return None
+            for panel_name in names:
+                rel = ref_set.panel(panel_name)
+                if rel is not None and project.path(rel).is_file():
+                    return str(rel)
+            return None
+
+        if _can_bind("reference_image") and front:
+            use_face = (
+                not avoid_frontal_face
+                and project.config.reference.closeup_face_panel
+                and shot.framing is Framing.CLOSE_UP
+                and not _can_bind("reference_face")
+                and not _can_bind("reference_image_2")
+                and face_rel is not None
+                and project.path(face_rel).is_file()
+            )
+            if is_rear_view:
+                primary_panel = (
+                    _first_existing_panel(reference, ("back", "profile", "front")) or front
+                )
+            elif is_profile_view:
+                primary_panel = (
+                    _first_existing_panel(reference, ("profile", "three_quarter", "front")) or front
+                )
+            elif use_face and face_rel is not None:
+                primary_panel = face_rel
+            else:
+                primary_panel = front
+            if project.path(primary_panel).is_file():
+                front_path = project.path(primary_panel)
+                _append_ref("reference_image", "reference_image")
+
+        has_face_ref = False
+        if reference is not None:
+            extra_angles = (
+                ("profile", "three_quarter")
+                if avoid_frontal_face
+                else ("profile", "three_quarter", "face")
+            )
+            for angle in extra_angles:
+                param = f"reference_{angle}"
+                panel_rel = reference.panel(angle)
+                if panel_rel and _can_bind(param) and project.path(panel_rel).is_file():
+                    _append_ref(param, param)
+                    if angle == "face":
+                        has_face_ref = True
+
+        visible = manifest.visible_characters(shot)
+        if (
+            len(visible) == 1
+            and not has_face_ref
+            and reference is not None
+            and face_rel
+            and _can_bind("reference_image_2")
+            and not avoid_frontal_face
+        ):
+            face_path = project.path(face_rel)
+            same_as_front = front_path is not None and face_path.resolve() == front_path.resolve()
+            if not same_as_front and face_path.is_file():
+                _append_ref("reference_image_2", "reference_face")
+
+        _append_set_plate()
+
+        if len(visible) > 1:
+            for idx, (_, sec_char, sec_state) in enumerate(visible[1:], start=2):
+                param = f"reference_image_{idx}"
+                sec_ref = sec_char.reference_for(sec_state)
+                sec_path: Path | None = None
+                if _can_bind(param):
+                    if is_rear_view:
+                        sec_panel = _first_existing_panel(sec_ref, ("back", "profile", "front"))
+                    elif is_profile_view:
+                        sec_panel = _first_existing_panel(
+                            sec_ref, ("profile", "three_quarter", "front")
+                        )
+                    else:
+                        sec_panel = sec_ref.panel("front") if sec_ref else None
+                    if sec_panel:
+                        candidate = project.path(sec_panel)
+                        if candidate.is_file():
+                            sec_path = candidate
+                            _append_ref(param, param)
+                face_param = f"reference_image_{idx}_face"
+                if not avoid_frontal_face and sec_ref is not None and _can_bind(face_param):
+                    sec_face = sec_ref.panel("face")
+                    if sec_face:
+                        sec_face_path = project.path(sec_face)
+                        same_as_primary = (
+                            sec_path is not None and sec_face_path.resolve() == sec_path.resolve()
+                        )
+                        if not same_as_primary and sec_face_path.is_file():
+                            _append_ref(face_param, face_param)
+    else:
+        _append_set_plate()
+    return bound_refs
+
+
+def _preview_bound_references(
+    project: Project,
+    manifest: Manifest,
+    shot: Shot,
+    tpl: WorkflowTemplate | None,
+    *,
+    plate_attached: bool,
+    exclude_param: str | None = None,
+) -> list[str]:
+    """Mirror ``ShotRunner._collect_reference_paths`` prompt roles for still and R2V previews."""
+    return [
+        role
+        for _, role in _preview_bound_reference_pairs(
+            project,
+            manifest,
+            shot,
+            tpl,
+            plate_attached=plate_attached,
+            exclude_param=exclude_param,
+        )
+    ]
+
+
+def _preview_bound_still_references(
+    project: Project,
+    manifest: Manifest,
+    shot: Shot,
+    still_tpl: WorkflowTemplate | None,
+    *,
+    plate_attached: bool,
+) -> list[str]:
+    """Mirror ``ShotRunner._still_reference_paths`` prompt roles for accurate prompt previews."""
+    if not shot.type.shows_singer:
+        return []
+    return _preview_bound_references(
+        project,
+        manifest,
+        shot,
+        still_tpl,
+        plate_attached=plate_attached,
+    )
+
+
+def _preview_sketch_binding_param(
+    shot: Shot,
+    tpl: WorkflowTemplate,
+    existing_pairs: Sequence[tuple[str, str]],
+) -> str | None:
+    """Mirror ``ShotRunner._sketch_binding`` parameter selection without uploading."""
+    used_params = {param for param, _ in existing_pairs}
+    used_targets = {
+        (t.node, t.field) for param in used_params for t in tpl.bindings.inputs.get(param, ())
+    }
+    if _preview_is_param_free(tpl, used_params, used_targets, "sketch_image"):
+        return "sketch_image"
+    if not shot.type.shows_singer and _preview_is_param_free(
+        tpl, used_params, used_targets, "reference_image"
+    ):
+        return "reference_image"
+    for idx in range(2, 11):
+        slot = f"reference_image_{idx}"
+        if _preview_is_param_free(tpl, used_params, used_targets, slot):
+            return slot
+    return None
+
+
+def _preview_prop_slots(tpl: WorkflowTemplate | None) -> list[str]:
+    if tpl is None:
+        return []
+    slots: list[tuple[int, str]] = []
+    for name in tpl.bindings.inputs:
+        if name == "prop_image":
+            slots.append((1, name))
+        elif name.startswith("prop_image_"):
+            suffix = name[len("prop_image_") :]
+            if suffix.isascii() and suffix.isdigit() and not suffix.startswith("0"):
+                slot_num = int(suffix)
+                if slot_num >= 2:
+                    slots.append((slot_num, name))
+    slots.sort(key=lambda item: item[0])
+    return [name for _, name in slots]
+
+
+def _preview_bind_props(
+    project: Project,
+    manifest: Manifest,
+    shot: Shot,
+    tpl: WorkflowTemplate | None,
+    existing_pairs: Sequence[tuple[str, str]],
+    *,
+    exclude_param: str | None = None,
+) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    prop_items = [
+        p
+        for p in manifest.visual_bible.resolve_props(shot.props)
+        if p.plate and project.path(p.plate).is_file()
+    ]
+    if not prop_items or tpl is None:
+        return [], {}
+    prop_slots = _preview_prop_slots(tpl)
+    if not prop_slots:
+        return [], {}
+    used_params = {param for param, _ in existing_pairs}
+    if exclude_param:
+        used_params.add(exclude_param)
+    used_targets = {
+        (t.node, t.field) for param in used_params for t in tpl.bindings.inputs.get(param, ())
+    }
+    bound_pairs: list[tuple[str, str]] = []
+    bound_names: dict[str, str] = {}
+    prop_iter = iter(prop_items)
+    for slot in prop_slots:
+        if not _preview_is_param_free(tpl, used_params, used_targets, slot):
+            continue
+        try:
+            prop = next(prop_iter)
+        except StopIteration:
+            break
+        used_params.add(slot)
+        used_targets.update((t.node, t.field) for t in tpl.bindings.inputs.get(slot, ()))
+        bound_pairs.append((slot, slot))
+        bound_names[slot] = prop.name
+    return bound_pairs, bound_names
+
+
+def _compose_prompts_for_manifest(
+    project: Project, manifest: Manifest
+) -> dict[str, ComposedShotPrompts]:
+    composed: dict[str, ComposedShotPrompts] = {}
+    notation = project.config.comfy.reference_notation
+    pin_character_details = project.config.planning.pin_character_details
+    templates: dict[str, WorkflowTemplate] = {}
+    for wf_name in ("still", "t2i", "lipsync", "i2v"):
+        if wf_name in project.config.comfy.workflows:
+            with suppress(MVDError):
+                templates.update(load_templates(project, [wf_name]))
+
+    for shot in manifest.shots:
+        still_tpl = templates.get("still" if shot.type.shows_singer else "t2i")
+        plate_attached = _has_preview_plate(
+            project, manifest, shot, still_tpl, require_shows_singer=True
+        )
+        still_pairs = (
+            _preview_bound_reference_pairs(
+                project, manifest, shot, still_tpl, plate_attached=plate_attached
+            )
+            if shot.type.shows_singer
+            else []
+        )
+        bound_still_props, bound_still_prop_names = _preview_bind_props(
+            project, manifest, shot, still_tpl, still_pairs
+        )
+        if bound_still_props:
+            still_pairs = [*still_pairs, *bound_still_props]
+        props_attached = bool(bound_still_props)
+        sketch_on_disk = bool(shot.sketch_image and project.path(shot.sketch_image).is_file())
+        sketch_attached = False
+        if sketch_on_disk:
+            if still_tpl is None:
+                sketch_attached = True
+            else:
+                sketch_param = _preview_sketch_binding_param(shot, still_tpl, still_pairs)
+                if sketch_param is not None:
+                    still_pairs = [*still_pairs, (sketch_param, "sketch_image")]
+                    sketch_attached = True
+
+        bound_refs = [role for _, role in still_pairs]
+        still_text = mvd_prompts.compose_still_prompt(
+            manifest,
+            shot,
+            plate_attached=plate_attached,
+            props_attached=props_attached,
+            reference_notation=notation,
+            bound_references=bound_refs or None,
+            bound_prop_names=bound_still_prop_names or None,
+            sketch_attached=sketch_attached,
+            sketch_guidance=shot.sketch_guidance.strip() or None,
+            pin_character_details=pin_character_details,
+        )
+
+        video_tpl = templates.get("lipsync" if shot.type is ShotType.LIPSYNC else "i2v")
+        has_audio_video = bool(
+            video_tpl
+            and (
+                (shot.type is ShotType.LIPSYNC and video_tpl.accepts("audio_video"))
+                or "audio_video" in video_tpl.bindings.required
+            )
+        )
+        previz_attached = bool(
+            shot.previz_video
+            and video_tpl
+            and video_tpl.accepts("previz_video")
+            and project.path(shot.previz_video).is_file()
+        )
+        video_plate_attached = _has_preview_plate(
+            project, manifest, shot, video_tpl, require_shows_singer=False, exclude_param="image"
+        )
+        video_pairs = _preview_bound_reference_pairs(
+            project,
+            manifest,
+            shot,
+            video_tpl,
+            plate_attached=video_plate_attached,
+            exclude_param="image",
+        )
+        bound_video_props, bound_video_prop_names = _preview_bind_props(
+            project, manifest, shot, video_tpl, video_pairs, exclude_param="image"
+        )
+        if bound_video_props:
+            video_pairs = [*video_pairs, *bound_video_props]
+        if (
+            shot.draft_grid_sheet
+            and project.path(shot.draft_grid_sheet).is_file()
+            and video_tpl is not None
+        ):
+            used_video_params = {param for param, _ in video_pairs} | {"image"}
+            used_video_targets = {
+                (t.node, t.field)
+                for param in used_video_params
+                for t in video_tpl.bindings.inputs.get(param, ())
+            }
+            if _preview_is_param_free(
+                video_tpl, used_video_params, used_video_targets, "draft_grid_image"
+            ):
+                video_pairs = [*video_pairs, ("draft_grid_image", "draft_grid_image")]
+            elif shot.allow_cuts:
+                for idx in range(2, 11):
+                    slot = f"reference_image_{idx}"
+                    if _preview_is_param_free(
+                        video_tpl, used_video_params, used_video_targets, slot
+                    ):
+                        video_pairs = [*video_pairs, (slot, "draft_grid_image")]
+                        break
+        video_bound_refs = [role for _, role in video_pairs]
+        motion_text = mvd_prompts.compose_motion_prompt(
+            manifest,
+            shot,
+            video_config=project.config.video,
+            reference_notation=notation,
+            has_audio_video=has_audio_video,
+            previz_attached=previz_attached,
+            bound_references=video_bound_refs or None,
+            bound_prop_names=bound_video_prop_names or None,
+            pin_character_details=pin_character_details,
+        )
+        composed[shot.id] = ComposedShotPrompts(
+            shot_id=shot.id,
+            composed_still_prompt=still_text,
+            composed_motion_prompt=motion_text,
+        )
+    return composed
+
+
+_VISION_SHORTHAND_TARGETS: dict[str, str] = {
+    "vision_spec": "vision_spec_hard_min",
+    "vision_artifacts": "vision_hard_min",
+    "vision_character": "vision_character_hard_min",
+}
+_DEFAULT_IMAGE_QC = ImageQCConfig()
+_DEFAULT_VIDEO_QC = VideoQCConfig()
+
+
+def _serialize_optional_llm_config(cfg: LLMConfig | None) -> OptionalLlmConfig | None:
+    if cfg is None or not cfg.enabled:
+        return None
+    return OptionalLlmConfig(
+        provider=cfg.provider,
+        model=cfg.model,
+        base_url=cfg.base_url,
+        stream=bool(cfg.stream),
+    )
+
+
+def _build_optional_llm_config(
+    spec: OptionalLlmConfig | None,
+    *,
+    field_label: str,
+    environ: Mapping[str, str] | None = None,
+) -> LLMConfig | None:
+    """Validate and convert an API ``OptionalLlmConfig`` into an ``mvdirector.config.LLMConfig``."""
+    if spec is None:
+        return None
+    provider = spec.provider
+    model = studio_settings.validate_llm_model_name(spec.model or "", f"{field_label}.model")
+    if not model and provider == DEFAULT_LLM_PROVIDER:
+        model = "gemma3:12b"
+    base_url = (
+        studio_settings.validate_llm_base_url(spec.base_url)
+        if spec.base_url and spec.base_url.strip()
+        else None
+    )
+    eff_env = studio_settings.build_llm_environ() if environ is None else environ
+    api_key_env: str | None = None
+    if (
+        provider == "openai_compatible"
+        and eff_env.get("MVD_LLM_KEY")
+        and _same_studio_llm_origin(studio_settings.load_studio_settings(), base_url)
+    ):
+        api_key_env = "MVD_LLM_KEY"
+    payload: dict[str, Any] = {
+        "enabled": True,
+        "provider": provider,
+        "base_url": base_url,
+        "api_key_env": api_key_env,
+        "stream": bool(spec.stream) if provider in ("openai", "openai_compatible") else False,
+    }
+    if model:
+        payload["model"] = model
+    try:
+        return LLMConfig.model_validate(payload, context={"environ": eff_env})
+    except (ValidationError, MVDError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid {field_label}: {redact_data_paths(str(exc))}",
+        ) from exc
+
+
+def _apply_studio_aux_llms(config: ProjectConfig, stored: studio_settings.StudioSettings) -> None:
+    """Copy Studio-wide Vision QC LLM and native audio-listening defaults into ``config``."""
+    config.planning.audio_listen = stored.audio_listen
+    eff_env = studio_settings.build_llm_environ(stored)
+    if stored.qc_llm_provider:
+        try:
+            config.qc.llm = _build_optional_llm_config(
+                OptionalLlmConfig(
+                    provider=stored.qc_llm_provider,
+                    model=stored.qc_llm_model,
+                    base_url=stored.qc_llm_base_url,
+                    stream=stored.qc_llm_stream,
+                ),
+                field_label="qc_llm",
+                environ=eff_env,
+            )
+        except HTTPException as exc:
+            logger.warning("Skipping invalid studio qc_llm default: %s", exc.detail)
+    if stored.audio_llm_provider:
+        try:
+            config.planning.audio_llm = _build_optional_llm_config(
+                OptionalLlmConfig(
+                    provider=stored.audio_llm_provider,
+                    model=stored.audio_llm_model,
+                    base_url=stored.audio_llm_base_url,
+                    stream=stored.audio_llm_stream,
+                ),
+                field_label="audio_llm",
+                environ=eff_env,
+            )
+        except HTTPException as exc:
+            logger.warning("Skipping invalid studio audio_llm default: %s", exc.detail)
+
+
+def _apply_vision_threshold_shorthand(
+    cfg: ProjectConfig, shorthand: str, value: float | None
+) -> bool:
+    """Update a Vision QC shorthand and propagate to both image and video hard minimums.
+
+    Sending ``None`` when the shorthand is already ``None`` is a strict no-op so hand-tuned
+    per-media ``qc.image.*`` / ``qc.video.*`` thresholds in ``project.yaml`` are preserved.
+    """
+    current = getattr(cfg.qc, shorthand)
+    if value is None and current is None:
+        return False
+    target_attr = _VISION_SHORTHAND_TARGETS[shorthand]
+    changed = False
+    if current != value:
+        setattr(cfg.qc, shorthand, value)
+        changed = True
+    img_target = getattr(_DEFAULT_IMAGE_QC, target_attr) if value is None else value
+    vid_target = getattr(_DEFAULT_VIDEO_QC, target_attr) if value is None else value
+    if getattr(cfg.qc.image, target_attr) != img_target:
+        setattr(cfg.qc.image, target_attr, img_target)
+        changed = True
+    if getattr(cfg.qc.video, target_attr) != vid_target:
+        setattr(cfg.qc.video, target_attr, vid_target)
+        changed = True
+    return changed
+
+
+def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
+    """Build the API view of mvdirector 0.8+ pipeline knobs from ProjectConfig."""
+    return PipelineSettings(
+        vocals=config.planning.vocals,
+        closeup_face_panel=config.reference.closeup_face_panel,
+        llm_stream=config.llm.stream,
+        phrase_dp_slicing=config.video.phrase_dp_slicing,
+        prefer_vocal_onset=config.video.prefer_vocal_onset,
+        min_clip_seconds=config.video.min_clip_seconds,
+        broll_min_clip_seconds=config.video.broll_min_clip_seconds,
+        audio_listen=config.planning.audio_listen,
+        audio_llm=_serialize_optional_llm_config(config.planning.audio_llm),
+        max_props=config.planning.max_props,
+        opening_seconds=config.planning.opening_seconds,
+        pin_character_details=config.planning.pin_character_details,
+        audio_vae_offset_seconds=config.video.audio_vae_offset_seconds,
+        audio_mirror_pad=config.video.audio_mirror_pad,
+        sync_delay_compensation=config.video.sync_delay_compensation,
+        lipsync_min_confidence=config.qc.video.lipsync_min_confidence,
+        desync_face_fraction_min=config.qc.video.desync_face_fraction_min,
+        transition=config.video.transition,
+        transition_seconds=config.video.transition_seconds,
+        color_grade=config.video.color_grade,
+        film_grain=config.video.film_grain,
+        color_drift_correction=config.video.color_drift_correction,
+        strip_metadata=config.video.strip_metadata,
+        encoder=config.video.encoder,
+        assembly_workers=config.video.assembly_workers,
+        assembly_intercut=config.video.assembly_intercut,
+        assembly_intercut_min_intensity=config.video.assembly_intercut_min_intensity,
+        assembly_intercut_anticipation_frames=config.video.assembly_intercut_anticipation_frames,
+        qc_llm=_serialize_optional_llm_config(config.qc.llm),
+        vision_identity=config.qc.vision_identity,
+        vision_spec=config.qc.vision_spec,
+        vision_artifacts=config.qc.vision_artifacts,
+        vision_character=config.qc.vision_character,
+        vision_blind_observer=config.qc.vision_blind_observer,
+        opening_threshold_margin=config.qc.opening_threshold_margin,
+        opening_extra_attempts=config.retry.opening_extra_attempts,
+        keep_still_on_video_fail=config.retry.keep_still_on_video_fail,
+        max_still_restarts=config.retry.max_still_restarts,
+        in_place_repair=config.retry.in_place_repair,
+        lipsync_fallback_mode=config.retry.lipsync_fallback_mode,
+        smart_cutaway_rescue=config.retry.smart_cutaway_rescue,
+        smart_cutaway_max_correlation=config.retry.smart_cutaway_max_correlation,
+        keep_vision_passing_lipsync=getattr(config.retry, "keep_vision_passing_lipsync", None),
+        cleanup_after_download=getattr(config.comfy, "cleanup_after_download", None),
+        reference_notation=config.comfy.reference_notation,
+        lipsync_workflow=config.comfy.workflows.get("lipsync"),
+        upscale_workflow=config.comfy.workflows.get("upscale"),
+        i2v_fps=config.video.i2v_fps,
+        nag_enabled=config.comfy.nag_enabled,
+        cache_enabled=config.comfy.cache_enabled,
+        dedup_uploads=config.comfy.dedup_uploads,
+        sort_batch_for_cache=config.comfy.sort_batch_for_cache,
+        min_free_vram_gb=config.comfy.min_free_vram_gb,
+        max_prompt_chars=config.comfy.max_prompt_chars,
+        mix_visual_source=config.mix.visual_source,
+        mix_clips_per_segment=config.mix.clips_per_segment,
+        mix_clip_seconds=config.mix.clip_seconds,
+        mix_xfade_seconds=config.mix.xfade_seconds,
+        mix_loop_blend=config.mix.loop_blend,
+        mix_beat_pulse=config.mix.beat_pulse,
+        mix_hud_enabled=config.mix.hud.enabled,
+        mix_hud_show_title=config.mix.hud.show_title,
+        mix_hud_watermark=config.mix.hud.watermark,
+        mix_hud_show_spectrum=config.mix.hud.show_spectrum,
+        mix_hud_position=config.mix.hud.position,
+    )
+
+
+def _list_candidate_files(project: Project, folder: Path) -> list[str]:
+    if not folder.is_dir():
+        return []
+    files = sorted(
+        p
+        for p in folder.iterdir()
+        if p.is_file()
+        and p.suffix.lower() in {".png", ".jpg", ".mp4"}
+        and not p.name.endswith("_seed_input.png")
+    )
+    return [project.rel(p) for p in files]
+
+
+def _is_placeholder_lyrics(text: str) -> bool:
+    """Return True if ``text`` is the unmodified mvdirector scaffold lyrics template."""
+    return (
+        "Replace this file with your lyrics, one line per sung line" in text
+        and "Paste the same lyrics you gave Suno" in text
+    )
+
+
+def _open_project_for_read(root: Path) -> Project:
+    """Open a project workspace for read-only inspection or settings updates."""
+    return open_local_project(root, read_only=True)
+
+
+def _read_optional_text(path: Path | None, *, encoding: str = "utf-8") -> str | None:
+    if path is None:
+        return None
+    try:
+        return path.read_text(encoding=encoding)
+    except FileNotFoundError:
+        return None
+
+
+def _safe_title(title: str) -> str:
+    """Convert a project title into a collision-safe ASCII filename stem."""
+    return "".join(c if c.isalnum() else "_" for c in title).strip("_") or "video"
+
+
+def build_project_detail(project_id: str) -> ProjectDetail:
+    try:
+        return _build_project_detail_unlocked(project_id)
+    except FileNotFoundError:
+        # If a concurrent DELETE removed both the DB row and workspace, get_project_row raises 404.
+        # If the DB row still exists, re-raise so a genuinely corrupt workspace is not masked.
+        get_project_row(project_id)
+        raise
+
+
+def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
+    meta = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    root = project.root
+    inp = project.config.inputs
+
+    mix_file = project.path(inp.mix)
+    vocals_rel = (inp.vocals or "").strip()
+    vocals_file = project.path(vocals_rel) if vocals_rel else None
+    drums_file = project.path(inp.drums) if inp.drums else (root / "inputs" / "drums.wav")
+    lyrics_rel = (inp.lyrics or "").strip()
+    lyrics_file = project.path(lyrics_rel) if lyrics_rel else None
+    style_file = project.path(inp.style)
+
+    tracklist_rel: str | None = inp.tracklist.strip() if inp.tracklist else None
+    tracklist_file = project.path(tracklist_rel) if tracklist_rel else None
+    raw_tracklist = _read_optional_text(tracklist_file, encoding="utf-8-sig")
+    has_tracklist = raw_tracklist is not None
+    tracklist_text = raw_tracklist or ""
+
+    raw_lyrics = _read_optional_text(lyrics_file) or ""
+    lyrics_text = "" if _is_placeholder_lyrics(raw_lyrics) else raw_lyrics
+    style_text = _read_optional_text(style_file) or ""
+    style_ref_paths = style_refs.list_style_references(project)
+    style_ref_notes = (
+        style_refs.synthesize_style_notes(
+            project,
+            demo_mode=meta["demo_mode"],
+            music_style=meta["music_style"],
+            director_guidance=meta["director_guidance"],
+            use_llm=False,
+            project_id=project_id,
+        )
+        if style_ref_paths
+        else ""
+    )
+
+    stems_dir = project.path(inp.stems_dir) if inp.stems_dir.strip() else None
+    discovered_stems = (
+        mvd_stem_pack.discover_stems(stems_dir)
+        if stems_dir is not None and stems_dir != project.root
+        else []
+    )
+    stem_items = [
+        StemPackItem(
+            id=stem.id,
+            name=stem.name,
+            role=stem.role,
+            path=project.rel(stem.path),
+        )
+        for stem in discovered_stems
+    ]
+
+    tracklist_path_str: str | None = None
+    has_tracklist = False
+    if inp.tracklist:
+        try:
+            tl_file = project.path(inp.tracklist)
+            if tl_file.is_file():
+                has_tracklist = True
+                tracklist_path_str = project.rel(tl_file)
+        except MVDError:
+            has_tracklist = False
+
+    polish_state = audio_polish.read_polish_status(project)
+    exclusions = normalize_exclusions(inp.exclusions)
+    inputs_status = InputsStatus(
+        has_mix=mix_file.is_file(),
+        mix_path=project.rel(mix_file) if mix_file.is_file() else None,
+        has_vocals=bool(vocals_file is not None and vocals_file.is_file()),
+        has_drums=drums_file.is_file(),
+        has_lyrics=bool(lyrics_text.strip()),
+        has_style=bool(
+            meta["music_style"].strip()
+            or meta["director_guidance"].strip()
+            or style_ref_paths
+            or exclusions
+        ),
+        has_tracklist=has_tracklist,
+        tracklist_path=tracklist_path_str or (tracklist_rel if has_tracklist else None),
+        tracklist_text=tracklist_text,
+        lyrics_text=lyrics_text,
+        style_text=style_text,
+        music_style=meta["music_style"],
+        director_guidance=meta["director_guidance"],
+        exclusions=exclusions,
+        style_references=style_ref_paths,
+        style_reference_descriptions=style_refs.load_style_reference_descriptions(project),
+        style_reference_notes=style_ref_notes,
+        max_style_ref_images=get_settings().max_style_ref_images,
+        stems=stem_items,
+        audio_polished=bool(polish_state["polished"]),
+        audio_polish_preset=polish_state["preset"],
+        audio_original_lufs=polish_state["original_lufs"],
+        audio_polished_lufs=polish_state["polished_lufs"],
+        audio_polished_at=polish_state["polished_at"],
+    )
+
+    analysis: Analysis | None = None
+    try:
+        analysis = project.load_analysis()
+    except MVDError:
+        analysis = None
+
+    manifest: Manifest | None = None
+    composed_prompts: dict[str, ComposedShotPrompts] = {}
+    qc_markdown: str | None = None
+    cached_segments_count = 0
+    chapters_sidecar_path: str | None = None
+    youtube_chapters_text: str | None = None
+    youtube_chapters_warnings: list[str] = []
+
+    if project.state.has_manifest():
+        try:
+            _, manifest = mvd_api.load_status(project)
+            composed_prompts = _compose_prompts_for_manifest(project, manifest)
+            qc_markdown = mvd_api.qc_report(project, markdown=True)
+            if manifest.mode is ProjectMode.MIX and manifest.chapters:
+                assembled_rel = meta.get("assembled_video_path") or ""
+                is_draft_cut = not assembled_rel or "_draft." in assembled_rel
+                cached_segments_count = mix_assemble.cached_segment_count(
+                    project, manifest, draft=is_draft_cut
+                )
+                yt_text, yt_warns = format_youtube_chapters(manifest.chapters, manifest.duration)
+                youtube_chapters_text = yt_text
+                youtube_chapters_warnings = yt_warns
+
+                final_raw = meta.get("final_render")
+                candidate_outputs: list[str] = []
+                if isinstance(final_raw, dict) and isinstance(final_raw.get("output_path"), str):
+                    candidate_outputs.append(final_raw["output_path"])
+                if assembled_rel:
+                    candidate_outputs.append(assembled_rel)
+                for out_rel in candidate_outputs:
+                    with suppress(MVDError):
+                        sidecar = mix_assemble.chapters_sidecar_path(project.path(out_rel))
+                        if sidecar.is_file():
+                            chapters_sidecar_path = project.rel(sidecar)
+                            break
+        except MVDError:
+            manifest = None
+
+    if chapters_sidecar_path is None and meta["assembled_video_path"]:
+        with suppress(MVDError):
+            sidecar_candidate = project.path(meta["assembled_video_path"]).with_suffix(
+                ".chapters.txt"
+            )
+            if sidecar_candidate.is_file():
+                chapters_sidecar_path = project.rel(sidecar_candidate)
+    effective_mode = project.config.mode
+
+    return ProjectDetail(
+        id=meta["id"],
+        title=meta["title"],
+        mode=effective_mode,
+        auto_tune=project.config.auto_tune,
+        music_style=meta["music_style"],
+        director_guidance=meta["director_guidance"],
+        exclusions=exclusions,
+        demo_mode=meta["demo_mode"],
+        stage=meta["stage"],
+        prompts_approved=meta["prompts_approved"],
+        video_prompts_approved=meta["video_prompts_approved"],
+        still_approvals=meta["still_approvals"],
+        video_approvals=meta["video_approvals"],
+        last_events=meta["last_events"],
+        assembled_video_path=meta["assembled_video_path"],
+        final_render=(
+            FinalRenderJob.model_validate(meta["final_render"])
+            if meta.get("final_render")
+            else None
+        ),
+        autopilot=(
+            AutopilotJob.model_validate(meta["autopilot"]) if meta.get("autopilot") else None
+        ),
+        max_lipsync_share=project.config.planning.max_lipsync_share,
+        video_style=project.config.planning.video_style,
+        pipeline_settings=_extract_pipeline_settings(project.config),
+        workflow_capabilities=_inspect_workflow_capabilities(project),
+        comfy_url=project.config.comfy.base_url,
+        llm_provider=project.config.llm.provider,
+        llm_model=project.config.llm.model,
+        llm_base_url=project.config.llm.base_url,
+        llm_enabled=project.config.llm.enabled,
+        llm_stream=project.config.llm.stream,
+        lipsync_backend=project.config.qc.lipsync_backend,
+        mix_config=project.config.mix,
+        cached_segments_count=cached_segments_count,
+        chapters_sidecar_path=chapters_sidecar_path,
+        youtube_chapters_text=youtube_chapters_text,
+        youtube_chapters_warnings=youtube_chapters_warnings,
+        created_at=meta["created_at"],
+        updated_at=meta["updated_at"],
+        inputs=inputs_status,
+        analysis=analysis,
+        manifest=manifest,
+        plan_id=_plan_id(project, manifest) if manifest is not None else None,
+        still_chosen_at=_read_still_choices(project) if manifest is not None else {},
+        composed_prompts=composed_prompts,
+        reference_candidates=_list_candidate_files(project, project.reference_dir),
+        plate_candidates=_list_candidate_files(project, project.plates_dir),
+        prop_candidates=_list_candidate_files(project, project.props_dir),
+        opening_shot_ids=(
+            [
+                s.id
+                for s in manifest.shots
+                if s.is_opening_at(project.config.planning.opening_seconds)
+            ]
+            if manifest is not None
+            else []
+        ),
+        qc_report_markdown=qc_markdown,
+    )
+
+
+def _atomic_replace(tmp_path: Path, target_path: Path) -> None:
+    try:
+        os.replace(tmp_path, target_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _strip_audio_to_wav(
+    source_path: Path,
+    target_wav: Path,
+    *,
+    sample_rate: int | None = None,
+    channels: int | None = None,
+) -> None:
+    """Decode ``source_path`` with FFmpeg and write a clean metadata-free PCM16 WAV atomically."""
+    target_wav.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = target_wav.with_name(f".conv_{uuid.uuid4().hex[:8]}.wav")
+    cmd: list[str] = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        str(source_path),
+        "-map",
+        "0:a:0",
+        "-map_metadata",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-vn",  # Strip embedded cover art / video tracks from MP3/M4A containers.
+    ]
+    if channels is not None:
+        cmd.extend(["-ac", str(channels)])
+    if sample_rate is not None:
+        cmd.extend(["-ar", str(sample_rate)])
+    cmd.extend(["-c:a", "pcm_s16le", str(tmp_out)])
+    try:
+        subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        _atomic_replace(tmp_out, target_wav)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="FFmpeg is not installed on the server.",
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Audio conversion timed out.",
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        logging.getLogger(__name__).warning(
+            "FFmpeg failed to decode uploaded audio (%s): %s",
+            source_path.name,
+            (exc.stderr or "").strip(),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Could not decode uploaded audio file. "
+                "Please upload a valid WAV, MP3, FLAC, or M4A track."
+            ),
+        ) from exc
+    finally:
+        tmp_out.unlink(missing_ok=True)
+
+
+def _convert_audio_to_wav(source_path: Path, target_wav: Path, *, sample_rate: int = 44100) -> None:
+    _strip_audio_to_wav(source_path, target_wav, sample_rate=sample_rate, channels=2)
+
+
+def _stage_uploaded_audio(
+    upload: UploadFile,
+    *,
+    role: str,
+    inputs_dir: Path,
+) -> Path:
+    raw_name = (upload.filename or "").strip()
+    if not raw_name or "\x00" in raw_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Select a valid audio file for {role}.",
+        )
+    ext = Path(raw_name.replace("\\", "/")).suffix.lower()
+    if ext not in _SFX_AUDIO_SUFFIXES:
+        allowed = ", ".join(sorted(_SFX_AUDIO_SUFFIXES))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported {role} audio format '{ext or raw_name}'. Allowed: {allowed}.",
+        )
+    tmp_src = inputs_dir / f".upload_{role}_{uuid.uuid4().hex[:8]}{ext}"
+    staged_wav = inputs_dir / f".staged_{role}_{uuid.uuid4().hex[:8]}.wav"
+    try:
+        _save_upload_stream(upload, tmp_src)
+        if not tmp_src.is_file() or tmp_src.stat().st_size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Uploaded {role} audio file is empty.",
+            )
+        _convert_audio_to_wav(tmp_src, staged_wav, sample_rate=44100)
+        return staged_wav
+    except Exception:
+        staged_wav.unlink(missing_ok=True)
+        raise
+    finally:
+        tmp_src.unlink(missing_ok=True)
+
+
+def _save_upload_stream(upload: UploadFile, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    settings = get_settings()
+    total = 0
+    with dest.open("wb") as handle:
+        while True:
+            chunk = upload.file.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > settings.max_upload_bytes:
+                dest.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail=f"Uploaded file exceeds {settings.max_upload_mb} MB limit.",
+                )
+            handle.write(chunk)
+
+
+def _sync_style_document(
+    project: Project,
+    *,
+    demo_mode: bool,
+    music_style: str,
+    director_guidance: str,
+    exclusions: Sequence[str] | None = None,
+    use_llm: bool = False,
+    project_id: str | None = None,
+) -> str:
+    """Synthesize notes from style reference images (if any) and write inputs/style.md."""
+    style_ref_notes = style_refs.synthesize_style_notes(
+        project,
+        demo_mode=demo_mode,
+        music_style=music_style,
+        director_guidance=director_guidance,
+        use_llm=use_llm,
+        project_id=project_id,
+    )
+    effective_exclusions = (
+        project.config.inputs.exclusions if exclusions is None else list(exclusions)
+    )
+    combined_style = style_refs.compose_style_document(
+        music_style,
+        director_guidance,
+        style_ref_notes,
+        exclusions=effective_exclusions,
+    )
+    project.write_text(project.config.inputs.style, combined_style)
+    return style_ref_notes
+
+
+def _parse_inferred_style(style_text: str) -> tuple[str, str]:
+    """Extract (music_style, visual_direction) from mvdirector's `prepare` / `brief` style.md."""
+    music_val = ""
+    guidance_val = ""
+    for block in re.split(r"\n\s*\n", style_text.strip()):
+        line = block.strip()
+        lower = line.lower()
+        if lower.startswith("music style:"):
+            music_val = line.split(":", 1)[1].strip()
+        elif lower.startswith("visual direction:"):
+            guidance_val = line.split(":", 1)[1].strip()
+    if not music_val and not guidance_val:
+        guidance_val = style_text.strip()
+    return music_val, guidance_val
+
+
+def _infer_tracklist_ext(
+    text: str,
+    explicit_format: str | None,
+) -> str:
+    if explicit_format in ("json", "yaml", "cue", "txt"):
+        return f".{explicit_format}"
+    stripped = text.strip()
+    if stripped.startswith(("{", "[")):
+        return ".json"
+    if re.search(r"^\s*TRACK\s+\d+\s+AUDIO\b", stripped, re.IGNORECASE | re.MULTILINE):
+        return ".cue"
+    if re.search(
+        r"^\s*(?:-\s+(?:start|time|timestamp|title|track|artist|bpm)\s*:|tracks\s*:|title\s*:)",
+        stripped,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        return ".yaml"
+    return ".txt"
+
+
+def _save_tracklist_input(
+    project: Project,
+    root: Path,
+    *,
+    tracklist_file: UploadFile | None = None,
+    tracklist_text: str | None = None,
+    tracklist_format: str | None = None,
+) -> bool:
+    """Validate and persist a tracklist upload or text edit, returning True if config changed."""
+    inputs_dir = root / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_content: str | None = None
+    target_ext: str | None = None
+
+    if tracklist_file is not None and (tracklist_file.filename or "").strip():
+        ext = Path(tracklist_file.filename or "").suffix.lower()
+        if ext not in SUPPORTED_TRACKLIST_SUFFIXES:
+            supported = ", ".join(sorted(SUPPORTED_TRACKLIST_SUFFIXES))
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported tracklist format {ext!r}. Supported: {supported}.",
+            )
+        raw_bytes = tracklist_file.file.read(MAX_TRACKLIST_BYTES + 1)
+        if len(raw_bytes) > MAX_TRACKLIST_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="Uploaded tracklist file exceeds 100 KB limit.",
+            )
+        raw_content = raw_bytes.decode("utf-8-sig", errors="replace")
+        if not raw_content.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded tracklist file is empty.",
+            )
+        target_ext = ext
+    elif tracklist_text is not None:
+        if len(tracklist_text.encode("utf-8")) > MAX_TRACKLIST_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="Tracklist text exceeds 100 KB limit.",
+            )
+        if not tracklist_text.strip():
+            for sfx in SUPPORTED_TRACKLIST_SUFFIXES:
+                (inputs_dir / f"tracklist{sfx}").unlink(missing_ok=True)
+            if project.config.inputs.tracklist is not None:
+                project.config.inputs.tracklist = None
+                return True
+            return False
+        raw_content = tracklist_text
+        target_ext = _infer_tracklist_ext(tracklist_text, tracklist_format)
+    else:
+        return False
+
+    assert raw_content is not None and target_ext is not None
+    tmp_tl = inputs_dir / f".tracklist_{uuid.uuid4().hex[:8]}{target_ext}"
+    target_tl = inputs_dir / f"tracklist{target_ext}"
+    try:
+        tmp_tl.write_text(raw_content.strip() + "\n", encoding="utf-8")
+        load_tracklist(tmp_tl)
+        _atomic_replace(tmp_tl, target_tl)
+    except MVDError as exc:
+        raw_msg = str(exc)
+        for p_str in (str(tmp_tl.resolve()), str(tmp_tl)):
+            raw_msg = raw_msg.replace(p_str, f"inputs/tracklist{target_ext}")
+        detail = redact_data_paths(raw_msg)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
+    finally:
+        tmp_tl.unlink(missing_ok=True)
+
+    for sfx in SUPPORTED_TRACKLIST_SUFFIXES:
+        if sfx != target_ext:
+            (inputs_dir / f"tracklist{sfx}").unlink(missing_ok=True)
+
+    new_rel = f"inputs/tracklist{target_ext}"
+    if project.config.inputs.tracklist != new_rel:
+        project.config.inputs.tracklist = new_rel
+        return True
+    return False
+
+
+def _sync_approvals_for_visual_source(project_id: str, project: Project) -> None:
+    """Keep video_approvals and stage gates aligned when mix.visual_source changes."""
+    if not project.manifest_path.is_file():
+        return
+    try:
+        manifest = project.load_manifest()
+    except MVDError:
+        return
+    if manifest.mode is not ProjectMode.MIX or not manifest.shots:
+        return
+
+    meta = get_project_row(project_id)
+    still_approvals = dict(meta["still_approvals"])
+    video_approvals = dict(meta["video_approvals"])
+    video_prompts_approved: bool = meta["video_prompts_approved"]
+    next_stage: str = meta["stage"]
+
+    if uses_stills_only(manifest, project.config):
+        ready_still_ids = [
+            s.id
+            for s in manifest.shots
+            if still_approvals.get(s.id) == "approved" and s.still.selected is not None
+        ]
+        if ready_still_ids:
+            mvd_api.approve(project, ready_still_ids)
+            for sid in ready_still_ids:
+                video_approvals[sid] = "approved"
+        all_stills_ok = all(still_approvals.get(s.id) == "approved" for s in manifest.shots)
+        if all_stills_ok:
+            video_prompts_approved = True
+            if next_stage in ("stills_review", "video_prompts_review"):
+                next_stage = "videos_review"
+    else:
+        missing_video = False
+        for s in manifest.shots:
+            if s.video.selected is None or s.video.status not in (
+                AssetStatus.PASSED,
+                AssetStatus.EXHAUSTED,
+            ):
+                video_approvals[s.id] = "pending"
+                missing_video = True
+        if missing_video and next_stage in ("videos_review", "assembled"):
+            all_stills_ok = all(still_approvals.get(s.id) == "approved" for s in manifest.shots)
+            next_stage = "video_prompts_review" if all_stills_ok else "stills_review"
+            if not any(s.video.attempts for s in manifest.shots):
+                video_prompts_approved = False
+
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        video_prompts_approved=video_prompts_approved,
+        video_approvals=video_approvals,
+    )
+
+
+@serialized
+def upload_project_inputs(
+    project_id: str,
+    *,
+    mix_file: UploadFile | None = None,
+    vocals_file: UploadFile | None = None,
+    drums_file: UploadFile | None = None,
+    lyrics_file: UploadFile | None = None,
+    tracklist_file: UploadFile | None = None,
+    lyrics_text: str | None = None,
+    tracklist_text: str | None = None,
+    tracklist_format: str | None = None,
+    music_style: str | None = None,
+    director_guidance: str | None = None,
+    exclusions: Sequence[str] | None = None,
+    style_reference_files: list[UploadFile] | None = None,
+    mode: ProjectMode | None = None,
+    auto_tune: bool | None = None,
+    mix_config: MixConfigUpdate | None = None,
+) -> ProjectDetail:
+    # Validate lyrics first so an oversized lyrics payload cannot leave audio half-applied.
+    final_lyrics: str | None = lyrics_text
+    if lyrics_file is not None and lyrics_file.filename:
+        raw_bytes = lyrics_file.file.read(MAX_LYRICS_BYTES + 1)
+        if len(raw_bytes) > MAX_LYRICS_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="Uploaded lyrics file exceeds 50 KB limit.",
+            )
+        final_lyrics = raw_bytes.decode("utf-8", errors="replace")
+    if final_lyrics is not None and len(final_lyrics.encode("utf-8")) > MAX_LYRICS_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Lyrics text exceeds 50 KB limit.",
+        )
+    if tracklist_text is not None and len(tracklist_text.encode("utf-8")) > MAX_TRACKLIST_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Tracklist text exceeds 100 KB limit.",
+        )
+
+    meta = get_project_row(project_id)
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {"project_id": project_id, "kind": "project_inputs"},
+        current_request_context(),
+    )
+    project = open_project(project_id)
+    root = project.root
+    inputs_dir = root / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    config_dirty = False
+
+    if mode is not None and project.config.mode != mode:
+        project.config.mode = mode
+        if mode is ProjectMode.MIX:
+            project.config.video.max_clip_seconds = max(
+                project.config.video.max_clip_seconds, project.config.mix.clip_seconds
+            )
+        config_dirty = True
+
+    if auto_tune is not None and project.config.auto_tune != auto_tune:
+        project.config.auto_tune = auto_tune
+        config_dirty = True
+
+    visual_source_before = project.config.mix.visual_source
+    if _apply_mix_config_update(project.config, mix_config):
+        config_dirty = True
+    visual_source_changed = project.config.mix.visual_source != visual_source_before
+
+    vocals_marker = inputs_dir / ".vocals_from_mix"
+    mix_target = project.path(project.config.inputs.mix)
+    vocals_rel = _vocals_rel(project.config)
+    vocals_target = project.path(vocals_rel)
+    vocals_matched_old_mix = vocals_marker.is_file() or _files_identical(mix_target, vocals_target)
+    mix_updated = False
+
+    staged_mix: Path | None = None
+    staged_vocals: Path | None = None
+    staged_drums: Path | None = None
+    try:
+        if mix_file is not None and mix_file.filename:
+            staged_mix = _stage_uploaded_audio(mix_file, role="mix", inputs_dir=inputs_dir)
+
+        if vocals_file is not None and vocals_file.filename:
+            staged_vocals = _stage_uploaded_audio(vocals_file, role="vocals", inputs_dir=inputs_dir)
+
+        if drums_file is not None and drums_file.filename:
+            staged_drums = _stage_uploaded_audio(drums_file, role="drums", inputs_dir=inputs_dir)
+
+        if _save_tracklist_input(
+            project,
+            root,
+            tracklist_file=tracklist_file,
+            tracklist_text=tracklist_text,
+            tracklist_format=tracklist_format,
+        ):
+            config_dirty = True
+
+        style_refs_updated = False
+        if style_reference_files:
+            valid_ref_files = [
+                f for f in style_reference_files if f is not None and (f.filename or "").strip()
+            ]
+            if valid_ref_files:
+                settings = get_settings()
+                style_refs.save_style_references(
+                    project,
+                    valid_ref_files,
+                    max_images=settings.max_style_ref_images,
+                    max_upload_bytes=settings.max_upload_bytes,
+                )
+                style_refs_updated = True
+
+        if staged_mix is not None:
+            _atomic_replace(staged_mix, mix_target)
+            (inputs_dir / ".mix_from_stems").unlink(missing_ok=True)
+            audio_polish.clear_polish_backup(project)
+            mix_updated = True
+        if staged_vocals is not None:
+            _atomic_replace(staged_vocals, vocals_target)
+            vocals_marker.unlink(missing_ok=True)
+            (inputs_dir / ".vocals_from_stems").unlink(missing_ok=True)
+            if not (project.config.inputs.vocals or "").strip():
+                project.config.inputs.vocals = vocals_rel
+                config_dirty = True
+        elif (
+            project.config.mode is ProjectMode.STANDARD
+            and project.config.planning.video_style is VideoStyle.LIPSYNC
+            and mix_target.is_file()
+            and (not vocals_target.is_file() or (mix_updated and vocals_matched_old_mix))
+        ):
+            # Fallback: copy mix to vocals when only a full track is uploaded in lip-sync mode
+            shutil.copyfile(mix_target, vocals_target)
+            vocals_marker.write_text("1\n", encoding="utf-8")
+            if not (project.config.inputs.vocals or "").strip():
+                project.config.inputs.vocals = vocals_rel
+                config_dirty = True
+        if staged_drums is not None:
+            drums_target = root / "inputs" / "drums.wav"
+            _atomic_replace(staged_drums, drums_target)
+            (inputs_dir / ".drums_from_stems").unlink(missing_ok=True)
+            project.config.inputs.drums = "inputs/drums.wav"
+            config_dirty = True
+    finally:
+        for staged in (staged_mix, staged_vocals, staged_drums):
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
+    lyrics_changed = False
+    if final_lyrics is not None:
+        lyrics_rel = _lyrics_rel(project.config)
+        lyrics_file_path = project.path(lyrics_rel)
+        prev_lyrics = (
+            lyrics_file_path.read_text(encoding="utf-8") if lyrics_file_path.is_file() else ""
+        )
+        new_lyrics_content = final_lyrics.strip() + "\n"
+        if new_lyrics_content != prev_lyrics:
+            project.write_text(lyrics_rel, new_lyrics_content)
+            lyrics_changed = True
+            if not (project.config.inputs.lyrics or "").strip() and final_lyrics.strip():
+                project.config.inputs.lyrics = lyrics_rel
+                config_dirty = True
+
+    vocals_uploaded = bool(vocals_file is not None and vocals_file.filename)
+    if meta["demo_mode"] and not project.config.inputs.word_timestamps:
+        wt_path = inputs_dir / "word_timestamps.json"
+        if not wt_path.is_file():
+            wt_path.write_text("[]\n", encoding="utf-8")
+        project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
+        config_dirty = True
+    elif (
+        mix_updated or vocals_uploaded or lyrics_changed
+    ) and project.config.inputs.word_timestamps:
+        wt_path = project.path(project.config.inputs.word_timestamps)
+        if meta["demo_mode"]:
+            wt_path.write_text("[]\n", encoding="utf-8")
+        else:
+            wt_path.unlink(missing_ok=True)
+
+    exclusions_updated = False
+    if exclusions is not None:
+        cleaned_exclusions = normalize_exclusions(list(exclusions))
+        if cleaned_exclusions != project.config.inputs.exclusions:
+            project.config.inputs.exclusions = cleaned_exclusions
+            config_dirty = True
+        exclusions_updated = True
+
+    if config_dirty:
+        _write_project_config(root, project.config)
+
+    new_style = music_style if music_style is not None else meta["music_style"]
+    new_guidance = director_guidance if director_guidance is not None else meta["director_guidance"]
+    if (
+        music_style is not None
+        or director_guidance is not None
+        or style_refs_updated
+        or exclusions_updated
+    ):
+        _sync_style_document(
+            project,
+            demo_mode=meta["demo_mode"],
+            music_style=new_style,
+            director_guidance=new_guidance,
+            exclusions=project.config.inputs.exclusions,
+            use_llm=False,
+            project_id=project_id,
+        )
+
+    project.storage.push()
+    _save_project_meta(
+        project_id,
+        music_style=new_style.strip(),
+        director_guidance=new_guidance.strip(),
+        exclusions=project.config.inputs.exclusions if exclusions_updated else None,
+    )
+    if visual_source_changed:
+        _sync_approvals_for_visual_source(project_id, project)
+    return build_project_detail(project_id)
+
+
+@serialized
+def import_local_mix_into_project(
+    project_id: str,
+    audio_path: Path,
+    *,
+    music_style: str | None = None,
+    director_guidance: str | None = None,
+    append_guidance: str | None = None,
+    tracklist_entries: list[dict[str, Any]] | None = None,
+) -> ProjectDetail:
+    """Copy/convert an already-validated local mix audio file into a project's inputs/mix.wav."""
+    meta = get_project_row(project_id)
+    root = _project_root(project_id)
+    project = Project.open(root)
+    inputs_dir = root / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    vocals_marker = inputs_dir / ".vocals_from_mix"
+    mix_target = project.path(project.config.inputs.mix)
+    vocals_rel = _vocals_rel(project.config)
+    vocals_target = project.path(vocals_rel)
+    vocals_matched_old_mix = vocals_marker.is_file() or _files_identical(mix_target, vocals_target)
+
+    _convert_audio_to_wav(audio_path, mix_target, sample_rate=44100)
+    (inputs_dir / ".mix_from_stems").unlink(missing_ok=True)
+    audio_polish.clear_polish_backup(project)
+
+    config_dirty = False
+    if (
+        project.config.planning.video_style is VideoStyle.LIPSYNC
+        and mix_target.is_file()
+        and (not vocals_target.is_file() or vocals_matched_old_mix)
+    ):
+        shutil.copyfile(mix_target, vocals_target)
+        vocals_marker.write_text("1\n", encoding="utf-8")
+        if not (project.config.inputs.vocals or "").strip():
+            project.config.inputs.vocals = vocals_rel
+            config_dirty = True
+
+    if meta["demo_mode"] and not project.config.inputs.word_timestamps:
+        wt_path = inputs_dir / "word_timestamps.json"
+        if not wt_path.is_file():
+            wt_path.write_text("[]\n", encoding="utf-8")
+        project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
+        config_dirty = True
+
+    if tracklist_entries:
+        tl_path = inputs_dir / "tracklist.json"
+        tl_path.write_text(
+            json.dumps({"tracks": tracklist_entries}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        project.config.inputs.tracklist = "inputs/tracklist.json"
+        config_dirty = True
+
+    if config_dirty:
+        _write_project_config(root, project.config)
+
+    new_style = (music_style if music_style is not None else meta["music_style"]).strip()
+    base_guidance = (
+        director_guidance if director_guidance is not None else meta["director_guidance"]
+    ).strip()
+    if append_guidance and append_guidance.strip():
+        extra = append_guidance.strip()
+        new_guidance = f"{base_guidance}\n\n{extra}" if base_guidance else extra
+    else:
+        new_guidance = base_guidance
+    if len(new_guidance) > MAX_DIRECTOR_GUIDANCE_CHARS:
+        new_guidance = new_guidance[:MAX_DIRECTOR_GUIDANCE_CHARS]
+
+    if new_style != meta["music_style"] or new_guidance != meta["director_guidance"]:
+        _sync_style_document(
+            project,
+            demo_mode=meta["demo_mode"],
+            music_style=new_style,
+            director_guidance=new_guidance,
+            use_llm=False,
+        )
+
+    _save_project_meta(
+        project_id,
+        music_style=new_style,
+        director_guidance=new_guidance,
+    )
+    return build_project_detail(project_id)
+
+
+_STEM_UPLOAD_SUFFIXES = mvd_stem_pack.STEM_AUDIO_SUFFIXES | mvd_stem_pack.ARCHIVE_SUFFIXES
+
+
+def _sanitize_stem_upload_name(raw_filename: str) -> str:
+    cleaned = raw_filename.replace("\\", "/").strip()
+    if "\x00" in cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid filename in stem upload.",
+        )
+    name = Path(cleaned).name.lstrip(".")
+    suffix = Path(name).suffix.lower()
+    if not name or suffix not in _STEM_UPLOAD_SUFFIXES:
+        allowed = ", ".join(sorted(_STEM_UPLOAD_SUFFIXES))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported stem file '{raw_filename}'. Allowed formats: {allowed}.",
+        )
+    return name
+
+
+def _clear_stems_dir_files(stems_dir: Path, project_root: Path) -> None:
+    if not stems_dir.is_dir() or stems_dir == project_root:
+        return
+    stems_root = stems_dir.resolve()
+    for entry in list(stems_dir.iterdir()):
+        if entry.is_symlink():
+            continue
+        try:
+            entry.resolve().relative_to(stems_root)
+        except ValueError:
+            continue
+        if entry.is_file():
+            entry.unlink(missing_ok=True)
+
+
+@serialized
+def upload_stem_pack(
+    project_id: str,
+    files: list[UploadFile],
+) -> ProjectDetail:
+    """Ingest a Suno/DAW multi-stem .zip archive or loose stem audio files via mvdirector 0.7+."""
+    valid_files = [f for f in files if f is not None and (f.filename or "").strip()]
+    if not valid_files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select at least one .zip stem pack or audio stem file (.wav, .mp3, .flac).",
+        )
+    if len(valid_files) > mvd_stem_pack.MAX_STEM_FILES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Too many stem files uploaded (maximum {mvd_stem_pack.MAX_STEM_FILES}).",
+        )
+
+    _ = get_project_row(project_id)
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {"project_id": project_id, "kind": "stem_pack", "file_count": len(valid_files)},
+        current_request_context(),
+    )
+    project = open_project(project_id)
+    root = project.root
+    inp = project.config.inputs
+    stems_dir_rel = inp.stems_dir.strip() or "inputs/stems"
+    stems_dir = project.path(stems_dir_rel)
+    if stems_dir == project.root or stems_dir.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid inputs.stems_dir configuration.",
+        )
+
+    inputs_dir = root / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    run_tag = uuid.uuid4().hex[:8]
+    staging_dir = inputs_dir / f".stem_upload_{run_tag}"
+    extract_dir = inputs_dir / f".stem_extract_{run_tag}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    extract_dir.mkdir(parents=True, exist_ok=True)
+
+    staged_paths: list[Path] = []
+    staged_bytes = 0
+    try:
+        for idx, upload in enumerate(valid_files):
+            safe_name = _sanitize_stem_upload_name(upload.filename or "")
+            dest = staging_dir / safe_name
+            if dest.exists():
+                sub = staging_dir / f"f{idx}"
+                sub.mkdir(parents=True, exist_ok=True)
+                dest = sub / safe_name
+            _save_upload_stream(upload, dest)
+            staged_bytes += dest.stat().st_size
+            if staged_bytes > mvd_stem_pack.MAX_TOTAL_STEM_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="Stem upload exceeds the total stem pack size limit.",
+                )
+            staged_paths.append(dest)
+
+        # Extract into an isolated directory first so failed/corrupt uploads leave existing
+        # stems and audio files untouched.
+        ingested = mvd_stem_pack.ingest_stem_sources(staged_paths, extract_dir, overwrite=True)
+        if not ingested:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No supported audio stems (.wav, .mp3, .flac) were found in the upload.",
+            )
+
+        # Sanitize every extracted stem through FFmpeg (-map_metadata -1) into clean PCM WAV
+        # before routing/mixing or committing into inputs/stems/.
+        for idx, stem in enumerate(mvd_stem_pack.discover_stems(extract_dir)):
+            clean_stem_tmp = staging_dir / f".clean_stem_{idx}_{uuid.uuid4().hex[:8]}.wav"
+            try:
+                _strip_audio_to_wav(stem.path, clean_stem_tmp)
+                if stem.path.suffix.lower() == ".wav":
+                    _atomic_replace(clean_stem_tmp, stem.path)
+                else:
+                    wav_dest = stem.path.with_suffix(".wav")
+                    if wav_dest.exists() and wav_dest != stem.path:
+                        wav_dest = stem.path.with_name(f"{stem.path.stem}_{idx}.wav")
+                    _atomic_replace(clean_stem_tmp, wav_dest)
+                    stem.path.unlink(missing_ok=True)
+            finally:
+                clean_stem_tmp.unlink(missing_ok=True)
+
+        new_stems = mvd_stem_pack.discover_stems(extract_dir)
+        vocals_rel = _vocals_rel(project.config)
+        vocals_target = project.path(vocals_rel)
+        drums_target = inputs_dir / "drums.wav"
+        mix_target = project.path(inp.mix)
+
+        # Pre-mix routed stems inside staging_dir before committing anything to inputs/stems/.
+        pack_vocals = mvd_stem_pack.select_vocal_stems(new_stems)
+        vocals_replaceable = (
+            not vocals_target.is_file()
+            or (inputs_dir / ".vocals_from_mix").is_file()
+            or (inputs_dir / ".vocals_from_stems").is_file()
+        )
+        prepared_vocals: Path | None = None
+        if pack_vocals and vocals_replaceable:
+            prepared_vocals = staging_dir / ".routed_vocals.wav"
+            mvd_stem_pack.mix_stems_to_wav([s.path for s in pack_vocals], prepared_vocals)
+
+        pack_drums = mvd_stem_pack.select_drum_stems(new_stems)
+        drums_replaceable = (
+            not drums_target.is_file() or (inputs_dir / ".drums_from_stems").is_file()
+        )
+        prepared_drums: Path | None = None
+        if pack_drums and drums_replaceable:
+            prepared_drums = staging_dir / ".routed_drums.wav"
+            mvd_stem_pack.mix_stems_to_wav([s.path for s in pack_drums], prepared_drums)
+
+        mix_from_stems_marker = inputs_dir / ".mix_from_stems"
+        prepared_mix: Path | None = None
+        if not mix_target.is_file() or mix_from_stems_marker.is_file():
+            mix_stems = mvd_stem_pack.select_mix_stems(new_stems)
+            if mix_stems:
+                prepared_mix = staging_dir / ".routed_mix.wav"
+                mvd_stem_pack.mix_stems_to_wav([s.path for s in mix_stems], prepared_mix)
+
+        # Commit: replace stems_dir contents and swap routed audio atomically.
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        _clear_stems_dir_files(stems_dir, project.root)
+        for stem in new_stems:
+            os.replace(stem.path, stems_dir / stem.path.name)
+
+        config_changed = False
+        if prepared_vocals is not None:
+            _atomic_replace(prepared_vocals, vocals_target)
+            (inputs_dir / ".vocals_from_mix").unlink(missing_ok=True)
+            (inputs_dir / ".vocals_from_stems").write_text("1\n", encoding="utf-8")
+            if not (inp.vocals or "").strip():
+                project.config.inputs.vocals = vocals_rel
+                config_changed = True
+        elif not pack_vocals and (inputs_dir / ".vocals_from_stems").is_file():
+            vocals_target.unlink(missing_ok=True)
+            (inputs_dir / ".vocals_from_stems").unlink(missing_ok=True)
+
+        if prepared_drums is not None:
+            _atomic_replace(prepared_drums, drums_target)
+            (inputs_dir / ".drums_from_stems").write_text("1\n", encoding="utf-8")
+            if inp.drums != "inputs/drums.wav":
+                project.config.inputs.drums = "inputs/drums.wav"
+                config_changed = True
+        elif not pack_drums and (inputs_dir / ".drums_from_stems").is_file():
+            drums_target.unlink(missing_ok=True)
+            (inputs_dir / ".drums_from_stems").unlink(missing_ok=True)
+            if inp.drums == "inputs/drums.wav":
+                project.config.inputs.drums = None
+                config_changed = True
+
+        if prepared_mix is not None:
+            _atomic_replace(prepared_mix, mix_target)
+            mix_from_stems_marker.write_text("1\n", encoding="utf-8")
+            audio_polish.clear_polish_backup(project)
+
+        if config_changed:
+            _write_project_config(root, project.config)
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        shutil.rmtree(extract_dir, ignore_errors=True)
+
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def clear_stem_pack(project_id: str) -> ProjectDetail:
+    """Remove all extracted stems from inputs/stems/."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    root = project.root
+    stems_dir_rel = project.config.inputs.stems_dir.strip() or "inputs/stems"
+    stems_dir = project.path(stems_dir_rel)
+    _clear_stems_dir_files(stems_dir, project.root)
+    inputs_dir = root / "inputs"
+    # Remove only audio that was derived from the stem pack; explicit uploads stay.
+    derived = {
+        ".mix_from_stems": project.path(project.config.inputs.mix),
+        ".vocals_from_stems": project.path(_vocals_rel(project.config)),
+        ".drums_from_stems": inputs_dir / "drums.wav",
+    }
+    for marker_name, audio_path in derived.items():
+        marker = inputs_dir / marker_name
+        if marker.is_file():
+            audio_path.unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
+            if marker_name == ".mix_from_stems":
+                audio_polish.clear_polish_backup(project)
+    if project.config.inputs.drums and not project.path(project.config.inputs.drums).is_file():
+        project.config.inputs.drums = None
+        _write_project_config(root, project.config)
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def upload_style_references(
+    project_id: str,
+    files: list[UploadFile],
+) -> ProjectDetail:
+    meta = get_project_row(project_id)
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {"project_id": project_id, "kind": "style_references", "file_count": len(files)},
+        current_request_context(),
+    )
+    project = open_project(project_id)
+    settings = get_settings()
+    style_refs.save_style_references(
+        project,
+        files,
+        max_images=settings.max_style_ref_images,
+        max_upload_bytes=settings.max_upload_bytes,
+    )
+    _sync_style_document(
+        project,
+        demo_mode=meta["demo_mode"],
+        music_style=meta["music_style"],
+        director_guidance=meta["director_guidance"],
+        use_llm=False,
+        project_id=project_id,
+    )
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def update_style_reference_description(
+    project_id: str,
+    filename: str,
+    description: str,
+) -> ProjectDetail:
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    style_refs.update_style_reference_description(project, filename, description)
+    _sync_style_document(
+        project,
+        demo_mode=meta["demo_mode"],
+        music_style=meta["music_style"],
+        director_guidance=meta["director_guidance"],
+        use_llm=False,
+        project_id=project_id,
+    )
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def delete_style_reference(
+    project_id: str,
+    filename: str,
+) -> ProjectDetail:
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    style_refs.delete_style_reference(project, filename)
+    _sync_style_document(
+        project,
+        demo_mode=meta["demo_mode"],
+        music_style=meta["music_style"],
+        director_guidance=meta["director_guidance"],
+        use_llm=False,
+        project_id=project_id,
+    )
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def populate_demo_sample_inputs(project_id: str) -> ProjectDetail:
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    root = project.root
+
+    if project.config.mode is ProjectMode.MIX:
+        style_val = (
+            meta["music_style"]
+            or "Continuous progressive electronic & melodic house DJ mix, 120-126 BPM"
+        )
+        guidance_val = (
+            meta["director_guidance"]
+            or "Uninhabited architectural & atmospheric visual environments with high chapter "
+            "contrast and hypnotic loop motion."
+        )
+        synthesize_demo_mix_inputs(root, meta["title"], style_val, guidance_val)
+        for sfx in SUPPORTED_TRACKLIST_SUFFIXES:
+            if sfx != ".json":
+                (root / "inputs" / f"tracklist{sfx}").unlink(missing_ok=True)
+        project.config.inputs.tracklist = "inputs/tracklist.json"
+        project.config.video.max_clip_seconds = max(
+            project.config.video.max_clip_seconds, project.config.mix.clip_seconds
+        )
+    else:
+        style_val = meta["music_style"] or "Cinematic synthwave, moody electronic pop, 120 BPM"
+        guidance_val = (
+            meta["director_guidance"]
+            or "Anamorphic 35mm film look, rain-slicked cyberpunk rooftop and neon transit car, "
+            "cyan and amber contrast, dramatic rim lighting."
+        )
+        synthesize_demo_inputs(root, meta["title"], style_val, guidance_val)
+        (root / "inputs" / ".vocals_from_mix").unlink(missing_ok=True)
+        project.config.inputs.drums = "inputs/drums.wav"
+        project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
+
+    if style_refs.list_style_references(project) or project.config.inputs.exclusions:
+        _sync_style_document(
+            project,
+            demo_mode=meta["demo_mode"],
+            music_style=style_val,
+            director_guidance=guidance_val,
+            exclusions=project.config.inputs.exclusions,
+            use_llm=False,
+            project_id=project_id,
+        )
+    inputs_dir = root / "inputs"
+    for marker_name in (
+        ".vocals_from_mix",
+        ".mix_from_stems",
+        ".vocals_from_stems",
+        ".drums_from_stems",
+    ):
+        (inputs_dir / marker_name).unlink(missing_ok=True)
+    audio_polish.clear_polish_backup(project)
+    stems_dir_rel = project.config.inputs.stems_dir.strip() or "inputs/stems"
+    _clear_stems_dir_files(project.path(stems_dir_rel), project.root)
+    if project.config.mode is ProjectMode.STANDARD:
+        project.config.inputs.drums = "inputs/drums.wav"
+        project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
+    _write_project_config(root, project.config)
+
+    project.storage.push()
+    _save_project_meta(
+        project_id,
+        music_style=style_val,
+        director_guidance=guidance_val,
+    )
+    return build_project_detail(project_id)
+
+
+@serialized
+def prepare_project_audio(
+    project_id: str,
+    audio_file: UploadFile,
+    *,
+    overwrite: bool = False,
+) -> ProjectDetail:
+    """One-file audio ingestion wrapping ``mvdirector.api.prepare`` (with offline Demo Mode)."""
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    raw_name = audio_file.filename or "audio.wav"
+    ext_suffix = Path(raw_name).suffix.lower()
+    if ext_suffix not in _SFX_AUDIO_SUFFIXES:
+        allowed = ", ".join(sorted(_SFX_AUDIO_SUFFIXES))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported audio format '{ext_suffix or raw_name}'. Allowed: {allowed}.",
+        )
+
+    project = open_project(project_id)
+    inputs_dir = project.root / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    tmp_audio = inputs_dir / f".prepare_{uuid.uuid4().hex[:8]}{ext_suffix}"
+    clean_mix_tmp = inputs_dir / f".prepare_clean_{uuid.uuid4().hex[:8]}.wav"
+
+    try:
+        _save_upload_stream(audio_file, tmp_audio)
+        if not tmp_audio.is_file() or tmp_audio.stat().st_size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded audio file is empty.",
+            )
+        op = OperationContext(
+            operation="prepare",
+            project_id=project_id,
+            ctx=ctx,
+            demo_mode=meta["demo_mode"],
+            metadata={"overwrite": overwrite},
+        )
+        with scoped_project(project, op) as scoped:
+            if meta["demo_mode"]:
+                mix_dest = scoped.path(scoped.config.inputs.mix)
+                vocals_rel = _vocals_rel(scoped.config)
+                lyrics_rel = _lyrics_rel(scoped.config)
+                vocals_dest = scoped.path(vocals_rel)
+                _convert_audio_to_wav(tmp_audio, mix_dest)
+                if overwrite or not vocals_dest.is_file():
+                    shutil.copyfile(mix_dest, vocals_dest)
+                lyrics_path = scoped.path(lyrics_rel)
+                existing_lyrics = (
+                    lyrics_path.read_text(encoding="utf-8") if lyrics_path.is_file() else ""
+                )
+                if (
+                    overwrite
+                    or not existing_lyrics.strip()
+                    or _is_placeholder_lyrics(existing_lyrics)
+                ):
+                    lyrics_path.write_text(
+                        "[Intro]\n[Verse 1]\nNeon reflections across the midnight rain\n"
+                        "[Chorus]\nHolding the frequency until the morning light\n",
+                        encoding="utf-8",
+                    )
+                demo_cfg_dirty = False
+                if not (scoped.config.inputs.vocals or "").strip():
+                    scoped.config.inputs.vocals = vocals_rel
+                    demo_cfg_dirty = True
+                if not (scoped.config.inputs.lyrics or "").strip():
+                    scoped.config.inputs.lyrics = lyrics_rel
+                    demo_cfg_dirty = True
+                if demo_cfg_dirty:
+                    _write_project_config(scoped.root, scoped.config)
+            else:
+                _convert_audio_to_wav(tmp_audio, clean_mix_tmp)
+                mvd_api.prepare(scoped, clean_mix_tmp, overwrite=overwrite)
+            audio_polish.clear_polish_backup(scoped)
+    finally:
+        with suppress(OSError):
+            tmp_audio.unlink()
+        with suppress(OSError):
+            clean_mix_tmp.unlink()
+
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def upload_tracklist(
+    project_id: str,
+    tracklist_file: UploadFile,
+) -> ProjectDetail:
+    """Upload and validate a WeaveShift setlist or cue sheet, switching the project to Mix Mode."""
+    _ = get_project_row(project_id)
+    raw_name = tracklist_file.filename or "tracklist.json"
+    ext_suffix = Path(raw_name).suffix.lower()
+    if ext_suffix not in mvd_tracklist.SUPPORTED_TRACKLIST_SUFFIXES:
+        allowed = ", ".join(sorted(mvd_tracklist.SUPPORTED_TRACKLIST_SUFFIXES))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported tracklist format '{ext_suffix or raw_name}'. Allowed: {allowed}.",
+        )
+
+    project = open_project(project_id)
+    inputs_dir = project.root / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = inputs_dir / f".tracklist_{uuid.uuid4().hex[:8]}{ext_suffix}"
+    target_path = inputs_dir / f"tracklist{ext_suffix}"
+
+    try:
+        _save_upload_stream(tracklist_file, tmp_path)
+        # Validate parseability before replacing any existing tracklist.
+        mvd_tracklist.load_tracklist(tmp_path)
+        for existing in inputs_dir.glob("tracklist.*"):
+            if existing.is_file() and existing != target_path:
+                with suppress(OSError):
+                    existing.unlink()
+        _atomic_replace(tmp_path, target_path)
+    except MVDError as exc:
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid tracklist: {exc}",
+        ) from exc
+    except Exception:
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+    cfg = project.config
+    cfg.mode = ProjectMode.MIX
+    cfg.inputs.tracklist = project.rel(target_path)
+    _write_project_config(project.root, cfg)
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def clear_tracklist(project_id: str) -> ProjectDetail:
+    """Remove any uploaded tracklist file and clear ``inputs.tracklist``."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    inputs_dir = project.root / "inputs"
+    if inputs_dir.is_dir():
+        for existing in inputs_dir.glob("tracklist.*"):
+            if existing.is_file():
+                with suppress(OSError):
+                    existing.unlink()
+    cfg = project.config
+    cfg.inputs.tracklist = None
+    _write_project_config(project.root, cfg)
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+def _measure_vocal_register_hint(vocals_path: Path | None) -> str | None:
+    """Measure vocal register from an isolated vocal stem for audio-native LLM alignment."""
+    if vocals_path is None or not vocals_path.is_file():
+        return None
+    estimate_fn = getattr(mvd_audio_analysis, "estimate_vocal_pitch_hz", None)
+    describe_fn = getattr(mvd_audio_analysis, "describe_vocal_register", None)
+    if not callable(estimate_fn) or not callable(describe_fn):
+        return None
+    try:
+        audio, sr = sf.read(vocals_path, dtype="float32", always_2d=True)
+        mono = audio.mean(axis=1)
+        f0_hz = estimate_fn(mono, int(sr))
+        if f0_hz is None:
+            return None
+        hint = describe_fn([], solo_f0_hz=f0_hz)
+        return str(hint) if hint else None
+    except Exception as exc:  # noqa: BLE001 - best-effort acoustic hint
+        logger.debug("Skipping vocal register measurement for %s: %s", vocals_path.name, exc)
+        return None
+
+
+@serialized
+def prepare_project_from_audio(
+    project_id: str,
+    *,
+    overwrite: bool = True,
+    separate_drums: bool = False,
+) -> PrepareResultOut:
+    """Run mvdirector.api.prepare to separate stems, transcribe vocals, and infer lyrics/style."""
+    meta = get_project_row(project_id)
+    root = _project_root(project_id)
+    project = Project.open(root)
+    if project.config.mode is ProjectMode.MIX:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "`mvd prepare` (vocal stem separation & lyric transcription) is for standard "
+                "song projects. Mix mode analyzes the full mix directly without vocal stems."
+            ),
+        )
+
+    mix_path = project.path(project.config.inputs.mix)
+    if not mix_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Upload a Full Audio Track (Mix) first before running Prepare.",
+        )
+
+    config_dirty = False
+    if separate_drums and not project.config.inputs.drums:
+        project.config.inputs.drums = "inputs/drums.wav"
+        config_dirty = True
+    if meta["demo_mode"] and not project.config.inputs.word_timestamps:
+        project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
+        config_dirty = True
+    if config_dirty:
+        _write_project_config(root, project.config)
+        project = Project.open(root)
+
+    audio_intel: AudioIntelResult | None = None
+    if meta["demo_mode"]:
+        lyrics_hint, _ = mvd_tuning.read_optional_project_inputs(project)
+        res = mvd_api.prepare(
+            project,
+            overwrite=overwrite,
+            separator=DemoStemSeparator(),
+            transcriber=DemoTranscriber(lyrics_hint=lyrics_hint),
+            llm=None,
+        )
+    else:
+        settings = get_settings()
+        stored_studio = studio_settings.load_studio_settings()
+        prep_cfg = project.config.model_copy(deep=True)
+        prep_cfg.prepare.whisper_model = stored_studio.whisper_model or settings.whisper_model
+        prep_cfg.prepare.stem_model = settings.stem_model
+        prep_cfg.prepare.stem_device = cast(
+            Literal["auto", "cpu", "cuda", "mps"], settings.stem_device
+        )
+        prep_project = Project(project.root, prep_cfg, state=project.state, storage=project.storage)
+        res = mvd_api.prepare(prep_project, overwrite=overwrite)
+        whisper_lyrics = (
+            res.lyrics_path.read_text(encoding="utf-8") if res.lyrics_path.is_file() else ""
+        )
+        vocals_rel = (project.config.inputs.vocals or "").strip()
+        vocals_path = project.path(vocals_rel) if vocals_rel else None
+        vocal_register_hint = _measure_vocal_register_hint(vocals_path)
+        audio_intel = analyze_audio_with_llm(
+            mix_path=mix_path,
+            vocals_path=vocals_path,
+            whisper_lyrics=whisper_lyrics,
+            tempo_bpm=res.tempo_bpm,
+            settings=settings,
+            vocal_register_hint=vocal_register_hint,
+        )
+        if audio_intel is not None and audio_intel.lyrics:
+            atomic_write(res.lyrics_path, audio_intel.lyrics.strip() + "\n")
+
+    (root / "inputs" / ".vocals_from_mix").unlink(missing_ok=True)
+    raw_style = res.style_path.read_text(encoding="utf-8") if res.style_path.is_file() else ""
+    inferred_music, inferred_guidance = _parse_inferred_style(raw_style)
+    if audio_intel is not None:
+        if audio_intel.music_style:
+            inferred_music = audio_intel.music_style
+        if audio_intel.director_guidance:
+            inferred_guidance = audio_intel.director_guidance
+    new_music_style = inferred_music or meta["music_style"]
+    new_guidance = inferred_guidance or meta["director_guidance"]
+
+    _sync_style_document(
+        project,
+        demo_mode=meta["demo_mode"],
+        music_style=new_music_style,
+        director_guidance=new_guidance,
+        use_llm=False,
+    )
+    _save_project_meta(
+        project_id,
+        music_style=new_music_style,
+        director_guidance=new_guidance,
+    )
+    return PrepareResultOut(
+        tempo_bpm=res.tempo_bpm,
+        duration=res.duration,
+        vocal_windows=res.vocal_windows,
+        transcribed_words=res.transcribed_words,
+        inferred_with_llm=res.inferred_with_llm,
+        project=build_project_detail(project_id),
+    )
+
+
+@serialized
+def tune_project(
+    project_id: str,
+    *,
+    apply: bool = False,
+    force: bool = False,
+) -> TuneResultOut:
+    """Profile track characteristics and preview or apply tuning via mvdirector.api.tune."""
+    meta = get_project_row(project_id)
+    root = _project_root(project_id)
+    project = Project.open(root)
+
+    has_custom_style = bool(
+        meta["music_style"].strip()
+        or meta["director_guidance"].strip()
+        or style_refs.list_style_references(project)
+    )
+    if has_custom_style:
+        _sync_style_document(
+            project,
+            demo_mode=meta["demo_mode"],
+            music_style=meta["music_style"],
+            director_guidance=meta["director_guidance"],
+            use_llm=False,
+        )
+
+    res = mvd_api.tune(project, apply=apply, force=force)
+    if res.applied_to_yaml:
+        _save_project_meta(project_id)
+    return TuneResultOut(
+        profile=res.profile,
+        adjustments=[TuneAdjustmentOut(**asdict(a)) for a in res.adjustments],
+        applied_to_yaml=res.applied_to_yaml,
+        report=res.report,
+        project=build_project_detail(project_id),
+    )
+
+
+def _compute_optimized_pipeline(
+    project: Project,
+    *,
+    comfy_url: str | None,
+    llm_enabled: bool,
+    mode: ProjectMode,
+    demo_mode: bool,
+    respect_existing: bool,
+) -> tuple[mvd_setup.SetupOptions, mvd_setup.ComfyProbe | None]:
+    """Compute recommended pipeline settings via ``mvdirector.setup.optimize_setup_options``."""
+    stored = studio_settings.load_studio_settings()
+    probe: mvd_setup.ComfyProbe | None = None
+    effective_url = (comfy_url or "").strip() or project.config.comfy.base_url
+    if not demo_mode and effective_url:
+        try:
+            validated_url = _validate_comfy_url(effective_url)
+            has_override_comfy = bool(comfy_url and comfy_url.strip())
+            comfy_headers = _studio_comfy_headers_for_url(
+                stored, validated_url, is_override=has_override_comfy
+            )
+            probe = mvd_setup.probe_comfy(
+                validated_url,
+                headers=comfy_headers or None,
+                timeout=3.0,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001 - unreachable ComfyUI must not block auto-optimize
+            logger.debug(
+                "ComfyUI probe skipped during auto-optimize (%s): %s",
+                redact_url(effective_url),
+                exc,
+            )
+            probe = None
+
+    existing_cfg = mvd_setup.read_project_yaml(project.root) if respect_existing else None
+    optimized = mvd_setup.optimize_setup_options(
+        mvd_setup.SetupOptions(
+            mode=mode,
+            comfy_url=effective_url or None,
+            llm_enabled=llm_enabled,
+        ),
+        comfy_probe=probe,
+        project_mode=mode,
+        existing_config=existing_cfg,
+    )
+    return optimized, probe
+
+
+@serialized
+def auto_optimize_project(
+    project_id: str,
+    req: AutoOptimizeRequest,
+) -> AutoOptimizeResultOut:
+    """Compute (and optionally persist) recommended pipeline settings using live GPU VRAM."""
+    meta = get_project_row(project_id)
+    project = open_project(project_id, read_only=not req.apply)
+    cfg = project.config
+    demo_mode = bool(meta["demo_mode"])
+    target_comfy_url = (
+        req.comfy_url.strip() if req.comfy_url and req.comfy_url.strip() else cfg.comfy.base_url
+    )
+    target_llm_enabled = cfg.llm.enabled if req.llm_enabled is None else bool(req.llm_enabled)
+
+    optimized, probe = _compute_optimized_pipeline(
+        project,
+        comfy_url=target_comfy_url,
+        llm_enabled=target_llm_enabled,
+        mode=cfg.mode,
+        demo_mode=demo_mode,
+        respect_existing=req.respect_existing,
+    )
+
+    cache_enabled = (
+        optimized.comfy_cache_enabled
+        if optimized.comfy_cache_enabled is not None
+        else cfg.comfy.cache_enabled
+    )
+    dedup_uploads = (
+        optimized.comfy_dedup_uploads
+        if optimized.comfy_dedup_uploads is not None
+        else cfg.comfy.dedup_uploads
+    )
+    sort_batch = (
+        optimized.comfy_sort_batch_for_cache
+        if optimized.comfy_sort_batch_for_cache is not None
+        else cfg.comfy.sort_batch_for_cache
+    )
+    min_free_vram = (
+        optimized.comfy_min_free_vram_gb
+        if optimized.comfy_min_free_vram_gb is not None
+        else (cfg.comfy.min_free_vram_gb if req.respect_existing else None)
+    )
+    vision_blind = (
+        optimized.qc_vision_blind_observer
+        if optimized.qc_vision_blind_observer is not None
+        else cfg.qc.vision_blind_observer
+    )
+    in_place_repair = (
+        optimized.retry_in_place_repair
+        if optimized.retry_in_place_repair is not None
+        else cfg.retry.in_place_repair
+    )
+
+    updated_project: ProjectDetail | None = None
+    if req.apply:
+        get_extensions().execution_hook.check_policy(
+            "update_mode",
+            {"project_id": project_id, "operation": "auto_optimize"},
+            current_request_context(),
+        )
+        cfg.comfy.cache_enabled = cache_enabled
+        cfg.comfy.dedup_uploads = dedup_uploads
+        cfg.comfy.sort_batch_for_cache = sort_batch
+        cfg.comfy.min_free_vram_gb = min_free_vram
+        cfg.qc.vision_blind_observer = vision_blind
+        cfg.retry.in_place_repair = in_place_repair
+        _write_project_config(project.root, cfg)
+        project.storage.push()
+        _save_project_meta(project_id)
+        updated_project = build_project_detail(project_id)
+
+    return AutoOptimizeResultOut(
+        cache_enabled=cache_enabled,
+        dedup_uploads=dedup_uploads,
+        sort_batch_for_cache=sort_batch,
+        min_free_vram_gb=min_free_vram,
+        vision_blind_observer=vision_blind,
+        in_place_repair=in_place_repair,
+        probed_vram_total_gb=probe.vram_total_gb if probe and probe.reachable else None,
+        probed_vram_free_gb=probe.vram_free_gb if probe and probe.reachable else None,
+        comfy_reachable=bool(probe and probe.reachable),
+        applied=req.apply,
+        project=updated_project,
+    )
+
+
+@serialized
+def update_project_mode(
+    project_id: str,
+    *,
+    demo_mode: bool,
+    mode: ProjectMode | None = None,
+    auto_tune: bool | None = None,
+    comfy_url: str | None = None,
+    llm_provider: str | None = None,
+    llm_model: str | None = None,
+    llm_base_url: str | None = None,
+    llm_enabled: bool | None = None,
+    llm_stream: bool | None = None,
+    auto_optimize: bool = True,
+    lipsync_backend: str | None = None,
+    mix_config: MixConfigUpdate | None = None,
+) -> ProjectDetail:
+    meta = get_project_row(project_id)
+    get_extensions().execution_hook.check_policy(
+        "update_mode",
+        {
+            "project_id": project_id,
+            "demo_mode": demo_mode,
+            "comfy_url": comfy_url,
+            "llm_provider": llm_provider,
+            "llm_model": llm_model,
+            "llm_base_url": llm_base_url,
+            "llm_enabled": llm_enabled,
+        },
+        current_request_context(),
+    )
+    project = open_project(project_id, read_only=True)
+    root = project.root
+    cfg = project.config
+    stored = studio_settings.load_studio_settings()
+
+    has_explicit_url = bool(comfy_url is not None and comfy_url.strip())
+    if has_explicit_url and comfy_url is not None:
+        cfg.comfy.base_url = _validate_comfy_url(comfy_url)
+    elif not demo_mode and stored.comfy_url and meta["demo_mode"]:
+        cfg.comfy.base_url = _validate_comfy_url(stored.comfy_url)
+        has_explicit_url = True
+
+    if mode is not None:
+        cfg.mode = mode
+        if mode is ProjectMode.MIX:
+            cfg.video.max_clip_seconds = max(cfg.video.max_clip_seconds, cfg.mix.clip_seconds)
+    if auto_tune is not None:
+        cfg.auto_tune = auto_tune
+
+    visual_source_before = cfg.mix.visual_source
+    _apply_mix_config_update(cfg, mix_config)
+    visual_source_changed = cfg.mix.visual_source != visual_source_before
+
+    if lipsync_backend in ("mediapipe", "stable_syncnet"):
+        cfg.qc.lipsync_backend = lipsync_backend  # type: ignore[assignment]
+
+    if demo_mode:
+        cfg.comfy.workflows = ensure_demo_workflows(root)
+        cfg.llm.enabled = False
+        cfg.comfy.poll_interval = 0.0
+        cfg.qc.on_missing_dependency = "skip"
+    else:
+        _seed_studio_workflows(root)
+        if cfg.comfy.workflows == DEMO_WORKFLOWS_MAP or any(
+            v.startswith("demo_") for v in cfg.comfy.workflows.values()
+        ):
+            cfg.comfy.workflows = dict(LIVE_WORKFLOWS_MAP)
+        cfg.llm.enabled = True if llm_enabled is None else llm_enabled
+        if cfg.comfy.poll_interval <= 0.0:
+            cfg.comfy.poll_interval = LIVE_POLL_INTERVAL_SECONDS
+        cfg.qc.face_backend = "mediapipe"
+        if lipsync_backend is None and (
+            meta["demo_mode"] or cfg.qc.lipsync_backend not in ("mediapipe", "stable_syncnet")
+        ):
+            # Demo projects never chose a lip-sync backend; Live projects keep the one they have.
+            cfg.qc.lipsync_backend = default_lipsync_backend()
+        _apply_lipsync_gating(cfg)
+        cfg.qc.on_missing_dependency = "fail"
+        if cfg.inputs.word_timestamps == "inputs/word_timestamps.json":
+            wt_file = root / "inputs" / "word_timestamps.json"
+            if not wt_file.is_file() or wt_file.read_text(encoding="utf-8").strip() == "[]":
+                cfg.inputs.word_timestamps = None
+        if llm_provider is not None:
+            cfg.llm.provider = llm_provider  # type: ignore[assignment]
+        elif meta["demo_mode"] and stored.llm_provider:
+            cfg.llm.provider = stored.llm_provider
+        if llm_model is not None and llm_model.strip():
+            cfg.llm.model = llm_model.strip()
+        elif meta["demo_mode"] and stored.llm_model:
+            cfg.llm.model = stored.llm_model
+        elif cfg.llm.provider == DEFAULT_LLM_PROVIDER and not cfg.llm.model.strip():
+            cfg.llm.model = "gemma3:12b"
+        _apply_llm_batch_size(cfg)
+        if llm_base_url is not None:
+            cfg.llm.base_url = (
+                studio_settings.validate_llm_base_url(llm_base_url)
+                if llm_base_url.strip()
+                else None
+            )
+        elif (
+            meta["demo_mode"]
+            and not cfg.llm.base_url
+            and stored.llm_base_url
+            and cfg.llm.provider == stored.llm_provider
+        ):
+            cfg.llm.base_url = stored.llm_base_url
+        if llm_stream is not None:
+            cfg.llm.stream = bool(llm_stream)
+        elif meta["demo_mode"]:
+            cfg.llm.stream = bool(stored.llm_stream)
+        if meta["demo_mode"]:
+            _apply_studio_aux_llms(cfg, stored)
+        if auto_optimize:
+            optimized, _ = _compute_optimized_pipeline(
+                project,
+                comfy_url=cfg.comfy.base_url,
+                llm_enabled=cfg.llm.enabled,
+                mode=cfg.mode,
+                demo_mode=False,
+                respect_existing=False,
+            )
+            if optimized.comfy_dedup_uploads is not None:
+                cfg.comfy.dedup_uploads = optimized.comfy_dedup_uploads
+            if optimized.comfy_cache_enabled is not None:
+                cfg.comfy.cache_enabled = optimized.comfy_cache_enabled
+            if optimized.comfy_sort_batch_for_cache is not None:
+                cfg.comfy.sort_batch_for_cache = optimized.comfy_sort_batch_for_cache
+            if optimized.comfy_min_free_vram_gb is not None:
+                cfg.comfy.min_free_vram_gb = optimized.comfy_min_free_vram_gb
+            if optimized.qc_vision_blind_observer is not None:
+                cfg.qc.vision_blind_observer = optimized.qc_vision_blind_observer
+            if optimized.retry_in_place_repair is not None:
+                cfg.retry.in_place_repair = optimized.retry_in_place_repair
+
+    # After workflows (including a newly chosen lip-sync workflow) are settled.
+    _apply_workflow_size_grid(root, cfg)
+    _write_project_config(root, cfg, explicit_comfy_url=has_explicit_url)
+    project.storage.push()
+    _save_project_meta(project_id, demo_mode=demo_mode)
+    if visual_source_changed:
+        _sync_approvals_for_visual_source(project_id, _open_project_for_read(root))
+    return build_project_detail(project_id)
+
+
+_PIPELINE_SETTING_TARGETS: dict[str, tuple[str, str]] = {
+    "vocals": ("planning", "vocals"),
+    "closeup_face_panel": ("reference", "closeup_face_panel"),
+    "llm_stream": ("llm", "stream"),
+    "phrase_dp_slicing": ("video", "phrase_dp_slicing"),
+    "prefer_vocal_onset": ("video", "prefer_vocal_onset"),
+    "broll_min_clip_seconds": ("video", "broll_min_clip_seconds"),
+    "audio_listen": ("planning", "audio_listen"),
+    "max_props": ("planning", "max_props"),
+    "opening_seconds": ("planning", "opening_seconds"),
+    "pin_character_details": ("planning", "pin_character_details"),
+    "audio_vae_offset_seconds": ("video", "audio_vae_offset_seconds"),
+    "audio_mirror_pad": ("video", "audio_mirror_pad"),
+    "sync_delay_compensation": ("video", "sync_delay_compensation"),
+    "lipsync_min_confidence": ("qc.video", "lipsync_min_confidence"),
+    "desync_face_fraction_min": ("qc.video", "desync_face_fraction_min"),
+    "transition": ("video", "transition"),
+    "transition_seconds": ("video", "transition_seconds"),
+    "color_grade": ("video", "color_grade"),
+    "film_grain": ("video", "film_grain"),
+    "color_drift_correction": ("video", "color_drift_correction"),
+    "strip_metadata": ("video", "strip_metadata"),
+    "encoder": ("video", "encoder"),
+    "assembly_workers": ("video", "assembly_workers"),
+    "assembly_intercut": ("video", "assembly_intercut"),
+    "assembly_intercut_min_intensity": ("video", "assembly_intercut_min_intensity"),
+    "assembly_intercut_anticipation_frames": ("video", "assembly_intercut_anticipation_frames"),
+    "vision_identity": ("qc", "vision_identity"),
+    "vision_blind_observer": ("qc", "vision_blind_observer"),
+    "opening_threshold_margin": ("qc", "opening_threshold_margin"),
+    "opening_extra_attempts": ("retry", "opening_extra_attempts"),
+    "keep_still_on_video_fail": ("retry", "keep_still_on_video_fail"),
+    "max_still_restarts": ("retry", "max_still_restarts"),
+    "in_place_repair": ("retry", "in_place_repair"),
+    "lipsync_fallback_mode": ("retry", "lipsync_fallback_mode"),
+    "smart_cutaway_rescue": ("retry", "smart_cutaway_rescue"),
+    "smart_cutaway_max_correlation": ("retry", "smart_cutaway_max_correlation"),
+    "keep_vision_passing_lipsync": ("retry", "keep_vision_passing_lipsync"),
+    "cleanup_after_download": ("comfy", "cleanup_after_download"),
+    "reference_notation": ("comfy", "reference_notation"),
+    "i2v_fps": ("video", "i2v_fps"),
+    "nag_enabled": ("comfy", "nag_enabled"),
+    "cache_enabled": ("comfy", "cache_enabled"),
+    "dedup_uploads": ("comfy", "dedup_uploads"),
+    "sort_batch_for_cache": ("comfy", "sort_batch_for_cache"),
+    "min_free_vram_gb": ("comfy", "min_free_vram_gb"),
+    "max_prompt_chars": ("comfy", "max_prompt_chars"),
+    "mix_visual_source": ("mix", "visual_source"),
+    "mix_clips_per_segment": ("mix", "clips_per_segment"),
+    "mix_clip_seconds": ("mix", "clip_seconds"),
+    "mix_xfade_seconds": ("mix", "xfade_seconds"),
+    "mix_loop_blend": ("mix", "loop_blend"),
+    "mix_beat_pulse": ("mix", "beat_pulse"),
+    "mix_hud_enabled": ("mix.hud", "enabled"),
+    "mix_hud_show_title": ("mix.hud", "show_title"),
+    "mix_hud_watermark": ("mix.hud", "watermark"),
+    "mix_hud_show_spectrum": ("mix.hud", "show_spectrum"),
+    "mix_hud_position": ("mix.hud", "position"),
+}
+
+_NULLABLE_PIPELINE_SETTINGS = frozenset(
+    {
+        "min_free_vram_gb",
+        "max_prompt_chars",
+        "broll_min_clip_seconds",
+        "i2v_fps",
+        "vision_spec",
+        "vision_artifacts",
+        "vision_character",
+        "qc_llm",
+        "audio_llm",
+    }
+)
+
+
+@serialized
+def update_pipeline_settings(
+    project_id: str,
+    req: UpdatePipelineSettingsRequest,
+) -> ProjectDetail:
+    """Update mvdirector 0.8+ audio/sync, finishing, QC/retry, and ComfyUI settings."""
+    meta = get_project_row(project_id)
+    provided = req.model_fields_set
+    if not provided:
+        return build_project_detail(project_id)
+
+    get_extensions().execution_hook.check_policy(
+        "update_mode",
+        {"project_id": project_id, "fields": sorted(provided)},
+        current_request_context(),
+    )
+    project = open_project(project_id)
+    cfg = project.config
+    changed = False
+
+    _WORKFLOW_BINDING_FIELDS = {"lipsync_workflow": "lipsync", "upscale_workflow": "upscale"}
+    for field_name in provided:
+        if field_name in _WORKFLOW_BINDING_FIELDS:
+            wf_key = _WORKFLOW_BINDING_FIELDS[field_name]
+            raw_wf = getattr(req, field_name)
+            cleaned_wf = (raw_wf or "").strip() if isinstance(raw_wf, str) else ""
+            if not cleaned_wf:
+                if wf_key == "upscale" and "upscale" in cfg.comfy.workflows:
+                    del cfg.comfy.workflows["upscale"]
+                    changed = True
+                elif wf_key == "lipsync" and raw_wf is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            "lipsync_workflow cannot be empty; select a valid .bindings.json file."
+                        ),
+                    )
+                continue
+            if cfg.comfy.workflows.get(wf_key) == cleaned_wf:
+                continue
+            if meta["demo_mode"]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Switch to Live GPU mode before configuring custom ComfyUI workflows.",
+                )
+            validated_wf = _validate_workflow_bindings_filename(project, cleaned_wf, wf_key)
+            cfg.comfy.workflows[wf_key] = validated_wf
+            changed = True
+            continue
+        if field_name == "qc_llm":
+            built_qc = _build_optional_llm_config(req.qc_llm, field_label="qc_llm")
+            if cfg.qc.llm != built_qc:
+                cfg.qc.llm = built_qc
+                changed = True
+            continue
+        if field_name == "audio_llm":
+            built_audio = _build_optional_llm_config(req.audio_llm, field_label="audio_llm")
+            if cfg.planning.audio_llm != built_audio:
+                cfg.planning.audio_llm = built_audio
+                changed = True
+            continue
+        if field_name in _VISION_SHORTHAND_TARGETS:
+            val = getattr(req, field_name)
+            if _apply_vision_threshold_shorthand(cfg, field_name, val):
+                changed = True
+            continue
+        section_path, attr = _PIPELINE_SETTING_TARGETS[field_name]
+        val = getattr(req, field_name)
+        if val is None and field_name not in _NULLABLE_PIPELINE_SETTINGS:
+            continue
+        if (
+            field_name == "broll_min_clip_seconds"
+            and val is not None
+            and val > cfg.video.min_clip_seconds
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"broll_min_clip_seconds ({val}) must not exceed "
+                    f"min_clip_seconds ({cfg.video.min_clip_seconds})."
+                ),
+            )
+        if field_name == "i2v_fps" and val is not None and val >= cfg.video.fps:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"i2v_fps ({val}) must be less than video fps ({cfg.video.fps}).",
+            )
+        target_obj: Any = cfg
+        for part in section_path.split("."):
+            target_obj = getattr(target_obj, part)
+        if attr not in type(target_obj).model_fields:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{field_name} needs a newer mvdirector than the one installed.",
+            )
+        if getattr(target_obj, attr) != val:
+            setattr(target_obj, attr, val)
+            changed = True
+
+    if changed:
+        # A newly chosen lip-sync workflow may be LTX-based and need the 64-px size grid.
+        _apply_workflow_size_grid(project.root, cfg)
+        _write_project_config(project.root, cfg)
+        project.storage.push()
+        _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def run_brief_draft(
+    project_id: str,
+    *,
+    idea: str,
+    vibe: str | None = None,
+    duration: int | None = 30,
+    exclusions: Sequence[str] | None = None,
+) -> ProjectDetail:
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if exclusions is not None:
+        cleaned_exclusions = normalize_exclusions(list(exclusions))
+        if cleaned_exclusions != project.config.inputs.exclusions:
+            project.config.inputs.exclusions = cleaned_exclusions
+            _write_project_config(project.root, project.config)
+
+    op = OperationContext(
+        operation="brief",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+    )
+    with scoped_project(project, op) as scoped:
+        if scoped.config.llm.enabled and not meta["demo_mode"]:
+            res = mvd_api.brief(
+                scoped,
+                idea=idea,
+                duration=duration,
+                vibe=vibe,
+                exclusions=scoped.config.inputs.exclusions or None,
+                overwrite=True,
+            )
+            style_text = res.style_path.read_text(encoding="utf-8")
+            _, parsed_guidance = _parse_inferred_style(style_text)
+            parsed_exclusions = mvd_prompts.parse_exclusions_from_style(style_text)
+            if parsed_exclusions:
+                merged_exclusions = normalize_exclusions(
+                    [*scoped.config.inputs.exclusions, *parsed_exclusions]
+                )
+                if merged_exclusions != scoped.config.inputs.exclusions:
+                    scoped.config.inputs.exclusions = merged_exclusions
+                    _write_project_config(scoped.root, scoped.config)
+            new_music_style = res.suno_style or vibe or meta["music_style"]
+            new_guidance = parsed_guidance or style_text
+            if style_refs.list_style_references(scoped):
+                _sync_style_document(
+                    scoped,
+                    demo_mode=False,
+                    music_style=new_music_style,
+                    director_guidance=new_guidance,
+                    exclusions=scoped.config.inputs.exclusions,
+                    use_llm=False,
+                    project_id=project_id,
+                )
+            scoped.storage.push()
+            _save_project_meta(
+                project_id,
+                music_style=new_music_style,
+                director_guidance=new_guidance,
+                exclusions=scoped.config.inputs.exclusions,
+            )
+        else:
+            # Rule-based brief draft when LLM is disabled / Demo mode
+            vibe_text = (vibe or meta["music_style"] or "Cinematic electronic pop").strip()
+            lyrics = (
+                "[Intro]\n"
+                "[Verse 1]\n"
+                f"{idea.strip().capitalize()} underneath the skyline glow\n"
+                "Every shadow moving to the undertow\n"
+                "[Chorus]\n"
+                "Turn the frequencies higher through the night\n"
+                "Holding on until we break into the light\n"
+                "[Outro]\n"
+            )
+            guidance = f"Visual Concept: {idea.strip()}. Aesthetic & Vibe: {vibe_text}."
+            lyrics_rel = _lyrics_rel(scoped.config)
+            scoped.write_text(lyrics_rel, lyrics)
+            if not (scoped.config.inputs.lyrics or "").strip():
+                scoped.config.inputs.lyrics = lyrics_rel
+                _write_project_config(scoped.root, scoped.config)
+            _sync_style_document(
+                scoped,
+                demo_mode=meta["demo_mode"],
+                music_style=vibe_text,
+                director_guidance=guidance,
+                exclusions=scoped.config.inputs.exclusions,
+                use_llm=False,
+                project_id=project_id,
+            )
+            scoped.storage.push()
+            _save_project_meta(
+                project_id,
+                music_style=vibe_text,
+                director_guidance=guidance,
+                exclusions=scoped.config.inputs.exclusions,
+            )
+    return build_project_detail(project_id)
+
+
+_ANALYSIS_FINGERPRINT_FILE = ".songfilm_analysis_fingerprint.json"
+#: Text inputs are hashed by content (style.md is rewritten, unchanged, on every plan);
+#: larger files (audio, stems) by size + mtime, which is cheap and changes on any re-upload.
+_ANALYSIS_HASH_MAX_BYTES = 1_000_000
+#: Shot-slicing, generation, and assembly toggles under ``video`` that mvdirector does not read
+#: during ``analyze``. Keeping them out of the fingerprint prevents needless audio re-analysis.
+_PLANNING_ONLY_VIDEO_FIELDS = (
+    "phrase_dp_slicing",
+    "prefer_vocal_onset",
+    "broll_min_clip_seconds",
+    "i2v_fps",
+    "transition",
+    "transition_seconds",
+    "color_grade",
+    "film_grain",
+    "color_drift_correction",
+    "strip_metadata",
+    "sync_delay_compensation",
+    "encoder",
+    "assembly_workers",
+    "assembly_intercut",
+    "assembly_intercut_min_intensity",
+    "assembly_intercut_anticipation_frames",
+)
+
+
+def _analysis_fingerprint(project: Project) -> str:
+    """Hash everything ``mvdirector.api.analyze`` reads, so an unchanged re-plan can skip it.
+
+    Covers every regular file under the inputs folder and each configured input path (skipping
+    symlinks and anything outside ``project.root``), the config sections analysis uses (inputs,
+    prepare, video minus planning-only slicing toggles, mix, mode, title, auto_tune,
+    planning.video_style), and the mvdirector version. ``exclusions`` is popped from
+    ``inputs_cfg`` only to avoid double-counting: ``_sync_style_document`` writes it into
+    ``inputs/style.md`` (which track profiling reads), so exclusion changes invalidate the cache
+    via ``style.md``. LLM/ComfyUI settings and planning-only knobs do not affect analysis and are
+    left out, so changing them re-plans without re-analysing.
+    """
+    cfg = project.config
+    inputs_cfg = cfg.inputs.model_dump(mode="json")
+    inputs_cfg.pop("exclusions", None)  # hashed via inputs/style.md written by _sync_style_document
+    video_cfg = cfg.video.model_dump(mode="json")
+    for planning_only in _PLANNING_ONLY_VIDEO_FIELDS:
+        video_cfg.pop(planning_only, None)
+    payload: dict[str, Any] = {
+        "mvdirector": _mvdirector_version(),
+        "mode": cfg.mode.value,
+        "title": cfg.title,
+        "auto_tune": cfg.auto_tune,
+        "video_style": cfg.planning.video_style.value,
+        "inputs": inputs_cfg,
+        "prepare": cfg.prepare.model_dump(mode="json"),
+        "video": video_cfg,
+        "mix": cfg.mix.model_dump(mode="json"),
+    }
+    resolved_root = project.root.resolve()
+    paths: set[Path] = set()
+
+    def _collect_if_contained(candidate: Path) -> None:
+        if candidate.is_symlink():
+            return
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return
+        if resolved.is_relative_to(resolved_root) and resolved.is_file():
+            paths.add(resolved)
+
+    inputs_dir = project.root / "inputs"
+    if (
+        not inputs_dir.is_symlink()
+        and inputs_dir.is_dir()
+        and inputs_dir.resolve().is_relative_to(resolved_root)
+    ):
+        for p in inputs_dir.rglob("*"):
+            _collect_if_contained(p)
+    for rel in (
+        cfg.inputs.mix,
+        cfg.inputs.vocals,
+        cfg.inputs.drums,
+        cfg.inputs.lyrics,
+        cfg.inputs.style,
+        cfg.inputs.word_timestamps,
+        cfg.inputs.tracklist,
+    ):
+        if rel:
+            with suppress(MVDError, OSError, ValueError):
+                _collect_if_contained(project.path(rel))
+    if cfg.inputs.stems_dir.strip():
+        with suppress(MVDError, OSError, ValueError):
+            stems = project.path(cfg.inputs.stems_dir)
+            if (
+                not stems.is_symlink()
+                and stems.is_dir()
+                and stems != project.root
+                and stems.resolve().is_relative_to(resolved_root)
+            ):
+                for p in stems.rglob("*"):
+                    _collect_if_contained(p)
+    files: dict[str, Any] = {}
+    for path in sorted(paths):
+        if path.is_symlink() or not path.is_relative_to(resolved_root):
+            continue
+        try:
+            st = path.stat()
+            key = str(path)
+            if st.st_size <= _ANALYSIS_HASH_MAX_BYTES:
+                files[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+            else:
+                files[key] = [st.st_size, st.st_mtime_ns]
+        except OSError:
+            continue
+    payload["files"] = files
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+@functools.cache
+def _mvdirector_version() -> str:
+    try:
+        return importlib_metadata.version("mvdirector")
+    except importlib_metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def _reusable_analysis(project: Project) -> bool:
+    """True when ``analysis.json`` was produced from exactly the current inputs and settings."""
+    marker = project.root / _ANALYSIS_FINGERPRINT_FILE
+    if not marker.is_file() or marker.is_symlink():
+        return False
+    try:
+        if project.load_analysis() is None:
+            return False
+        stored = json.loads(marker.read_text(encoding="utf-8")).get("fingerprint")
+        return isinstance(stored, str) and stored == _analysis_fingerprint(project)
+    except (MVDError, OSError, ValueError, AttributeError):
+        return False
+
+
+def _record_analysis_fingerprint(project: Project) -> None:
+    try:
+        atomic_write(
+            project.root / _ANALYSIS_FINGERPRINT_FILE,
+            json.dumps({"fingerprint": _analysis_fingerprint(project)}, indent=2),
+        )
+    except (MVDError, OSError, ValueError) as exc:
+        logger.debug("Could not record analysis fingerprint: %s", exc)
+
+
+@serialized
+def analyze_and_plan_prompts(
+    project_id: str,
+    *,
+    force: bool = False,
+    max_lipsync_share: float | None = None,
+    update_max_lipsync_share: bool = False,
+    mode: ProjectMode | None = None,
+    apply_tuning: bool = False,
+    auto_tune: bool | None = None,
+    video_style: VideoStyle | None = None,
+    vocals: Literal["auto", "solo", "multi"] | None = None,
+    phrase_dp_slicing: bool | None = None,
+    prefer_vocal_onset: bool | None = None,
+    broll_min_clip_seconds: float | None = None,
+    update_broll_min_clip_seconds: bool = False,
+    audio_listen: AudioListenMode | None = None,
+    exclusions: Sequence[str] | None = None,
+) -> ProjectDetail:
+    """Run mvdirector.api.analyze and mvdirector.api.plan to generate prompts for user review."""
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    root = project.root
+
+    if project.state.has_manifest():
+        try:
+            existing = project.load_manifest()
+        except MVDError:
+            existing = None
+        has_attempts = bool(
+            existing and any(s.still.attempts or s.video.attempts for s in existing.shots)
+        )
+        has_approvals = bool(
+            meta["prompts_approved"]
+            or meta["video_prompts_approved"]
+            or any(v == "approved" for v in meta["still_approvals"].values())
+            or any(v == "approved" for v in meta["video_approvals"].values())
+        )
+        if (has_attempts or has_approvals) and not force:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Project already has generated assets or approved prompts. "
+                    "Pass force=true to re-plan and overwrite."
+                ),
+            )
+        if project.manifest_path.is_file():
+            shutil.copyfile(project.manifest_path, root / "manifest.backup.json")
+
+    config_changed = False
+    if mode is not None and project.config.mode != mode:
+        project.config.mode = mode
+        config_changed = True
+    if auto_tune is not None and project.config.auto_tune != auto_tune:
+        project.config.auto_tune = auto_tune
+        config_changed = True
+    if video_style is not None and project.config.planning.video_style != video_style:
+        project.config.planning.video_style = video_style
+        config_changed = True
+    if vocals is not None and project.config.planning.vocals != vocals:
+        project.config.planning.vocals = vocals
+        config_changed = True
+    if update_max_lipsync_share and project.config.planning.max_lipsync_share != max_lipsync_share:
+        project.config.planning.max_lipsync_share = max_lipsync_share
+        config_changed = True
+
+    if (
+        phrase_dp_slicing is not None
+        and project.config.video.phrase_dp_slicing != phrase_dp_slicing
+    ):
+        project.config.video.phrase_dp_slicing = phrase_dp_slicing
+        config_changed = True
+
+    if (
+        prefer_vocal_onset is not None
+        and project.config.video.prefer_vocal_onset != prefer_vocal_onset
+    ):
+        project.config.video.prefer_vocal_onset = prefer_vocal_onset
+        config_changed = True
+    if update_broll_min_clip_seconds:
+        if (
+            broll_min_clip_seconds is not None
+            and broll_min_clip_seconds > project.config.video.min_clip_seconds
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"broll_min_clip_seconds ({broll_min_clip_seconds}) must not exceed "
+                    f"min_clip_seconds ({project.config.video.min_clip_seconds})."
+                ),
+            )
+        if project.config.video.broll_min_clip_seconds != broll_min_clip_seconds:
+            project.config.video.broll_min_clip_seconds = broll_min_clip_seconds
+            config_changed = True
+    if audio_listen is not None and project.config.planning.audio_listen != audio_listen:
+        project.config.planning.audio_listen = audio_listen
+        config_changed = True
+    if exclusions is not None:
+        cleaned_exclusions = normalize_exclusions(list(exclusions))
+        if cleaned_exclusions != project.config.inputs.exclusions:
+            project.config.inputs.exclusions = cleaned_exclusions
+            config_changed = True
+
+    if project.config.mode is ProjectMode.MIX:
+        if project.config.video.max_clip_seconds < project.config.mix.clip_seconds:
+            project.config.video.max_clip_seconds = project.config.mix.clip_seconds
+            config_changed = True
+        if project.config.inputs.tracklist:
+            tl_path = project.path(project.config.inputs.tracklist)
+            if not tl_path.is_file():
+                project.config.inputs.tracklist = None
+                config_changed = True
+    elif meta["demo_mode"]:
+        wt_path = root / "inputs" / "word_timestamps.json"
+        if not wt_path.is_file():
+            wt_path.write_text("[]\n", encoding="utf-8")
+        if project.config.inputs.word_timestamps != "inputs/word_timestamps.json":
+            project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
+            config_changed = True
+
+    if config_changed:
+        _write_project_config(root, project.config)
+        project = open_project(project_id)
+
+    effective_style = project.config.planning.video_style
+
+    op = OperationContext(
+        operation="plan",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        metadata={"video_style": effective_style.value},
+    )
+    # Stages shown by GET /progress while the user waits (planning takes 1-2 min for a song).
+    with _track_live_progress(
+        project_id,
+        operation="plan",
+        label="Preparing your style notes",
+        total_items=PLAN_STAGE_COUNT,
+        comfy_state=None,
+    ):
+        return _run_plan_stages(
+            project_id,
+            project,
+            op,
+            meta,
+            apply_tuning=apply_tuning,
+            effective_style=effective_style,
+        )
+
+
+def _ensure_isolated_vocals_for_lipsync(
+    project: Project,
+    *,
+    demo_mode: bool,
+    effective_style: VideoStyle,
+    project_id: str,
+) -> bool:
+    """Separate lead vocals from ``inputs/mix.wav`` when ``vocals.wav`` is still a mix copy.
+
+    Uploading a single mix file without a vocals stem writes ``.vocals_from_mix`` so planning
+    and lip-sync can still proceed when Demucs is unavailable. In Live lip-sync mode, isolate
+    vocals automatically with Demucs before analysis so vocal windows, Whisper alignment,
+    LTX/InfiniteTalk conditioning, and lip-sync QC receive true vocals instead of full-mix drums.
+    """
+    if (
+        demo_mode
+        or project.config.mode is ProjectMode.MIX
+        or effective_style is not VideoStyle.LIPSYNC
+    ):
+        return False
+    resolved_root = project.root.resolve()
+    inputs_dir = project.root / "inputs"
+    marker = inputs_dir / ".vocals_from_mix"
+    if (
+        marker.is_symlink()
+        or not marker.is_file()
+        or not marker.resolve().is_relative_to(resolved_root)
+    ):
+        return False
+    if importlib_util.find_spec("demucs") is None:
+        logger.warning(
+            "Project %s is using an unseparated mix copy as vocals.wav (demucs not installed); "
+            "lip-sync and vocal window detection may be degraded.",
+            project_id,
+        )
+        return False
+    mix_path = project.path(project.config.inputs.mix)
+    if (
+        mix_path.is_symlink()
+        or not mix_path.is_file()
+        or not mix_path.resolve().is_relative_to(resolved_root)
+    ):
+        return False
+    vocals_target = project.path(_vocals_rel(project.config))
+    if vocals_target.is_symlink():
+        return False
+    _set_live_progress_stage(
+        project_id, label="Separating lead vocals from the mix", completed_items=0
+    )
+    try:
+        separator = mvd_stems.DemucsSeparator(
+            model=project.config.prepare.stem_model,
+            device=project.config.prepare.stem_device,
+        )
+        separator.separate(mix_path, vocals_target)
+    except (MVDError, OSError, RuntimeError) as exc:
+        logger.warning(
+            "Automatic Demucs vocal separation failed for project %s (%s); "
+            "continuing with existing vocals.wav.",
+            project_id,
+            exc,
+        )
+        return False
+    marker.unlink(missing_ok=True)
+    logger.info("Separated isolated vocals.wav via Demucs for project %s", project_id)
+    return True
+
+
+def _run_plan_stages(
+    project_id: str,
+    project: Project,
+    op: OperationContext,
+    meta: dict[str, Any],
+    *,
+    apply_tuning: bool,
+    effective_style: VideoStyle,
+) -> ProjectDetail:
+    """Analyse, plan, and build the response, reporting each stage to the live progress feed."""
+    with scoped_project(project, op) as scoped:
+        # 0. Synthesize style reference images (if any) and combine with optional text direction
+        style_ref_notes = _sync_style_document(
+            scoped,
+            demo_mode=meta["demo_mode"],
+            music_style=meta["music_style"],
+            director_guidance=meta["director_guidance"],
+            exclusions=scoped.config.inputs.exclusions,
+            use_llm=True,
+            project_id=project_id,
+        )
+
+        # 0b. If the user uploaded only a full mix (no vocals stem) for a live lip-sync project,
+        # isolate vocals via Demucs before analysis so vocal detection & lip-sync get clean vocals.
+        _ensure_isolated_vocals_for_lipsync(
+            scoped,
+            demo_mode=meta["demo_mode"],
+            effective_style=effective_style,
+            project_id=project_id,
+        )
+
+        # 1. Analyze audio track (& stems or mix chapters) via mvdirector.api.analyze.
+        # Analysis (stem loading, beat tracking, Whisper lyric alignment) is the slowest part of
+        # planning and depends only on the audio, lyrics and audio settings, so a re-plan that
+        # changed none of them reuses analysis.json. An explicit tuning request always re-runs.
+        if not apply_tuning and _reusable_analysis(scoped):
+            logger.info("Inputs unchanged since last analysis; reusing analysis.json")
+            _set_live_progress_stage(
+                project_id, label="Reusing your earlier audio analysis", completed_items=0
+            )
+        else:
+            _set_live_progress_stage(
+                project_id,
+                label="Analysing the audio: beats, sections and lyric timing",
+                completed_items=0,
+            )
+            scoped, _ = mvd_api.analyze(
+                scoped,
+                apply_tuning=apply_tuning,
+                mode=scoped.config.mode,
+            )
+            _record_analysis_fingerprint(scoped)
+
+        # 2. Build the visual bible & shot/chapter manifest via mvdirector.api.plan
+        _set_live_progress_stage(
+            project_id,
+            label=(
+                "Writing the shot list with the AI director"
+                if scoped.config.llm.enabled
+                else "Writing the shot list"
+            ),
+            completed_items=1,
+        )
+        scoped, manifest = mvd_api.plan(
+            scoped,
+            overwrite=True,
+            mode=scoped.config.mode,
+            video_style=effective_style if scoped.config.mode is ProjectMode.STANDARD else None,
+            exclusions=scoped.config.inputs.exclusions or None,
+        )
+        _issue_plan_token(scoped)
+        _clear_still_choices(scoped)
+        scoped.storage.push()
+
+        # In Demo Mode (when LLM is disabled), enrich standard-mode manifests with creative prompts
+        if (
+            meta["demo_mode"]
+            and not scoped.config.llm.enabled
+            and manifest.mode is ProjectMode.STANDARD
+        ):
+            effective_guidance = "\n".join(
+                part
+                for part in (meta["director_guidance"].strip(), style_ref_notes.strip())
+                if part
+            )
+            with scoped.edit_manifest() as editable:
+                enrich_demo_manifest(
+                    editable,
+                    meta["music_style"],
+                    effective_guidance,
+                    video_style=effective_style,
+                )
+                manifest = editable
+
+    _set_live_progress_stage(
+        project_id,
+        label=f"Composing prompts for {len(manifest.shots)} shots",
+        completed_items=2,
+    )
+    still_approvals = {shot.id: "pending" for shot in manifest.shots}
+    video_approvals = {shot.id: "pending" for shot in manifest.shots}
+    _save_project_meta(
+        project_id,
+        stage="prompts_review",
+        prompts_approved=False,
+        video_prompts_approved=False,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+        exclusions=project.config.inputs.exclusions,
+        assembled_video_path="",
+    )
+    return build_project_detail(project_id)
+
+
+def validate_shot_type_for_style(shot_type: ShotType, video_style: VideoStyle) -> None:
+    """Enforce mvdirector 0.7+ video_style shot-type invariants."""
+    if video_style is VideoStyle.VISUAL and shot_type is not ShotType.BROLL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Visual (characterless) video style only allows 'broll' shots.",
+        )
+    if video_style is VideoStyle.NARRATIVE and shot_type is ShotType.LIPSYNC:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Narrative video style does not allow 'lipsync' shots.",
+        )
+
+
+_PLAN_TOKEN_FILE = ".songfilm_plan_token"
+
+
+def _issue_plan_token(project: Project) -> None:
+    """Mark a fresh plan. ``manifest.created_at`` alone has 1-second resolution, and a cached
+    re-plan can finish within a second, so each SongFilm plan also gets a random token."""
+    try:
+        atomic_write(project.root / _PLAN_TOKEN_FILE, uuid.uuid4().hex)
+    except (MVDError, OSError) as exc:
+        logger.debug("Could not record plan token: %s", exc)
+
+
+def _plan_id(project: Project, manifest: Manifest) -> str:
+    """Identity of the current plan: the manifest's creation time plus SongFilm's plan token.
+
+    ``created_at`` also changes when a plan is made outside SongFilm (e.g. the ``mvd`` CLI),
+    which leaves the token untouched; projects planned before tokens existed use ``-``.
+    """
+    token_file = project.root / _PLAN_TOKEN_FILE
+    token = "-"
+    if token_file.is_file() and not token_file.is_symlink():
+        with suppress(OSError, UnicodeDecodeError):
+            token = token_file.read_text(encoding="utf-8").strip() or "-"
+    return f"{manifest.created_at}|{token}"
+
+
+@serialized
+def update_prompts(
+    project_id: str,
+    req: UpdatePromptsRequest,
+) -> ProjectDetail:
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before editing prompts or the Visual Bible.",
+        )
+
+    bible_dirty = False
+    props_changed = False
+    assembly_dirty = False
+    still_dirty_shots: set[str] = set()
+    video_dirty_shots: set[str] = set()
+    synced_exclusions: list[str] | None = None
+
+    with project.edit_manifest() as manifest:
+        # Checked under the manifest edit lock: a save queued behind a re-plan must not write
+        # the pre-re-plan draft (bible, wardrobe, matching shot ids) over the fresh plan.
+        if req.base_plan_id is not None and req.base_plan_id != _plan_id(project, manifest):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "This blueprint was re-planned after you started editing, so your edits "
+                    "were not saved over the new plan. Reload the blueprint and reapply them."
+                ),
+            )
+        if req.visual_bible is not None:
+            vb = req.visual_bible
+            old_exclusions = list(manifest.visual_bible.exclusions)
+            old_rules = list(manifest.visual_bible.rules)
+            old_negative = manifest.visual_bible.negative_prompt
+            if vb.interpretation is not None:
+                next_interp = SongInterpretation(
+                    meaning=vb.interpretation.meaning,
+                    tone=vb.interpretation.tone,
+                    music_feel=vb.interpretation.music_feel,
+                    visual_motifs=list(vb.interpretation.visual_motifs),
+                    section_beats=[
+                        SectionBeat(
+                            section=b.section,
+                            emotion=b.emotion,
+                            visual_beat=b.visual_beat,
+                            camera_energy=b.camera_energy,
+                        )
+                        for b in vb.interpretation.section_beats
+                    ],
+                )
+                if next_interp != manifest.visual_bible.interpretation:
+                    manifest.visual_bible.interpretation = next_interp
+                    bible_dirty = True
+            if vb.concept is not None and vb.concept != manifest.visual_bible.concept:
+                manifest.visual_bible.concept = vb.concept
+                bible_dirty = True
+            if vb.style is not None and vb.style != manifest.visual_bible.style:
+                manifest.visual_bible.style = vb.style
+                bible_dirty = True
+            if vb.palette is not None and vb.palette != manifest.visual_bible.palette:
+                manifest.visual_bible.palette = vb.palette
+                bible_dirty = True
+            if vb.lighting is not None and vb.lighting != manifest.visual_bible.lighting:
+                manifest.visual_bible.lighting = vb.lighting
+                bible_dirty = True
+            if (
+                vb.negative_prompt is not None
+                and vb.negative_prompt != manifest.visual_bible.negative_prompt
+            ):
+                manifest.visual_bible.negative_prompt = vb.negative_prompt
+                bible_dirty = True
+            if vb.character_name is not None and vb.character_name != manifest.character.name:
+                manifest.character.name = vb.character_name
+                bible_dirty = True
+            if (
+                vb.character_appearance is not None
+                and vb.character_appearance != manifest.character.appearance
+            ):
+                manifest.character.appearance = vb.character_appearance
+                bible_dirty = True
+            if (
+                vb.character_invariants is not None
+                and vb.character_invariants != manifest.character.invariants
+            ):
+                manifest.character.invariants = vb.character_invariants
+                bible_dirty = True
+            if vb.wardrobe is not None and vb.wardrobe != manifest.character.wardrobe:
+                manifest.character.wardrobe = vb.wardrobe
+                bible_dirty = True
+            if vb.settings is not None and vb.settings != manifest.visual_bible.settings:
+                manifest.visual_bible.settings = vb.settings
+                bible_dirty = True
+            if vb.props is not None and vb.props != manifest.visual_bible.props:
+                manifest.visual_bible.props = vb.props
+                props_changed = True
+            if vb.world_facts is not None:
+                converted_facts = [
+                    WorldFact(
+                        entity=f.entity,
+                        attribute=f.attribute,
+                        value=f.value,
+                        start_shot=f.start_shot,
+                        irreversible=f.irreversible,
+                    )
+                    for f in vb.world_facts
+                ]
+                if converted_facts != manifest.visual_bible.world_facts:
+                    manifest.visual_bible.world_facts = converted_facts
+                    bible_dirty = True
+            if vb.rules is not None and vb.rules != manifest.visual_bible.rules:
+                manifest.visual_bible.rules = vb.rules
+                bible_dirty = True
+            if vb.exclusions is not None:
+                new_exclusions = normalize_exclusions(vb.exclusions)
+                new_cf = {item.casefold() for item in new_exclusions}
+                removed = [item for item in old_exclusions if item.casefold() not in new_cf]
+                if removed:
+                    removed_rules_cf = {
+                        mvd_prompts.exclusion_to_rule(item).casefold() for item in removed
+                    }
+                    manifest.visual_bible.rules = [
+                        r
+                        for r in manifest.visual_bible.rules
+                        if r.strip().casefold() not in removed_rules_cf
+                    ]
+                    removed_cores_cf: set[str] = set()
+                    for excl_item in removed:
+                        core = mvd_prompts.exclusion_core(excl_item).strip()
+                        if core:
+                            removed_cores_cf.add(core.casefold())
+                            for part in core.split(","):
+                                sub = part.strip()
+                                if sub:
+                                    removed_cores_cf.add(sub.casefold())
+                    kept_tokens = [
+                        part.strip()
+                        for part in manifest.visual_bible.negative_prompt.split(",")
+                        if part.strip() and part.strip().casefold() not in removed_cores_cf
+                    ]
+                    manifest.visual_bible.negative_prompt = ", ".join(kept_tokens)
+                manifest.visual_bible.exclusions = new_exclusions
+                mvd_prompts.sync_bible_exclusions(manifest.visual_bible)
+                if (
+                    manifest.visual_bible.exclusions != old_exclusions
+                    or manifest.visual_bible.rules != old_rules
+                    or manifest.visual_bible.negative_prompt != old_negative
+                ):
+                    bible_dirty = True
+                synced_exclusions = list(manifest.visual_bible.exclusions)
+
+        shot_map: dict[str, Shot] = {s.id: s for s in manifest.shots}
+        explicit_motion_shot_ids = {s.id for s in req.shots if s.motion_prompt is not None}
+
+        for ch_item in req.chapters:
+            try:
+                chapter = manifest.chapter(ch_item.id)
+            except KeyError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Chapter '{ch_item.id}' not found in manifest.",
+                ) from exc
+            scene = manifest.visual_bible.find_set(chapter.id)
+
+            if (
+                ch_item.title is not None
+                and ch_item.title.strip()
+                and ch_item.title != chapter.title
+            ):
+                chapter.title = ch_item.title.strip()
+                assembly_dirty = True
+                if scene is not None:
+                    scene.sections = [chapter.title]
+                for sid in chapter.shot_ids:
+                    if sid in shot_map:
+                        shot_map[sid].section = chapter.title
+            if ch_item.artist is not None:
+                cleaned_artist = ch_item.artist.strip() or None
+                if cleaned_artist != chapter.artist:
+                    chapter.artist = cleaned_artist
+                    assembly_dirty = True
+            if ch_item.environment is not None and ch_item.environment != chapter.environment:
+                chapter.environment = ch_item.environment
+                if scene is not None:
+                    scene.description = ch_item.environment
+                for sid in chapter.shot_ids:
+                    still_dirty_shots.add(sid)
+                    video_dirty_shots.add(sid)
+            if ch_item.palette is not None and ch_item.palette != chapter.palette:
+                chapter.palette = ch_item.palette
+                for sid in chapter.shot_ids:
+                    still_dirty_shots.add(sid)
+                    video_dirty_shots.add(sid)
+            if ch_item.lighting is not None and ch_item.lighting != chapter.lighting:
+                chapter.lighting = ch_item.lighting
+                for sid in chapter.shot_ids:
+                    still_dirty_shots.add(sid)
+                    video_dirty_shots.add(sid)
+            if ch_item.motion_style is not None and ch_item.motion_style != chapter.motion_style:
+                old_motion = chapter.motion_style
+                chapter.motion_style = ch_item.motion_style
+                if scene is not None:
+                    scene.movement = ch_item.motion_style
+                for sid in chapter.shot_ids:
+                    video_dirty_shots.add(sid)
+                    if sid in shot_map and sid not in explicit_motion_shot_ids:
+                        sh = shot_map[sid]
+                        if not sh.motion_prompt or sh.motion_prompt == old_motion:
+                            sh.motion_prompt = ch_item.motion_style
+                            sh.video.prompt_override = None
+
+        for item in req.shots:
+            if item.id not in shot_map:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Shot '{item.id}' not found in manifest.",
+                )
+            target = shot_map[item.id]
+            if item.type is not None:
+                validate_shot_type_for_style(item.type, project.config.planning.video_style)
+            if item.type is not None and item.type != target.type:
+                target.type = item.type
+                if item.type is ShotType.BROLL:
+                    target.wardrobe = None
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if item.framing is not None and item.framing != target.framing:
+                target.framing = item.framing
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if item.setting is not None and item.setting != target.setting:
+                target.setting = item.setting
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if item.wardrobe is not None and item.wardrobe != target.wardrobe:
+                target.wardrobe = item.wardrobe
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if item.characters is not None and item.characters != target.characters:
+                target.characters = list(item.characters)
+                if target.characters and target.character not in target.characters:
+                    target.character = target.characters[0]
+                elif not target.characters and target.character is not None:
+                    target.character = None
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if item.props is not None and item.props != target.props:
+                target.props = list(item.props)
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if item.still_prompt is not None and item.still_prompt != target.still_prompt:
+                target.still_prompt = item.still_prompt
+                target.still.prompt_override = None
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if item.motion_prompt is not None and item.motion_prompt != target.motion_prompt:
+                target.motion_prompt = item.motion_prompt
+                target.video.prompt_override = None
+                video_dirty_shots.add(target.id)
+            if item.allow_cuts is not None and item.allow_cuts != target.allow_cuts:
+                target.allow_cuts = item.allow_cuts
+                video_dirty_shots.add(target.id)
+            if item.continuity is not None and item.continuity != target.continuity:
+                if (
+                    item.continuity is not ContinuityMode.CUT
+                    and manifest.shots
+                    and target.id == manifest.shots[0].id
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"Shot '{target.id}' is the first shot and cannot use "
+                            f"'{item.continuity.value}' continuity."
+                        ),
+                    )
+                target.continuity = item.continuity
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if "plate_angle" in item.model_fields_set and item.plate_angle != target.plate_angle:
+                target.plate_angle = item.plate_angle
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if (
+                "camera_path_zoom" in item.model_fields_set
+                and item.camera_path_zoom != target.camera_path_zoom
+            ):
+                target.camera_path_zoom = item.camera_path_zoom
+                video_dirty_shots.add(target.id)
+            if item.sfx_gain_db is not None and item.sfx_gain_db != target.sfx_gain_db:
+                target.sfx_gain_db = item.sfx_gain_db
+            if item.sfx_duck_db is not None and item.sfx_duck_db != target.sfx_duck_db:
+                target.sfx_duck_db = item.sfx_duck_db
+
+        all_shot_ids = [s.id for s in manifest.shots]
+        has_any_stills = any(s.still.attempts for s in manifest.shots)
+        stills_only = uses_stills_only(manifest, project.config)
+
+    still_approvals = dict(meta["still_approvals"])
+    video_approvals = dict(meta["video_approvals"])
+    prompts_approved: bool = meta["prompts_approved"]
+    video_prompts_approved: bool = meta["video_prompts_approved"]
+    next_stage: str = meta["stage"]
+
+    if bible_dirty:
+        for sid in all_shot_ids:
+            still_approvals[sid] = "pending"
+            video_approvals[sid] = "pending"
+        video_prompts_approved = False
+        if not has_any_stills:
+            prompts_approved = False
+            next_stage = "prompts_review"
+        elif next_stage in ("video_prompts_review", "videos_review", "assembled"):
+            next_stage = "stills_review"
+    elif props_changed and has_any_stills:
+        for sid in all_shot_ids:
+            still_approvals[sid] = "pending"
+            video_approvals[sid] = "pending"
+        video_prompts_approved = False
+        if next_stage in ("video_prompts_review", "videos_review", "assembled"):
+            next_stage = "stills_review"
+    else:
+        for sid in still_dirty_shots:
+            still_approvals[sid] = "pending"
+            video_approvals[sid] = "pending"
+        if still_dirty_shots:
+            for sid in video_dirty_shots:
+                video_approvals[sid] = "pending"
+            video_prompts_approved = False
+            if not has_any_stills:
+                prompts_approved = False
+                next_stage = "prompts_review"
+            elif next_stage in ("video_prompts_review", "videos_review", "assembled"):
+                next_stage = "stills_review"
+        elif video_dirty_shots:
+            if stills_only:
+                if next_stage == "assembled":
+                    next_stage = "videos_review"
+            else:
+                for sid in video_dirty_shots:
+                    video_approvals[sid] = "pending"
+                video_prompts_approved = False
+                if next_stage in ("videos_review", "assembled"):
+                    next_stage = "video_prompts_review"
+        elif assembly_dirty and next_stage == "assembled":
+            next_stage = "videos_review"
+
+    if synced_exclusions is not None and synced_exclusions != normalize_exclusions(
+        project.config.inputs.exclusions
+    ):
+        project.config.inputs.exclusions = synced_exclusions
+        _write_project_config(project.root, project.config)
+        _sync_style_document(
+            project,
+            demo_mode=meta["demo_mode"],
+            music_style=meta["music_style"],
+            director_guidance=meta["director_guidance"],
+            exclusions=synced_exclusions,
+            use_llm=False,
+            project_id=project_id,
+        )
+        project.storage.push()
+
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        prompts_approved=prompts_approved,
+        video_prompts_approved=video_prompts_approved,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+        exclusions=synced_exclusions,
+    )
+    return build_project_detail(project_id)
+
+
+def update_bible(project_id: str, req: VisualBibleUpdate) -> ProjectDetail:
+    return update_prompts(project_id, UpdatePromptsRequest(visual_bible=req))
+
+
+@serialized
+def approve_still_prompts(project_id: str) -> ProjectDetail:
+    _ = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Generate prompts first before approving them.",
+        )
+    _save_project_meta(
+        project_id,
+        stage="stills_review",
+        prompts_approved=True,
+    )
+    return build_project_detail(project_id)
+
+
+@serialized
+def generate_reference_sheets(
+    project_id: str,
+    *,
+    state: str | None = None,
+    character: str | None = None,
+    count: int = 2,
+) -> ProjectDetail:
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Character reference sheets are not used in visual (characterless) video style.",
+        )
+    if state is not None:
+        _require_safe_id(state, "wardrobe state id")
+    if character is not None:
+        _require_safe_id(character, "character id")
+    op = OperationContext(
+        operation="reference",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        metadata={"state": state, "character": character, "count": count},
+    )
+    with (
+        _track_live_progress(
+            project_id,
+            operation="references",
+            label="Generating cast reference sheets",
+            total_items=count,
+        ),
+        scoped_project(project, op) as scoped,
+        _fresh_candidate_seeds(scoped),
+    ):
+        provider = _comfy_provider(
+            project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
+        )
+        mvd_api.generate_reference_candidates(
+            scoped,
+            state=state,
+            character=character,
+            count=count,
+            comfy_provider=provider,
+        )
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+_CANDIDATE_FILE_RE = re.compile(r"^(.+)_(?:candidate_\d+|sheet)\.[A-Za-z0-9]+$")
+
+
+def _infer_reference_target(
+    manifest: Manifest,
+    image_path: str,
+    state: str | None,
+    character: str | None,
+) -> tuple[str | None, str | None]:
+    """Infer (character, state) from a reference candidate filename when omitted by the caller."""
+    if character is not None and state is not None:
+        return character, state
+    match = _CANDIDATE_FILE_RE.match(Path(image_path).name)
+    if not match:
+        return character, state
+    prefix = match.group(1)
+
+    if manifest.characters:
+        for cid, char in manifest.characters.items():
+            w_ids = char.wardrobe_ids
+            for st in [*w_ids, "base"]:
+                if prefix == f"{cid}_{st}":
+                    resolved_char = character or cid
+                    resolved_state = state or (st if st in w_ids else None)
+                    return resolved_char, resolved_state
+        if len(manifest.characters) == 1:
+            cid, char = next(iter(manifest.characters.items()))
+            if prefix in char.wardrobe_ids:
+                return character or cid, state or prefix
+    elif prefix in manifest.character.wardrobe_ids:
+        return character, state or prefix
+
+    return character, state
+
+
+@serialized
+def lock_reference_sheet(
+    project_id: str,
+    *,
+    image_path: str,
+    state: str | None = None,
+    character: str | None = None,
+    single: bool = False,
+) -> ProjectDetail:
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Character reference sheets are not used in visual (characterless) video style.",
+        )
+    if state is not None:
+        _require_safe_id(state, "wardrobe state id")
+    if character is not None:
+        _require_safe_id(character, "character id")
+    resolved_img = project.path(image_path).resolve()
+    ref_root = project.reference_dir.resolve()
+    if not resolved_img.is_relative_to(ref_root):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Reference image path must be inside the project references directory.",
+        )
+    if not resolved_img.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Reference candidate not found: {image_path}",
+        )
+    if project.state.has_manifest():
+        try:
+            manifest = project.load_manifest()
+            character, state = _infer_reference_target(manifest, image_path, state, character)
+        except MVDError:
+            pass
+    mvd_api.lock_reference(
+        project,
+        image=resolved_img,
+        state=state,
+        character=character,
+        single=single,
+    )
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+def _attach_auto_face_panel(
+    project: Project,
+    pil: Image.Image,
+    *,
+    state: str | None = None,
+    character: str | None = None,
+) -> bool:
+    """Auto-crop and register a ``face`` panel on single-photo reference uploads.
+
+    Populating ``ReferenceSet.panels["face"]`` lets solo shots on workflows exposing
+    ``reference_image_2`` benefit from ``mvdirector``'s dual-panel face+body binding and
+    ``reference.closeup_face_panel`` routing.
+    """
+    face_crop = band_photo.crop_primary_face_panel(pil)
+    if face_crop is None:
+        return False
+    try:
+        with project.edit_manifest() as manifest:
+            char_id = character or manifest.primary_character_id()
+            target_char = (
+                manifest.characters.get(char_id)
+                if char_id and manifest.characters
+                else manifest.character
+            )
+            if target_char is None:
+                return False
+            key = target_char.reference_key(state)
+            ref_set = target_char.references.get(key)
+            if ref_set is None or not ref_set.sheet:
+                return False
+            sheet_stem = Path(ref_set.sheet).stem
+            prefix = sheet_stem[:-6] if sheet_stem.endswith("_sheet") else sheet_stem
+            if not re.match(r"^[A-Za-z0-9._-]{1,120}$", prefix) or ".." in prefix:
+                return False
+            panel_dir = project.path(Path("assets") / "reference" / prefix)
+            panel_dir.mkdir(parents=True, exist_ok=True)
+            face_path = panel_dir / f"{prefix}_face.png"
+            tmp_face = panel_dir / f".tmp_{prefix}_face_{uuid.uuid4().hex[:8]}.png"
+            try:
+                face_crop.save(tmp_face, format="PNG")
+                os.replace(tmp_face, face_path)
+            finally:
+                tmp_face.unlink(missing_ok=True)
+            ref_set.panels["face"] = project.rel(face_path)
+            if (char_id is None or char_id == manifest.primary_character_id()) and (
+                manifest.character is not target_char
+            ):
+                manifest.character.references[key] = ref_set
+        return True
+    except Exception as exc:  # noqa: BLE001 - auto face crop is best-effort enhancement
+        logger.debug("Skipping auto face-panel crop: %s", exc)
+        return False
+    finally:
+        face_crop.close()
+
+
+@serialized
+def upload_reference_sheet(
+    project_id: str,
+    file: UploadFile,
+    *,
+    state: str | None = None,
+    character: str | None = None,
+    single: bool = True,
+) -> ProjectDetail:
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Character reference sheets are not used in visual (characterless) video style.",
+        )
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before uploading a character reference photo.",
+        )
+    clean_state = state.strip() if state and state.strip() else None
+    clean_character = character.strip() if character and character.strip() else None
+    if clean_state is not None:
+        _require_safe_id(clean_state, "wardrobe state id")
+    if clean_character is not None:
+        _require_safe_id(clean_character, "character id")
+
+    pil = style_refs.read_and_validate_image(
+        file,
+        max_upload_bytes=get_settings().max_upload_bytes,
+        label="Character reference photo",
+    )
+    project.reference_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = project.reference_dir / f".upload_{uuid.uuid4().hex[:8]}.png"
+    try:
+        pil.save(tmp_path, format="PNG")
+        mvd_api.lock_reference(
+            project,
+            image=tmp_path,
+            state=clean_state,
+            character=clean_character,
+            single=single,
+        )
+        if single:
+            _attach_auto_face_panel(
+                project,
+                pil,
+                state=clean_state,
+                character=clean_character,
+            )
+    finally:
+        pil.close()
+        tmp_path.unlink(missing_ok=True)
+
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+def _parse_seed_angles(raw_angles: Sequence[str] | None, photo_count: int) -> list[str] | None:
+    if raw_angles is None:
+        return None
+    collected: list[str] = []
+    for raw in raw_angles:
+        if "\x00" in raw:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Reference angles must not contain NUL bytes.",
+            )
+        stripped = raw.strip()
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid JSON array in angles form field.",
+                ) from exc
+            if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Angles JSON array must contain strings.",
+                )
+            for entry in parsed:
+                if "\x00" in entry:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Reference angles must not contain NUL bytes.",
+                    )
+                collected.append(entry.strip())
+        elif "," in raw:
+            collected.extend(part.strip() for part in raw.split(","))
+        else:
+            collected.append(stripped)
+    if not collected or all(item == "" for item in collected):
+        return None
+    if len(collected) > mvd_reference.MAX_SEED_PHOTOS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"At most {mvd_reference.MAX_SEED_PHOTOS} angles may be specified.",
+        )
+    if len(collected) != photo_count:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Expected {photo_count} angle(s) matching the uploaded photos, "
+                f"got {len(collected)}."
+            ),
+        )
+    if any(item == "" for item in collected):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Assign a valid angle to every photo or leave all angles unassigned.",
+        )
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in collected:
+        try:
+            norm = mvd_reference._normalize_seed_angle(item)
+        except MVDError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        if norm in seen:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Duplicate seed photo angle: {norm!r}.",
+            )
+        seen.add(norm)
+        normalized.append(norm)
+    return normalized
+
+
+@serialized
+def upload_multi_reference_photos(
+    project_id: str,
+    files: Sequence[UploadFile],
+    *,
+    angles: Sequence[str] | None = None,
+    state: str | None = None,
+    character: str | None = None,
+    mode: Literal["direct", "generate"] = "direct",
+    layout: Literal["row", "grid", "columns"] | None = None,
+    include_back: bool = True,
+    count: int = 1,
+    lock: bool = True,
+) -> ProjectDetail:
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Character reference sheets are not used in visual (characterless) video style.",
+        )
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before uploading character reference photos.",
+        )
+    clean_state = state.strip() if state and state.strip() else None
+    clean_character = character.strip() if character and character.strip() else None
+    if clean_state is not None:
+        _require_safe_id(clean_state, "wardrobe state id")
+    if clean_character is not None:
+        _require_safe_id(clean_character, "character id")
+
+    valid_uploads = [f for f in files if f is not None and (f.filename or "").strip()]
+    if not valid_uploads:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select at least 1 character reference photo.",
+        )
+    if len(valid_uploads) > mvd_reference.MAX_SEED_PHOTOS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"At most {mvd_reference.MAX_SEED_PHOTOS} character reference photos are "
+                f"supported, got {len(valid_uploads)}."
+            ),
+        )
+    parsed_angles = _parse_seed_angles(angles, len(valid_uploads))
+
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {
+            "project_id": project_id,
+            "kind": "reference_multi",
+            "mode": mode,
+            "count": len(valid_uploads),
+        },
+        ctx,
+    )
+
+    max_bytes = get_settings().max_upload_bytes
+    validated_images: list[Image.Image] = []
+    project.reference_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = project.reference_dir / f".seed_upload_{uuid.uuid4().hex[:8]}"
+    try:
+        for idx, upload in enumerate(valid_uploads, start=1):
+            validated_images.append(
+                style_refs.read_and_validate_image(
+                    upload,
+                    max_upload_bytes=max_bytes,
+                    label=f"Character reference photo #{idx}",
+                )
+            )
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        staged_paths: list[Path] = []
+        for idx, pil in enumerate(validated_images, start=1):
+            staged_path = staging_dir / f"photo_{idx:02d}.png"
+            pil.save(staged_path, format="PNG")
+            staged_paths.append(staged_path)
+
+        if mode == "direct":
+            mvd_api.seed_reference_from_photos(
+                project,
+                staged_paths,
+                angles=parsed_angles,
+                state=clean_state,
+                character=clean_character,
+                mode="direct",
+                layout=layout,
+                include_back=include_back,
+                count=count,
+                lock=lock,
+            )
+            project.storage.push()
+        else:
+            op = OperationContext(
+                operation="reference",
+                project_id=project_id,
+                ctx=ctx,
+                demo_mode=meta["demo_mode"],
+                metadata={
+                    "state": clean_state,
+                    "character": clean_character,
+                    "count": count,
+                    "seed_photos": len(staged_paths),
+                    "include_back": include_back,
+                },
+            )
+            with (
+                _track_live_progress(
+                    project_id,
+                    operation="references",
+                    label="Generating character turnaround sheet",
+                    total_items=count,
+                ),
+                scoped_project(project, op) as scoped,
+                _fresh_candidate_seeds(scoped),
+            ):
+                provider = _comfy_provider(
+                    project_id,
+                    scoped,
+                    demo_mode=meta["demo_mode"],
+                    workload="reference",
+                )
+                with _demo_qc_context(meta["demo_mode"]):
+                    mvd_api.seed_reference_from_photos(
+                        scoped,
+                        staged_paths,
+                        angles=parsed_angles,
+                        state=clean_state,
+                        character=clean_character,
+                        mode="generate",
+                        layout=layout,
+                        include_back=include_back,
+                        count=count,
+                        lock=lock,
+                        comfy_provider=provider,
+                    )
+                scoped.storage.push()
+    finally:
+        for pil in validated_images:
+            pil.close()
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def detect_band_members(
+    project_id: str,
+    file: UploadFile,
+) -> DetectBandMembersResponse:
+    """Upload a band/group photo, detect faces, and propose per-member portrait crops."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Character reference sheets are not used in visual (characterless) video style.",
+        )
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before splitting a band photo.",
+        )
+
+    pil = style_refs.read_and_validate_image(
+        file,
+        max_upload_bytes=get_settings().max_upload_bytes,
+        label="Band reference photo",
+    )
+    try:
+        width, height = pil.size
+        upload_id, saved_path = band_photo.save_group_upload(project, pil)
+        face_boxes, warning = band_photo.detect_faces_in_image(pil)
+    finally:
+        pil.close()
+
+    expanded = band_photo.expand_face_boxes_to_portraits(face_boxes, width, height)
+    manifest = project.load_manifest()
+    existing_entries = list(manifest.characters.items())
+
+    members_out: list[DetectedBandMemberOut] = []
+    for idx, detected in enumerate(expanded):
+        if idx < len(existing_entries):
+            suggested_id, existing_char = existing_entries[idx]
+            suggested_name = existing_char.name or suggested_id.replace("_", " ").title()
+        elif idx == 0:
+            suggested_id = "lead_singer"
+            suggested_name = "Lead Singer"
+        else:
+            suggested_id = f"member_{idx + 1}"
+            suggested_name = f"Band Member {idx + 1}"
+        fx1, fy1, fx2, fy2 = detected.face_box
+        cx1, cy1, cx2, cy2 = detected.crop_box
+        members_out.append(
+            DetectedBandMemberOut(
+                index=detected.index,
+                face_box=CropBoxSchema(x1=fx1, y1=fy1, x2=fx2, y2=fy2),
+                crop_box=CropBoxSchema(x1=cx1, y1=cy1, x2=cx2, y2=cy2),
+                suggested_id=suggested_id,
+                suggested_name=suggested_name,
+            )
+        )
+
+    return DetectBandMembersResponse(
+        upload_id=upload_id,
+        group_image_path=project.rel(saved_path),
+        image_width=width,
+        image_height=height,
+        members=members_out,
+        warning=warning,
+    )
+
+
+@serialized
+def commit_band_members(
+    project_id: str,
+    *,
+    upload_id: str,
+    members: list[BandMemberCommit],
+) -> ProjectDetail:
+    """Crop each tagged band member from a previously uploaded group photo and lock references."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Character reference sheets are not used in visual (characterless) video style.",
+        )
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before committing band members.",
+        )
+
+    seen_ids: set[str] = set()
+    normalized: list[BandMemberCommit] = []
+    for member in members:
+        clean_id = member.id.strip().lower()
+        _require_safe_id(clean_id, "character id")
+        if clean_id in seen_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Duplicate member id '{clean_id}'. Each band member needs a unique id.",
+            )
+        seen_ids.add(clean_id)
+        clean_name = member.name.strip()
+        if not clean_name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Member '{clean_id}' must have a non-empty role or name.",
+            )
+        normalized.append(member.model_copy(update={"id": clean_id, "name": clean_name}))
+
+    # Place the primary member first so manifest.primary_character_id() resolves to them.
+    primary_idx = next((i for i, m in enumerate(normalized) if m.is_primary), 0)
+    ordered = [normalized[primary_idx], *(m for i, m in enumerate(normalized) if i != primary_idx)]
+
+    group_path = band_photo.resolve_group_upload(project, upload_id)
+    with Image.open(group_path) as opened:
+        group_img = opened.convert("RGB")
+    try:
+        img_w, img_h = group_img.size
+        validated_boxes = [
+            band_photo.validate_crop_box(
+                (m.crop_box.x1, m.crop_box.y1, m.crop_box.x2, m.crop_box.y2),
+                img_w,
+                img_h,
+                member_id=m.id,
+            )
+            for m in ordered
+        ]
+
+        with project.edit_manifest() as manifest:
+            legacy_primary = manifest.character if not manifest.characters else None
+            updated_chars: dict[str, Character] = {}
+            for idx, member in enumerate(ordered):
+                existing = manifest.characters.get(member.id)
+                if existing is not None:
+                    char = existing.model_copy(
+                        update={
+                            "name": member.name,
+                            "appearance": (
+                                member.appearance.strip()
+                                if member.appearance is not None and member.appearance.strip()
+                                else existing.appearance
+                            ),
+                            "invariants": (
+                                member.invariants.strip()
+                                if member.invariants is not None
+                                else existing.invariants
+                            ),
+                        }
+                    )
+                elif idx == 0 and legacy_primary is not None:
+                    char = legacy_primary.model_copy(
+                        update={
+                            "name": member.name,
+                            "appearance": (
+                                member.appearance.strip()
+                                if member.appearance is not None and member.appearance.strip()
+                                else legacy_primary.appearance
+                            ),
+                            "invariants": (
+                                member.invariants.strip()
+                                if member.invariants is not None
+                                else legacy_primary.invariants
+                            ),
+                        }
+                    )
+                else:
+                    char = Character(
+                        name=member.name,
+                        appearance=(
+                            member.appearance.strip()
+                            if member.appearance is not None and member.appearance.strip()
+                            else f"{member.name} from the uploaded band photo."
+                        ),
+                        invariants=(
+                            member.invariants.strip() if member.invariants is not None else ""
+                        ),
+                    )
+                updated_chars[member.id] = char
+            for existing_id, existing_char in manifest.characters.items():
+                if existing_id not in updated_chars:
+                    updated_chars[existing_id] = existing_char
+            manifest.characters = updated_chars
+            manifest.character = next(iter(updated_chars.values()))
+
+        project.reference_dir.mkdir(parents=True, exist_ok=True)
+        for member, box in zip(ordered, validated_boxes, strict=True):
+            crop = group_img.crop(box)
+            tmp_path = project.reference_dir / f".band_crop_{uuid.uuid4().hex[:8]}.png"
+            try:
+                crop.save(tmp_path, format="PNG")
+                mvd_api.lock_reference(
+                    project,
+                    image=tmp_path,
+                    character=member.id,
+                    single=True,
+                )
+                _attach_auto_face_panel(project, crop, character=member.id)
+            finally:
+                crop.close()
+                tmp_path.unlink(missing_ok=True)
+    finally:
+        group_img.close()
+        group_path.unlink(missing_ok=True)
+
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+def _supports_plate_style_ref(project: Project) -> bool:
+    if "still" not in project.config.comfy.workflows:
+        return False
+    try:
+        tpl = load_templates(project, ["still"]).get("still")
+    except MVDError:
+        return False
+    return bool(tpl is not None and (tpl.accepts("reference_image") or tpl.accepts("set_image")))
+
+
+@serialized
+def generate_set_plates(
+    project_id: str,
+    *,
+    set_name: str | None = None,
+    count: int = 2,
+    style_ref_path: str | None = None,
+    use_style_ref: bool = True,
+) -> ProjectDetail:
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    resolved_style_ref: Path | None = None
+    if style_ref_path is not None and style_ref_path.strip():
+        resolved_style_ref = style_refs.resolve_style_reference(project, style_ref_path)
+    elif use_style_ref:
+        uploaded_refs = style_refs.list_style_references(project)
+        if uploaded_refs and _supports_plate_style_ref(project):
+            resolved_style_ref = project.path(uploaded_refs[0])
+    op = OperationContext(
+        operation="plates",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        metadata={"set_name": set_name, "count": count},
+    )
+    with (
+        _track_live_progress(
+            project_id,
+            operation="plates",
+            label="Generating empty set plates",
+            total_items=count,
+        ),
+        scoped_project(project, op) as scoped,
+        _fresh_candidate_seeds(scoped),
+    ):
+        provider = _comfy_provider(
+            project_id, scoped, demo_mode=meta["demo_mode"], workload="plates"
+        )
+        mvd_api.generate_plates(
+            scoped,
+            set_name=set_name,
+            style_ref=resolved_style_ref,
+            count=count,
+            comfy_provider=provider,
+        )
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def lock_set_plate(
+    project_id: str,
+    *,
+    image_path: str,
+    set_name: str,
+) -> ProjectDetail:
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    resolved_img = project.path(image_path).resolve()
+    plates_root = project.plates_dir.resolve()
+    if not resolved_img.is_relative_to(plates_root):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Plate image path must be inside the project plates directory.",
+        )
+    if not resolved_img.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Plate candidate not found: {image_path}",
+        )
+    mvd_api.lock_plate(project, image=resolved_img, set_name=set_name)
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def generate_prop_sheets(
+    project_id: str,
+    *,
+    prop: str | None = None,
+    count: int = 2,
+) -> ProjectDetail:
+    clean_prop = _require_safe_id(prop.strip(), "prop id") if prop and prop.strip() else None
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before generating prop reference sheets.",
+        )
+    op = OperationContext(
+        operation="plates",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        metadata={"prop": clean_prop, "count": count},
+    )
+    with (
+        _track_live_progress(
+            project_id,
+            operation="props",
+            label="Generating prop reference sheets",
+            total_items=count,
+        ),
+        scoped_project(project, op) as scoped,
+        _fresh_candidate_seeds(scoped),
+    ):
+        provider = _comfy_provider(
+            project_id, scoped, demo_mode=meta["demo_mode"], workload="plates"
+        )
+        mvd_api.generate_props(
+            scoped,
+            prop=clean_prop,
+            count=count,
+            comfy_provider=provider,
+        )
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def lock_prop_sheet(
+    project_id: str,
+    *,
+    image_path: str,
+    prop: str,
+) -> ProjectDetail:
+    clean_prop = _require_safe_id(prop.strip(), "prop id")
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before locking a prop sheet.",
+        )
+    resolved_img = project.path(image_path)
+    parts = Path(image_path).parts
+    if any(project.root.joinpath(*parts[: i + 1]).is_symlink() for i in range(len(parts))):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Prop image path must not be a symlink.",
+        )
+    props_root = project.props_dir.resolve()
+    if not resolved_img.is_relative_to(props_root):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Prop image path must be inside the project props directory.",
+        )
+    if not resolved_img.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Prop candidate not found: {image_path}",
+        )
+    mvd_api.lock_prop(project, image=resolved_img, prop=clean_prop)
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+def lint_project_assets(
+    project_id: str,
+    *,
+    min_shots: int = 3,
+    min_sections: int = 2,
+) -> AssetCoverageLintOut:
+    _ = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    if not project.state.has_manifest():
+        return AssetCoverageLintOut(findings=[])
+    findings = mvd_api.lint_assets(project, min_shots=min_shots, min_sections=min_sections)
+    return AssetCoverageLintOut(
+        findings=[
+            CoverageFindingOut(
+                noun=f.noun,
+                count=f.count,
+                sections=list(f.sections),
+                shot_ids=list(f.shot_ids),
+                suggested_command=f.suggested_command,
+                entity_kind=f.entity_kind,
+                declared=f.declared,
+                locked=f.locked,
+            )
+            for f in findings
+        ]
+    )
+
+
+def get_project_cost_estimate(project_id: str) -> CostEstimateOut:
+    _ = get_project_row(project_id)
+    stored = studio_settings.load_studio_settings()
+    pricing_configured = (
+        stored.still_price_usd is not None or stored.video_price_per_second_usd is not None
+    )
+    project = open_project(project_id, read_only=True)
+    if not project.state.has_manifest():
+        return CostEstimateOut(
+            pricing_configured=pricing_configured,
+            still_price_usd=stored.still_price_usd,
+            video_price_per_second_usd=stored.video_price_per_second_usd,
+        )
+    manifest = project.load_manifest()
+    stats = mvd_api.attempt_stats(manifest)
+    stills_only = uses_stills_only(manifest, project.config)
+
+    shot_count = len(manifest.shots)
+    total_video_seconds = (
+        0.0 if stills_only else round(sum(max(0.0, s.duration) for s in manifest.shots), 4)
+    )
+    pending_stills = sum(1 for s in manifest.shots if s.still.status is AssetStatus.PENDING)
+    pending_videos = (
+        0
+        if stills_only
+        else sum(1 for s in manifest.shots if s.video.status is AssetStatus.PENDING)
+    )
+    pending_video_seconds = (
+        0.0
+        if stills_only
+        else round(
+            sum(
+                max(0.0, s.duration)
+                for s in manifest.shots
+                if s.video.status is AssetStatus.PENDING
+            ),
+            4,
+        )
+    )
+
+    if stats.settled_count >= 20 and stats.mean_attempts_per_passed > 0.0:
+        retry_overhead_source: Literal["project", "default"] = "project"
+        retry_overhead = round(
+            max(1.0, stats.mean_attempts_per_passed * (1.0 + stats.human_reject_rate)),
+            4,
+        )
+        raw_p90 = (
+            stats.p90_multiplier * (1.0 + stats.human_reject_rate)
+            if stats.p90_multiplier > 0.0
+            else retry_overhead * 1.3
+        )
+        p90_multiplier = round(max(retry_overhead, raw_p90), 4)
+    else:
+        retry_overhead_source = "default"
+        retry_overhead = 1.35
+        p90_multiplier = 1.75
+
+    if not pricing_configured:
+        base_usd = 0.0
+        expected_usd = 0.0
+        p90_usd = 0.0
+        remaining_base_usd = 0.0
+        remaining_expected_usd = 0.0
+        remaining_p90_usd = 0.0
+    else:
+        still_rate = stored.still_price_usd or 0.0
+        video_rate = stored.video_price_per_second_usd or 0.0
+        raw_base = shot_count * still_rate + total_video_seconds * video_rate
+        raw_rem_base = pending_stills * still_rate + pending_video_seconds * video_rate
+        base_usd = round(raw_base, 4)
+        expected_usd = round(raw_base * retry_overhead, 4)
+        p90_usd = round(raw_base * p90_multiplier, 4)
+        remaining_base_usd = round(raw_rem_base, 4)
+        remaining_expected_usd = round(raw_rem_base * retry_overhead, 4)
+        remaining_p90_usd = round(raw_rem_base * p90_multiplier, 4)
+
+    return CostEstimateOut(
+        pricing_configured=pricing_configured,
+        still_price_usd=stored.still_price_usd,
+        video_price_per_second_usd=stored.video_price_per_second_usd,
+        base_usd=base_usd,
+        expected_usd=expected_usd,
+        p90_usd=p90_usd,
+        remaining_base_usd=remaining_base_usd,
+        remaining_expected_usd=remaining_expected_usd,
+        remaining_p90_usd=remaining_p90_usd,
+        retry_overhead=retry_overhead,
+        p90_multiplier=p90_multiplier,
+        settled_count=stats.settled_count,
+        retry_overhead_source=retry_overhead_source,
+        shot_count=shot_count,
+        total_video_seconds=total_video_seconds,
+        pending_stills=pending_stills,
+        pending_videos=pending_videos,
+        pending_video_seconds=pending_video_seconds,
+        mean_attempts_per_passed=round(stats.mean_attempts_per_passed, 4),
+        human_reject_rate=round(stats.human_reject_rate, 4),
+        total_rejections=stats.total_rejections,
+    )
+
+
+def _validate_set_name(set_name: str) -> str:
+    if "\x00" in set_name or "/" in set_name or "\\" in set_name or ".." in set_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Set name contains invalid path characters.",
+        )
+    if any(ord(c) < 32 for c in set_name):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Set name must not contain control characters.",
+        )
+    cleaned = set_name.strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Set name cannot be blank.",
+        )
+    if len(cleaned) > 200:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Set name must be at most 200 characters.",
+        )
+    return cleaned
+
+
+@serialized
+def generate_set_plate_turnaround(
+    project_id: str,
+    set_name: str,
+    *,
+    count: int = 1,
+    lock: bool = True,
+    inset: float = 0.012,
+) -> ProjectDetail:
+    clean_set_name = _validate_set_name(set_name)
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before generating a set turnaround.",
+        )
+    manifest = project.load_manifest()
+    scene = manifest.visual_bible.find_set(clean_set_name)
+    if scene is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Set '{clean_set_name}' not found in visual bible.",
+        )
+    if not scene.plate or not project.path(scene.plate).is_file():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Lock a primary set plate for '{scene.name}' before generating a "
+                "4-angle turnaround."
+            ),
+        )
+
+    op = OperationContext(
+        operation="plates",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        metadata={"set_name": scene.name, "turnaround": True, "count": count, "lock": lock},
+    )
+    with (
+        _track_live_progress(
+            project_id,
+            operation="plates",
+            label=f"Generating 4-angle turnaround for {scene.name}",
+            total_items=count,
+        ),
+        scoped_project(project, op) as scoped,
+        _fresh_candidate_seeds(scoped),
+    ):
+        provider = _comfy_provider(
+            project_id,
+            scoped,
+            demo_mode=meta["demo_mode"],
+            workload="plates",
+        )
+        with _demo_qc_context(meta["demo_mode"]):
+            mvd_api.generate_plate_turnaround(
+                scoped,
+                scene.name,
+                count=count,
+                lock=lock,
+                inset=inset,
+                comfy_provider=provider,
+            )
+        scoped.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+def _ensure_reference_if_needed(
+    project: Project,
+    provider: ComfyEndpointProvider | None,
+    skip_preflight: bool,
+) -> None:
+    """When skip_preflight is True and still binds reference_image, auto-lock base sheet(s)."""
+    if not skip_preflight:
+        return
+    manifest = project.load_manifest()
+    if not any(s.type.shows_singer for s in manifest.shots):
+        return
+    templates = load_templates(project, ["still"])
+    if not templates["still"].accepts("reference_image"):
+        return
+    if manifest.characters:
+        for char_id, char in manifest.characters.items():
+            if char.default_reference is None:
+                candidates = mvd_api.generate_reference_candidates(
+                    project,
+                    character=char_id,
+                    count=1,
+                    comfy_provider=provider,
+                )
+                if candidates:
+                    mvd_api.lock_reference(project, candidates[0], character=char_id)
+    elif manifest.character.default_reference is None:
+        candidates = mvd_api.generate_reference_candidates(
+            project, count=1, comfy_provider=provider
+        )
+        if candidates:
+            mvd_api.lock_reference(project, candidates[0])
+
+
+def _require_known_shots(project: Project, shot_ids: list[str] | None) -> None:
+    """404 for unknown shot ids instead of a silent no-op that still resets stage/approvals."""
+    if not shot_ids:
+        return
+    known = {s.id for s in project.load_manifest().shots}
+    unknown = sorted(set(shot_ids) - known)
+    if unknown:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shot(s) not found in manifest: {', '.join(unknown)}.",
+        )
+
+
+def _require_known_chapters(
+    manifest: Manifest,
+    chapters: list[str] | None,
+) -> list[str] | None:
+    """Validate chapter IDs against a mix-mode manifest."""
+    if not chapters:
+        return None
+    for cid in chapters:
+        _require_safe_id(cid, "chapter id")
+    if manifest.mode is not ProjectMode.MIX:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chapter targeting is only supported on mix-mode projects.",
+        )
+    known = {ch.id for ch in manifest.chapters}
+    unknown = sorted(set(chapters) - known)
+    if unknown:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Chapter(s) not found in manifest: {', '.join(unknown)}.",
+        )
+    return chapters
+
+
+@serialized
+def generate_project_stills(
+    project_id: str,
+    *,
+    shot_ids: list[str] | None = None,
+    chapter_id: str | None = None,
+    chapters: list[str] | None = None,
+    skip_preflight: bool = True,
+    draft: bool = False,
+) -> ProjectDetail:
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    if not meta["prompts_approved"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Approve the shot prompts before generating stills.",
+        )
+    if shot_ids:
+        for sid in shot_ids:
+            _require_safe_id(sid, "shot id")
+    if chapter_id is not None:
+        _require_safe_id(chapter_id, "chapter id")
+
+    project = open_project(project_id)
+    manifest = project.load_manifest()
+    _require_known_shots(project, shot_ids)
+    validated_chapters = _require_known_chapters(manifest, chapters)
+    before_still_attempts = {s.id: len(s.still.attempts) for s in manifest.shots}
+    events: list[dict[str, Any]] = []
+
+    def _observer(ev: RunEvent) -> None:
+        ev_dict = asdict(ev)
+        events.append(ev_dict)
+        _publish_run_event(project_id, ev_dict, ctx)
+
+    op = OperationContext(
+        operation="stills",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        shot_ids=tuple(shot_ids) if shot_ids else None,
+        draft=draft,
+    )
+    total_target_stills = len(shot_ids) if shot_ids else len(before_still_attempts)
+    with (
+        _track_live_progress(
+            project_id,
+            operation="stills",
+            label="Generating storyboard stills",
+            total_items=total_target_stills,
+            shot_id=shot_ids[0] if shot_ids and len(shot_ids) == 1 else None,
+        ),
+        scoped_project(project, op) as scoped,
+    ):
+        if scoped.config.mode is not ProjectMode.MIX:
+            ref_provider = _comfy_provider(
+                project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
+            )
+            _ensure_reference_if_needed(scoped, ref_provider, skip_preflight=skip_preflight)
+        provider = _comfy_provider(
+            project_id,
+            scoped,
+            demo_mode=meta["demo_mode"],
+            workload="still",
+            shot_ids=shot_ids,
+        )
+        with _demo_qc_context(meta["demo_mode"]):
+            result = mvd_api.generate(
+                scoped,
+                [AssetKind.STILL],
+                shots=shot_ids,
+                chapters=validated_chapters or ([chapter_id] if chapter_id else None),
+                skip_preflight=skip_preflight,
+                draft=draft,
+                observer=_observer,
+                comfy_provider=provider,
+                max_concurrency=_effective_comfy_max_concurrency(scoped),
+            )
+
+    still_approvals = dict(meta["still_approvals"])
+    video_approvals = dict(meta["video_approvals"])
+    for shot in result.manifest.shots:
+        regenerated = len(shot.still.attempts) > before_still_attempts.get(shot.id, 0)
+        if regenerated or shot.id not in still_approvals:
+            still_approvals[shot.id] = "pending"
+            video_approvals[shot.id] = "pending"
+
+    _save_project_meta(
+        project_id,
+        stage="stills_review",
+        video_prompts_approved=False,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+        last_events=events[-100:],
+    )
+    return build_project_detail(project_id)
+
+
+@serialized
+def review_project_still(
+    project_id: str,
+    shot_id: str,
+    *,
+    decision: str,
+    note: str = "",
+    prompt_override: str | None = None,
+    regenerate_now: bool = True,
+    clear_director_note: bool = False,
+) -> ProjectDetail:
+    _require_safe_id(shot_id, "shot id")
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    manifest = project.load_manifest()
+    try:
+        shot = manifest.shot(shot_id)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shot '{shot_id}' not found.",
+        ) from exc
+
+    still_approvals = dict(meta["still_approvals"])
+    video_approvals = dict(meta["video_approvals"])
+    video_prompts_approved: bool = meta["video_prompts_approved"]
+    events: list[dict[str, Any]] = list(meta["last_events"])
+    stills_only = uses_stills_only(manifest, project.config)
+
+    if decision == "approve":
+        if shot.still.selected is None or shot.still.status not in (
+            AssetStatus.PASSED,
+            AssetStatus.EXHAUSTED,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Shot '{shot_id}' does not have a passing or reviewable still to approve.",
+            )
+        if stills_only:
+            mvd_api.approve(project, [shot_id])
+            still_approvals[shot_id] = "approved"
+            video_approvals[shot_id] = "approved"
+        else:
+            if shot.still.status is AssetStatus.EXHAUSTED:
+                mvd_api.approve(project, [shot_id], still=True)
+            still_approvals[shot_id] = "approved"
+    else:
+        mvd_api.reject(
+            project,
+            shot_id,
+            note.strip() or "Regenerate still per reviewer request.",
+            target=AssetKind.STILL,
+        )
+        with project.edit_manifest() as editable:
+            target_shot = editable.shot(shot_id)
+            target_shot.still.prompt_override = None
+            if prompt_override is not None and prompt_override.strip():
+                target_shot.still_prompt = prompt_override.strip()
+                if clear_director_note or not note.strip():
+                    target_shot.still.director_note = None
+        still_approvals[shot_id] = "rejected"
+        video_approvals[shot_id] = "pending"
+        video_prompts_approved = False
+        if regenerate_now:
+            new_events: list[dict[str, Any]] = []
+
+            def _still_redo_observer(ev: RunEvent) -> None:
+                ev_dict = asdict(ev)
+                new_events.append(ev_dict)
+                _publish_run_event(project_id, ev_dict, ctx)
+
+            op = OperationContext(
+                operation="stills",
+                project_id=project_id,
+                ctx=ctx,
+                demo_mode=meta["demo_mode"],
+                shot_ids=(shot_id,),
+                metadata={"redo": True},
+            )
+            with (
+                _track_live_progress(
+                    project_id,
+                    operation="review_still",
+                    label=f"Regenerating still {shot_id}",
+                    total_items=1,
+                    shot_id=shot_id,
+                ),
+                scoped_project(project, op) as scoped,
+            ):
+                ref_provider = _comfy_provider(
+                    project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
+                )
+                _ensure_reference_if_needed(scoped, ref_provider, skip_preflight=True)
+                provider = _comfy_provider(
+                    project_id,
+                    scoped,
+                    demo_mode=meta["demo_mode"],
+                    workload="still",
+                    shot_ids=[shot_id],
+                )
+                with _demo_qc_context(meta["demo_mode"]):
+                    mvd_api.generate(
+                        scoped,
+                        [AssetKind.STILL],
+                        shots=[shot_id],
+                        skip_preflight=True,
+                        observer=_still_redo_observer,
+                        comfy_provider=provider,
+                        max_concurrency=ENFORCED_COMFY_MAX_CONCURRENCY,
+                    )
+            events = new_events[-100:]
+            still_approvals[shot_id] = "pending"
+
+    updated_manifest = project.load_manifest()
+    stills_only = uses_stills_only(updated_manifest, project.config)
+    all_stills_approved = bool(updated_manifest.shots) and all(
+        still_approvals.get(s.id) == "approved" for s in updated_manifest.shots
+    )
+    if stills_only and all_stills_approved:
+        video_prompts_approved = True
+    if decision != "approve" and meta["stage"] in (
+        "video_prompts_review",
+        "videos_review",
+        "assembled",
+    ):
+        next_stage = "stills_review"
+    elif all_stills_approved and meta["stage"] == "stills_review":
+        next_stage = "videos_review" if stills_only else "video_prompts_review"
+    else:
+        next_stage = meta["stage"]
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        video_prompts_approved=video_prompts_approved,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+        last_events=events,
+    )
+    return build_project_detail(project_id)
+
+
+_STILL_CHOICES_FILE = ".songfilm_still_choices.json"
+
+
+def _read_still_choices(project: Project) -> dict[str, str]:
+    """Shot id -> when a reviewer picked its still by hand (see ``choose_project_take``)."""
+    path = project.root / _STILL_CHOICES_FILE
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items() if isinstance(v, str)}
+
+
+def _record_still_choice(project: Project, shot_id: str) -> None:
+    choices = _read_still_choices(project)
+    choices[shot_id] = datetime.now(UTC).isoformat(timespec="seconds")
+    try:
+        atomic_write(project.root / _STILL_CHOICES_FILE, json.dumps(choices, indent=2))
+    except (MVDError, OSError) as exc:
+        logger.debug("Could not record still choice for %s: %s", shot_id, exc)
+
+
+def _clear_still_choices(project: Project) -> None:
+    """Remove persisted manual still choice timestamps on a fresh re-plan."""
+    with suppress(OSError):
+        (project.root / _STILL_CHOICES_FILE).unlink(missing_ok=True)
+
+
+@serialized
+def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: int) -> ProjectDetail:
+    """Use one of a shot's earlier takes, including one QC rejected, instead of the current one.
+
+    Every take stays on disk with its QC report, so this costs no rendering. A take that failed
+    QC is marked as accepted by the reviewer. Choosing a different still sends the shot's clip
+    back to pending, since the clip is rendered from the still. The chosen take still needs the
+    usual approval.
+    """
+    _require_safe_id(shot_id, "shot id")
+    if kind not in ("still", "video"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="kind must be still or video."
+        )
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    still_approvals = dict(meta["still_approvals"])
+    video_approvals = dict(meta["video_approvals"])
+    changed = False
+    with project.edit_manifest() as manifest:
+        try:
+            shot = manifest.shot(shot_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=f"Shot '{shot_id}' not found."
+            ) from exc
+        state = shot.still if kind == "still" else shot.video
+        take = next((a for a in state.attempts if a.number == attempt), None)
+        if take is None or not take.path:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Shot '{shot_id}' has no {kind} take #{attempt}.",
+            )
+        root = project.root.resolve()
+        file = project.path(take.path).resolve()
+        if not file.is_relative_to(root) or not file.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail=f"Take #{attempt} of {shot_id} is no longer on disk.",
+            )
+        current = state.active_attempt()
+        if current is None or current.number != attempt or state.status is not AssetStatus.PASSED:
+            changed = True
+            state.selected_attempt = attempt
+            state.status = AssetStatus.PASSED
+            state.accepted_by_reviewer = not (take.qc is not None and take.qc.passed)
+            state.upscaled_path = None
+            state.upscaled_from_attempt = None
+            state.clear_pending_overrides()
+            # A new pick needs approving again; keep why the shot was flagged for review.
+            shot.review = Review(required=shot.review.required, reasons=shot.review.reasons)
+            if kind == "still":
+                still_approvals[shot_id] = "pending"
+                if shot.video.attempts or shot.video.status is not AssetStatus.PENDING:
+                    shot.video.reset(project.config.retry.max_attempts)
+                video_approvals[shot_id] = "pending"
+            else:
+                video_approvals[shot_id] = "pending"
+    if not changed:
+        return build_project_detail(project_id)
+    if kind == "still":
+        _record_still_choice(project, shot_id)
+        project.storage.push()
+        later_stages = ("video_prompts_review", "videos_review", "assembled")
+        next_stage = "stills_review" if meta["stage"] in later_stages else meta["stage"]
+        video_prompts_approved = False
+    else:
+        next_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
+        video_prompts_approved = bool(meta["video_prompts_approved"])
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        video_prompts_approved=video_prompts_approved,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+    )
+    return build_project_detail(project_id)
+
+
+@serialized
+def repair_project_still(
+    project_id: str,
+    shot_id: str,
+    *,
+    instruction: str = "",
+    prompt_override: str | None = None,
+    attempts: int | None = None,
+    draft: bool = False,
+) -> ProjectDetail:
+    _require_safe_id(shot_id, "shot id")
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project and generate a still before repairing it.",
+        )
+    manifest = project.load_manifest()
+    try:
+        shot = manifest.shot(shot_id)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shot '{shot_id}' not found.",
+        ) from exc
+
+    before_attempts = len(shot.still.attempts)
+    if shot.still.active_attempt() is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Shot '{shot_id}' does not have a generated still to repair.",
+        )
+
+    events: list[dict[str, Any]] = []
+
+    def _repair_observer(ev: RunEvent) -> None:
+        ev_dict = asdict(ev)
+        events.append(ev_dict)
+        _publish_run_event(project_id, ev_dict, ctx)
+
+    op = OperationContext(
+        operation="stills",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        shot_ids=(shot_id,),
+        draft=draft,
+        metadata={"repair": True},
+    )
+    cleaned_override = (
+        prompt_override.strip() if prompt_override is not None and prompt_override.strip() else None
+    )
+    with (
+        _track_live_progress(
+            project_id,
+            operation="repair_still",
+            label=f"Repairing still {shot_id}",
+            total_items=1,
+            shot_id=shot_id,
+        ),
+        scoped_project(project, op) as scoped,
+    ):
+        provider = _comfy_provider(
+            project_id,
+            scoped,
+            demo_mode=meta["demo_mode"],
+            workload="still",
+            shot_ids=[shot_id],
+        )
+        with _demo_qc_context(meta["demo_mode"]):
+            result = mvd_api.repair_still(
+                scoped,
+                shot_id,
+                instruction=instruction.strip(),
+                prompt_override=cleaned_override,
+                attempts=attempts,
+                draft=draft,
+                observer=_repair_observer,
+                comfy_provider=provider,
+                max_concurrency=ENFORCED_COMFY_MAX_CONCURRENCY,
+            )
+
+    repaired_shot = result.manifest.shot(shot_id)
+    repaired = len(repaired_shot.still.attempts) > before_attempts
+    still_approvals = dict(meta["still_approvals"])
+    video_approvals = dict(meta["video_approvals"])
+    video_prompts_approved: bool = meta["video_prompts_approved"]
+    next_stage: str = meta["stage"]
+    if repaired:
+        still_approvals[shot_id] = "pending"
+        video_approvals[shot_id] = "pending"
+        video_prompts_approved = False
+        if next_stage in ("video_prompts_review", "videos_review", "assembled"):
+            next_stage = "stills_review"
+
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        video_prompts_approved=video_prompts_approved,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+        last_events=events[-100:] if events else meta["last_events"],
+    )
+    if not repaired and result.budget_message:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=redact_data_paths(result.budget_message),
+        )
+    return build_project_detail(project_id)
+
+
+@serialized
+def generate_project_draft_grid(
+    project_id: str,
+    req: GenerateDraftGridRequest,
+) -> ProjectDetail:
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    if req.apply_to_shots and req.mode != "sheet" and not meta["prompts_approved"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Approve the shot prompts before generating draft grid shots.",
+        )
+    if req.shots:
+        for sid in req.shots:
+            _require_safe_id(sid, "shot id")
+
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before generating a storyboard contact sheet.",
+        )
+    manifest = project.load_manifest()
+    _require_known_shots(project, req.shots)
+    before_still_attempts = {s.id: len(s.still.attempts) for s in manifest.shots}
+    before_video_attempts = {s.id: len(s.video.attempts) for s in manifest.shots}
+
+    op_kind: Literal["stills", "videos"] = "stills" if req.mode in ("sheet", "stills") else "videos"
+    workload: WorkloadKind = "still" if req.mode in ("sheet", "stills") else "video"
+    op = OperationContext(
+        operation=op_kind,
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        shot_ids=tuple(req.shots) if req.shots else None,
+        draft=req.draft,
+        metadata={
+            "draft_grid": True,
+            "mode": req.mode,
+            "layout": req.layout,
+            "section": req.section,
+        },
+    )
+    total_items = len(req.shots) if req.shots else max(1, len(manifest.shots))
+    with (
+        _track_live_progress(
+            project_id,
+            operation=op_kind,
+            label="Generating storyboard contact sheet",
+            total_items=total_items,
+            shot_id=req.shots[0] if req.shots and len(req.shots) == 1 else None,
+            count_comfy_jobs=True,
+        ),
+        scoped_project(project, op) as scoped,
+    ):
+        provider = _comfy_provider(
+            project_id,
+            scoped,
+            demo_mode=meta["demo_mode"],
+            workload=workload,
+            shot_ids=req.shots,
+        )
+        with _demo_qc_context(meta["demo_mode"]):
+            mvd_api.generate_draft_grid(
+                scoped,
+                section=req.section,
+                shots=req.shots,
+                layout=req.layout,
+                mode=req.mode,
+                draft=req.draft,
+                overwrite=req.overwrite,
+                apply_to_shots=req.apply_to_shots,
+                run_qc=req.run_qc,
+                comfy_provider=provider,
+            )
+        scoped.storage.push()
+
+    updated_manifest = project.load_manifest()
+    still_approvals = dict(meta["still_approvals"])
+    video_approvals = dict(meta["video_approvals"])
+    video_prompts_approved: bool = meta["video_prompts_approved"]
+    next_stage: str = meta["stage"]
+
+    if req.apply_to_shots and req.mode != "sheet":
+        any_stills_added = False
+        any_videos_added = False
+        for shot in updated_manifest.shots:
+            if len(shot.still.attempts) > before_still_attempts.get(shot.id, 0):
+                still_approvals[shot.id] = "pending"
+                video_approvals[shot.id] = "pending"
+                any_stills_added = True
+            if len(shot.video.attempts) > before_video_attempts.get(shot.id, 0):
+                video_approvals[shot.id] = "pending"
+                any_videos_added = True
+        if any_stills_added:
+            video_prompts_approved = False
+            next_stage = "stills_review"
+        elif any_videos_added:
+            next_stage = "videos_review"
+
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        video_prompts_approved=video_prompts_approved,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+    )
+    return build_project_detail(project_id)
+
+
+@serialized
+def approve_all_stills(
+    project_id: str,
+    *,
+    chapters: list[str] | None = None,
+) -> ProjectDetail:
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    manifest = project.load_manifest()
+    validated_chapters = _require_known_chapters(manifest, chapters)
+
+    if validated_chapters:
+        target_id_set = set(manifest.shots_for_chapters(validated_chapters))
+        target_shots = [s for s in manifest.shots if s.id in target_id_set]
+    else:
+        target_shots = list(manifest.shots)
+        target_id_set = {s.id for s in target_shots}
+
+    if not any(s.still.attempts for s in target_shots):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Generate stills first before approving them.",
+        )
+
+    still_approvals = dict(meta["still_approvals"])
+    video_approvals = dict(meta["video_approvals"])
+    stills_only = uses_stills_only(manifest, project.config)
+
+    exhausted_ids = [
+        s.id
+        for s in target_shots
+        if s.still.status is AssetStatus.EXHAUSTED and s.still.selected is not None
+    ]
+    if exhausted_ids:
+        mvd_api.approve(project, exhausted_ids, still=True)
+
+    manifest = project.load_manifest()
+    approved_ids: list[str] = []
+    for shot in manifest.shots:
+        if (
+            shot.id in target_id_set
+            and shot.still.status is AssetStatus.PASSED
+            and shot.still.selected is not None
+        ):
+            still_approvals[shot.id] = "approved"
+            approved_ids.append(shot.id)
+            if stills_only:
+                video_approvals[shot.id] = "approved"
+
+    if stills_only and approved_ids:
+        mvd_api.approve(project, approved_ids)
+
+    all_approved = bool(manifest.shots) and all(
+        still_approvals.get(s.id) == "approved" for s in manifest.shots
+    )
+    video_prompts_approved = (
+        True if (stills_only and all_approved) else bool(meta["video_prompts_approved"])
+    )
+    next_stage = (
+        ("videos_review" if stills_only else "video_prompts_review")
+        if all_approved
+        else "stills_review"
+    )
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        video_prompts_approved=video_prompts_approved,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+    )
+    return build_project_detail(project_id)
+
+
+@serialized
+def approve_video_prompts(project_id: str) -> ProjectDetail:
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    manifest = project.load_manifest()
+
+    if not all(meta["still_approvals"].get(s.id) == "approved" for s in manifest.shots):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="All shot stills must be reviewed and approved before approving video prompts.",
+        )
+    _save_project_meta(
+        project_id,
+        stage="videos_review",
+        video_prompts_approved=True,
+    )
+    return build_project_detail(project_id)
+
+
+@serialized
+def generate_project_videos(
+    project_id: str,
+    *,
+    shot_ids: list[str] | None = None,
+    chapter_id: str | None = None,
+    chapters: list[str] | None = None,
+    draft: bool = True,
+) -> ProjectDetail:
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    if not meta["video_prompts_approved"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Review and approve the video prompts before generating video clips.",
+        )
+    if shot_ids:
+        for sid in shot_ids:
+            _require_safe_id(sid, "shot id")
+    if chapter_id is not None:
+        _require_safe_id(chapter_id, "chapter id")
+
+    project = open_project(project_id)
+    manifest = project.load_manifest()
+    _require_known_shots(project, shot_ids)
+    validated_chapters = _require_known_chapters(manifest, chapters)
+    before_video_attempts = {s.id: len(s.video.attempts) for s in manifest.shots}
+    events: list[dict[str, Any]] = []
+
+    def _observer(ev: RunEvent) -> None:
+        ev_dict = asdict(ev)
+        events.append(ev_dict)
+        _publish_run_event(project_id, ev_dict, ctx)
+
+    op = OperationContext(
+        operation="videos",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        shot_ids=tuple(shot_ids) if shot_ids else None,
+        draft=draft,
+    )
+    total_target_videos = len(shot_ids) if shot_ids else len(before_video_attempts)
+    with (
+        _track_live_progress(
+            project_id,
+            operation="videos",
+            label="Generating video clips" + (" (Fast Draft)" if draft else ""),
+            total_items=total_target_videos,
+            shot_id=shot_ids[0] if shot_ids and len(shot_ids) == 1 else None,
+        ),
+        scoped_project(project, op) as scoped,
+    ):
+        provider = _comfy_provider(
+            project_id,
+            scoped,
+            demo_mode=meta["demo_mode"],
+            workload="video",
+            shot_ids=shot_ids,
+        )
+        with _demo_qc_context(meta["demo_mode"]):
+            result = mvd_api.generate(
+                scoped,
+                [AssetKind.VIDEO],
+                shots=shot_ids,
+                chapters=validated_chapters or ([chapter_id] if chapter_id else None),
+                draft=draft,
+                observer=_observer,
+                comfy_provider=provider,
+                max_concurrency=_effective_comfy_max_concurrency(scoped),
+            )
+
+    video_approvals = dict(meta["video_approvals"])
+    for shot in result.manifest.shots:
+        regenerated = len(shot.video.attempts) > before_video_attempts.get(shot.id, 0)
+        if regenerated or shot.id not in video_approvals:
+            video_approvals[shot.id] = "pending"
+
+    _save_project_meta(
+        project_id,
+        stage="videos_review",
+        video_approvals=video_approvals,
+        last_events=events[-100:],
+    )
+    return build_project_detail(project_id)
+
+
+@serialized
+def review_project_video(
+    project_id: str,
+    shot_id: str,
+    *,
+    decision: str,
+    note: str = "",
+    prompt_override: str | None = None,
+    regenerate_now: bool = True,
+    clear_director_note: bool = False,
+    draft: bool = True,
+) -> ProjectDetail:
+    _require_safe_id(shot_id, "shot id")
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    manifest = project.load_manifest()
+    try:
+        shot = manifest.shot(shot_id)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shot '{shot_id}' not found.",
+        ) from exc
+
+    video_approvals = dict(meta["video_approvals"])
+    events: list[dict[str, Any]] = list(meta["last_events"])
+
+    if decision == "approve":
+        if shot.video.selected is None or shot.video.status not in (
+            AssetStatus.PASSED,
+            AssetStatus.EXHAUSTED,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Shot '{shot_id}' has no passing or reviewable video clip to approve.",
+            )
+        mvd_api.approve(project, [shot_id])
+        video_approvals[shot_id] = "approved"
+    else:
+        mvd_api.reject(
+            project,
+            shot_id,
+            note.strip() or "Regenerate video clip per reviewer request.",
+            target=AssetKind.VIDEO,
+        )
+        with project.edit_manifest() as editable:
+            target_shot = editable.shot(shot_id)
+            target_shot.video.prompt_override = None
+            if prompt_override is not None and prompt_override.strip():
+                target_shot.motion_prompt = prompt_override.strip()
+                if clear_director_note or not note.strip():
+                    target_shot.video.director_note = None
+        video_approvals[shot_id] = "rejected"
+        if regenerate_now:
+            new_events: list[dict[str, Any]] = []
+
+            def _video_redo_observer(ev: RunEvent) -> None:
+                ev_dict = asdict(ev)
+                new_events.append(ev_dict)
+                _publish_run_event(project_id, ev_dict, ctx)
+
+            op = OperationContext(
+                operation="videos",
+                project_id=project_id,
+                ctx=ctx,
+                demo_mode=meta["demo_mode"],
+                shot_ids=(shot_id,),
+                draft=draft,
+                metadata={"redo": True},
+            )
+            with (
+                _track_live_progress(
+                    project_id,
+                    operation="review_video",
+                    label=f"Regenerating video clip {shot_id}",
+                    total_items=1,
+                    shot_id=shot_id,
+                ),
+                scoped_project(project, op) as scoped,
+            ):
+                provider = _comfy_provider(
+                    project_id,
+                    scoped,
+                    demo_mode=meta["demo_mode"],
+                    workload="video",
+                    shot_ids=[shot_id],
+                )
+                with _demo_qc_context(meta["demo_mode"]):
+                    mvd_api.generate(
+                        scoped,
+                        [AssetKind.VIDEO],
+                        shots=[shot_id],
+                        draft=draft,
+                        observer=_video_redo_observer,
+                        comfy_provider=provider,
+                        max_concurrency=ENFORCED_COMFY_MAX_CONCURRENCY,
+                    )
+            events = new_events[-100:]
+            video_approvals[shot_id] = "pending"
+
+    next_stage = (
+        "videos_review" if decision != "approve" and meta["stage"] == "assembled" else meta["stage"]
+    )
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        video_approvals=video_approvals,
+        last_events=events,
+    )
+    return build_project_detail(project_id)
+
+
+@serialized
+def approve_all_videos(
+    project_id: str,
+    *,
+    chapters: list[str] | None = None,
+) -> ProjectDetail:
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    manifest = project.load_manifest()
+    validated_chapters = _require_known_chapters(manifest, chapters)
+
+    if validated_chapters:
+        target_id_set = set(manifest.shots_for_chapters(validated_chapters))
+        target_shots = [s for s in manifest.shots if s.id in target_id_set]
+    else:
+        target_shots = list(manifest.shots)
+
+    stills_only = uses_stills_only(manifest, project.config)
+    if stills_only:
+        ready_ids = [s.id for s in target_shots if s.still.selected is not None]
+    else:
+        ready_ids = [s.id for s in target_shots if s.video.selected is not None]
+    if not ready_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Generate video clips first before approving them.",
+        )
+    mvd_api.approve(project, ready_ids)
+
+    video_approvals = dict(meta["video_approvals"])
+    still_approvals = dict(meta["still_approvals"])
+    for sid in ready_ids:
+        video_approvals[sid] = "approved"
+        if stills_only:
+            still_approvals[sid] = "approved"
+
+    _save_project_meta(
+        project_id,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+    )
+    return build_project_detail(project_id)
+
+
+def _save_final_render_job(project_id: str, job: FinalRenderJob) -> None:
+    ctx = current_request_context()
+    now = _utc_now_ms()
+    job_dict = job.model_dump(mode="json")
+    get_extensions().metadata_store.save_final_render(project_id, job_dict, now, ctx)
+    _publish_project_event(project_id, "final_render_updated", job_dict, ctx)
+
+
+def _ensure_videos_ready_for_upscale(manifest: Manifest) -> None:
+    """Fail fast when mvdirector's upscale pass would silently skip shots.
+
+    SongFilm's own approval flags can say "approved" while mvdirector still has the shot's
+    video ``pending`` (for example after an interrupted full-resolution regeneration). The
+    upscale pass skips such shots without an error and the final assembly then fails.
+    """
+    not_ready = [s.id for s in manifest.shots if not mvd_shot_is_ready(s)]
+    if not_ready:
+        shown = ", ".join(not_ready[:12]) + (" ..." if len(not_ready) > 12 else "")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"{len(not_ready)} shot(s) are not ready to upscale: their video is still "
+                f"pending or has no selected take ({shown}). Finish or regenerate those "
+                "shots first."
+            ),
+        )
+
+
+def _ensure_all_videos_approved(
+    project: Project, manifest: Manifest, meta: dict[str, Any], action_label: str
+) -> None:
+    stills_only = uses_stills_only(manifest, project.config)
+    approval_map = meta["still_approvals"] if stills_only else meta["video_approvals"]
+    asset_label = "hero stills" if stills_only else "video clips"
+    unapproved = [
+        s.id
+        for s in manifest.shots
+        if approval_map.get(s.id) != "approved" and s.review.decision is not ReviewDecision.APPROVED
+    ]
+    if unapproved:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Approve all {asset_label} before {action_label} "
+                f"(remaining: {', '.join(unapproved)})."
+            ),
+        )
+    if stills_only:
+        to_approve = [
+            s.id
+            for s in manifest.shots
+            if s.still.selected is not None and s.review.decision is not ReviewDecision.APPROVED
+        ]
+    else:
+        to_approve = [
+            s.id
+            for s in manifest.shots
+            if s.video.selected is not None and s.review.decision is not ReviewDecision.APPROVED
+        ]
+    if to_approve:
+        mvd_api.approve(project, to_approve)
+
+
+@serialized
+def assemble_project_video(
+    project_id: str,
+    *,
+    force: bool = False,
+    draft: bool = True,
+    chapters: list[str] | None = None,
+    rebuild_cache: bool = False,
+) -> ProjectDetail:
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    manifest = project.load_manifest()
+    validated_chapters = _require_known_chapters(manifest, chapters)
+    if rebuild_cache and manifest.mode is not ProjectMode.MIX:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Rebuild cache is only supported on mix-mode projects.",
+        )
+
+    if not force:
+        _ensure_all_videos_approved(project, manifest, meta, "final assembly")
+
+    op = OperationContext(
+        operation="assemble",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        draft=draft,
+        metadata={"force": force},
+    )
+    with get_extensions().execution_hook.operation_scope(op):
+        output_path = mvd_api.assemble(
+            project,
+            force=force,
+            draft=draft,
+            chapters=validated_chapters,
+            rebuild_cache=rebuild_cache,
+        )
+    rel_output = project.rel(output_path)
+
+    _save_project_meta(
+        project_id,
+        stage="assembled" if not force else meta["stage"],
+        assembled_video_path=rel_output,
+    )
+    return build_project_detail(project_id)
+
+
+def _upscale_resume_supported() -> bool:
+    """True when the installed mvdirector fingerprints its upscales (``AssetState.upscaled_key``).
+
+    Only then can a re-run tell which clips are still valid and skip them; an older mvdirector
+    skips by take number alone, which would keep a stale result after a size or workflow change.
+    """
+    return "upscaled_key" in AssetState.model_fields
+
+
+def _upscale_overwrite(job: FinalRenderJob) -> bool:
+    """Upscale every clip again only when asked, or when mvdirector cannot tell what is valid."""
+    return job.force_upscale or not _upscale_resume_supported()
+
+
+def _upscale_concurrency_kwargs(project: Project) -> dict[str, Any]:
+    """``max_concurrency`` for ``mvd_api.upscale``, once the installed mvdirector supports it.
+
+    The open-source build stays at 1 (``ENFORCED_COMFY_MAX_CONCURRENCY``); a registered project
+    scoper (hosted) may raise it, and each extra worker then leases its own endpoint.
+    """
+    if "max_concurrency" not in inspect.signature(mvd_api.upscale).parameters:
+        return {}
+    return {"max_concurrency": _effective_comfy_max_concurrency(project)}
+
+
+#: shot id -> (status, upscaled_path, upscaled_from_attempt, attempts_allowed) of its video.
+_VideoSnapshot = dict[str, tuple[AssetStatus, str | None, int | None, int]]
+
+
+def _restore_unfinished_video_state(project: Project, snapshot: _VideoSnapshot) -> None:
+    """Undo a full-resolution regeneration's reset for shots the stopped run never finished."""
+    with project.edit_manifest() as editable:
+        for shot in editable.shots:
+            saved = snapshot.get(shot.id)
+            if saved is None or shot.video.status is not AssetStatus.PENDING:
+                continue
+            (
+                shot.video.status,
+                shot.video.upscaled_path,
+                shot.video.upscaled_from_attempt,
+                shot.video.attempts_allowed,
+            ) = saved
+
+
+def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
+    ctx = current_request_context()
+    try:
+        meta = get_project_row(project_id)
+    except HTTPException:
+        return
+
+    job.status = "running"
+    _save_final_render_job(project_id, job)
+
+    op = OperationContext(
+        operation="final_render",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        draft=False,
+        metadata={"resolution": job.resolution, "mode": job.mode},
+    )
+    # Per-shot video state saved before a full-resolution regeneration resets it, so a run that
+    # stops early (interrupt, GPU failure) does not leave unfinished shots stuck as pending.
+    video_snapshot: _VideoSnapshot | None = None
+    try:
+        project = open_project(project_id)
+        with (
+            _track_live_progress(
+                project_id,
+                operation="final_render",
+                label=f"Rendering final {job.resolution} master",
+                total_items=max(1, job.total_shots),
+            ),
+            scoped_project(project, op) as scoped,
+        ):
+            manifest = scoped.load_manifest()
+            _ensure_all_videos_approved(scoped, manifest, meta, "offline final render")
+
+            workload: WorkloadKind = "upscale" if job.mode == "upscale" else "video"
+            provider = _comfy_provider(
+                project_id,
+                scoped,
+                demo_mode=meta["demo_mode"],
+                workload=workload,
+            )
+            safe_title = _safe_title(manifest.title)
+            output_target = scoped.output_dir / f"{safe_title}_{job.resolution}.mp4"
+            stills_only = uses_stills_only(manifest, scoped.config)
+
+            if stills_only:
+                assembled = mvd_api.assemble(
+                    scoped,
+                    output=output_target,
+                    force=False,
+                    draft=False,
+                    width=job.width,
+                    height=job.height,
+                    rebuild_cache=True,
+                )
+            elif job.mode == "upscale":
+                _ensure_videos_ready_for_upscale(scoped.load_manifest())
+
+                def _on_upscale_done(shot_id: str, completed: int, total: int) -> None:
+                    job.current_shot_id = shot_id
+                    job.completed_shots = completed
+                    job.total_shots = total
+                    _save_final_render_job(project_id, job)
+
+                with _demo_qc_context(meta["demo_mode"]):
+                    mvd_api.upscale(
+                        scoped,
+                        overwrite=_upscale_overwrite(job),
+                        width=job.width,
+                        height=job.height,
+                        on_shot_done=_on_upscale_done,
+                        comfy_provider=provider,
+                        **_upscale_concurrency_kwargs(scoped),
+                    )
+                assembled = mvd_api.assemble(
+                    scoped,
+                    output=output_target,
+                    force=False,
+                    draft=False,
+                    width=job.width,
+                    height=job.height,
+                )
+            else:
+                target_config = scoped.config.model_copy(deep=True)
+                target_config.video.width = job.width
+                target_config.video.height = job.height
+                fullres_project = Project(
+                    scoped.root, target_config, state=scoped.state, storage=scoped.storage
+                )
+                video_snapshot = {}
+                with fullres_project.edit_manifest() as editable:
+                    for shot in editable.shots:
+                        video_snapshot[shot.id] = (
+                            shot.video.status,
+                            shot.video.upscaled_path,
+                            shot.video.upscaled_from_attempt,
+                            shot.video.attempts_allowed,
+                        )
+                        shot.video.status = AssetStatus.PENDING
+                        shot.video.upscaled_path = None
+                        shot.video.upscaled_from_attempt = None
+                        shot.video.attempts_allowed = (
+                            len(shot.video.attempts) + target_config.retry.max_attempts
+                        )
+
+                finished_shots: set[str] = set()
+
+                def _on_generate_event(event: RunEvent) -> None:
+                    _publish_run_event(project_id, asdict(event), ctx)
+                    if event.asset != AssetKind.VIDEO.value or not event.shot_id:
+                        return
+                    if event.kind == "attempt_started":
+                        job.current_shot_id = event.shot_id
+                        _save_final_render_job(project_id, job)
+                    elif event.kind == "asset_passed":
+                        finished_shots.add(event.shot_id)
+                        job.completed_shots = len(finished_shots)
+                        _save_final_render_job(project_id, job)
+
+                with _demo_qc_context(meta["demo_mode"]):
+                    result = mvd_api.generate(
+                        fullres_project,
+                        [AssetKind.VIDEO],
+                        draft=False,
+                        observer=_on_generate_event,
+                        comfy_provider=provider,
+                        max_concurrency=_effective_comfy_max_concurrency(fullres_project),
+                    )
+
+                ready_ids = [s.id for s in result.manifest.shots if s.video.selected is not None]
+                if ready_ids:
+                    mvd_api.approve(fullres_project, ready_ids)
+
+                assembled = mvd_api.assemble(
+                    fullres_project,
+                    output=output_target,
+                    force=False,
+                    draft=False,
+                    width=job.width,
+                    height=job.height,
+                )
+
+        job.status = "completed"
+        job.completed_shots = job.total_shots
+        job.current_shot_id = None
+        job.output_path = project.rel(assembled)
+        job.finished_at = _utc_now_ms()
+        _save_final_render_job(project_id, job)
+    except Exception as exc:
+        logger.exception("Offline final render failed for project %s", project_id)
+        if video_snapshot:
+            with suppress(Exception):
+                _restore_unfinished_video_state(open_project(project_id), video_snapshot)
+        job.status = "failed"
+        job.current_shot_id = None
+        raw_err = (
+            str(exc.detail) if isinstance(exc, HTTPException) else (str(exc) or type(exc).__name__)
+        )
+        job.error = redact_data_paths(raw_err)
+        job.finished_at = _utc_now_ms()
+        with suppress(Exception):
+            _save_final_render_job(project_id, job)
+
+
+@serialized
+def start_final_render(
+    project_id: str,
+    *,
+    resolution: FinalRenderResolution = "720p",
+    force_upscale: bool = False,
+) -> ProjectDetail:
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    existing = meta.get("final_render")
+    if isinstance(existing, dict) and existing.get("status") in ("queued", "running"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A final render is already in progress for this project.",
+        )
+
+    project = open_project(project_id, read_only=True)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan and approve all video clips before starting the offline final render.",
+        )
+    manifest = project.load_manifest()
+    _ensure_all_videos_approved(project, manifest, meta, "offline final render")
+
+    width, height = FINAL_RENDER_DIMENSIONS[resolution]
+    workflow_caps = _inspect_workflow_capabilities(project)
+    mode: Any = "upscale" if workflow_caps.upscale_ready else "regenerate"
+    if mode == "upscale" and not uses_stills_only(manifest, project.config):
+        # Re-read: the approval step above may have updated review decisions on disk.
+        _ensure_videos_ready_for_upscale(project.load_manifest())
+    ext = get_extensions()
+    ext.execution_hook.check_policy(
+        "start_final_render",
+        {
+            "project_id": project_id,
+            "resolution": resolution,
+            "mode": mode,
+            "total_shots": len(manifest.shots),
+        },
+        ctx,
+    )
+    job = FinalRenderJob(
+        status="queued",
+        resolution=resolution,
+        width=width,
+        height=height,
+        mode=mode,
+        force_upscale=force_upscale,
+        completed_shots=0,
+        total_shots=len(manifest.shots),
+        started_at=_utc_now_ms(),
+    )
+    _save_final_render_job(project_id, job)
+
+    ext.job_runner.submit_final_render(
+        project_id,
+        job,
+        lambda: _run_final_render_job(project_id, job),
+        ctx,
+    )
+    return build_project_detail(project_id)
+
+
+# --- 1-Click Autopilot Orchestrator ------------------------------------------
+
+_AUTOPILOT_LOCK = threading.Lock()
+_AUTOPILOT_PAUSE_EVENTS: dict[str, threading.Event] = {}
+# Live worker thread per project. A paused run keeps executing its current step (a stills or
+# video batch can take minutes in Live Mode) before it notices the pause, so "paused" in the
+# metadata store does not mean the worker has exited.
+_AUTOPILOT_THREADS: dict[str, threading.Thread] = {}
+
+
+def _autopilot_worker_alive(project_id: str) -> bool:
+    with _AUTOPILOT_LOCK:
+        thread = _AUTOPILOT_THREADS.get(project_id)
+        return thread is not None and thread.is_alive()
+
+
+def _get_pause_event(project_id: str, *, reset: bool = False) -> threading.Event:
+    with _AUTOPILOT_LOCK:
+        ev = _AUTOPILOT_PAUSE_EVENTS.get(project_id)
+        if ev is None or reset:
+            ev = threading.Event()
+            _AUTOPILOT_PAUSE_EVENTS[project_id] = ev
+        return ev
+
+
+def _save_autopilot_job(project_id: str, job: AutopilotJob) -> None:
+    ctx = current_request_context()
+    now = _utc_now_ms()
+    job_dict = job.model_dump(mode="json")
+    get_extensions().metadata_store.update_project(
+        project_id, {"autopilot": job_dict, "updated_at": now}, ctx
+    )
+    _publish_project_event(project_id, "autopilot_updated", job_dict, ctx)
+
+
+def _run_autopilot_job(
+    project_id: str,
+    job: AutopilotJob,
+    *,
+    video_style: VideoStyle | None = None,
+    mode: ProjectMode | None = None,
+    pause_event: threading.Event,
+) -> None:
+    def _save() -> None:
+        # pause_autopilot() already recorded "paused"; progress saves from the step that is
+        # still finishing must not flip the stored status back to "running".
+        if job.status == "running" and pause_event.is_set():
+            return
+        _save_autopilot_job(project_id, job)
+
+    def _check_paused() -> bool:
+        if not pause_event.is_set():
+            return False
+        job.status = "paused"
+        job.current_shot_id = None
+        job.finished_at = _utc_now_ms()
+        _save_autopilot_job(project_id, job)
+        return True
+
+    try:
+        job.status = "running"
+        job.step_index = 1
+        job.current_step = "plan"
+        _save()
+
+        if _check_paused():
+            return
+
+        project = open_project(project_id, read_only=True)
+        needs_plan = (
+            not project.state.has_manifest()
+            or (video_style is not None and project.config.planning.video_style != video_style)
+            or (mode is not None and project.config.mode != mode)
+        )
+        if needs_plan:
+            detail = analyze_and_plan_prompts(
+                project_id,
+                force=True,
+                mode=mode,
+                video_style=video_style,
+            )
+        else:
+            detail = build_project_detail(project_id)
+
+        if detail.manifest:
+            job.total_shots = len(detail.manifest.shots)
+
+        if _check_paused():
+            return
+
+        job.step_index = 2
+        job.current_step = "approve_prompts"
+        _save()
+        if not detail.prompts_approved:
+            detail = approve_still_prompts(project_id)
+
+        if _check_paused():
+            return
+
+        job.step_index = 3
+        job.current_step = "stills"
+        _save()
+        detail = generate_project_stills(project_id, skip_preflight=True, draft=job.draft)
+        if detail.manifest:
+            job.total_shots = len(detail.manifest.shots)
+            job.completed_shots = sum(
+                1 for s in detail.manifest.shots if s.still.selected is not None
+            )
+            _save()
+
+        if _check_paused():
+            return
+
+        detail = approve_all_stills(project_id)
+
+        if _check_paused():
+            return
+
+        stills_only_mix = (
+            detail.mode is ProjectMode.MIX
+            and detail.pipeline_settings.mix_visual_source == "stills"
+        )
+        if not stills_only_mix:
+            job.step_index = 4
+            job.current_step = "videos"
+            _save()
+            if not detail.video_prompts_approved:
+                approve_video_prompts(project_id)
+            detail = generate_project_videos(project_id, draft=job.draft)
+            if detail.manifest:
+                job.completed_shots = sum(
+                    1 for s in detail.manifest.shots if s.video.selected is not None
+                )
+                _save()
+
+            if _check_paused():
+                return
+
+            detail = approve_all_videos(project_id)
+
+        if _check_paused():
+            return
+
+        job.step_index = 5
+        job.current_step = "assemble"
+        _save()
+        detail = assemble_project_video(project_id, force=True, draft=job.draft)
+
+        job.step_index = job.total_steps
+        job.current_step = "completed"
+        job.status = "completed"
+        job.completed_shots = job.total_shots
+        job.current_shot_id = None
+        job.output_path = detail.assembled_video_path
+        job.finished_at = _utc_now_ms()
+        _save()
+    except Exception as exc:
+        logger.exception("Autopilot run failed for project %s", project_id)
+        job.status = "failed"
+        job.current_shot_id = None
+        job.error = (
+            str(exc.detail) if isinstance(exc, HTTPException) else (str(exc) or type(exc).__name__)
+        )
+        job.finished_at = _utc_now_ms()
+        with suppress(Exception):
+            _save()
+
+
+@serialized
+def start_autopilot(
+    project_id: str,
+    *,
+    draft: bool = True,
+    video_style: VideoStyle | None = None,
+    mode: ProjectMode | None = None,
+) -> ProjectDetail:
+    """Start a background 1-click Autopilot run (fast draft preview by default)."""
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    existing_ap = meta.get("autopilot")
+    if isinstance(existing_ap, dict) and existing_ap.get("status") in ("queued", "running"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Autopilot is already running for this project.",
+        )
+    if _autopilot_worker_alive(project_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "The paused Autopilot run is still finishing its current step. "
+                "Try again in a moment."
+            ),
+        )
+    existing_fr = meta.get("final_render")
+    if isinstance(existing_fr, dict) and existing_fr.get("status") in ("queued", "running"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot start Autopilot while an offline final render is in progress.",
+        )
+
+    project = open_project(project_id, read_only=True)
+    if not project.path(project.config.inputs.mix).is_file():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Upload or prepare an audio track before starting Autopilot.",
+        )
+
+    get_extensions().execution_hook.check_policy(
+        "start_autopilot",
+        {
+            "project_id": project_id,
+            "draft": draft,
+            "video_style": video_style.value if video_style else None,
+            "mode": mode.value if mode else project.config.mode.value,
+        },
+        ctx,
+    )
+
+    pause_event = _get_pause_event(project_id, reset=True)
+    total_shots = len(project.load_manifest().shots) if project.state.has_manifest() else 0
+    job = AutopilotJob(
+        status="queued",
+        draft=draft,
+        current_step="queued",
+        step_index=0,
+        total_steps=6,
+        completed_shots=0,
+        total_shots=total_shots,
+        started_at=_utc_now_ms(),
+    )
+    _save_autopilot_job(project_id, job)
+
+    copied_ctx = contextvars.copy_context()
+
+    def _worker() -> None:
+        try:
+            copied_ctx.run(
+                _run_autopilot_job,
+                project_id,
+                job,
+                video_style=video_style,
+                mode=mode,
+                pause_event=pause_event,
+            )
+        finally:
+            with _AUTOPILOT_LOCK:
+                if _AUTOPILOT_THREADS.get(project_id) is threading.current_thread():
+                    _AUTOPILOT_THREADS.pop(project_id, None)
+
+    thread = threading.Thread(target=_worker, name=f"songfilm-autopilot-{project_id}", daemon=True)
+    with _AUTOPILOT_LOCK:
+        _AUTOPILOT_THREADS[project_id] = thread
+    thread.start()
+    return build_project_detail(project_id)
+
+
+def interrupt_project_comfy(project_id: str) -> InterruptComfyResponse:
+    """Send ``POST /interrupt`` to the project's ComfyUI server to abort the active GPU job."""
+    meta = get_project_row(project_id)
+    if meta["demo_mode"]:
+        return InterruptComfyResponse(
+            interrupted=False,
+            demo_mode=True,
+            detail="Demo mode does not run a live ComfyUI GPU job.",
+        )
+    project = open_project(project_id, read_only=True)
+    _validate_comfy_url(project.config.comfy.base_url)
+    stored = studio_settings.load_studio_settings()
+    studio_headers = _studio_comfy_headers_for_url(stored, project.config.comfy.base_url)
+    merged_headers = dict(project.config.comfy.headers)
+    for key, value in studio_headers.items():
+        if not any(existing.lower() == key.lower() for existing in merged_headers):
+            merged_headers[key] = value
+    comfy_cfg = project.config.comfy.model_copy(update={"headers": merged_headers})
+    with ComfyClient(comfy_cfg) as client:
+        client.interrupt()
+    return InterruptComfyResponse(
+        interrupted=True,
+        demo_mode=False,
+        detail="Interrupt signal sent to ComfyUI.",
+    )
+
+
+def pause_autopilot(project_id: str) -> ProjectDetail:
+    """Cooperatively pause an active Autopilot run so the user can take control."""
+    meta = get_project_row(project_id)
+    pause_event = _get_pause_event(project_id, reset=False)
+    pause_event.set()
+    existing_ap = meta.get("autopilot")
+    was_active = isinstance(existing_ap, dict) and existing_ap.get("status") in (
+        "queued",
+        "running",
+    )
+    if was_active:
+        job = AutopilotJob.model_validate(existing_ap)
+        job.status = "paused"
+        job.current_shot_id = None
+        job.finished_at = _utc_now_ms()
+        _save_autopilot_job(project_id, job)
+        if not meta["demo_mode"]:
+            try:
+                interrupt_project_comfy(project_id)
+            except Exception as exc:  # noqa: BLE001 - best-effort interrupt must not block pause
+                logger.debug("Best-effort ComfyUI interrupt during pause failed: %s", exc)
+    return build_project_detail(project_id)
+
+
+_SFX_AUDIO_SUFFIXES = frozenset({".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus", ".aiff"})
+
+
+def _validate_sfx_audio(audio_path: Path) -> None:
+    """Verify an uploaded SFX file is a valid decodable audio stream."""
+    if audio_path.suffix.lower() in {".wav", ".flac", ".ogg", ".aiff"}:
+        try:
+            info = sf.info(str(audio_path))
+            if info.frames <= 0 or info.samplerate <= 0:
+                raise ValueError("Empty audio stream")
+            return
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Could not decode uploaded SFX audio file.",
+            ) from exc
+
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(audio_path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if "audio" not in (proc.stdout or "").lower():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded SFX file does not contain a valid audio stream.",
+            )
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="FFprobe is not installed on the server.",
+        ) from exc
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not decode uploaded SFX audio file.",
+        ) from exc
+
+
+@serialized
+def upload_shot_sfx(
+    project_id: str,
+    shot_id: str,
+    file: UploadFile,
+    *,
+    gain_db: float | None = None,
+    duck_db: float | None = None,
+) -> ProjectDetail:
+    """Attach a per-shot diegetic SFX/foley audio file (mvdirector 0.8+)."""
+    _require_safe_id(shot_id, "shot id")
+    raw_name = (file.filename or "").strip()
+    if not raw_name or "\x00" in raw_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select a valid audio file for the shot SFX.",
+        )
+    ext = Path(raw_name.replace("\\", "/")).suffix.lower()
+    if ext not in _SFX_AUDIO_SUFFIXES:
+        allowed = ", ".join(sorted(_SFX_AUDIO_SUFFIXES))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported SFX format '{ext or raw_name}'. Allowed: {allowed}.",
+        )
+    if gain_db is not None and (not math.isfinite(gain_db) or not (-40.0 <= gain_db <= 24.0)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="sfx_gain_db must be a finite number between -40.0 and 24.0 dB.",
+        )
+    if duck_db is not None and (not math.isfinite(duck_db) or not (-40.0 <= duck_db <= 0.0)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="sfx_duck_db must be a finite number between -40.0 and 0.0 dB.",
+        )
+
+    _ = get_project_row(project_id)
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {"project_id": project_id, "kind": "shot_sfx", "shot_id": shot_id},
+        current_request_context(),
+    )
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before attaching per-shot SFX.",
+        )
+    manifest = project.load_manifest()
+    try:
+        old_sfx_rel = manifest.shot(shot_id).sfx_path
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shot '{shot_id}' not found.",
+        ) from exc
+
+    sfx_dir = project.root / "assets" / "sfx"
+    sfx_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = sfx_dir / f".sfx_{shot_id}_{uuid.uuid4().hex[:8]}{ext}"
+    target_path = sfx_dir / f"{shot_id}.wav"
+    try:
+        _save_upload_stream(file, tmp_path)
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded SFX audio file is empty.",
+            )
+        _validate_sfx_audio(tmp_path)
+        _strip_audio_to_wav(tmp_path, target_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    # Remove previous SFX file if the extension changed.
+    if old_sfx_rel:
+        old_path = project.path(old_sfx_rel)
+        if (
+            old_path != target_path
+            and not old_path.is_symlink()
+            and old_path.resolve().is_relative_to(sfx_dir.resolve())
+        ):
+            old_path.unlink(missing_ok=True)
+
+    with project.edit_manifest() as editable:
+        shot = editable.shot(shot_id)
+        shot.sfx_path = project.rel(target_path)
+        if gain_db is not None:
+            shot.sfx_gain_db = gain_db
+        if duck_db is not None:
+            shot.sfx_duck_db = duck_db
+
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def clear_shot_sfx(project_id: str, shot_id: str) -> ProjectDetail:
+    """Remove an attached per-shot diegetic SFX/foley file."""
+    _require_safe_id(shot_id, "shot id")
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project has no manifest yet.",
+        )
+    sfx_dir_resolved = (project.root / "assets" / "sfx").resolve()
+    with project.edit_manifest() as editable:
+        try:
+            shot = editable.shot(shot_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Shot '{shot_id}' not found.",
+            ) from exc
+        old_sfx_rel = shot.sfx_path
+        shot.sfx_path = None
+        shot.sfx_gain_db = 0.0
+        shot.sfx_duck_db = -6.0
+
+    if old_sfx_rel:
+        old_path = project.path(old_sfx_rel)
+        if (
+            not old_path.is_symlink()
+            and old_path.is_file()
+            and old_path.resolve().is_relative_to(sfx_dir_resolved)
+        ):
+            old_path.unlink(missing_ok=True)
+
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+def _sync_after_sketch_reset(
+    meta: dict[str, Any],
+    shot_id: str,
+    *,
+    reset_still: bool,
+) -> tuple[str, bool, dict[str, str], dict[str, str]]:
+    still_approvals = dict(meta["still_approvals"])
+    video_approvals = dict(meta["video_approvals"])
+    video_prompts_approved = bool(meta["video_prompts_approved"])
+    next_stage = str(meta["stage"])
+    if reset_still:
+        still_approvals[shot_id] = "pending"
+        video_approvals[shot_id] = "pending"
+        video_prompts_approved = False
+        if next_stage in ("video_prompts_review", "videos_review", "assembled"):
+            next_stage = "stills_review"
+    return next_stage, video_prompts_approved, still_approvals, video_approvals
+
+
+@serialized
+def upload_shot_sketch(
+    project_id: str,
+    shot_id: str,
+    file: UploadFile,
+    *,
+    analyze_with_llm: bool = False,
+    reset_still: bool = False,
+) -> ProjectDetail:
+    _require_safe_id(shot_id, "shot id")
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before attaching a shot framing sketch.",
+        )
+    manifest = project.load_manifest()
+    try:
+        manifest.shot(shot_id)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shot '{shot_id}' not found.",
+        ) from exc
+
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {"project_id": project_id, "kind": "shot_sketch", "shot_id": shot_id},
+        ctx,
+    )
+    pil = style_refs.read_and_validate_image(
+        file,
+        max_upload_bytes=get_settings().max_upload_bytes,
+        label="Shot framing sketch",
+    )
+    project.sketches_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = project.sketches_dir / f".sketch_{shot_id}_{uuid.uuid4().hex[:8]}.png"
+    try:
+        pil.save(tmp_path, format="PNG")
+        use_llm = bool(analyze_with_llm and not meta["demo_mode"])
+        if use_llm:
+            op = OperationContext(
+                operation="stills",
+                project_id=project_id,
+                ctx=ctx,
+                demo_mode=False,
+                shot_ids=(shot_id,),
+                metadata={"sketch_analyze": True},
+            )
+            with scoped_project(project, op) as scoped:
+                mvd_api.attach_shot_sketch(
+                    scoped,
+                    shot_id,
+                    tmp_path,
+                    analyze_with_llm=True,
+                    reset_still=reset_still,
+                )
+                scoped.storage.push()
+        else:
+            mvd_api.attach_shot_sketch(
+                project,
+                shot_id,
+                tmp_path,
+                analyze_with_llm=False,
+                reset_still=reset_still,
+            )
+            project.storage.push()
+    finally:
+        pil.close()
+        tmp_path.unlink(missing_ok=True)
+
+    next_stage, video_prompts_approved, still_approvals, video_approvals = _sync_after_sketch_reset(
+        meta, shot_id, reset_still=reset_still
+    )
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        video_prompts_approved=video_prompts_approved,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+    )
+    return build_project_detail(project_id)
+
+
+@serialized
+def clear_shot_sketch(
+    project_id: str,
+    shot_id: str,
+    *,
+    reset_still: bool = False,
+) -> ProjectDetail:
+    _require_safe_id(shot_id, "shot id")
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project has no manifest yet.",
+        )
+    manifest = project.load_manifest()
+    try:
+        old_rel = manifest.shot(shot_id).sketch_image
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shot '{shot_id}' not found.",
+        ) from exc
+
+    mvd_api.attach_shot_sketch(project, shot_id, clear=True, reset_still=reset_still)
+    if old_rel:
+        sketches_resolved = project.sketches_dir.resolve()
+        old_path = project.path(old_rel)
+        if (
+            not old_path.is_symlink()
+            and old_path.is_file()
+            and old_path.resolve().is_relative_to(sketches_resolved)
+        ):
+            old_path.unlink(missing_ok=True)
+    project.storage.push()
+
+    next_stage, video_prompts_approved, still_approvals, video_approvals = _sync_after_sketch_reset(
+        meta, shot_id, reset_still=reset_still
+    )
+    _save_project_meta(
+        project_id,
+        stage=next_stage,
+        video_prompts_approved=video_prompts_approved,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+    )
+    return build_project_detail(project_id)
+
+
+def _measure_audio_qc_safe(
+    project: Project, audio_path: Path | None = None
+) -> BroadcastAudioReportOut | None:
+    try:
+        report = mvd_api.audio_qc(project, audio_path=audio_path)
+    except (MVDError, OSError, ValueError):
+        return None
+    problems = report.problems()
+    return BroadcastAudioReportOut(
+        integrated_lufs=report.integrated_lufs,
+        true_peak_dbtp=report.true_peak_dbtp,
+        splice_clicks=list(report.splice_clicks),
+        problems=problems,
+        summary=report.summary(),
+        clean=not problems,
+    )
+
+
+def run_audio_qc(project_id: str) -> BroadcastAudioReportOut:
+    """Run streaming ITU-R BS.1770-4 LUFS, 4x True Peak, and splice-click QA on the project mix."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    report = mvd_api.audio_qc(project)
+    problems = report.problems()
+    return BroadcastAudioReportOut(
+        integrated_lufs=report.integrated_lufs,
+        true_peak_dbtp=report.true_peak_dbtp,
+        splice_clicks=list(report.splice_clicks),
+        problems=problems,
+        summary=report.summary(),
+        clean=not problems,
+    )
+
+
+@serialized
+def polish_project_audio(
+    project_id: str,
+    preset: audio_polish.AudioPolishPreset = "streaming",
+) -> AudioPolishResultOut:
+    """Non-destructively polish ``inputs/mix.wav`` using two-pass EBU R128 mastering."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    # On a re-polish the live mix is already polished; "before" must describe the original.
+    backup = audio_polish.original_backup_path(project)
+    original = backup if backup.is_file() and not backup.is_symlink() else None
+    before = _measure_audio_qc_safe(project, audio_path=original)
+    spec = audio_polish.polish_project_mix(project, preset)
+    after = _measure_audio_qc_safe(project)
+    audio_polish.record_polish_loudness(
+        project,
+        before.integrated_lufs if before else None,
+        after.integrated_lufs if after else None,
+    )
+    project.storage.push()
+    _save_project_meta(project_id)
+    return AudioPolishResultOut(
+        preset=spec.id,
+        preset_label=spec.label,
+        before=before,
+        after=after,
+        project=build_project_detail(project_id),
+    )
+
+
+def serve_polish_original(project_id: str) -> Response:
+    """Stream the pre-polish original mix so the UI can A/B it against the polished one.
+
+    The backup is a dotfile, which the generic ``/files`` endpoint deliberately refuses,
+    so it gets this dedicated, fixed-path route instead of loosening that rule.
+    """
+    _ = get_project_row(project_id)
+    ctx = current_request_context()
+    project = open_project(project_id, read_only=True)
+    original = audio_polish.polished_original_file(project)
+    rel = project.rel(original)
+    response = get_extensions().workspace_provider.build_file_response(
+        project_id,
+        rel,
+        ctx,
+    )
+    response.headers.setdefault("Cache-Control", "no-cache")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
+
+
+@serialized
+def revert_project_audio_polish(project_id: str) -> ProjectDetail:
+    """Restore ``inputs/mix.wav`` to its pre-polish original audio."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    audio_polish.revert_project_mix(project)
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+def _load_project_analysis_and_manifest(
+    project: Project,
+) -> tuple[Analysis | None, Manifest | None]:
+    analysis: Analysis | None = None
+    try:
+        analysis = project.load_analysis()
+    except MVDError:
+        analysis = None
+
+    manifest: Manifest | None = None
+    if project.state.has_manifest():
+        try:
+            _, manifest = mvd_api.load_status(project)
+        except MVDError:
+            manifest = None
+    return analysis, manifest
+
+
+def _serialize_shorts_profile(
+    spec: shorts.ShortsProfileSpec,
+    default_clips: int,
+) -> ShortsProfileInfoOut:
+    return ShortsProfileInfoOut(
+        id=spec.id,
+        label=spec.label,
+        min_clips=spec.min_clips,
+        max_clips=spec.max_clips,
+        scale_max_clips=spec.scale_max_clips,
+        default_clips=default_clips,
+        min_seconds=spec.min_seconds,
+        max_seconds=spec.max_seconds,
+        default_reframe=spec.default_reframe,
+        rollout_pacing=spec.rollout_pacing,
+        strategy_summary=spec.strategy_summary,
+    )
+
+
+def _serialize_planned_short(clip: shorts.PlannedShort) -> PlannedShortOut:
+    return PlannedShortOut(
+        id=clip.id,
+        title=clip.title,
+        category=clip.category,
+        category_label=clip.category_label,
+        reason=clip.reason,
+        start=clip.start,
+        end=clip.end,
+        duration=clip.duration,
+        score=clip.score,
+        section=clip.section,
+        chapter_ids=list(clip.chapter_ids),
+        lyric_excerpt=clip.lyric_excerpt,
+        hook_text=clip.hook_text,
+        bar_count=clip.bar_count,
+        is_loop=clip.is_loop,
+        rollout_day=clip.rollout_day,
+        segments=[
+            ShortSegmentOut(
+                start=seg.start,
+                end=seg.end,
+                label=seg.label,
+                chapter_id=seg.chapter_id,
+            )
+            for seg in clip.segments
+        ],
+    )
+
+
+def _build_shorts_state(project_id: str, project: Project) -> ShortsStateOut:
+    meta = get_project_row(project_id)
+    analysis, manifest = _load_project_analysis_and_manifest(project)
+    source_video = shorts.resolve_source_video(
+        project,
+        meta,
+        source="auto",
+        manifest=manifest,
+        analysis=analysis,
+    )
+
+    profile_info: ShortsProfileInfoOut | None = None
+    if source_video is not None and source_video.duration > 0:
+        chapter_count = (
+            len(manifest.chapters)
+            if (manifest and manifest.chapters)
+            else (len(analysis.chapters) if (analysis and analysis.chapters) else 0)
+        )
+        effective_mode = manifest.mode if manifest else project.config.mode
+        spec, default_clips = shorts.detect_shorts_profile(
+            duration=source_video.duration,
+            mode=effective_mode,
+            chapter_count=chapter_count,
+        )
+        profile_info = _serialize_shorts_profile(spec, default_clips)
+
+    stored = shorts.load_shorts_metadata(project)
+    clips_out: list[ShortClipOut] = []
+    if stored and isinstance(stored.get("clips"), list):
+        for raw_clip in stored["clips"]:
+            if not isinstance(raw_clip, dict):
+                continue
+            video_rel = raw_clip.get("video_path")
+            if not isinstance(video_rel, str) or not video_rel:
+                continue
+            try:
+                video_abs = project.path(video_rel)
+            except MVDError:
+                continue
+            if not video_abs.is_file() or video_abs.is_symlink():
+                continue
+            try:
+                clips_out.append(ShortClipOut.model_validate(raw_clip))
+            except ValidationError:
+                continue
+
+    return ShortsStateOut(
+        available=source_video is not None,
+        source_kind=source_video.source_kind if source_video else None,
+        source_video_path=source_video.relative_path if source_video else None,
+        source_duration=source_video.duration if source_video else None,
+        profile=profile_info,
+        aspect_ratio=stored.get("aspect_ratio") if stored else None,
+        reframe_mode=stored.get("reframe_mode") if stored else None,
+        generated_at=stored.get("generated_at") if stored else None,
+        clips=clips_out,
+    )
+
+
+def get_project_shorts(project_id: str) -> ShortsStateOut:
+    """Return shorts generation availability, detected profile, and existing rendered clips."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    return _build_shorts_state(project_id, project)
+
+
+def plan_project_shorts(project_id: str, req: PlanShortsRequest) -> ShortsPlanOut:
+    """Plan recommended short clips from the assembled final video without rendering."""
+    meta = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    analysis, manifest = _load_project_analysis_and_manifest(project)
+    source_video = shorts.resolve_source_video(
+        project,
+        meta,
+        source=req.source,
+        manifest=manifest,
+        analysis=analysis,
+    )
+    if source_video is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Assemble a preview or render the final video before planning shorts.",
+        )
+
+    effective_mode = manifest.mode if manifest else project.config.mode
+    spec, default_clips, planned = shorts.plan_shorts(
+        duration=source_video.duration,
+        mode=effective_mode,
+        analysis=analysis,
+        manifest=manifest,
+        clip_count=req.clip_count,
+        min_duration=req.min_duration,
+        max_duration=req.max_duration,
+        profile_override=req.profile_override,
+    )
+    return ShortsPlanOut(
+        source_kind=source_video.source_kind,
+        source_video_path=source_video.relative_path,
+        source_duration=source_video.duration,
+        profile=_serialize_shorts_profile(spec, default_clips),
+        clips=[_serialize_planned_short(c) for c in planned],
+    )
+
+
+@serialized
+def generate_project_shorts(project_id: str, req: GenerateShortsRequest) -> ShortsStateOut:
+    """Plan (or use custom clip specs) and render short clips from the final video."""
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    analysis, manifest = _load_project_analysis_and_manifest(project)
+    source_video = shorts.resolve_source_video(
+        project,
+        meta,
+        source=req.source,
+        manifest=manifest,
+        analysis=analysis,
+    )
+    if source_video is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Assemble a preview or render the final video before generating shorts.",
+        )
+
+    effective_mode = manifest.mode if manifest else project.config.mode
+    chapter_count = (
+        len(manifest.chapters)
+        if (manifest and manifest.chapters)
+        else (len(analysis.chapters) if (analysis and analysis.chapters) else 0)
+    )
+    spec, _ = shorts.detect_shorts_profile(
+        duration=source_video.duration,
+        mode=effective_mode,
+        chapter_count=chapter_count,
+        profile_override=req.profile_override,
+    )
+
+    if req.clips:
+        if source_video.duration < 2.0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Final video is too short to generate shorts clips.",
+            )
+        planned: list[shorts.PlannedShort] = []
+        for idx, custom in enumerate(req.clips, start=1):
+            start_s = min(max(0.0, custom.start), max(0.0, source_video.duration - 2.0))
+            end_s = min(source_video.duration, max(start_s + 2.0, custom.end))
+            custom_segments = [
+                shorts.ShortSegment(
+                    start=min(max(0.0, seg.start), max(0.0, source_video.duration - 2.0)),
+                    end=min(source_video.duration, max(seg.start + 2.0, seg.end)),
+                    label=seg.label.strip(),
+                    chapter_id=seg.chapter_id,
+                )
+                for seg in custom.segments
+            ]
+            planned.append(
+                shorts.PlannedShort(
+                    id=f"short_{idx:02d}",
+                    title=custom.title.strip(),
+                    category=custom.category,
+                    category_label=shorts.CATEGORY_LABELS[custom.category],
+                    reason=custom.reason.strip() or f"Custom clip ({start_s:.1f}s – {end_s:.1f}s)",
+                    start=round(start_s, 2),
+                    end=round(end_s, 2),
+                    duration=round(end_s - start_s, 2),
+                    score=1.0,
+                    section=custom.section,
+                    chapter_ids=list(custom.chapter_ids),
+                    lyric_excerpt=custom.lyric_excerpt,
+                    hook_text=custom.hook_text,
+                    bar_count=custom.bar_count,
+                    is_loop=custom.is_loop or custom.category == "seamless_loop",
+                    rollout_day=custom.rollout_day,
+                    segments=custom_segments,
+                )
+            )
+    else:
+        spec, _, planned = shorts.plan_shorts(
+            duration=source_video.duration,
+            mode=effective_mode,
+            analysis=analysis,
+            manifest=manifest,
+            clip_count=req.clip_count,
+            min_duration=req.min_duration,
+            max_duration=req.max_duration,
+            profile_override=req.profile_override,
+        )
+
+    reframe_mode = req.reframe_mode or spec.default_reframe
+    shorts.render_shorts(
+        project=project,
+        source_video=source_video,
+        profile_id=spec.id,
+        clips=planned,
+        aspect_ratio=req.aspect_ratio,
+        reframe_mode=reframe_mode,
+    )
+    project.storage.push()
+    _save_project_meta(project_id)
+    return _build_shorts_state(project_id, project)
+
+
+@serialized
+def delete_project_short(project_id: str, short_id: str) -> ShortsStateOut:
+    """Delete a single generated short clip from the project."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    try:
+        shorts.delete_short_clip(project, short_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    project.storage.push()
+    _save_project_meta(project_id)
+    return _build_shorts_state(project_id, project)
+
+
+@serialized
+def clear_project_shorts(project_id: str) -> ShortsStateOut:
+    """Remove all generated short clips from the project."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    shorts.clear_all_shorts(project)
+    project.storage.push()
+    _save_project_meta(project_id)
+    return _build_shorts_state(project_id, project)
+
+
+def _serialize_studio_settings(stored: studio_settings.StudioSettings) -> StudioSettingsOut:
+    return StudioSettingsOut(
+        comfy_url=stored.comfy_url,
+        comfy_auth_type=stored.comfy_auth_type,
+        comfy_username=stored.comfy_username,
+        comfy_header_name=stored.comfy_header_name,
+        allowed_comfy_hosts=list(stored.allowed_comfy_hosts),
+        env_allowed_comfy_hosts=list(get_settings().allowed_comfy_hosts),
+        has_comfy_password=bool(stored.comfy_password),
+        has_comfy_token=bool(stored.comfy_token),
+        has_comfy_org_api_key=bool(stored.comfy_org_api_key),
+        env_comfy_org_api_key=studio_settings.env_key_configured("COMFY_ORG_API_KEY"),
+        llm_provider=stored.llm_provider,
+        llm_model=stored.llm_model,
+        llm_base_url=stored.llm_base_url,
+        llm_stream=bool(stored.llm_stream),
+        qc_llm_provider=stored.qc_llm_provider,
+        qc_llm_model=stored.qc_llm_model,
+        qc_llm_base_url=stored.qc_llm_base_url,
+        qc_llm_stream=bool(stored.qc_llm_stream),
+        audio_listen=stored.audio_listen,
+        audio_llm_provider=stored.audio_llm_provider,
+        audio_llm_model=stored.audio_llm_model,
+        audio_llm_base_url=stored.audio_llm_base_url,
+        audio_llm_stream=bool(stored.audio_llm_stream),
+        has_anthropic_api_key=bool(stored.anthropic_api_key),
+        env_anthropic_api_key=studio_settings.env_key_configured("ANTHROPIC_API_KEY"),
+        has_openai_api_key=bool(stored.openai_api_key),
+        env_openai_api_key=studio_settings.env_key_configured("OPENAI_API_KEY"),
+        has_gemini_api_key=bool(stored.gemini_api_key),
+        env_gemini_api_key=(
+            studio_settings.env_key_configured("GEMINI_API_KEY")
+            or studio_settings.env_key_configured("GOOGLE_API_KEY")
+        ),
+        has_openai_compatible_api_key=bool(stored.openai_compatible_api_key),
+        env_openai_compatible_api_key=studio_settings.env_key_configured("MVD_LLM_KEY"),
+        still_price_usd=stored.still_price_usd,
+        video_price_per_second_usd=stored.video_price_per_second_usd,
+        whisper_model=cast(
+            Literal["large-v3-turbo", "large-v3", "medium", "small", "base", "tiny"] | None,
+            stored.whisper_model,
+        ),
+    )
+
+
+def get_studio_settings() -> StudioSettingsOut:
+    """Return studio-wide connection defaults with all secrets redacted to boolean flags."""
+    return _serialize_studio_settings(studio_settings.load_studio_settings())
+
+
+def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOut:
+    """Validate and persist studio-wide connection defaults and write-only credentials."""
+    with studio_settings.settings_lock():
+        stored = studio_settings.load_studio_settings()
+        provided = req.model_fields_set
+
+        if "allowed_comfy_hosts" in provided:
+            stored.allowed_comfy_hosts = studio_settings.validate_allowed_hosts(
+                req.allowed_comfy_hosts or []
+            )
+
+        if "comfy_url" in provided:
+            if req.comfy_url is None or not req.comfy_url.strip():
+                stored.comfy_url = None
+            else:
+                stored.comfy_url = _validate_comfy_url(
+                    req.comfy_url, extra_allowed_hosts=stored.allowed_comfy_hosts
+                )
+
+        if "comfy_auth_type" in provided and req.comfy_auth_type is not None:
+            stored.comfy_auth_type = req.comfy_auth_type
+        if "comfy_username" in provided:
+            stored.comfy_username = studio_settings.apply_secret_update(
+                stored.comfy_username, req.comfy_username, "comfy_username"
+            )
+        if "comfy_password" in provided:
+            stored.comfy_password = studio_settings.apply_secret_update(
+                stored.comfy_password, req.comfy_password, "comfy_password"
+            )
+        if "comfy_token" in provided:
+            stored.comfy_token = studio_settings.apply_secret_update(
+                stored.comfy_token, req.comfy_token, "comfy_token"
+            )
+        if "comfy_header_name" in provided:
+            if req.comfy_header_name is None or not req.comfy_header_name.strip():
+                stored.comfy_header_name = None
+            else:
+                stored.comfy_header_name = studio_settings.validate_header_name(
+                    req.comfy_header_name
+                )
+        if "comfy_org_api_key" in provided:
+            stored.comfy_org_api_key = studio_settings.apply_secret_update(
+                stored.comfy_org_api_key, req.comfy_org_api_key, "comfy_org_api_key"
+            )
+
+        if "llm_provider" in provided and req.llm_provider is not None:
+            primary_changed = req.llm_provider != stored.llm_provider
+            stored.llm_provider = req.llm_provider
+            if primary_changed:
+                if "llm_base_url" not in provided:
+                    stored.llm_base_url = None
+                if "llm_stream" not in provided:
+                    stored.llm_stream = False
+        if "llm_model" in provided:
+            if req.llm_model is None:
+                stored.llm_model = None
+            else:
+                cleaned_llm_model = studio_settings.validate_llm_model_name(
+                    req.llm_model, "llm_model"
+                )
+                stored.llm_model = cleaned_llm_model or None
+        if "llm_base_url" in provided:
+            if req.llm_base_url is None:
+                stored.llm_base_url = None
+            else:
+                studio_settings._reject_control_chars(req.llm_base_url, "llm_base_url")
+                stored.llm_base_url = (
+                    studio_settings.validate_llm_base_url(req.llm_base_url)
+                    if req.llm_base_url.strip()
+                    else None
+                )
+        if stored.llm_provider not in ("openai", "openai_compatible"):
+            stored.llm_stream = False
+        elif "llm_stream" in provided and req.llm_stream is not None:
+            stored.llm_stream = bool(req.llm_stream)
+
+        if "audio_listen" in provided and req.audio_listen is not None:
+            stored.audio_listen = req.audio_listen
+
+        for prefix in ("qc_llm", "audio_llm"):
+            prov_key = f"{prefix}_provider"
+            model_key = f"{prefix}_model"
+            url_key = f"{prefix}_base_url"
+            stream_key = f"{prefix}_stream"
+            # Validate any supplied model/base_url upfront (even when provider is unset/cleared)
+            # so SSRF URLs and control characters are rejected rather than silently ignored.
+            validated_model: str | None = None
+            if model_key in provided:
+                raw_model = getattr(req, model_key)
+                if raw_model is not None and raw_model.strip():
+                    validated_model = studio_settings.validate_llm_model_name(raw_model, model_key)
+                elif raw_model is not None:
+                    # Reject pure-control-char strings such as "\x00" that strip() to empty.
+                    studio_settings.validate_llm_model_name(raw_model, model_key)
+            validated_url: str | None = None
+            if url_key in provided:
+                raw_url = getattr(req, url_key)
+                if raw_url is not None and raw_url.strip():
+                    validated_url = studio_settings.validate_llm_base_url(raw_url)
+                elif raw_url is not None:
+                    studio_settings._reject_control_chars(raw_url, url_key)
+
+            prev_prov = getattr(stored, prov_key)
+            provider_changed = False
+            if prov_key in provided:
+                raw_prov = getattr(req, prov_key)
+                if not raw_prov:
+                    setattr(stored, prov_key, None)
+                    setattr(stored, model_key, None)
+                    setattr(stored, url_key, None)
+                    setattr(stored, stream_key, False)
+                else:
+                    provider_changed = raw_prov != prev_prov
+                    setattr(stored, prov_key, raw_prov)
+                    if provider_changed:
+                        # Clear stale settings from the previous provider unless supplied now.
+                        if model_key not in provided:
+                            setattr(stored, model_key, None)
+                        if url_key not in provided:
+                            setattr(stored, url_key, None)
+                        if stream_key not in provided:
+                            setattr(stored, stream_key, False)
+
+            active_prov = getattr(stored, prov_key)
+            if active_prov is not None:
+                if model_key in provided:
+                    setattr(stored, model_key, validated_model)
+                if url_key in provided:
+                    setattr(stored, url_key, validated_url)
+                if active_prov not in ("openai", "openai_compatible"):
+                    setattr(stored, stream_key, False)
+                elif stream_key in provided and getattr(req, stream_key) is not None:
+                    setattr(stored, stream_key, bool(getattr(req, stream_key)))
+
+        for key_field in (
+            "anthropic_api_key",
+            "openai_api_key",
+            "gemini_api_key",
+            "openai_compatible_api_key",
+        ):
+            if key_field in provided:
+                setattr(
+                    stored,
+                    key_field,
+                    studio_settings.apply_secret_update(
+                        getattr(stored, key_field), getattr(req, key_field), key_field
+                    ),
+                )
+
+        if "still_price_usd" in provided:
+            stored.still_price_usd = studio_settings.validate_optional_price_usd(
+                req.still_price_usd, "still_price_usd"
+            )
+        if "video_price_per_second_usd" in provided:
+            stored.video_price_per_second_usd = studio_settings.validate_optional_price_usd(
+                req.video_price_per_second_usd, "video_price_per_second_usd"
+            )
+        if "whisper_model" in provided:
+            stored.whisper_model = studio_settings.validate_optional_whisper_model(
+                req.whisper_model
+            )
+
+        # Validate configured split QC / audio LLM defaults against mvdirector's LLMConfig rules.
+        eff_env = studio_settings.build_llm_environ(stored)
+        for prefix in ("qc_llm", "audio_llm"):
+            active_prov = getattr(stored, f"{prefix}_provider")
+            if active_prov is not None:
+                _build_optional_llm_config(
+                    OptionalLlmConfig(
+                        provider=active_prov,
+                        model=getattr(stored, f"{prefix}_model"),
+                        base_url=getattr(stored, f"{prefix}_base_url"),
+                        stream=bool(getattr(stored, f"{prefix}_stream")),
+                    ),
+                    field_label=prefix,
+                    environ=eff_env,
+                )
+
+        studio_settings.save_studio_settings(stored)
+        return _serialize_studio_settings(stored)
+
+
+_PROVIDER_KEY_ENV: dict[str, str] = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "openai_compatible": "MVD_LLM_KEY",
+}
+
+
+def test_llm_connection(req: TestLlmRequest) -> TestLlmResponse:
+    """Run a quick JSON (+ optional vision) check against the configured or draft LLM."""
+    stored = studio_settings.load_studio_settings()
+    provider = req.provider or stored.llm_provider
+    raw_model = req.model if req.model is not None else stored.llm_model or ""
+    model = studio_settings.validate_llm_model_name(raw_model, "model")
+    if not model and provider == "ollama":
+        model = "gemma3:12b"
+    raw_base_url = req.base_url if req.base_url is not None else stored.llm_base_url
+    base_url = (
+        studio_settings.validate_llm_base_url(raw_base_url)
+        if raw_base_url and raw_base_url.strip()
+        else None
+    )
+
+    environ = studio_settings.build_llm_environ(stored)
+    api_key_env: str | None = None
+    if provider == "openai_compatible":
+        if req.api_key and req.api_key.strip():
+            environ["MVD_LLM_KEY"] = req.api_key.strip()
+            api_key_env = "MVD_LLM_KEY"
+        elif environ.get("MVD_LLM_KEY"):
+            has_override_base = bool(req.base_url and req.base_url.strip())
+            if not has_override_base or _same_studio_llm_origin(stored, base_url, is_override=True):
+                api_key_env = "MVD_LLM_KEY"
+            else:
+                environ.pop("MVD_LLM_KEY", None)
+    elif req.api_key and req.api_key.strip():
+        target_env = _PROVIDER_KEY_ENV.get(provider)
+        if target_env:
+            environ[target_env] = req.api_key.strip()
+
+    stream = stored.llm_stream if req.stream is None else bool(req.stream)
+
+    try:
+        llm_cfg = LLMConfig(
+            enabled=True,
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key_env=api_key_env,
+            stream=stream,
+            timeout_seconds=30.0,
+        )
+        check = mvd_api.verify_llm_config(
+            llm_cfg,
+            check_vision=req.check_vision,
+            environ=environ,
+        )
+    except Exception as exc:
+        return TestLlmResponse(
+            ok=False,
+            provider=provider,
+            model=model,
+            json_detail=redact_data_paths(str(exc)),
+            json_error_kind="error",
+        )
+
+    vision_ok = not req.check_vision or check.vision == "ok"
+    return TestLlmResponse(
+        ok=bool(check.json_ok and vision_ok),
+        provider=provider,
+        model=model,
+        json_ok=check.json_ok,
+        json_detail=redact_data_paths(check.json_detail),
+        json_error_kind=check.json_error_kind,
+        json_seconds=round(check.json_seconds, 2),
+        vision=check.vision,
+        vision_detail=redact_data_paths(check.vision_detail),
+        vision_error_kind=check.vision_error_kind,
+        vision_seconds=round(check.vision_seconds, 2),
+    )
+
+
+def pull_ollama_model(req: PullOllamaModelRequest) -> PullOllamaModelResponse:
+    """Pull an Ollama model tag via ``mvdirector.setup.pull_ollama_model`` with SSRF validation."""
+    stored = studio_settings.load_studio_settings()
+    model = studio_settings.validate_llm_model_name(req.model, "model")
+    if not model:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ollama model name cannot be blank.",
+        )
+    raw_url = (
+        req.base_url.strip()
+        if req.base_url and req.base_url.strip()
+        else (
+            stored.llm_base_url
+            if stored.llm_provider == "ollama" and stored.llm_base_url
+            else mvd_setup.DEFAULT_OLLAMA_URL
+        )
+    )
+    validated_url = _validate_comfy_url(raw_url)
+    ok, detail = mvd_setup.pull_ollama_model(model, base_url=validated_url)
+    return PullOllamaModelResponse(ok=ok, model=model, detail=redact_data_paths(detail))
+
+
+def check_project_comfy_wiring(project_id: str) -> ComfyWiringReportOut:
+    """Verify ComfyUI reachability, ``/object_info`` nodes, and project workflow bindings."""
+    meta = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    demo_mode = bool(meta["demo_mode"])
+    transport: httpx.BaseTransport | None = None
+    try:
+        if demo_mode:
+            transport = _DemoComfyServer().transport()
+        else:
+            _validate_comfy_url(project.config.comfy.base_url)
+            stored = studio_settings.load_studio_settings()
+            studio_headers = _studio_comfy_headers_for_url(stored, project.config.comfy.base_url)
+            if studio_headers:
+                transport = _HeaderInjectingTransport(studio_headers)
+        report = mvd_setup.check_comfy_wiring(project.root, comfy_transport=transport)
+    finally:
+        if transport is not None:
+            transport.close()
+    return ComfyWiringReportOut(
+        url=redact_url(report.url),
+        reachable=report.reachable,
+        node_count=report.node_count,
+        comfy_error=redact_data_paths(report.comfy_error) if report.comfy_error else None,
+        workflows_ok=list(report.workflows_ok),
+        missing_exports=[redact_data_paths(x) for x in report.missing_exports],
+        issues=[
+            ComfyWiringIssueOut(label=redact_data_paths(label), detail=redact_data_paths(detail))
+            for label, detail in report.issues
+        ],
+        ok=report.ok,
+    )
+
+
+def inspect_environment(
+    *,
+    comfy_url: str | None = None,
+    ollama_url: str | None = None,
+) -> EnvironmentReportOut:
+    """Probe local tools, installed mvdirector extras, Ollama, and ComfyUI readiness."""
+    stored = studio_settings.load_studio_settings()
+    raw_comfy = comfy_url if comfy_url and comfy_url.strip() else stored.comfy_url
+    raw_ollama = (
+        ollama_url
+        if ollama_url and ollama_url.strip()
+        else (stored.llm_base_url if stored.llm_provider == "ollama" else None)
+    )
+    validated_comfy = _validate_comfy_url(raw_comfy) if raw_comfy and raw_comfy.strip() else None
+    validated_ollama = (
+        _validate_comfy_url(raw_ollama) if raw_ollama and raw_ollama.strip() else None
+    )
+    has_override_comfy = bool(comfy_url and comfy_url.strip())
+    comfy_headers = _studio_comfy_headers_for_url(
+        stored, validated_comfy, is_override=has_override_comfy
+    )
+    report = mvd_api.inspect_environment(
+        comfy_url=validated_comfy,
+        comfy_headers=comfy_headers or None,
+        ollama_url=validated_ollama,
+    )
+    ffmpeg_compat = ffmpeg_check.check_ffmpeg_compatibility()
+    return EnvironmentReportOut(
+        python_version=report.python_version,
+        platform_label=report.platform_label,
+        ffmpeg_ok=report.ffmpeg_ok and ffmpeg_compat.ffmpeg_installed,
+        ffprobe_ok=report.ffprobe_ok and ffmpeg_compat.ffprobe_installed,
+        tools_ok=report.tools_ok and ffmpeg_compat.ok,
+        ffmpeg_version=ffmpeg_compat.version,
+        ffmpeg_compatible=ffmpeg_compat.ok,
+        ffmpeg_error=ffmpeg_compat.error,
+        available_encoders=sorted(mvd_media.available_encoders()) if report.ffmpeg_ok else [],
+        extras=[
+            ExtraStatusOut(name=e.name, installed=e.installed, purpose=e.purpose)
+            for e in report.extras
+        ],
+        ollama=OllamaProbeOut(
+            url=redact_url(report.ollama.url),
+            reachable=report.ollama.reachable,
+            models=list(report.ollama.models),
+            error=report.ollama.error,
+        ),
+        comfy=ComfyProbeOut(
+            url=redact_url(report.comfy.url),
+            reachable=report.comfy.reachable,
+            devices=list(report.comfy.devices),
+            vram_total_gb=report.comfy.vram_total_gb,
+            vram_free_gb=report.comfy.vram_free_gb,
+            comfy_version=report.comfy.comfy_version,
+            error=report.comfy.error,
+        ),
+    )
+
+
+@serialized
+def cleanup_project_assets(
+    project_id: str,
+    *,
+    delete: bool = False,
+    retention_days: int | None = None,
+) -> CleanupPlanOut:
+    """Preview or delete superseded takes and orphaned generations via mvdirector.api.clean."""
+    if retention_days is not None and (
+        isinstance(retention_days, bool) or retention_days < 0 or retention_days > 3650
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="retention_days must be an integer between 0 and 3650.",
+        )
+    _ = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    if not project.state.has_manifest():
+        return CleanupPlanOut(deleted=delete)
+    plan = mvd_api.clean(project, delete=delete, retention_days=retention_days)
+    if delete and plan.files:
+        _save_project_meta(project_id)
+    return CleanupPlanOut(
+        superseded_count=len(plan.superseded),
+        orphaned_count=len(plan.orphaned),
+        file_count=len(plan.files),
+        size_bytes=plan.size_bytes,
+        files=[project.rel(p) for p in plan.files],
+        deleted=delete,
+    )
+
+
+def resolve_project_file(project_id: str, relative_path: str) -> Path:
+    """Safely resolve a project asset/input/output file for streaming to the client."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    return resolve_local_project_file(project.root, project, relative_path)
+
+
+def serve_project_file(project_id: str, relative_path: str) -> Response:
+    """Authorize access, validate path prefix, and serve via the active ``WorkspaceProvider``."""
+    _ = get_project_row(project_id)
+    safe_rel = validate_servable_relative_path(relative_path)
+    return get_extensions().workspace_provider.build_file_response(
+        project_id,
+        safe_rel,
+        current_request_context(),
+    )
