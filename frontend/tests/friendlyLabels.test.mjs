@@ -12,6 +12,11 @@ test("outfit and character ids read as words", () => {
   assert.equal(friendlyName("BASE"), "Base");
   assert.equal(friendlyName("  "), "  ");
   assert.equal(friendlyName("___"), "___");
+  // Shot types and framings from the engine.
+  assert.equal(friendlyName("broll"), "Mood shot");
+  assert.equal(friendlyName("lipsync"), "Singing");
+  assert.equal(friendlyName("close_up"), "Close-up");
+  assert.equal(friendlyName("medium_close"), "Medium close");
 });
 
 test("shot ids read as shot numbers", () => {
