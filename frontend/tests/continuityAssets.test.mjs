@@ -12,6 +12,7 @@ import {
   orderedPlatePanels,
   orderedReferencePanels,
   plateSlug,
+  safeSeedImageMimeType,
   validateSeedPhotoEntries,
   validateSketchFile,
 } from "../.test-dist/continuityAssets.js";
@@ -147,4 +148,19 @@ test("validateSketchFile validates image extensions, empty files, and max size",
     false
   );
   assert.equal(validateSketchFile({ name: "doc.pdf", type: "application/pdf", size: 100 }).ok, false);
+});
+
+test("safeSeedImageMimeType allows only PNG/JPEG/WebP and rejects SVG/HTML", () => {
+  assert.equal(safeSeedImageMimeType({ name: "photo.png", type: "image/png" }), "image/png");
+  assert.equal(safeSeedImageMimeType({ name: "photo.jpg", type: "" }), "image/jpeg");
+  assert.equal(safeSeedImageMimeType({ name: "photo.webp" }), "image/webp");
+  assert.equal(safeSeedImageMimeType({ name: "payload.svg", type: "image/svg+xml" }), null);
+  assert.equal(safeSeedImageMimeType({ name: "page.html", type: "text/html" }), null);
+});
+
+test("plateSlug handles long repeated underscores in linear time", () => {
+  const start = performance.now();
+  assert.equal(plateSlug(`${"_".repeat(50_000)}stage${"_".repeat(50_000)}`), "stage");
+  assert.equal(plateSlug("_".repeat(50_000)), "set");
+  assert.ok(performance.now() - start < 50);
 });

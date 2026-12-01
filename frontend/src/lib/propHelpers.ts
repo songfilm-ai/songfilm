@@ -22,11 +22,23 @@ export interface PropCandidateClassification {
 }
 
 export function slugifyPropId(raw: string, existingIds?: Iterable<string>): string {
-  const normalized = raw
+  const replaced = raw
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "_")
-    .replace(/^[^a-z0-9]+|_+$/g, "");
+    .replace(/[^a-z0-9_-]+/g, "_");
+  let start = 0;
+  let end = replaced.length;
+  while (start < end) {
+    const code = replaced.charCodeAt(start);
+    if ((code >= 97 && code <= 122) || (code >= 48 && code <= 57)) {
+      break;
+    }
+    start += 1;
+  }
+  while (end > start && replaced.charCodeAt(end - 1) === 95 /* "_" */) {
+    end -= 1;
+  }
+  const normalized = replaced.slice(start, end);
   const base = (normalized || "prop").slice(0, 56);
   if (!existingIds) return base;
   const taken = new Set(Array.from(existingIds, (id) => id.toLowerCase()));

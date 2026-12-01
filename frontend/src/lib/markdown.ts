@@ -78,6 +78,22 @@ function splitTableRow(line: string): string[] {
 const BULLET = /^[-*]\s+/;
 const ORDERED = /^\d+\.\s+/;
 
+function parseHeading(trimmed: string): { level: 1 | 2 | 3; text: string } | null {
+  let hashes = 0;
+  while (hashes < 3 && trimmed.charCodeAt(hashes) === 35 /* "#" */) {
+    hashes += 1;
+  }
+  if (hashes === 0) return null;
+  let idx = hashes;
+  while (idx < trimmed.length && /\s/.test(trimmed[idx])) {
+    idx += 1;
+  }
+  if (idx === hashes || idx >= trimmed.length) return null;
+  const text = trimmed.slice(idx);
+  if (/[\r\n\u2028\u2029]/.test(text)) return null;
+  return { level: hashes as 1 | 2 | 3, text };
+}
+
 function collectList(lines: string[], start: number, marker: RegExp): [Inline[][], number] {
   const items: Inline[][] = [];
   let i = start;
@@ -126,12 +142,12 @@ export function parseMarkdown(content: string): Block[] {
       continue;
     }
 
-    const heading = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    const heading = parseHeading(trimmed);
     if (heading) {
       blocks.push({
         kind: "heading",
-        level: heading[1].length as 1 | 2 | 3,
-        children: parseInline(heading[2]),
+        level: heading.level,
+        children: parseInline(heading.text),
       });
       i += 1;
       continue;

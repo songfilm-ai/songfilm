@@ -48,7 +48,7 @@ const QUICK_PROMPTS: ReadonlyArray<{ label: string; prompt: string }> = [
     prompt: "Audit this clip for AI tells (teeth, eyelines, skin, hands, shadows)",
   },
   {
-    label: "Diagnose shot & QC",
+    label: "What's wrong with this shot?",
     prompt: "Describe how this shot looks right now and diagnose any visual or QC issues.",
   },
   {
@@ -57,12 +57,12 @@ const QUICK_PROMPTS: ReadonlyArray<{ label: string; prompt: string }> = [
       "I don't like this scene — describe how it looks and fix it with a tighter close-up and warmer rim lighting.",
   },
   {
-    label: "Fix lip-sync drift",
+    label: "Fix the lip-sync",
     prompt:
       "Fix lip-sync drift on this clip: keep the singer facing the camera with an unobstructed mouth.",
   },
   {
-    label: "Stage as duet",
+    label: "Make it a duet",
     prompt:
       "Stage this shot as a duet two-shot with the lead singer in foreground focus and duet partner in mid-ground.",
   },
@@ -294,7 +294,7 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
             </div>
             {!embedded && (
               <p className="text-[10px] text-[#A8A095]">
-                Inspects stills &amp; clips · Rewrites mvdirector prompts
+                Looks at your pictures &amp; clips and suggests fixes
               </p>
             )}
           </div>
@@ -331,7 +331,7 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
         >
           <div className="flex items-center justify-between gap-2">
             <label className="text-[11px] font-semibold text-[#D8D1C6] shrink-0">
-              Focused Shot:
+              Shot:
             </label>
             <select
               value={activeShotId || ""}
@@ -696,7 +696,7 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
               onChange={(e) => setAutoApply(e.target.checked)}
               className="rounded border-[#3A3630] bg-[#171613] accent-[#F26430]"
             />
-            Auto-apply prompt fixes to manifest
+            Apply suggested fixes automatically
           </label>
 
           <button
@@ -714,7 +714,7 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
               </>
             ) : (
               <>
-                <Mic className="w-2.5 h-2.5 text-[#F26430]" /> Dictate to AI
+                <Mic className="w-2.5 h-2.5 text-[#F26430]" /> Speak
               </>
             )}
           </button>
@@ -743,8 +743,8 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
             }}
             placeholder={
               activeShotId
-                ? `Ask about ${activeShotId} (e.g. "I don't like this scene, describe how it looks and fix the prompt...")`
-                : "Ask about your music video shots or prompts..."
+                ? `Ask about ${shotLabel(activeShotId)} (e.g. "The lighting is too dark, make it warmer")`
+                : "Ask about any shot in your video..."
             }
             className="flex-1 px-3 py-2 bg-[#171613] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] placeholder-[#948C82] focus:outline-none focus:border-[#F26430] resize-none"
           />

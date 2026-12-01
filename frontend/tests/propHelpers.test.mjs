@@ -45,3 +45,10 @@ test("buildPropFromFinding title-cases name, deduplicates sections, and avoids i
     sections: ["Verse 1", "Chorus"],
   });
 });
+
+test("slugifyPropId handles long repeated underscores in linear time", () => {
+  const start = performance.now();
+  assert.equal(slugifyPropId(`${"_".repeat(50_000)}prop${"_".repeat(50_000)}`), "prop");
+  assert.equal(slugifyPropId("_".repeat(50_000)), "prop");
+  assert.ok(performance.now() - start < 50);
+});

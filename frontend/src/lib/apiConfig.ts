@@ -47,7 +47,11 @@ export function getApiClientConfig(): Readonly<ApiClientConfig> {
 }
 
 export function normalizeBaseUrl(raw: string): string {
-  return raw.replace(/\/+$/, "");
+  let end = raw.length;
+  while (end > 0 && raw.charCodeAt(end - 1) === 47 /* "/" */) {
+    end -= 1;
+  }
+  return end === raw.length ? raw : raw.slice(0, end);
 }
 
 export function resolveApiUrl(path: string, defaultBaseUrl: string): string {

@@ -204,6 +204,8 @@ def update_mode(project_id: str, req: UpdateProjectModeRequest) -> ProjectDetail
         llm_base_url=req.llm_base_url,
         llm_enabled=req.llm_enabled,
         llm_stream=req.llm_stream,
+        llm_max_tokens=req.llm_max_tokens,
+        update_llm_max_tokens="llm_max_tokens" in req.model_fields_set,
         auto_optimize=req.auto_optimize,
         lipsync_backend=req.lipsync_backend,
         mix_config=req.mix_config,

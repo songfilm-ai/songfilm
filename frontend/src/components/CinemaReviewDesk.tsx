@@ -1279,7 +1279,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
 
             {inspectorTab === "shot" ? (
               <div className="p-4 space-y-4 text-xs">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div className="grid grid-cols-[repeat(auto-fit,minmax(120px,1fr))] gap-2.5">
                   <label className="space-y-1">
                     <span className="text-[#A8A095]" title="How close the camera is to the subject">
                       How close
@@ -1310,9 +1310,9 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                       }
                       className="w-full px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-[#F4EFE6]"
                     >
-                      <option value="cut">Cut to something new</option>
-                      <option value="reframe">Same scene, new framing</option>
-                      <option value="continue">Carry on the same moment</option>
+                      <option value="cut" title="Cut to something new">Cut away</option>
+                      <option value="reframe" title="Same scene, new framing">Same scene</option>
+                      <option value="continue" title="Carry on the same moment">Same moment</option>
                     </select>
                   </label>
                   <label className="space-y-1">

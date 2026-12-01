@@ -63,12 +63,29 @@ const TRAILING_PUNCT_OR_SPACE_RE = /^[\s.,!?;:)\]}"']/;
 const MAX_MENTION_QUERY_LEN = 40;
 
 function slugifySafeId(raw: string): string {
-  const slug = raw
+  const replaced = raw
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "_")
-    .replace(/^[_-]+|[_-]+$/g, "");
-  return slug || "lead";
+    .replace(/[^a-z0-9_-]+/g, "_");
+  let start = 0;
+  let end = replaced.length;
+  while (start < end) {
+    const ch = replaced.charCodeAt(start);
+    if (ch === 95 /* "_" */ || ch === 45 /* "-" */) {
+      start += 1;
+    } else {
+      break;
+    }
+  }
+  while (end > start) {
+    const ch = replaced.charCodeAt(end - 1);
+    if (ch === 95 /* "_" */ || ch === 45 /* "-" */) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return replaced.slice(start, end) || "lead";
 }
 
 export function extractStoryElements(

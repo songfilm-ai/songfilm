@@ -294,3 +294,136 @@ def test_llm_connection_endpoint(client: TestClient, monkeypatch: pytest.MonkeyP
     assert body["vision_error_kind"] == ""
     assert body["provider"] == "ollama"
     assert body["model"] == "gemma3:12b"
+
+
+def test_llm_max_tokens_studio_settings_roundtrip_and_disk_load(client: TestClient) -> None:
+    initial = client.get("/api/settings")
+    assert initial.status_code == 200
+    assert initial.json()["llm_max_tokens"] is None
+
+    # Invalid bounds / bools are rejected at API boundary
+    for bad in (255, 200001, True, False):
+        assert client.patch("/api/settings", json={"llm_max_tokens": bad}).status_code == 422
+
+    # Persists to studio_settings.json and reloads cleanly
+    updated = client.patch("/api/settings", json={"llm_max_tokens": 16384})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["llm_max_tokens"] == 16384
+    assert client.get("/api/settings").json()["llm_max_tokens"] == 16384
+    assert studio_settings.load_studio_settings().llm_max_tokens == 16384
+
+    # Flows into newly created Live projects in both top-level and pipeline_settings
+    created = client.post("/api/projects", json={"title": "Max Tokens Live", "demo_mode": False})
+    assert created.status_code == 201, created.text
+    proj = created.json()
+    assert proj["llm_max_tokens"] == 16384
+    assert proj["pipeline_settings"]["llm_max_tokens"] == 16384
+
+    # Clearing back to Auto (null) persists as None
+    cleared = client.patch("/api/settings", json={"llm_max_tokens": None})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["llm_max_tokens"] is None
+    assert studio_settings.load_studio_settings().llm_max_tokens is None
+
+    # _from_dict validates disk values strictly
+    assert studio_settings._from_dict({"llm_max_tokens": 256}).llm_max_tokens == 256
+    assert studio_settings._from_dict({"llm_max_tokens": 200000}).llm_max_tokens == 200000
+    for invalid in (255, 200001, True, False, "16384", 16384.5, None):
+        assert studio_settings._from_dict({"llm_max_tokens": invalid}).llm_max_tokens is None
+
+
+def test_llm_max_tokens_project_mode_and_settings_endpoints(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = client.post("/api/projects", json={"title": "Max Tokens Project", "demo_mode": False})
+    assert created.status_code == 201, created.text
+    pid = created.json()["id"]
+
+    # PATCH /api/projects/{id}/mode updates llm_max_tokens
+    mode_set = client.patch(
+        f"/api/projects/{pid}/mode",
+        json={"demo_mode": False, "llm_max_tokens": 32768, "auto_optimize": False},
+    )
+    assert mode_set.status_code == 200, mode_set.text
+    assert mode_set.json()["llm_max_tokens"] == 32768
+    assert mode_set.json()["pipeline_settings"]["llm_max_tokens"] == 32768
+
+    # Omitting llm_max_tokens on /mode preserves the existing value
+    mode_keep = client.patch(
+        f"/api/projects/{pid}/mode",
+        json={"demo_mode": False, "auto_optimize": False},
+    )
+    assert mode_keep.status_code == 200, mode_keep.text
+    assert mode_keep.json()["llm_max_tokens"] == 32768
+
+    # PATCH /api/projects/{id}/settings accepts llm_max_tokens without KeyError
+    settings_set = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"llm_max_tokens": 24576},
+    )
+    assert settings_set.status_code == 200, settings_set.text
+    assert settings_set.json()["llm_max_tokens"] == 24576
+    assert settings_set.json()["pipeline_settings"]["llm_max_tokens"] == 24576
+
+    # Clearing llm_max_tokens to null when mvdirector doesn't support nullable max_tokens -> 400
+    monkeypatch.setattr(service, "_llm_max_tokens_allows_none", lambda: False)
+    legacy_clear = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"llm_max_tokens": None},
+    )
+    assert legacy_clear.status_code == 400
+
+    # /mode with null on non-nullable mvdirector is a safe no-op (does not crash)
+    legacy_mode_null = client.patch(
+        f"/api/projects/{pid}/mode",
+        json={"demo_mode": False, "llm_max_tokens": None, "auto_optimize": False},
+    )
+    assert legacy_mode_null.status_code == 200
+    assert legacy_mode_null.json()["llm_max_tokens"] == 24576
+
+    # When mvdirector supports nullable max_tokens, both /settings and /mode can clear to None
+    monkeypatch.undo()
+    if service._llm_max_tokens_allows_none():
+        settings_clear = client.patch(
+            f"/api/projects/{pid}/settings",
+            json={"llm_max_tokens": None},
+        )
+        assert settings_clear.status_code == 200, settings_clear.text
+        assert settings_clear.json()["llm_max_tokens"] is None
+        assert settings_clear.json()["pipeline_settings"]["llm_max_tokens"] is None
+
+        client.patch(
+            f"/api/projects/{pid}/mode",
+            json={"demo_mode": False, "llm_max_tokens": 16384, "auto_optimize": False},
+        )
+        mode_clear = client.patch(
+            f"/api/projects/{pid}/mode",
+            json={"demo_mode": False, "llm_max_tokens": None, "auto_optimize": False},
+        )
+        assert mode_clear.status_code == 200, mode_clear.text
+        assert mode_clear.json()["llm_max_tokens"] is None
+
+
+def test_apply_studio_aux_llms_guards_legacy_non_nullable_max_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mvdirector.config import ProjectConfig
+
+    cfg = ProjectConfig()
+    cfg.llm.max_tokens = 8000
+    stored = studio_settings.StudioSettings(llm_max_tokens=None)
+
+    monkeypatch.setattr(service, "_llm_max_tokens_allows_none", lambda: False)
+    service._apply_studio_aux_llms(cfg, stored)
+    assert cfg.llm.max_tokens == 8000
+
+    stored_explicit = studio_settings.StudioSettings(llm_max_tokens=16384)
+    service._apply_studio_aux_llms(cfg, stored_explicit)
+    assert cfg.llm.max_tokens == 16384
+
+    monkeypatch.undo()
+    if service._llm_max_tokens_allows_none():
+        cfg2 = ProjectConfig()
+        cfg2.llm.max_tokens = 8000
+        service._apply_studio_aux_llms(cfg2, stored)
+        assert cfg2.llm.max_tokens is None

@@ -191,6 +191,14 @@ FINAL_RENDER_DIMENSIONS: dict[FinalRenderResolution, tuple[int, int]] = {
     "1080p": (1920, 1080),
 }
 logger = logging.getLogger(__name__)
+_LOG_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
+
+
+def _sanitize_log_value(value: object) -> str:
+    """Remove CR/LF and control characters from values written to logs."""
+    cleaned = str(value).replace("\r", "").replace("\n", "")
+    return _LOG_CONTROL_CHARS_RE.sub("", cleaned)
+
 
 MAX_LYRICS_BYTES = 50 * 1024  # 50 KB
 MAX_TRACKLIST_BYTES = 100 * 1024  # 100 KB
@@ -668,7 +676,10 @@ def _publish_run_event(project_id: str, event: dict[str, Any], ctx: RequestConte
     try:
         get_extensions().event_publisher.publish_run_event(project_id, event, ctx)
     except Exception:
-        logger.warning("EventPublisher.publish_run_event failed for project %s", project_id)
+        logger.warning(
+            "EventPublisher.publish_run_event failed for project %s",
+            _sanitize_log_value(project_id),
+        )
 
 
 def _publish_project_event(
@@ -682,8 +693,8 @@ def _publish_project_event(
     except Exception:
         logger.warning(
             "EventPublisher.publish_project_event(%s) failed for project %s",
-            event_type,
-            project_id,
+            _sanitize_log_value(event_type),
+            _sanitize_log_value(project_id),
         )
 
 
@@ -700,9 +711,9 @@ def _notify_stage_transition(
     except Exception:
         logger.warning(
             "ExecutionHook.on_stage_transition(%s -> %s) failed for project %s",
-            old_stage,
-            new_stage,
-            project_id,
+            _sanitize_log_value(old_stage),
+            _sanitize_log_value(new_stage),
+            _sanitize_log_value(project_id),
         )
     _publish_project_event(
         project_id,
@@ -2367,9 +2378,27 @@ def _build_optional_llm_config(
         ) from exc
 
 
+def _llm_max_tokens_allows_none() -> bool:
+    """True when installed mvdirector allows ``LLMConfig.max_tokens = None``."""
+    field = LLMConfig.model_fields.get("max_tokens")
+    if field is None:
+        return False
+    return field.default is None or type(None) in get_args(field.annotation)
+
+
+def _clear_llm_max_tokens_if_supported(llm_cfg: LLMConfig) -> None:
+    """Clear ``llm_cfg.max_tokens`` to ``None`` when installed mvdirector supports it."""
+    if _llm_max_tokens_allows_none():
+        cast(Any, llm_cfg).max_tokens = None
+
+
 def _apply_studio_aux_llms(config: ProjectConfig, stored: studio_settings.StudioSettings) -> None:
-    """Copy Studio-wide Vision QC LLM and native audio-listening defaults into ``config``."""
+    """Copy Studio-wide QC LLM, max_tokens, and audio-listening defaults into ``config``."""
     config.planning.audio_listen = stored.audio_listen
+    if stored.llm_max_tokens is not None:
+        config.llm.max_tokens = stored.llm_max_tokens
+    elif config.llm.max_tokens == 8000:
+        _clear_llm_max_tokens_if_supported(config.llm)
     eff_env = studio_settings.build_llm_environ(stored)
     if stored.qc_llm_provider:
         try:
@@ -2436,6 +2465,7 @@ def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
         reference_background=getattr(config.reference, "background", "white"),
         reference_layout=getattr(config.reference, "layout", "row"),
         llm_stream=config.llm.stream,
+        llm_max_tokens=config.llm.max_tokens,
         phrase_dp_slicing=config.video.phrase_dp_slicing,
         prefer_vocal_onset=config.video.prefer_vocal_onset,
         min_clip_seconds=config.video.min_clip_seconds,
@@ -2877,6 +2907,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         llm_base_url=project.config.llm.base_url,
         llm_enabled=project.config.llm.enabled,
         llm_stream=project.config.llm.stream,
+        llm_max_tokens=project.config.llm.max_tokens,
         lipsync_backend=project.config.qc.lipsync_backend,
         mix_config=project.config.mix,
         cached_segments_count=cached_segments_count,
@@ -4418,6 +4449,8 @@ def update_project_mode(
     llm_base_url: str | None = None,
     llm_enabled: bool | None = None,
     llm_stream: bool | None = None,
+    llm_max_tokens: int | None = None,
+    update_llm_max_tokens: bool = False,
     auto_optimize: bool = True,
     lipsync_backend: str | None = None,
     mix_config: MixConfigUpdate | None = None,
@@ -4518,6 +4551,11 @@ def update_project_mode(
             cfg.llm.stream = bool(stored.llm_stream)
         if meta["demo_mode"]:
             _apply_studio_aux_llms(cfg, stored)
+        if update_llm_max_tokens or llm_max_tokens is not None:
+            if llm_max_tokens is not None:
+                cfg.llm.max_tokens = llm_max_tokens
+            else:
+                _clear_llm_max_tokens_if_supported(cfg.llm)
         if auto_optimize:
             optimized, _ = _compute_optimized_pipeline(
                 project,
@@ -4556,6 +4594,7 @@ _PIPELINE_SETTING_TARGETS: dict[str, tuple[str, str]] = {
     "reference_background": ("reference", "background"),
     "reference_layout": ("reference", "layout"),
     "llm_stream": ("llm", "stream"),
+    "llm_max_tokens": ("llm", "max_tokens"),
     "phrase_dp_slicing": ("video", "phrase_dp_slicing"),
     "prefer_vocal_onset": ("video", "prefer_vocal_onset"),
     "broll_min_clip_seconds": ("video", "broll_min_clip_seconds"),
@@ -4615,6 +4654,7 @@ _PIPELINE_SETTING_TARGETS: dict[str, tuple[str, str]] = {
 
 _NULLABLE_PIPELINE_SETTINGS = frozenset(
     {
+        "llm_max_tokens",
         "min_free_vram_gb",
         "max_prompt_chars",
         "broll_min_clip_seconds",
@@ -4720,6 +4760,11 @@ def update_pipeline_settings(
                     f"broll_min_clip_seconds ({val}) must not exceed "
                     f"min_clip_seconds ({cfg.video.min_clip_seconds})."
                 ),
+            )
+        if field_name == "llm_max_tokens" and val is None and not _llm_max_tokens_allows_none():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Clearing llm_max_tokens needs a newer mvdirector than the one installed.",
             )
         if field_name == "i2v_fps" and val is not None and val >= cfg.video.fps:
             raise HTTPException(
@@ -5190,7 +5235,7 @@ def _ensure_isolated_vocals_for_lipsync(
         logger.warning(
             "Project %s is using an unseparated mix copy as vocals.wav (demucs not installed); "
             "lip-sync and vocal window detection may be degraded.",
-            project_id,
+            _sanitize_log_value(project_id),
         )
         return False
     mix_path = project.path(project.config.inputs.mix)
@@ -5216,12 +5261,15 @@ def _ensure_isolated_vocals_for_lipsync(
         logger.warning(
             "Automatic Demucs vocal separation failed for project %s (%s); "
             "continuing with existing vocals.wav.",
-            project_id,
-            exc,
+            _sanitize_log_value(project_id),
+            _sanitize_log_value(exc),
         )
         return False
     marker.unlink(missing_ok=True)
-    logger.info("Separated isolated vocals.wav via Demucs for project %s", project_id)
+    logger.info(
+        "Separated isolated vocals.wav via Demucs for project %s",
+        _sanitize_log_value(project_id),
+    )
     return True
 
 
@@ -7211,7 +7259,11 @@ def _record_still_choice(project: Project, shot_id: str) -> None:
     try:
         atomic_write(project.root / _STILL_CHOICES_FILE, json.dumps(choices, indent=2))
     except (MVDError, OSError) as exc:
-        logger.debug("Could not record still choice for %s: %s", shot_id, exc)
+        logger.debug(
+            "Could not record still choice for %s: %s",
+            _sanitize_log_value(shot_id),
+            _sanitize_log_value(exc),
+        )
 
 
 def _clear_still_choices(project: Project) -> None:
@@ -8271,7 +8323,10 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
         job.finished_at = _utc_now_ms()
         _save_final_render_job(project_id, job)
     except Exception as exc:
-        logger.exception("Offline final render failed for project %s", project_id)
+        logger.exception(
+            "Offline final render failed for project %s",
+            _sanitize_log_value(project_id),
+        )
         if video_snapshot:
             with suppress(Exception):
                 _restore_unfinished_video_state(open_project(project_id), video_snapshot)
@@ -8507,7 +8562,10 @@ def _run_autopilot_job(
         job.finished_at = _utc_now_ms()
         _save()
     except Exception as exc:
-        logger.exception("Autopilot run failed for project %s", project_id)
+        logger.exception(
+            "Autopilot run failed for project %s",
+            _sanitize_log_value(project_id),
+        )
         job.status = "failed"
         job.current_shot_id = None
         job.error = (
@@ -9612,6 +9670,7 @@ def _serialize_studio_settings(stored: studio_settings.StudioSettings) -> Studio
         llm_model=stored.llm_model,
         llm_base_url=stored.llm_base_url,
         llm_stream=bool(stored.llm_stream),
+        llm_max_tokens=stored.llm_max_tokens,
         qc_llm_provider=stored.qc_llm_provider,
         qc_llm_model=stored.qc_llm_model,
         qc_llm_base_url=stored.qc_llm_base_url,
@@ -9721,6 +9780,8 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
             stored.llm_stream = False
         elif "llm_stream" in provided and req.llm_stream is not None:
             stored.llm_stream = bool(req.llm_stream)
+        if "llm_max_tokens" in provided:
+            stored.llm_max_tokens = req.llm_max_tokens
 
         if "audio_listen" in provided and req.audio_listen is not None:
             stored.audio_listen = req.audio_listen

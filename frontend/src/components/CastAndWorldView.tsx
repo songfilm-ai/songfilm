@@ -29,6 +29,7 @@ import {
   isInternalSeedArtifact,
   orderedPlatePanels,
   orderedReferencePanels,
+  safeSeedImageMimeType,
   validateSeedPhotoEntries,
 } from "../lib/continuityAssets";
 import { classifyPropCandidate, slugifyPropId } from "../lib/propHelpers";
@@ -102,6 +103,17 @@ function renderTurnaroundQcBadge(qc: TurnaroundQC) {
       </span>
     </span>
   );
+}
+
+function createSafeImagePreviewUrl(file: File): string | null {
+  const mime = safeSeedImageMimeType(file);
+  if (!mime) return null;
+  const rawUrl = URL.createObjectURL(new Blob([file], { type: mime }));
+  if (!rawUrl.startsWith("blob:")) {
+    URL.revokeObjectURL(rawUrl);
+    return null;
+  }
+  return encodeURI(rawUrl);
 }
 
 export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onUpdated }) => {
@@ -425,19 +437,27 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
       setError(`At most ${MAX_SEED_PHOTOS} photos can be staged at once.`);
       return;
     }
-    const accepted = picked.slice(0, remainingSlots);
-    if (picked.length > remainingSlots) {
+    const validPicked = picked.filter((file) => safeSeedImageMimeType(file) !== null);
+    if (validPicked.length === 0) {
+      setError("Unsupported image format. Use PNG, JPEG, or WebP.");
+      return;
+    }
+    const accepted = validPicked.slice(0, remainingSlots);
+    if (validPicked.length < picked.length) {
+      setError("Skipped unsupported files. Only PNG, JPEG, and WebP photos are supported.");
+    } else if (validPicked.length > remainingSlots) {
       setError(`Only the first ${MAX_SEED_PHOTOS} photos were queued.`);
     }
+    const stagedAdditions: StagedSeedPhoto[] = [];
+    for (const file of accepted) {
+      const previewUrl = createSafeImagePreviewUrl(file);
+      if (previewUrl) {
+        stagedAdditions.push({ file, angle: "", previewUrl });
+      }
+    }
+    if (stagedAdditions.length === 0) return;
     setStagedPhotos((prev) => {
-      const combined = [
-        ...prev,
-        ...accepted.map((file) => ({
-          file,
-          angle: "",
-          previewUrl: URL.createObjectURL(file),
-        })),
-      ];
+      const combined = [...prev, ...stagedAdditions];
       if (combined.length > 5) {
         return combined.map((item) => ({ ...item, angle: "" }));
       }
