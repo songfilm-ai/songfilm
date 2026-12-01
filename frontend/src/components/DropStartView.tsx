@@ -95,13 +95,22 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       ? "unlimited"
       : String(project?.max_lipsync_share ?? 0.45)
   );
-  const [phraseDp, setPhraseDp] = useState(
-    project?.pipeline_settings?.phrase_dp_slicing ?? Boolean(project?.inputs.has_vocals)
+  const [phraseDp, setPhraseDp] = useState(() =>
+    project?.stage === "inputs"
+      ? Boolean(project.inputs.has_vocals)
+      : Boolean(project?.pipeline_settings?.phrase_dp_slicing ?? project?.inputs.has_vocals)
   );
-  const [preferVocalOnset, setPreferVocalOnset] = useState(
-    project?.pipeline_settings?.prefer_vocal_onset ??
-      (Boolean(project?.inputs.has_vocals) && (project?.video_style ?? "lipsync") === "lipsync")
+  const [preferVocalOnset, setPreferVocalOnset] = useState(() =>
+    project?.stage === "inputs"
+      ? Boolean(project.inputs.has_vocals) && (project.video_style ?? "lipsync") === "lipsync"
+      : Boolean(
+          project?.pipeline_settings?.prefer_vocal_onset ??
+            (Boolean(project?.inputs.has_vocals) &&
+              (project?.video_style ?? "lipsync") === "lipsync")
+        )
   );
+  const userTouchedPhraseDpRef = useRef(false);
+  const userTouchedPreferVocalOnsetRef = useRef(false);
   const [showMore, setShowMore] = useState(false);
   // Whether a new project would render for real (a video generator is connected). Null until
   // known. Mirrors ensureProject: Demo Mode unless defaultDemoMode is off or a ComfyUI URL is set.
@@ -153,11 +162,33 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     );
     const hasVocals = Boolean(project?.inputs.has_vocals);
     const nextVideoStyle = project?.video_style ?? "lipsync";
-    setPhraseDp(project?.pipeline_settings?.phrase_dp_slicing ?? hasVocals);
+    userTouchedPhraseDpRef.current = false;
+    userTouchedPreferVocalOnsetRef.current = false;
+    setPhraseDp(
+      project?.stage === "inputs"
+        ? hasVocals
+        : Boolean(project?.pipeline_settings?.phrase_dp_slicing ?? hasVocals)
+    );
     setPreferVocalOnset(
-      project?.pipeline_settings?.prefer_vocal_onset ?? (hasVocals && nextVideoStyle === "lipsync")
+      project?.stage === "inputs"
+        ? hasVocals && nextVideoStyle === "lipsync"
+        : Boolean(
+            project?.pipeline_settings?.prefer_vocal_onset ??
+              (hasVocals && nextVideoStyle === "lipsync")
+          )
     );
   }, [project?.id]);
+
+  useEffect(() => {
+    if (project?.stage !== "inputs") return;
+    const hasVocals = Boolean(project.inputs.has_vocals);
+    if (!userTouchedPhraseDpRef.current) {
+      setPhraseDp(hasVocals);
+    }
+    if (!userTouchedPreferVocalOnsetRef.current) {
+      setPreferVocalOnset(hasVocals && videoStyle === "lipsync");
+    }
+  }, [project?.id, project?.stage, project?.inputs.has_vocals, videoStyle]);
 
   const dictation = useSpeechDictation((transcript) => {
     setVibe((prev) => (prev ? `${prev} ${transcript}` : transcript));
@@ -959,7 +990,10 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                           <input
                             type="checkbox"
                             checked={phraseDp}
-                            onChange={(e) => setPhraseDp(e.target.checked)}
+                            onChange={(e) => {
+                              userTouchedPhraseDpRef.current = true;
+                              setPhraseDp(e.target.checked);
+                            }}
                             className="rounded border-[#3A3630] bg-[#1D1B18] accent-[#F26430]"
                           />
                           <span>Cut between sung phrases</span>
@@ -970,7 +1004,10 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                             <input
                               type="checkbox"
                               checked={preferVocalOnset}
-                              onChange={(e) => setPreferVocalOnset(e.target.checked)}
+                              onChange={(e) => {
+                                userTouchedPreferVocalOnsetRef.current = true;
+                                setPreferVocalOnset(e.target.checked);
+                              }}
                               className="rounded border-[#3A3630] bg-[#1D1B18] accent-[#F26430]"
                             />
                             <span>Start singing shots as the voice comes in</span>

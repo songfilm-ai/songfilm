@@ -19,8 +19,10 @@ const KNOWN_TERMS: Record<string, string> = {
 
 /** `street_coat` → `Street coat`; `stage-leather2` → `Stage leather 2`. Falls back to the id. */
 export function friendlyName(id: string): string {
-  const known = KNOWN_TERMS[id.trim().toLowerCase()];
-  if (known) return known;
+  const normalizedKey = id.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (Object.hasOwn(KNOWN_TERMS, normalizedKey)) {
+    return KNOWN_TERMS[normalizedKey];
+  }
   const words = id
     .replace(/[_\-]+/g, " ")
     .replace(/([a-z])(\d)/gi, "$1 $2")
