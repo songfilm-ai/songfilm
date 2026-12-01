@@ -177,6 +177,7 @@ from songfilm_api.schemas import (
     TestLlmResponse,
     TuneAdjustmentOut,
     TuneResultOut,
+    TurnaroundQCOut,
     UpdatePipelineSettingsRequest,
     UpdatePromptsRequest,
     UpdateStudioSettingsRequest,
@@ -192,6 +193,11 @@ logger = logging.getLogger(__name__)
 
 MAX_LYRICS_BYTES = 50 * 1024  # 50 KB
 MAX_TRACKLIST_BYTES = 100 * 1024  # 100 KB
+MAX_DRIVING_VIDEO_BYTES = 100 * 1024 * 1024  # 100 MiB
+MIN_DRIVING_VIDEO_SECONDS = 0.2
+MAX_DRIVING_VIDEO_SECONDS = 30.0
+_DRIVING_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
+_MAX_TURNAROUND_QC_BYTES = 256 * 1024  # 256 KiB
 DEFAULT_VOCALS_REL = "inputs/vocals.wav"
 DEFAULT_LYRICS_REL = "inputs/lyrics.txt"
 # SongFilm targets single-endpoint ComfyUI servers; parallel multi-pod concurrency is disabled.
@@ -1260,6 +1266,53 @@ def _demo_qc_context(demo_mode: bool) -> Iterator[None]:
         _DEMO_QC_ACTIVE.reset(token)
 
 
+def _resolver_accepts_shot_class(resolve_fn: Callable[..., Any]) -> bool:
+    """Return True when ``resolve_fn`` accepts a ``shot_class`` keyword argument."""
+    try:
+        params = inspect.signature(resolve_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "shot_class" in params:
+        return params["shot_class"].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _classify_video_shot_class(
+    manifest: Manifest,
+    *,
+    shot_ids: Sequence[str] | None = None,
+    draft: bool = False,
+    canary: bool = False,
+    opening_seconds: float | None = None,
+) -> str | None:
+    """Infer a coarse routing shot class for ``ComfyProviderResolver.resolve``."""
+    if shot_ids:
+        wanted = set(shot_ids)
+        target_shots = [s for s in manifest.shots if s.id in wanted]
+    else:
+        target_shots = list(manifest.shots)
+    if not target_shots:
+        return "draft" if draft else None
+    if any(bool(s.driving_video) for s in target_shots):
+        return "driving_video"
+    if draft:
+        return "draft"
+    if canary:
+        return "hero"
+    if all(s.type is ShotType.BROLL for s in target_shots):
+        return "broll"
+    if opening_seconds is not None and all(
+        s.is_opening_at(opening_seconds) or s.workflow_class == "hero" for s in target_shots
+    ):
+        return "hero"
+    if all(s.workflow_class == "hero" for s in target_shots):
+        return "hero"
+    return None
+
+
 def _comfy_provider(
     project_id: str,
     project: Project,
@@ -1267,15 +1320,18 @@ def _comfy_provider(
     demo_mode: bool,
     workload: WorkloadKind,
     shot_ids: list[str] | None = None,
+    shot_class: str | None = None,
 ) -> ComfyEndpointProvider:
-    resolved = get_extensions().comfy_provider_resolver.resolve(
-        project_id,
-        project,
-        demo_mode=demo_mode,
-        workload=workload,
-        shot_ids=shot_ids,
-        ctx=current_request_context(),
-    )
+    resolve_fn = get_extensions().comfy_provider_resolver.resolve
+    resolve_kwargs: dict[str, Any] = {
+        "demo_mode": demo_mode,
+        "workload": workload,
+        "shot_ids": shot_ids,
+        "ctx": current_request_context(),
+    }
+    if _resolver_accepts_shot_class(resolve_fn):
+        resolve_kwargs["shot_class"] = shot_class
+    resolved = resolve_fn(project_id, project, **resolve_kwargs)
     if resolved is None and not demo_mode and get_settings().local_ltx_gguf:
         resolved = LocalLtxGgufComfyProvider()
     return _ProgressTrackingComfyProvider(project_id, resolved or StaticComfyProvider())
@@ -2373,6 +2429,8 @@ def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
     return PipelineSettings(
         vocals=config.planning.vocals,
         closeup_face_panel=config.reference.closeup_face_panel,
+        reference_background=getattr(config.reference, "background", "white"),
+        reference_layout=getattr(config.reference, "layout", "row"),
         llm_stream=config.llm.stream,
         phrase_dp_slicing=config.video.phrase_dp_slicing,
         prefer_vocal_onset=config.video.prefer_vocal_onset,
@@ -2392,6 +2450,7 @@ def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
         transition_seconds=config.video.transition_seconds,
         color_grade=config.video.color_grade,
         film_grain=config.video.film_grain,
+        letterbox_aspect=getattr(config.video, "letterbox_aspect", "none"),
         color_drift_correction=config.video.color_drift_correction,
         strip_metadata=config.video.strip_metadata,
         encoder=config.video.encoder,
@@ -2418,6 +2477,11 @@ def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
         reference_notation=config.comfy.reference_notation,
         lipsync_workflow=config.comfy.workflows.get("lipsync"),
         upscale_workflow=config.comfy.workflows.get("upscale"),
+        hero_video_workflow=config.comfy.workflows.get("hero_video"),
+        broll_video_workflow=config.comfy.workflows.get("broll_video"),
+        plates_image_workflow=config.comfy.workflows.get("plates_image"),
+        draft_video_workflow=config.comfy.workflows.get("draft_video"),
+        skin_fix_workflow=config.comfy.workflows.get("skin_fix"),
         i2v_fps=config.video.i2v_fps,
         nag_enabled=config.comfy.nag_enabled,
         cache_enabled=config.comfy.cache_enabled,
@@ -2450,6 +2514,128 @@ def _list_candidate_files(project: Project, folder: Path) -> list[str]:
         and not p.name.endswith("_seed_input.png")
     )
     return [project.rel(p) for p in files]
+
+
+def _derive_turnaround_qc_score(payload: dict[str, Any], passed: bool) -> float:
+    """Resolve turnaround QC score in ``[0.0, 1.0]`` from top-level score, vision, or passed."""
+
+    def _finite_float(value: Any) -> float | None:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            return float(value)
+        return None
+
+    top_score = _finite_float(payload.get("score"))
+    if top_score is not None:
+        return max(0.0, min(1.0, top_score))
+
+    vision = payload.get("vision")
+    if isinstance(vision, dict):
+        subscores = [
+            val
+            for key in ("spec_match", "artifact_free", "character_match")
+            if (val := _finite_float(vision.get(key))) is not None
+        ]
+        if subscores:
+            return max(0.0, min(1.0, round(sum(subscores) / len(subscores), 4)))
+
+    return 1.0 if passed else 0.0
+
+
+def _read_turnaround_qc_sidecar(project: Project, rel_video_path: str) -> TurnaroundQCOut | None:
+    """Safely read a ``<candidate>.qc.json`` sidecar inside ``assets/reference/``."""
+    suffix = Path(rel_video_path).suffix.lower()
+    if suffix not in _DRIVING_VIDEO_SUFFIXES:
+        return None
+    ref_dir_raw = project.reference_dir
+    if ref_dir_raw.is_symlink() or not ref_dir_raw.is_dir():
+        return None
+    try:
+        resolved_root = project.root.resolve()
+        resolved_ref_dir = ref_dir_raw.resolve()
+        if not resolved_ref_dir.is_relative_to(resolved_root):
+            return None
+        video_path = project.path(rel_video_path)
+        if video_path.is_symlink():
+            return None
+        resolved_video = video_path.resolve()
+        if not resolved_video.is_relative_to(resolved_ref_dir):
+            return None
+    except (MVDError, OSError, ValueError):
+        return None
+
+    sidecar_candidates = (
+        video_path.with_name(f"{video_path.name}.qc.json"),
+        video_path.with_suffix(".qc.json"),
+    )
+    for sidecar in sidecar_candidates:
+        try:
+            if sidecar.is_symlink() or not sidecar.is_file():
+                continue
+            resolved_sidecar = sidecar.resolve()
+            if not resolved_sidecar.is_relative_to(resolved_ref_dir):
+                continue
+            if resolved_sidecar.stat().st_size > _MAX_TURNAROUND_QC_BYTES:
+                continue
+            payload = json.loads(resolved_sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        passed = payload.get("passed")
+        if not isinstance(passed, bool):
+            continue
+        score = _derive_turnaround_qc_score(payload, passed)
+        issues: list[str] = []
+        raw_issues = payload.get("issues")
+        if isinstance(raw_issues, list):
+            issues = [item.strip() for item in raw_issues if isinstance(item, str) and item.strip()]
+        elif isinstance(payload.get("checks"), list):
+            for check in payload["checks"]:
+                if not isinstance(check, dict) or check.get("status") != "failed":
+                    continue
+                name = str(check.get("name") or "").strip()
+                detail = str(check.get("detail") or "").strip()
+                if name and detail:
+                    issues.append(f"{name}: {detail}")
+                elif name or detail:
+                    issues.append(name or detail)
+        return TurnaroundQCOut(passed=passed, score=score, issues=issues)
+    return None
+
+
+def _collect_turnaround_qc(
+    project: Project,
+    reference_candidates: Sequence[str],
+    manifest: Manifest | None,
+) -> dict[str, TurnaroundQCOut]:
+    """Collect turnaround video Vision QC sidecar results for candidates and locked references."""
+    video_paths: list[str] = []
+    seen: set[str] = set()
+
+    def _add(rel_path: str | None) -> None:
+        if not rel_path or rel_path in seen:
+            return
+        seen.add(rel_path)
+        video_paths.append(rel_path)
+
+    for cand in reference_candidates:
+        _add(cand)
+    if manifest is not None:
+        chars: list[Character] = []
+        if manifest.character is not None:
+            chars.append(manifest.character)
+        if manifest.characters:
+            chars.extend(manifest.characters.values())
+        for char in chars:
+            for ref_set in char.references.values():
+                _add(ref_set.video)
+
+    results: dict[str, TurnaroundQCOut] = {}
+    for rel_path in video_paths:
+        qc = _read_turnaround_qc_sidecar(project, rel_path)
+        if qc is not None:
+            results[rel_path] = qc
+    return results
 
 
 def _is_placeholder_lyrics(text: str) -> bool:
@@ -2639,6 +2825,8 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
             if sidecar_candidate.is_file():
                 chapters_sidecar_path = project.rel(sidecar_candidate)
     effective_mode = project.config.mode
+    reference_candidates = _list_candidate_files(project, project.reference_dir)
+    turnaround_qc = _collect_turnaround_qc(project, reference_candidates, manifest)
 
     return ProjectDetail(
         id=meta["id"],
@@ -2688,7 +2876,8 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         plan_id=_plan_id(project, manifest) if manifest is not None else None,
         still_chosen_at=_read_still_choices(project) if manifest is not None else {},
         composed_prompts=composed_prompts,
-        reference_candidates=_list_candidate_files(project, project.reference_dir),
+        reference_candidates=reference_candidates,
+        turnaround_qc=turnaround_qc,
         plate_candidates=_list_candidate_files(project, project.plates_dir),
         prop_candidates=_list_candidate_files(project, project.props_dir),
         opening_shot_ids=(
@@ -2820,9 +3009,16 @@ def _stage_uploaded_audio(
         tmp_src.unlink(missing_ok=True)
 
 
-def _save_upload_stream(upload: UploadFile, dest: Path) -> None:
+def _save_upload_stream(
+    upload: UploadFile,
+    dest: Path,
+    *,
+    max_bytes: int | None = None,
+) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     settings = get_settings()
+    limit_bytes = max_bytes if max_bytes is not None else settings.max_upload_bytes
+    limit_mb = max(1, math.ceil(limit_bytes / (1024 * 1024)))
     total = 0
     with dest.open("wb") as handle:
         while True:
@@ -2830,11 +3026,11 @@ def _save_upload_stream(upload: UploadFile, dest: Path) -> None:
             if not chunk:
                 break
             total += len(chunk)
-            if total > settings.max_upload_bytes:
+            if total > limit_bytes:
                 dest.unlink(missing_ok=True)
                 raise HTTPException(
                     status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                    detail=f"Uploaded file exceeds {settings.max_upload_mb} MB limit.",
+                    detail=f"Uploaded file exceeds {limit_mb} MB limit.",
                 )
             handle.write(chunk)
 
@@ -4342,6 +4538,8 @@ def update_project_mode(
 _PIPELINE_SETTING_TARGETS: dict[str, tuple[str, str]] = {
     "vocals": ("planning", "vocals"),
     "closeup_face_panel": ("reference", "closeup_face_panel"),
+    "reference_background": ("reference", "background"),
+    "reference_layout": ("reference", "layout"),
     "llm_stream": ("llm", "stream"),
     "phrase_dp_slicing": ("video", "phrase_dp_slicing"),
     "prefer_vocal_onset": ("video", "prefer_vocal_onset"),
@@ -4359,6 +4557,7 @@ _PIPELINE_SETTING_TARGETS: dict[str, tuple[str, str]] = {
     "transition_seconds": ("video", "transition_seconds"),
     "color_grade": ("video", "color_grade"),
     "film_grain": ("video", "film_grain"),
+    "letterbox_aspect": ("video", "letterbox_aspect"),
     "color_drift_correction": ("video", "color_drift_correction"),
     "strip_metadata": ("video", "strip_metadata"),
     "encoder": ("video", "encoder"),
@@ -4434,15 +4633,26 @@ def update_pipeline_settings(
     cfg = project.config
     changed = False
 
-    _WORKFLOW_BINDING_FIELDS = {"lipsync_workflow": "lipsync", "upscale_workflow": "upscale"}
+    _WORKFLOW_BINDING_FIELDS = {
+        "lipsync_workflow": "lipsync",
+        "upscale_workflow": "upscale",
+        "hero_video_workflow": "hero_video",
+        "broll_video_workflow": "broll_video",
+        "plates_image_workflow": "plates_image",
+        "draft_video_workflow": "draft_video",
+        "skin_fix_workflow": "skin_fix",
+    }
+    _OPTIONAL_WORKFLOW_KEYS = frozenset(
+        {"upscale", "hero_video", "broll_video", "plates_image", "draft_video", "skin_fix"}
+    )
     for field_name in provided:
         if field_name in _WORKFLOW_BINDING_FIELDS:
             wf_key = _WORKFLOW_BINDING_FIELDS[field_name]
             raw_wf = getattr(req, field_name)
             cleaned_wf = (raw_wf or "").strip() if isinstance(raw_wf, str) else ""
             if not cleaned_wf:
-                if wf_key == "upscale" and "upscale" in cfg.comfy.workflows:
-                    del cfg.comfy.workflows["upscale"]
+                if wf_key in _OPTIONAL_WORKFLOW_KEYS and wf_key in cfg.comfy.workflows:
+                    del cfg.comfy.workflows[wf_key]
                     changed = True
                 elif wf_key == "lipsync" and raw_wf is not None:
                     raise HTTPException(
@@ -5438,6 +5648,9 @@ def update_prompts(
                 target.sfx_gain_db = item.sfx_gain_db
             if item.sfx_duck_db is not None and item.sfx_duck_db != target.sfx_duck_db:
                 target.sfx_duck_db = item.sfx_duck_db
+            if item.lock_mouth is not None and item.lock_mouth != target.lock_mouth:
+                target.lock_mouth = item.lock_mouth
+                video_dirty_shots.add(target.id)
 
         all_shot_ids = [s.id for s in manifest.shots]
         has_any_stills = any(s.still.attempts for s in manifest.shots)
@@ -5875,7 +6088,7 @@ def upload_multi_reference_photos(
     state: str | None = None,
     character: str | None = None,
     mode: Literal["direct", "generate"] = "direct",
-    layout: Literal["row", "grid", "columns"] | None = None,
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = None,
     include_back: bool = True,
     count: int = 1,
     lock: bool = True,
@@ -7212,6 +7425,7 @@ def generate_project_draft_grid(
             demo_mode=meta["demo_mode"],
             workload=workload,
             shot_ids=req.shots,
+            shot_class="draft" if req.draft else None,
         )
         with _demo_qc_context(meta["demo_mode"]):
             mvd_api.generate_draft_grid(
@@ -7353,6 +7567,65 @@ def approve_video_prompts(project_id: str) -> ProjectDetail:
     return build_project_detail(project_id)
 
 
+def _select_canary_video_shot(
+    manifest: Manifest,
+    *,
+    still_approvals: Mapping[str, str],
+    chapter_filter: Sequence[str] | None = None,
+) -> Shot | None:
+    """Pick 1 representative hero shot for a canary video test."""
+    allowed_chapters = set(chapter_filter) if chapter_filter else None
+    candidates = [
+        shot
+        for shot in manifest.shots
+        if allowed_chapters is None or shot.chapter_id in allowed_chapters
+    ]
+    if not candidates:
+        return None
+
+    def _has_approved_still(shot: Shot) -> bool:
+        return still_approvals.get(shot.id) == "approved" and (
+            shot.still.status in (AssetStatus.PASSED, AssetStatus.EXHAUSTED)
+            or shot.still.selected is not None
+        )
+
+    def _is_renderable(shot: Shot) -> bool:
+        return (
+            _has_approved_still(shot)
+            or shot.still.status is AssetStatus.PASSED
+            or shot.still.accepted_by_reviewer
+        )
+
+    def _pick_preferring_pending(pool: list[Shot]) -> Shot | None:
+        if not pool:
+            return None
+        pending = [s for s in pool if s.video.status is AssetStatus.PENDING]
+        return pending[0] if pending else pool[0]
+
+    hero_lipsync = [
+        s
+        for s in candidates
+        if s.type is ShotType.LIPSYNC
+        and s.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        and _has_approved_still(s)
+    ]
+    picked = _pick_preferring_pending(hero_lipsync)
+    if picked is not None:
+        return picked
+
+    any_lipsync = [s for s in candidates if s.type is ShotType.LIPSYNC and _has_approved_still(s)]
+    picked = _pick_preferring_pending(any_lipsync)
+    if picked is not None:
+        return picked
+
+    renderable = [s for s in candidates if _is_renderable(s)]
+    picked = _pick_preferring_pending(renderable)
+    if picked is not None:
+        return picked
+
+    return _pick_preferring_pending(candidates)
+
+
 @serialized
 def generate_project_videos(
     project_id: str,
@@ -7361,6 +7634,7 @@ def generate_project_videos(
     chapter_id: str | None = None,
     chapters: list[str] | None = None,
     draft: bool = True,
+    canary: bool = False,
 ) -> ProjectDetail:
     ctx = current_request_context()
     meta = get_project_row(project_id)
@@ -7379,6 +7653,22 @@ def generate_project_videos(
     manifest = project.load_manifest()
     _require_known_shots(project, shot_ids)
     validated_chapters = _require_known_chapters(manifest, chapters)
+    chapter_scope = validated_chapters or ([chapter_id] if chapter_id else None)
+
+    effective_shot_ids = list(shot_ids) if shot_ids else None
+    if canary and not effective_shot_ids:
+        canary_shot = _select_canary_video_shot(
+            manifest,
+            still_approvals=meta["still_approvals"],
+            chapter_filter=chapter_scope,
+        )
+        if canary_shot is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No renderable shot is available for a canary video test.",
+            )
+        effective_shot_ids = [canary_shot.id]
+
     before_video_attempts = {s.id: len(s.video.attempts) for s in manifest.shots}
     events: list[dict[str, Any]] = []
 
@@ -7392,33 +7682,51 @@ def generate_project_videos(
         project_id=project_id,
         ctx=ctx,
         demo_mode=meta["demo_mode"],
-        shot_ids=tuple(shot_ids) if shot_ids else None,
+        shot_ids=tuple(effective_shot_ids) if effective_shot_ids else None,
         draft=draft,
+        metadata={"canary": True} if canary else {},
     )
-    total_target_videos = len(shot_ids) if shot_ids else len(before_video_attempts)
+    total_target_videos = (
+        len(effective_shot_ids) if effective_shot_ids else len(before_video_attempts)
+    )
+    progress_label = ("Generating canary video clip" if canary else "Generating video clips") + (
+        " (Fast Draft)" if draft else ""
+    )
     with (
         _track_live_progress(
             project_id,
             operation="videos",
-            label="Generating video clips" + (" (Fast Draft)" if draft else ""),
+            label=progress_label,
             total_items=total_target_videos,
-            shot_id=shot_ids[0] if shot_ids and len(shot_ids) == 1 else None,
+            shot_id=(
+                effective_shot_ids[0]
+                if effective_shot_ids and len(effective_shot_ids) == 1
+                else None
+            ),
         ),
         scoped_project(project, op) as scoped,
     ):
+        shot_class = _classify_video_shot_class(
+            manifest,
+            shot_ids=effective_shot_ids,
+            draft=draft,
+            canary=canary,
+            opening_seconds=scoped.config.planning.opening_seconds,
+        )
         provider = _comfy_provider(
             project_id,
             scoped,
             demo_mode=meta["demo_mode"],
             workload="video",
-            shot_ids=shot_ids,
+            shot_ids=effective_shot_ids,
+            shot_class=shot_class,
         )
         with _demo_qc_context(meta["demo_mode"]):
             result = mvd_api.generate(
                 scoped,
                 [AssetKind.VIDEO],
-                shots=shot_ids,
-                chapters=validated_chapters or ([chapter_id] if chapter_id else None),
+                shots=effective_shot_ids,
+                chapters=None if (canary and effective_shot_ids) else chapter_scope,
                 draft=draft,
                 observer=_observer,
                 comfy_provider=provider,
@@ -7527,6 +7835,12 @@ def review_project_video(
                     demo_mode=meta["demo_mode"],
                     workload="video",
                     shot_ids=[shot_id],
+                    shot_class=_classify_video_shot_class(
+                        manifest,
+                        shot_ids=[shot_id],
+                        draft=draft,
+                        opening_seconds=scoped.config.planning.opening_seconds,
+                    ),
                 )
                 with _demo_qc_context(meta["demo_mode"]):
                     mvd_api.generate(
@@ -7789,11 +8103,21 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
             _ensure_all_videos_approved(scoped, manifest, meta, "offline final render")
 
             workload: WorkloadKind = "upscale" if job.mode == "upscale" else "video"
+            final_shot_class = (
+                _classify_video_shot_class(
+                    manifest,
+                    draft=False,
+                    opening_seconds=scoped.config.planning.opening_seconds,
+                )
+                if workload == "video"
+                else None
+            )
             provider = _comfy_provider(
                 project_id,
                 scoped,
                 demo_mode=meta["demo_mode"],
                 workload=workload,
+                shot_class=final_shot_class,
             )
             safe_title = _safe_title(manifest.title)
             output_target = scoped.output_dir / f"{safe_title}_{job.resolution}.mp4"
@@ -8470,6 +8794,170 @@ def clear_shot_sfx(project_id: str, shot_id: str) -> ProjectDetail:
             and old_path.resolve().is_relative_to(sfx_dir_resolved)
         ):
             old_path.unlink(missing_ok=True)
+
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+def _validate_driving_video(video_path: Path) -> None:
+    """Validate uploaded driving video via ``mvdirector.media.probe``."""
+    try:
+        info = mvd_media.probe(video_path)
+    except (MVDError, OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not decode uploaded driving video file.",
+        ) from exc
+    if info.width is None or info.height is None or info.width <= 0 or info.height <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded driving video does not contain a valid video stream.",
+        )
+    if not math.isfinite(info.duration) or not (
+        MIN_DRIVING_VIDEO_SECONDS <= info.duration <= MAX_DRIVING_VIDEO_SECONDS
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Driving video duration must be between {MIN_DRIVING_VIDEO_SECONDS:.1f}s "
+                f"and {MAX_DRIVING_VIDEO_SECONDS:.1f}s."
+            ),
+        )
+
+
+@serialized
+def upload_shot_driving_video(
+    project_id: str,
+    shot_id: str,
+    file: UploadFile,
+    *,
+    lock_mouth: bool = True,
+) -> ProjectDetail:
+    """Attach a per-shot choreography driving video under ``inputs/driving_videos/``."""
+    _require_safe_id(shot_id, "shot id")
+    raw_name = (file.filename or "").strip()
+    if not raw_name or "\x00" in raw_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select a valid video file for the shot driving video.",
+        )
+    ext = Path(raw_name.replace("\\", "/")).suffix.lower()
+    if ext not in _DRIVING_VIDEO_SUFFIXES:
+        allowed = ", ".join(sorted(_DRIVING_VIDEO_SUFFIXES))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported driving video format '{ext or raw_name}'. Allowed: {allowed}.",
+        )
+
+    _ = get_project_row(project_id)
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {"project_id": project_id, "kind": "driving_video", "shot_id": shot_id},
+        current_request_context(),
+    )
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before attaching a per-shot driving video.",
+        )
+    manifest = project.load_manifest()
+    try:
+        old_driving_rel = manifest.shot(shot_id).driving_video
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shot '{shot_id}' not found.",
+        ) from exc
+
+    inputs_dir = project.root / "inputs"
+    driving_dir = inputs_dir / "driving_videos"
+    if inputs_dir.is_symlink() or driving_dir.is_symlink():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project driving_videos directory is symlinked.",
+        )
+    driving_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = project.root.resolve()
+    resolved_driving_dir = driving_dir.resolve()
+    if not resolved_driving_dir.is_relative_to(resolved_root):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project driving_videos directory escapes project root.",
+        )
+
+    tmp_path = driving_dir / f".drv_{shot_id}_{uuid.uuid4().hex[:8]}{ext}"
+    target_path = driving_dir / f"{shot_id}{ext}"
+    if target_path.is_symlink():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Target driving video path is symlinked.",
+        )
+    try:
+        _save_upload_stream(file, tmp_path, max_bytes=MAX_DRIVING_VIDEO_BYTES)
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded driving video file is empty.",
+            )
+        _validate_driving_video(tmp_path)
+        _atomic_replace(tmp_path, target_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    if old_driving_rel:
+        with suppress(MVDError, OSError):
+            old_path = project.path(old_driving_rel)
+            if (
+                old_path != target_path
+                and not old_path.is_symlink()
+                and old_path.resolve().is_relative_to(resolved_driving_dir)
+            ):
+                old_path.unlink(missing_ok=True)
+
+    with project.edit_manifest() as editable:
+        shot = editable.shot(shot_id)
+        shot.driving_video = project.rel(target_path)
+        shot.lock_mouth = bool(lock_mouth)
+
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def clear_shot_driving_video(project_id: str, shot_id: str) -> ProjectDetail:
+    """Remove an attached per-shot choreography driving video."""
+    _require_safe_id(shot_id, "shot id")
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project has no manifest yet.",
+        )
+    driving_dir_resolved = (project.root / "inputs" / "driving_videos").resolve()
+    with project.edit_manifest() as editable:
+        try:
+            shot = editable.shot(shot_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Shot '{shot_id}' not found.",
+            ) from exc
+        old_driving_rel = shot.driving_video
+        shot.driving_video = None
+
+    if old_driving_rel:
+        with suppress(MVDError, OSError):
+            old_path = project.path(old_driving_rel)
+            if (
+                not old_path.is_symlink()
+                and old_path.is_file()
+                and old_path.resolve().is_relative_to(driving_dir_resolved)
+            ):
+                old_path.unlink(missing_ok=True)
 
     project.storage.push()
     _save_project_meta(project_id)

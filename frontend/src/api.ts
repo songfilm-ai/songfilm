@@ -17,6 +17,7 @@ import {
   type ApiErrorContext,
 } from "./lib/apiConfig";
 import type {
+  ApplySuggestedFixRequest,
   AssistantChatResponse,
   AssetsLintResponse,
   AudioListenMode,
@@ -234,6 +235,13 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(data),
     });
+  },
+
+  updateProjectSettings(
+    projectId: string,
+    data: PipelineSettingsUpdate
+  ): Promise<ProjectDetail> {
+    return api.updateSettings(projectId, data);
   },
 
   checkComfyWiring(projectId: string): Promise<ComfyWiringReport> {
@@ -612,6 +620,7 @@ export const api = {
         camera_path_zoom?: number | null;
         sfx_gain_db?: number;
         sfx_duck_db?: number;
+        lock_mouth?: boolean;
       }>;
       /**
        * `ProjectDetail.plan_id` the draft was built from. The server answers 409 instead of
@@ -674,6 +683,33 @@ export const api = {
   clearShotSfx(projectId: string, shotId: string): Promise<ProjectDetail> {
     return request<ProjectDetail>(
       `/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/sfx`,
+      { method: "DELETE" }
+    );
+  },
+
+  uploadDrivingVideo(
+    projectId: string,
+    shotId: string,
+    file: File,
+    opts?: { lock_mouth?: boolean }
+  ): Promise<ProjectDetail> {
+    const form = new FormData();
+    form.append("file", file);
+    if (opts?.lock_mouth !== undefined) {
+      form.append("lock_mouth", String(opts.lock_mouth));
+    }
+    return request<ProjectDetail>(
+      `/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/driving-video`,
+      {
+        method: "POST",
+        body: form,
+      }
+    );
+  },
+
+  deleteDrivingVideo(projectId: string, shotId: string): Promise<ProjectDetail> {
+    return request<ProjectDetail>(
+      `/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/driving-video`,
       { method: "DELETE" }
     );
   },
@@ -1024,7 +1060,7 @@ export const api = {
 
   generateVideos(
     projectId: string,
-    data: { shot_ids?: string[]; chapters?: string[]; draft?: boolean } = {}
+    data: { shot_ids?: string[]; chapters?: string[]; draft?: boolean; canary?: boolean } = {}
   ): Promise<ProjectDetail> {
     return request<ProjectDetail>(
       `/api/projects/${encodeURIComponent(projectId)}/videos/generate`,
@@ -1207,17 +1243,7 @@ export const api = {
 
   applyAssistantFix(
     projectId: string,
-    data: {
-      shot_id: string;
-      still_prompt?: string | null;
-      motion_prompt?: string | null;
-      framing?: Framing | null;
-      shot_type?: ShotType | null;
-      setting?: string | null;
-      target_asset?: "still" | "video" | "prompt_only";
-      regenerate_now?: boolean;
-      rationale?: string;
-    }
+    data: ApplySuggestedFixRequest
   ): Promise<ProjectDetail> {
     return request<ProjectDetail>(
       `/api/projects/${encodeURIComponent(projectId)}/assistant/apply-fix`,

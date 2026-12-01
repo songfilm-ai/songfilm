@@ -1,0 +1,626 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Tests for S2: Studio pass-throughs, ComfyProviderResolver shot_class seam,
+canary test shot, driving_video + lock_mouth, workflow overrides, 21:9 letterbox bars,
+and turnaround QC metadata.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from mvdirector.comfy.provider import ComfyEndpointProvider
+from mvdirector.media import MediaInfo
+from mvdirector.models import AssetStatus, Framing, ReferenceSet, ShotType
+from mvdirector.project import Project
+
+from songfilm_api import service
+from songfilm_api.demo import DemoComfyProvider
+from songfilm_api.extensions import (
+    RequestContext,
+    SongFilmExtensions,
+    WorkloadKind,
+    set_extensions,
+)
+
+
+def _create_planned_project(client: TestClient, *, demo_mode: bool = True) -> dict[str, Any]:
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": "S2 Pass-Through Studio",
+            "music_style": "Synthwave, 120 BPM",
+            "director_guidance": "Neon rooftop choreography",
+            "demo_mode": demo_mode,
+        },
+    )
+    assert created.status_code == 201, created.text
+    pid = created.json()["id"]
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    plan_res = client.post(f"/api/projects/{pid}/plan", json={"force": True})
+    assert plan_res.status_code == 200, plan_res.text
+    return plan_res.json()
+
+
+def _make_tiny_mp4(dest: Path, duration: float = 1.0) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=blue:s=128x128:r=24:d={duration}",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(dest),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return dest
+
+
+def test_default_reference_background_layout_and_letterbox_settings(client: TestClient) -> None:
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    ps = proj["pipeline_settings"]
+    assert ps["reference_background"] == "white"
+    assert ps["reference_layout"] == "row"
+    assert ps["letterbox_aspect"] == "none"
+
+    patch_res = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={
+            "reference_background": "grey",
+            "reference_layout": "headless_3panel",
+            "letterbox_aspect": "21:9",
+        },
+    )
+    assert patch_res.status_code == 200, patch_res.text
+    updated_ps = patch_res.json()["pipeline_settings"]
+    assert updated_ps["reference_background"] == "grey"
+    assert updated_ps["reference_layout"] == "headless_3panel"
+    assert updated_ps["letterbox_aspect"] == "21:9"
+
+    # Reload from disk to ensure project.yaml persisted all three fields.
+    reloaded = service.open_project(pid, read_only=True)
+    assert reloaded.config.reference.background == "grey"
+    assert reloaded.config.reference.layout == "headless_3panel"
+    assert reloaded.config.video.letterbox_aspect == "21:9"
+
+    # Also verify 2.39:1 and invalid enum rejection.
+    anamorphic_res = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"letterbox_aspect": "2.39:1"},
+    )
+    assert anamorphic_res.status_code == 200
+    assert anamorphic_res.json()["pipeline_settings"]["letterbox_aspect"] == "2.39:1"
+
+    bad_bg = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"reference_background": "black"},
+    )
+    assert bad_bg.status_code == 422
+
+
+def test_shot_class_workflow_overrides_set_clear_and_validate(client: TestClient) -> None:
+    proj = _create_planned_project(client, demo_mode=True)
+    pid = proj["id"]
+    project = service.open_project(pid)
+    wf_dir = project.path(project.config.comfy.workflows_dir)
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    wf_names = [
+        "hero_custom.bindings.json",
+        "broll_custom.bindings.json",
+        "plates_custom.bindings.json",
+        "draft_custom.bindings.json",
+        "skin_fix_custom.bindings.json",
+    ]
+    for name in wf_names:
+        (wf_dir / name).write_text('{"workflow": "x.api.json", "inputs": {}}', encoding="utf-8")
+
+    # Demo mode must reject custom workflow overrides.
+    demo_res = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"hero_video_workflow": "hero_custom.bindings.json"},
+    )
+    assert demo_res.status_code == 400
+
+    # Switch to live mode and configure all five shot-class overrides.
+    mode_res = client.patch(
+        f"/api/projects/{pid}/mode",
+        json={"demo_mode": False, "auto_optimize": False},
+    )
+    assert mode_res.status_code == 200, mode_res.text
+
+    set_res = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={
+            "hero_video_workflow": "hero_custom.bindings.json",
+            "broll_video_workflow": "broll_custom.bindings.json",
+            "plates_image_workflow": "plates_custom.bindings.json",
+            "draft_video_workflow": "draft_custom.bindings.json",
+            "skin_fix_workflow": "skin_fix_custom.bindings.json",
+        },
+    )
+    assert set_res.status_code == 200, set_res.text
+    ps = set_res.json()["pipeline_settings"]
+    assert ps["hero_video_workflow"] == "hero_custom.bindings.json"
+    assert ps["broll_video_workflow"] == "broll_custom.bindings.json"
+    assert ps["plates_image_workflow"] == "plates_custom.bindings.json"
+    assert ps["draft_video_workflow"] == "draft_custom.bindings.json"
+    assert ps["skin_fix_workflow"] == "skin_fix_custom.bindings.json"
+
+    # Reject path traversal filename.
+    bad_wf = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"hero_video_workflow": "../escape.bindings.json"},
+    )
+    assert bad_wf.status_code == 400
+
+    # Clearing overrides removes them from comfy.workflows.
+    clear_res = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={
+            "hero_video_workflow": "",
+            "broll_video_workflow": "",
+            "plates_image_workflow": "",
+            "draft_video_workflow": "",
+            "skin_fix_workflow": "",
+        },
+    )
+    assert clear_res.status_code == 200, clear_res.text
+    cleared_ps = clear_res.json()["pipeline_settings"]
+    assert cleared_ps["hero_video_workflow"] is None
+    assert cleared_ps["broll_video_workflow"] is None
+    assert cleared_ps["plates_image_workflow"] is None
+    assert cleared_ps["draft_video_workflow"] is None
+    assert cleared_ps["skin_fix_workflow"] is None
+
+
+def test_comfy_provider_resolver_backwards_compat_and_shot_class(client: TestClient) -> None:
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    project = service.open_project(pid)
+
+    # 1. Legacy resolver without shot_class parameter must not raise TypeError.
+    legacy_calls: list[dict[str, Any]] = []
+
+    class LegacyResolver:
+        def resolve(
+            self,
+            project_id: str,
+            project: Project,
+            *,
+            demo_mode: bool,
+            workload: WorkloadKind,
+            shot_ids: list[str] | None,
+            ctx: RequestContext,
+        ) -> ComfyEndpointProvider | None:
+            legacy_calls.append({"project_id": project_id, "workload": workload})
+            return DemoComfyProvider()
+
+    set_extensions(SongFilmExtensions(comfy_provider_resolver=LegacyResolver()))  # type: ignore[arg-type]
+    provider = service._comfy_provider(
+        pid, project, demo_mode=True, workload="video", shot_ids=["shot_001"], shot_class="hero"
+    )
+    assert provider is not None
+    assert len(legacy_calls) == 1
+
+    # 2. Modern resolver with explicit shot_class receives shot_class.
+    modern_calls: list[str | None] = []
+
+    class ModernResolver:
+        def resolve(
+            self,
+            project_id: str,
+            project: Project,
+            *,
+            demo_mode: bool,
+            workload: WorkloadKind,
+            shot_ids: list[str] | None,
+            ctx: RequestContext,
+            shot_class: str | None = None,
+        ) -> ComfyEndpointProvider | None:
+            del project_id, project, demo_mode, workload, shot_ids, ctx
+            modern_calls.append(shot_class)
+            return DemoComfyProvider()
+
+    set_extensions(SongFilmExtensions(comfy_provider_resolver=ModernResolver()))
+    service._comfy_provider(
+        pid,
+        project,
+        demo_mode=True,
+        workload="video",
+        shot_ids=["shot_001"],
+        shot_class="driving_video",
+    )
+    assert modern_calls == ["driving_video"]
+
+    # 3. Resolver accepting **kwargs also receives shot_class.
+    kwargs_calls: list[str | None] = []
+
+    class KwargsResolver:
+        def resolve(
+            self,
+            project_id: str,
+            project: Project,
+            **kwargs: Any,
+        ) -> ComfyEndpointProvider | None:
+            del project_id, project
+            kwargs_calls.append(kwargs.get("shot_class"))
+            return DemoComfyProvider()
+
+    set_extensions(SongFilmExtensions(comfy_provider_resolver=KwargsResolver()))  # type: ignore[arg-type]
+    service._comfy_provider(
+        pid, project, demo_mode=True, workload="video", shot_ids=["shot_001"], shot_class="broll"
+    )
+    assert kwargs_calls == ["broll"]
+
+
+def test_canary_video_generation_selects_single_hero_shot_and_passes_shot_class(
+    client: TestClient,
+) -> None:
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    shots = proj["manifest"]["shots"]
+    assert len(shots) >= 2
+
+    # Arrange shot 0 as BROLL wide and shot 1 as LIPSYNC close_up so canary picks shot 1!
+    project = service.open_project(pid)
+    with project.edit_manifest() as manifest:
+        manifest.shots[0].type = ShotType.BROLL
+        manifest.shots[0].framing = Framing.WIDE
+        manifest.shots[1].type = ShotType.LIPSYNC
+        manifest.shots[1].framing = Framing.CLOSE_UP
+        hero_shot_id = manifest.shots[1].id
+        broll_shot_id = manifest.shots[0].id
+
+    assert client.post(f"/api/projects/{pid}/prompts/approve").status_code == 200
+    assert (
+        client.post(
+            f"/api/projects/{pid}/stills/generate",
+            json={"shot_ids": [broll_shot_id, hero_shot_id], "skip_preflight": True},
+        ).status_code
+        == 200
+    )
+    for sid in (broll_shot_id, hero_shot_id):
+        assert (
+            client.post(
+                f"/api/projects/{pid}/stills/{sid}/review",
+                json={"decision": "approve"},
+            ).status_code
+            == 200
+        )
+
+    # Mark remaining stills approved in DB only? Better: approve all stills on those 2 shots,
+    # and mark video_prompts_approved via service meta so we can test canary video generation.
+    service._save_project_meta(pid, video_prompts_approved=True, stage="videos_review")
+
+    recorded: list[dict[str, Any]] = []
+
+    class RecordingResolver:
+        def resolve(
+            self,
+            project_id: str,
+            project: Project,
+            *,
+            demo_mode: bool,
+            workload: WorkloadKind,
+            shot_ids: list[str] | None,
+            ctx: RequestContext,
+            shot_class: str | None = None,
+        ) -> ComfyEndpointProvider | None:
+            del project_id, project, demo_mode, ctx
+            recorded.append({"workload": workload, "shot_ids": shot_ids, "shot_class": shot_class})
+            return DemoComfyProvider()
+
+    set_extensions(SongFilmExtensions(comfy_provider_resolver=RecordingResolver()))
+
+    res = client.post(
+        f"/api/projects/{pid}/videos/generate",
+        json={"canary": True, "draft": False},
+    )
+    assert res.status_code == 200, res.text
+    detail = res.json()
+    by_id = {s["id"]: s for s in detail["manifest"]["shots"]}
+
+    # Exactly 1 hero shot generated; broll shot remains pending with 0 video attempts.
+    assert len(by_id[hero_shot_id]["video"]["attempts"]) == 1
+    assert len(by_id[broll_shot_id]["video"]["attempts"]) == 0
+    assert recorded == [{"workload": "video", "shot_ids": [hero_shot_id], "shot_class": "hero"}]
+
+    # Also test broll shot_class when explicitly targeting only the broll shot (non-draft).
+    recorded.clear()
+    broll_res = client.post(
+        f"/api/projects/{pid}/videos/generate",
+        json={"shot_ids": [broll_shot_id], "draft": False},
+    )
+    assert broll_res.status_code == 200, broll_res.text
+    assert recorded == [{"workload": "video", "shot_ids": [broll_shot_id], "shot_class": "broll"}]
+
+
+def test_driving_video_upload_lock_mouth_delete_and_validation(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    shot_id = proj["manifest"]["shots"][0]["id"]
+    assert proj["manifest"]["shots"][0]["driving_video"] is None
+    assert proj["manifest"]["shots"][0]["lock_mouth"] is False
+
+    valid_mp4 = _make_tiny_mp4(tmp_path / "choreo.mp4", duration=1.0)
+    mp4_bytes = valid_mp4.read_bytes()
+
+    # Upload valid driving video with lock_mouth=true.
+    up_res = client.post(
+        f"/api/projects/{pid}/shots/{shot_id}/driving-video",
+        files={"file": ("dance_ref.mp4", mp4_bytes, "video/mp4")},
+        data={"lock_mouth": "true"},
+    )
+    assert up_res.status_code == 200, up_res.text
+    shot_out = up_res.json()["manifest"]["shots"][0]
+    expected_rel = f"inputs/driving_videos/{shot_id}.mp4"
+    assert shot_out["driving_video"] == expected_rel
+    assert shot_out["lock_mouth"] is True
+    project = service.open_project(pid, read_only=True)
+    assert (project.root / expected_rel).is_file()
+
+    # Shot class helper classifies driving_video shots as "driving_video".
+    assert (
+        service._classify_video_shot_class(project.load_manifest(), shot_ids=[shot_id], draft=True)
+        == "driving_video"
+    )
+
+    # Toggle lock_mouth via PUT /prompts.
+    prompt_res = client.put(
+        f"/api/projects/{pid}/prompts",
+        json={"shots": [{"id": shot_id, "lock_mouth": False}]},
+    )
+    assert prompt_res.status_code == 200, prompt_res.text
+    assert prompt_res.json()["manifest"]["shots"][0]["lock_mouth"] is False
+
+    # Reject invalid extension.
+    bad_ext = client.post(
+        f"/api/projects/{pid}/shots/{shot_id}/driving-video",
+        files={"file": ("payload.exe", mp4_bytes, "application/octet-stream")},
+    )
+    assert bad_ext.status_code == 400
+
+    # Reject path traversal in shot_id.
+    bad_shot_id = client.post(
+        f"/api/projects/{pid}/shots/..evil/driving-video",
+        files={"file": ("dance.mp4", mp4_bytes, "video/mp4")},
+    )
+    assert bad_shot_id.status_code == 400
+
+    # Reject unknown shot_id.
+    missing_shot = client.post(
+        f"/api/projects/{pid}/shots/shot_999/driving-video",
+        files={"file": ("dance.mp4", mp4_bytes, "video/mp4")},
+    )
+    assert missing_shot.status_code == 404
+
+    # Reject corrupt / non-video payload.
+    corrupt_res = client.post(
+        f"/api/projects/{pid}/shots/{shot_id}/driving-video",
+        files={"file": ("corrupt.mp4", b"not-a-real-mp4-stream", "video/mp4")},
+    )
+    assert corrupt_res.status_code == 400
+
+    # Reject duration outside [0.2, 30.0] via media.probe check.
+    monkeypatch.setattr(
+        service.mvd_media,
+        "probe",
+        lambda _path: MediaInfo(duration=45.0, width=128, height=128, fps=24.0, has_audio=False),
+    )
+    too_long = client.post(
+        f"/api/projects/{pid}/shots/{shot_id}/driving-video",
+        files={"file": ("long.mp4", mp4_bytes, "video/mp4")},
+    )
+    assert too_long.status_code == 400
+
+    # Reject oversized upload (> MAX_DRIVING_VIDEO_BYTES).
+    monkeypatch.setattr(service, "MAX_DRIVING_VIDEO_BYTES", 64)
+    too_big = client.post(
+        f"/api/projects/{pid}/shots/{shot_id}/driving-video",
+        files={"file": ("big.mp4", mp4_bytes, "video/mp4")},
+    )
+    assert too_big.status_code == 413
+
+    # Verify no leftover temporary .drv_* files exist.
+    driving_dir = project.root / "inputs" / "driving_videos"
+    assert list(driving_dir.glob(".drv_*")) == []
+
+    # Delete driving video clears manifest field and deletes file.
+    del_res = client.delete(f"/api/projects/{pid}/shots/{shot_id}/driving-video")
+    assert del_res.status_code == 200, del_res.text
+    assert del_res.json()["manifest"]["shots"][0]["driving_video"] is None
+    assert not (project.root / expected_rel).exists()
+
+
+def test_turnaround_qc_sidecar_passthrough_and_symlink_safety(
+    client: TestClient,
+    tmp_path: Path,
+) -> None:
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    project = service.open_project(pid)
+    ref_dir = project.reference_dir
+    ref_dir.mkdir(parents=True, exist_ok=True)
+
+    cand_vid = ref_dir / "base_video_01.mp4"
+    cand_vid.write_bytes(b"fake-mp4-bytes")
+    cand_sidecar = ref_dir / "base_video_01.mp4.qc.json"
+    cand_sidecar.write_text(
+        json.dumps(
+            {
+                "passed": False,
+                "score": 0.42,
+                "issues": ["Hair silhouette drifts in back view", "Jacket color shifts"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    locked_vid = ref_dir / "base_video.mp4"
+    locked_vid.write_bytes(b"fake-locked-mp4")
+    locked_sidecar = ref_dir / "base_video.qc.json"
+    locked_sidecar.write_text(
+        json.dumps({"passed": True, "score": 0.91, "issues": []}),
+        encoding="utf-8",
+    )
+
+    # Symlink sidecar escaping project dir must be ignored.
+    outside_secret = tmp_path / "outside.qc.json"
+    outside_secret.write_text(
+        json.dumps({"passed": True, "score": 1.0, "issues": ["SECRET"]}),
+        encoding="utf-8",
+    )
+    sneaky_vid = ref_dir / "sneaky_video_01.mp4"
+    sneaky_vid.write_bytes(b"fake")
+    (ref_dir / "sneaky_video_01.mp4.qc.json").symlink_to(outside_secret)
+
+    with project.edit_manifest() as manifest:
+        char = manifest.character
+        assert char is not None
+        key = char.reference_key(None)
+        char.references[key] = ReferenceSet(video=project.rel(locked_vid))
+
+    res = client.get(f"/api/projects/{pid}")
+    assert res.status_code == 200, res.text
+    detail = res.json()
+
+    cand_rel = project.rel(cand_vid)
+    locked_rel = project.rel(locked_vid)
+    sneaky_rel = project.rel(sneaky_vid)
+
+    assert detail["turnaround_qc"][cand_rel] == {
+        "passed": False,
+        "score": 0.42,
+        "issues": ["Hair silhouette drifts in back view", "Jacket color shifts"],
+    }
+    assert detail["turnaround_qc"][locked_rel] == {
+        "passed": True,
+        "score": 0.91,
+        "issues": [],
+    }
+    assert sneaky_rel not in detail["turnaround_qc"]
+
+    # Also verify locked ReferenceSet in serialized manifest carries turnaround_qc.
+    char_refs = detail["manifest"]["character"]["references"]
+    ref_entry = next(iter(char_refs.values()))
+    assert ref_entry["turnaround_qc"] == {
+        "passed": True,
+        "score": 0.91,
+        "issues": [],
+    }
+
+
+def test_turnaround_qc_sidecar_score_derivation_and_fallbacks(client: TestClient) -> None:
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    project = service.open_project(pid)
+    ref_dir = project.reference_dir
+    ref_dir.mkdir(parents=True, exist_ok=True)
+
+    def _write_case(name: str, payload: dict[str, Any]) -> str:
+        vid = ref_dir / f"{name}.mp4"
+        vid.write_bytes(b"fake-mp4")
+        (ref_dir / f"{name}.mp4.qc.json").write_text(json.dumps(payload), encoding="utf-8")
+        return project.rel(vid)
+
+    top_rel = _write_case("top_score_01", {"passed": True, "score": 0.87, "issues": []})
+    clamped_rel = _write_case("clamped_score_01", {"passed": True, "score": 1.4, "issues": []})
+    vision_full_rel = _write_case(
+        "vision_full_01",
+        {
+            "video": "vision_full_01.mp4",
+            "passed": True,
+            "camera_stable": True,
+            "vision": {
+                "passed": True,
+                "spec_match": 0.9,
+                "artifact_free": 0.8,
+                "character_match": 0.7,
+                "issues": [],
+            },
+            "issues": [],
+        },
+    )
+    vision_partial_rel = _write_case(
+        "vision_partial_01",
+        {
+            "passed": False,
+            "score": None,
+            "vision": {
+                "passed": False,
+                "spec_match": 0.5,
+                "artifact_free": 0.4,
+                "character_match": None,
+            },
+            "issues": ["Wardrobe seam shifts"],
+        },
+    )
+    passed_only_true_rel = _write_case(
+        "passed_true_01",
+        {"passed": True, "vision": {"skipped": True, "error": "timeout"}, "issues": []},
+    )
+    passed_only_false_rel = _write_case(
+        "passed_false_01",
+        {"passed": False, "issues": ["Camera drifted"]},
+    )
+
+    res = client.get(f"/api/projects/{pid}")
+    assert res.status_code == 200, res.text
+    qc_map = res.json()["turnaround_qc"]
+
+    assert qc_map[top_rel] == {"passed": True, "score": 0.87, "issues": []}
+    assert qc_map[clamped_rel] == {"passed": True, "score": 1.0, "issues": []}
+    assert qc_map[vision_full_rel] == {"passed": True, "score": 0.8, "issues": []}
+    assert qc_map[vision_partial_rel] == {
+        "passed": False,
+        "score": 0.45,
+        "issues": ["Wardrobe seam shifts"],
+    }
+    assert qc_map[passed_only_true_rel] == {"passed": True, "score": 1.0, "issues": []}
+    assert qc_map[passed_only_false_rel] == {
+        "passed": False,
+        "score": 0.0,
+        "issues": ["Camera drifted"],
+    }
+
+
+def test_canary_fallback_when_no_lipsync_closeup(client: TestClient) -> None:
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    project = service.open_project(pid)
+    with project.edit_manifest() as manifest:
+        for shot in manifest.shots:
+            shot.type = ShotType.BROLL
+            shot.framing = Framing.WIDE
+        manifest.shots[0].still.status = AssetStatus.PENDING
+        manifest.shots[1].still.status = AssetStatus.PASSED
+        expected_id = manifest.shots[1].id
+
+    picked = service._select_canary_video_shot(
+        project.load_manifest(),
+        still_approvals={},
+    )
+    assert picked is not None
+    assert picked.id == expected_id

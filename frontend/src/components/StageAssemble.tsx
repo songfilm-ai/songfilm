@@ -34,6 +34,7 @@ import {
   type CleanupPlan,
   type ColorGradePreset,
   type FinalRenderResolution,
+  type LetterboxAspect,
   type MixHudPosition,
   type MixLoopBlend,
   type MixVisualSource,
@@ -73,6 +74,9 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   const ps = project.pipeline_settings;
   const [colorGrade, setColorGrade] = useState<ColorGradePreset>(ps?.color_grade ?? "none");
   const [filmGrain, setFilmGrain] = useState<number>(ps?.film_grain ?? 0);
+  const [letterboxAspect, setLetterboxAspect] = useState<LetterboxAspect>(
+    ps?.letterbox_aspect ?? "none"
+  );
   const [transition, setTransition] = useState<TransitionMode>(ps?.transition ?? "cut");
   const [transitionSeconds, setTransitionSeconds] = useState<number>(
     ps?.transition_seconds ?? 0
@@ -117,6 +121,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
     const s = project.pipeline_settings;
     setColorGrade(s?.color_grade ?? "none");
     setFilmGrain(s?.film_grain ?? 0);
+    setLetterboxAspect(s?.letterbox_aspect ?? "none");
     setTransition(s?.transition ?? "cut");
     setTransitionSeconds(s?.transition_seconds ?? 0);
     setColorDriftCorrection(Boolean(s?.color_drift_correction));
@@ -138,6 +143,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
     project.id,
     project.pipeline_settings?.color_grade,
     project.pipeline_settings?.film_grain,
+    project.pipeline_settings?.letterbox_aspect,
     project.pipeline_settings?.transition,
     project.pipeline_settings?.transition_seconds,
     project.pipeline_settings?.color_drift_correction,
@@ -183,6 +189,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
       const updated = await api.updateSettings(project.id, {
         color_grade: colorGrade,
         film_grain: filmGrain,
+        letterbox_aspect: letterboxAspect,
         transition,
         transition_seconds: transition === "cut" ? 0 : transitionSeconds,
         color_drift_correction: colorDriftCorrection,
@@ -714,7 +721,23 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
               </div>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[#2E2B26] text-[11px]">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[#2E2B26] text-[11px]">
+              <label className="space-y-1 text-[#D8D1C6]">
+                <span className="block text-[#A8A095]">Cinema Letterbox Bars</span>
+                <select
+                  aria-label="Cinema Letterbox Bars"
+                  value={letterboxAspect}
+                  onChange={(e) => {
+                    setLetterboxAspect(e.target.value as LetterboxAspect);
+                    setFinishingSaved(false);
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6]"
+                >
+                  <option value="none">None (16:9)</option>
+                  <option value="21:9">21:9 Cinemascope</option>
+                  <option value="2.39:1">2.39:1 Anamorphic</option>
+                </select>
+              </label>
               <label className="space-y-1 text-[#D8D1C6]">
                 <span className="block text-[#A8A095]">FFmpeg Video Encoder</span>
                 <select

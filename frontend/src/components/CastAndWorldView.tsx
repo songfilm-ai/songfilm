@@ -4,6 +4,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Images,
@@ -43,7 +44,10 @@ import {
   type DetectBandMembersResponse,
   type ProjectDetail,
   type PropDesign,
+  type ReferenceBackground,
   type ReferenceSeedMode,
+  type ReferenceSheetLayout,
+  type TurnaroundQC,
 } from "../types";
 import { BandPhotoModal } from "./BandPhotoModal";
 import { LiveGenerationBar } from "./LiveGenerationBar";
@@ -58,6 +62,46 @@ interface StagedSeedPhoto {
   file: File;
   angle: string;
   previewUrl: string;
+}
+
+const REFERENCE_LAYOUT_LABELS: Record<ReferenceSheetLayout, string> = {
+  row: "Row",
+  grid: "Grid",
+  columns: "Columns",
+  headless_3panel: "Headless 3-Panel",
+};
+
+const REFERENCE_BG_LABELS: Record<ReferenceBackground, string> = {
+  white: "White studio (default)",
+  grey: "18% Mid-Grey flat-lit",
+};
+
+function renderTurnaroundQcBadge(qc: TurnaroundQC) {
+  const tooltip =
+    qc.issues.length > 0
+      ? qc.issues.join(" · ")
+      : qc.passed
+        ? `Turnaround Vision QC passed (score ${qc.score.toFixed(2)})`
+        : `Turnaround Vision QC failed (score ${qc.score.toFixed(2)})`;
+  return (
+    <span
+      title={tooltip}
+      className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold inline-flex items-center gap-1 ${
+        qc.passed
+          ? "bg-[#1FB6A6]/15 border-[#1FB6A6]/40 text-[#6CE5D7]"
+          : "bg-[#E5534B]/15 border-[#E5534B]/40 text-[#F6A6A1]"
+      }`}
+    >
+      {qc.passed ? (
+        <CheckCircle2 className="w-3 h-3 shrink-0" />
+      ) : (
+        <AlertTriangle className="w-3 h-3 shrink-0" />
+      )}
+      <span>
+        {qc.passed ? "QC Pass" : "QC Fail"} · {qc.score.toFixed(2)}
+      </span>
+    </span>
+  );
 }
 
 export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onUpdated }) => {
@@ -636,7 +680,7 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
       {/* Cast Reference Sheets */}
       <div className="bg-[#1D1B18] border border-[#2E2B26] rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Users className="w-4 h-4 text-[#2DD4BF]" />
             <h3 className="text-sm font-bold text-[#F4EFE6]">Characters</h3>
             {lockedRefPaths.size > 0 && (
@@ -644,9 +688,69 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
                 {lockedRefPaths.size} locked
               </span>
             )}
+            <span className="px-2 py-0.5 rounded-full bg-[#12110F] border border-[#2E2B26] text-[10px] text-[#A8A095]">
+              {REFERENCE_BG_LABELS[project.pipeline_settings?.reference_background ?? "white"]}
+            </span>
+            <span className="px-2 py-0.5 rounded-full bg-[#12110F] border border-[#2E2B26] text-[10px] text-[#A8A095]">
+              {REFERENCE_LAYOUT_LABELS[project.pipeline_settings?.reference_layout ?? "row"]}
+            </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            <select
+              aria-label="Sheet background"
+              title="Reference sheet studio background"
+              value={project.pipeline_settings?.reference_background ?? "white"}
+              disabled={Boolean(busy)}
+              onChange={async (e) => {
+                const nextBg = e.target.value as ReferenceBackground;
+                setError(null);
+                setBusy("ref-settings");
+                try {
+                  const updated = await api.updateProjectSettings(project.id, {
+                    reference_background: nextBg,
+                  });
+                  onUpdated(updated);
+                } catch (err) {
+                  setError(
+                    err instanceof Error ? err.message : "Failed to update sheet background"
+                  );
+                } finally {
+                  setBusy(null);
+                }
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-[#E6DFD3]"
+            >
+              <option value="white">White studio (default)</option>
+              <option value="grey">18% Mid-Grey flat-lit</option>
+            </select>
+            <select
+              aria-label="Sheet layout"
+              title="Reference sheet panel layout"
+              value={project.pipeline_settings?.reference_layout ?? "row"}
+              disabled={Boolean(busy)}
+              onChange={async (e) => {
+                const nextLayout = e.target.value as ReferenceSheetLayout;
+                setError(null);
+                setBusy("ref-settings");
+                try {
+                  const updated = await api.updateProjectSettings(project.id, {
+                    reference_layout: nextLayout,
+                  });
+                  onUpdated(updated);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : "Failed to update sheet layout");
+                } finally {
+                  setBusy(null);
+                }
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-[#E6DFD3]"
+            >
+              <option value="row">Row</option>
+              <option value="grid">Grid</option>
+              <option value="columns">Columns</option>
+              <option value="headless_3panel">Headless 3-Panel</option>
+            </select>
             {characterEntries.length > 1 && (
               <select
                 value={selectedCharacter}
@@ -901,10 +1005,18 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
         {activeLockedRef && (activeLockedRef.sheet || activeRefPanels.length > 0) && (
           <div className="p-4 rounded-xl bg-[#12110F] border border-[#1FB6A6]/35 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-[#6CE5D7] inline-flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                Locked Turnaround Panels ({activeCharacter?.name || "Primary"} · {activeRefKey || "base"})
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[#6CE5D7] inline-flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Locked Turnaround Panels ({activeCharacter?.name || "Primary"} · {activeRefKey || "base"})
+                </span>
+                {(() => {
+                  const lockedQc =
+                    activeLockedRef.turnaround_qc ??
+                    (activeLockedRef.video ? project.turnaround_qc?.[activeLockedRef.video] : undefined);
+                  return lockedQc ? renderTurnaroundQcBadge(lockedQc) : null;
+                })()}
+              </div>
               {activeLockedRef.sheet && (
                 <span className="text-[11px] font-mono text-[#A8A095] truncate">
                   {activeLockedRef.sheet}
@@ -963,6 +1075,8 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
             {visibleRefCandidates.map((candPath, idx) => {
               const isLocked = lockedRefPaths.has(candPath);
               const isSheetFile = candPath.endsWith("_sheet.png");
+              const isVideoFile = candPath.toLowerCase().endsWith(".mp4");
+              const candQc = project.turnaround_qc?.[candPath];
               const target = refTargets.get(candPath);
               const candidateLabel = target
                 ? `${target.stateKey} · ${
@@ -973,24 +1087,42 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
                 <button
                   key={candPath}
                   type="button"
-                  disabled={Boolean(busy) || isLocked}
+                  disabled={Boolean(busy) || isLocked || isVideoFile}
                   onClick={() => {
-                    if (!isLocked) void handleLockRef(candPath);
+                    if (!isLocked && !isVideoFile) void handleLockRef(candPath);
                   }}
                   className={`rounded-xl overflow-hidden border-2 text-left transition bg-[#12110F] ${
                     isLocked
                       ? "border-[#1FB6A6] cursor-default"
-                      : "border-[#2E2B26] hover:border-[#F0A500]/70 cursor-pointer"
+                      : isVideoFile
+                        ? "border-[#2E2B26] cursor-default"
+                        : "border-[#2E2B26] hover:border-[#F0A500]/70 cursor-pointer"
                   }`}
                 >
-                  <div className="aspect-[16/7] bg-[#191714] overflow-hidden">
-                    <img
-                      src={projectFileUrl(project.id, candPath, project.updated_at)}
-                      alt={isSheetFile ? "Locked cast reference" : `Cast candidate ${idx + 1}`}
-                      className="w-full h-full object-contain"
-                    />
+                  <div className="aspect-[16/7] bg-[#191714] overflow-hidden relative">
+                    {isVideoFile ? (
+                      <video
+                        src={projectFileUrl(project.id, candPath, project.updated_at)}
+                        muted
+                        loop
+                        playsInline
+                        controls
+                        className="w-full h-full object-contain"
+                      />
+                    ) : (
+                      <img
+                        src={projectFileUrl(project.id, candPath, project.updated_at)}
+                        alt={isSheetFile ? "Locked cast reference" : `Cast candidate ${idx + 1}`}
+                        className="w-full h-full object-contain"
+                      />
+                    )}
+                    {candQc && (
+                      <div className="absolute top-2 right-2">
+                        {renderTurnaroundQcBadge(candQc)}
+                      </div>
+                    )}
                   </div>
-                  <div className="p-2.5 flex items-center justify-between text-xs">
+                  <div className="p-2.5 flex items-center justify-between gap-2 text-xs">
                     <span className="font-medium text-[#E6DFD3] truncate">
                       {isLocked
                         ? `${lockedRefLabels.get(candPath) || "Locked"} · ${
@@ -1001,14 +1133,16 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
                           : candidateLabel}
                     </span>
                     <span
-                      className={`inline-flex items-center gap-1 font-semibold ${
-                        isLocked ? "text-[#2DD4BF]" : "text-[#F0A500]"
+                      className={`inline-flex items-center gap-1 font-semibold shrink-0 ${
+                        isLocked ? "text-[#2DD4BF]" : isVideoFile ? "text-[#A8A095]" : "text-[#F0A500]"
                       }`}
                     >
                       {isLocked ? (
                         <>
                           <CheckCircle2 className="w-3.5 h-3.5" /> Locked
                         </>
+                      ) : isVideoFile ? (
+                        "Turnaround"
                       ) : (
                         <>
                           <Lock className="w-3 h-3" /> Lock

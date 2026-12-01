@@ -15,6 +15,9 @@ import {
   Trash2,
   Wand2,
   AlertTriangle,
+  BookOpen,
+  Paintbrush,
+  MapPin,
 } from "lucide-react";
 import { api, projectFileUrl } from "../api";
 import { useSpeechDictation } from "../hooks/useSpeechDictation";
@@ -27,6 +30,7 @@ import {
 } from "../types";
 import { SimpleMarkdown } from "./SimpleMarkdown";
 import { friendlyName, shotLabel } from "../lib/friendlyLabels";
+import { appendVisualBibleRule, hasVisualBibleRule } from "../lib/visualBibleRules";
 
 interface CoDirectorPanelProps {
   project: ProjectDetail;
@@ -39,6 +43,10 @@ interface CoDirectorPanelProps {
 }
 
 const QUICK_PROMPTS: ReadonlyArray<{ label: string; prompt: string }> = [
+  {
+    label: "Audit AI tells",
+    prompt: "Audit this clip for AI tells (teeth, eyelines, skin, hands, shadows)",
+  },
   {
     label: "Diagnose shot & QC",
     prompt: "Describe how this shot looks right now and diagnose any visual or QC issues.",
@@ -78,8 +86,14 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
   const [sending, setSending] = useState(false);
   const [applyingMsgId, setApplyingMsgId] = useState<string | null>(null);
   const [appliedFixIds, setAppliedFixIds] = useState<Record<string, boolean>>({});
+  const [repairingMsgId, setRepairingMsgId] = useState<string | null>(null);
+  const [repairedFixIds, setRepairedFixIds] = useState<Record<string, boolean>>({});
+  const [savingRuleMsgId, setSavingRuleMsgId] = useState<string | null>(null);
+  const [savedRuleMsgIds, setSavedRuleMsgIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const existingBibleRules = project.manifest?.visual_bible.rules || [];
 
   const shots: Shot[] = project.manifest?.shots || [];
   const activeShotId =
@@ -189,12 +203,49 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
     }
   };
 
+  const handleRepairStill = async (msgId: string, fix: SuggestedShotFix) => {
+    const instruction = fix.repair_instruction?.trim();
+    if (!instruction) return;
+    setError(null);
+    setRepairingMsgId(msgId);
+    try {
+      const updated = await api.repairStill(project.id, fix.shot_id, { instruction });
+      setRepairedFixIds((prev) => ({ ...prev, [msgId]: true }));
+      onProjectUpdated(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to edit frame in place");
+    } finally {
+      setRepairingMsgId(null);
+    }
+  };
+
+  const handleSaveBibleRule = async (msgId: string, rule: string) => {
+    setError(null);
+    const { rules, added } = appendVisualBibleRule(existingBibleRules, rule);
+    if (!added) {
+      setSavedRuleMsgIds((prev) => ({ ...prev, [msgId]: true }));
+      return;
+    }
+    setSavingRuleMsgId(msgId);
+    try {
+      const updated = await api.updateBible(project.id, { rules });
+      setSavedRuleMsgIds((prev) => ({ ...prev, [msgId]: true }));
+      onProjectUpdated(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save Visual Bible rule");
+    } finally {
+      setSavingRuleMsgId(null);
+    }
+  };
+
   const handleClearHistory = async () => {
     setError(null);
     try {
       await api.clearAssistantMessages(project.id);
       setMessages([]);
       setAppliedFixIds({});
+      setRepairedFixIds({});
+      setSavedRuleMsgIds({});
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not clear chat history");
     }
@@ -394,6 +445,15 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
             const fix = msg.suggested_fix;
             const isApplied = Boolean(appliedFixIds[msg.id]);
             const isApplying = applyingMsgId === msg.id;
+            const isRepairing = repairingMsgId === msg.id;
+            const isRepaired = Boolean(repairedFixIds[msg.id]);
+            const isSavingRule = savingRuleMsgId === msg.id;
+            const isRuleSaved = Boolean(
+              savedRuleMsgIds[msg.id] ||
+                (fix?.suggested_bible_rule &&
+                  hasVisualBibleRule(existingBibleRules, fix.suggested_bible_rule))
+            );
+            const isBusy = isApplying || isRepairing;
 
             return (
               <div
@@ -430,18 +490,32 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
                 {/* Interactive Suggested Prompt Fix Card */}
                 {fix && (
                   <div className="mt-2 w-[94%] bg-[#1D1B18] border border-[#F26430]/40 rounded-2xl p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] font-bold text-[#FFB394] flex items-center gap-1.5">
                         <Wand2 className="w-3.5 h-3.5 text-[#F26430]" />
                         Proposed Prompt Fix for Shot{" "}
                         <code className="font-mono text-[#F4EFE6]">{fix.shot_id}</code>
                       </span>
-                      {fix.framing && (
-                        <span className="text-[10px] px-2 py-0.5 rounded bg-[#12110F] text-[#D8D1C6] border border-[#2E2B26]">
-                          {fix.shot_type || "shot"} · {fix.framing}
-                        </span>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {fix.framing && (
+                          <span className="text-[10px] px-2 py-0.5 rounded bg-[#12110F] text-[#D8D1C6] border border-[#2E2B26]">
+                            {fix.shot_type || "shot"} · {fix.framing}
+                          </span>
+                        )}
+                        {fix.setting && (
+                          <span className="text-[10px] px-2 py-0.5 rounded bg-[#12110F] text-[#D8D1C6] border border-[#2E2B26] inline-flex items-center gap-1">
+                            <MapPin className="w-2.5 h-2.5 text-[#F26430]" />
+                            {fix.setting}
+                          </span>
+                        )}
+                      </div>
                     </div>
+
+                    {fix.rationale && (
+                      <p className="text-[11px] text-[#D8D1C6] leading-relaxed bg-[#12110F]/60 border border-[#2E2B26] rounded-lg px-2.5 py-1.5">
+                        {fix.rationale}
+                      </p>
+                    )}
 
                     {fix.still_prompt && (
                       <div className="space-y-0.5">
@@ -465,10 +539,21 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
                       </div>
                     )}
 
+                    {fix.repair_instruction && (
+                      <div className="space-y-0.5">
+                        <div className="text-[10px] font-semibold text-[#A8A095]">
+                          In-Place Still Edit Instruction:
+                        </div>
+                        <div className="p-2 rounded-lg bg-[#12110F] border border-[#60A5FA]/30 text-[11px] text-[#D8E9FF]">
+                          {fix.repair_instruction}
+                        </div>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <button
                         type="button"
-                        disabled={isApplying}
+                        disabled={isBusy}
                         onClick={() => handleApplyFix(msg.id, fix, "prompt_only")}
                         className={`px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 ${
                           isApplied
@@ -480,10 +565,30 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
                         {isApplied ? "Prompt Updated" : "Apply Prompt Fix"}
                       </button>
 
+                      {fix.repair_instruction && project.prompts_approved && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleRepairStill(msg.id, fix)}
+                          className={`px-3 py-1.5 rounded-xl text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 ${
+                            isRepaired
+                              ? "bg-[#2DD4BF]/15 border border-[#2DD4BF]/40 text-[#2DD4BF]"
+                              : "bg-[#60A5FA]/15 hover:bg-[#60A5FA]/25 border border-[#60A5FA]/40 text-[#93C5FD]"
+                          }`}
+                        >
+                          <Paintbrush className="w-3 h-3" />
+                          {isRepairing
+                            ? "Editing..."
+                            : isRepaired
+                              ? "Frame Edited"
+                              : "Edit Frame (In-Place)"}
+                        </button>
+                      )}
+
                       {project.prompts_approved && (
                         <button
                           type="button"
-                          disabled={isApplying}
+                          disabled={isBusy}
                           onClick={() => handleApplyFix(msg.id, fix, "still")}
                           className="px-3 py-1.5 rounded-xl bg-[#F0A500]/15 hover:bg-[#F0A500]/25 border border-[#F0A500]/40 text-[#F8C85C] text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
                         >
@@ -495,7 +600,7 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
                       {project.video_prompts_approved && (
                         <button
                           type="button"
-                          disabled={isApplying}
+                          disabled={isBusy}
                           onClick={() => handleApplyFix(msg.id, fix, "video")}
                           className="px-3 py-1.5 rounded-xl bg-[#2DD4BF]/15 hover:bg-[#2DD4BF]/25 border border-[#2DD4BF]/40 text-[#8EECE1] text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
                         >
@@ -504,6 +609,41 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
                         </button>
                       )}
                     </div>
+
+                    {fix.suggested_bible_rule && project.manifest && (
+                      <div className="pt-2 border-t border-[#2E2B26] flex flex-col gap-2">
+                        <div className="flex items-start justify-between gap-2 bg-[#12110F] border border-[#2E2B26] rounded-xl p-2.5">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="text-[10px] font-semibold text-[#FFB394] flex items-center gap-1">
+                              <BookOpen className="w-3 h-3 text-[#F26430] shrink-0" />
+                              Suggested Visual Bible Rule
+                            </div>
+                            <p className="text-[11px] text-[#E6DFD3] leading-snug">
+                              {fix.suggested_bible_rule}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isSavingRule || isRuleSaved}
+                            onClick={() =>
+                              handleSaveBibleRule(msg.id, fix.suggested_bible_rule || "")
+                            }
+                            className={`shrink-0 px-2.5 py-1.5 rounded-lg text-[10px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:cursor-default ${
+                              isRuleSaved
+                                ? "bg-[#2DD4BF]/15 border border-[#2DD4BF]/40 text-[#2DD4BF]"
+                                : "bg-[#26231F] hover:bg-[#332F29] border border-[#F26430]/40 text-[#FFB394]"
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            {isSavingRule
+                              ? "Saving..."
+                              : isRuleSaved
+                                ? "Saved to Visual Bible"
+                                : "Save to Visual Bible Rules"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

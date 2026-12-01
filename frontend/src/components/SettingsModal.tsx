@@ -334,6 +334,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [draftReferenceNotation, setDraftReferenceNotation] = useState<ReferenceNotation>("prose");
   const [draftLipsyncWorkflow, setDraftLipsyncWorkflow] = useState("");
   const [draftUpscaleWorkflow, setDraftUpscaleWorkflow] = useState("");
+  const [draftHeroVideoWorkflow, setDraftHeroVideoWorkflow] = useState("");
+  const [draftBrollVideoWorkflow, setDraftBrollVideoWorkflow] = useState("");
+  const [draftDraftVideoWorkflow, setDraftDraftVideoWorkflow] = useState("");
+  const [draftPlatesImageWorkflow, setDraftPlatesImageWorkflow] = useState("");
+  const [draftSkinFixWorkflow, setDraftSkinFixWorkflow] = useState("");
   const [draftI2vFps, setDraftI2vFps] = useState("");
   const [draftNagEnabled, setDraftNagEnabled] = useState(false);
   const [draftBrollMinClip, setDraftBrollMinClip] = useState("");
@@ -451,16 +456,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setDraftVocals(ps?.vocals ?? "auto");
     setDraftCloseupFacePanel(Boolean(ps?.closeup_face_panel));
     setDraftReferenceNotation(ps?.reference_notation ?? "prose");
-    setDraftLipsyncWorkflow(
-      ps?.lipsync_workflow && !ps.lipsync_workflow.startsWith("demo_")
-        ? ps.lipsync_workflow
-        : ""
-    );
-    setDraftUpscaleWorkflow(
-      ps?.upscale_workflow && !ps.upscale_workflow.startsWith("demo_")
-        ? ps.upscale_workflow
-        : ""
-    );
+    const cleanWf = (val?: string | null) => (val && !val.startsWith("demo_") ? val : "");
+    setDraftLipsyncWorkflow(cleanWf(ps?.lipsync_workflow));
+    setDraftUpscaleWorkflow(cleanWf(ps?.upscale_workflow));
+    setDraftHeroVideoWorkflow(cleanWf(ps?.hero_video_workflow));
+    setDraftBrollVideoWorkflow(cleanWf(ps?.broll_video_workflow));
+    setDraftDraftVideoWorkflow(cleanWf(ps?.draft_video_workflow));
+    setDraftPlatesImageWorkflow(cleanWf(ps?.plates_image_workflow));
+    setDraftSkinFixWorkflow(cleanWf(ps?.skin_fix_workflow));
     setDraftI2vFps(ps?.i2v_fps != null ? String(ps.i2v_fps) : "");
     setDraftNagEnabled(Boolean(ps?.nag_enabled));
     setDraftBrollMinClip(
@@ -899,7 +902,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             ...(!effectiveDemoMode && draftLipsyncWorkflow
               ? { lipsync_workflow: draftLipsyncWorkflow }
               : {}),
-            ...(!effectiveDemoMode ? { upscale_workflow: draftUpscaleWorkflow } : {}),
+            ...(!effectiveDemoMode
+              ? {
+                  upscale_workflow: draftUpscaleWorkflow,
+                  hero_video_workflow: draftHeroVideoWorkflow,
+                  broll_video_workflow: draftBrollVideoWorkflow,
+                  draft_video_workflow: draftDraftVideoWorkflow,
+                  plates_image_workflow: draftPlatesImageWorkflow,
+                  skin_fix_workflow: draftSkinFixWorkflow,
+                }
+              : {}),
             llm_stream: providerSupportsStream(draftLlmProvider) ? draftLlmStream : false,
             qc_llm: buildOptionalLlmPayload(
               draftQcLlmProvider,
@@ -2635,6 +2647,52 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           ))}
                         </select>
                       </label>
+                      {(
+                        [
+                          [
+                            "Hero Video",
+                            draftHeroVideoWorkflow,
+                            setDraftHeroVideoWorkflow,
+                          ],
+                          [
+                            "B-Roll Video",
+                            draftBrollVideoWorkflow,
+                            setDraftBrollVideoWorkflow,
+                          ],
+                          [
+                            "Draft Preview Video",
+                            draftDraftVideoWorkflow,
+                            setDraftDraftVideoWorkflow,
+                          ],
+                          [
+                            "Set Plates Image",
+                            draftPlatesImageWorkflow,
+                            setDraftPlatesImageWorkflow,
+                          ],
+                          [
+                            "Skin Fix Pass",
+                            draftSkinFixWorkflow,
+                            setDraftSkinFixWorkflow,
+                          ],
+                        ] as const
+                      ).map(([label, val, setter]) => (
+                        <label key={label} className="space-y-1">
+                          <span className="text-[11px] text-[#A8A095]">{label}</span>
+                          <select
+                            aria-label={label}
+                            value={val}
+                            onChange={(e) => setter(e.target.value)}
+                            className="w-full px-2.5 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-lg text-xs text-[#F4EFE6] font-mono"
+                          >
+                            <option value="">Default (inherit)</option>
+                            {project.workflow_capabilities!.available_workflows.map((wf) => (
+                              <option key={wf} value={wf}>
+                                {wf}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      ))}
                     </>
                   )}
               </div>
