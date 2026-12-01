@@ -53,6 +53,8 @@ flowchart LR
 
 ## 2. Prerequisites
 
+> Demo Mode runs on any laptop. For Full Local or Cloud / Live Mode, see **[Hardware Requirements](hardware.md)** for minimum, recommended and ideal GPU, RAM and disk.
+
 Install the following tools on your laptop:
 
 - **macOS (Homebrew):**
