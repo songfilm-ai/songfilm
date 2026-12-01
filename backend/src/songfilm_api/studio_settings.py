@@ -174,6 +174,7 @@ class StudioSettings:
     llm_model: str | None = "gemma3:12b"
     llm_base_url: str | None = None
     llm_stream: bool = False
+    llm_max_tokens: int | None = None
     qc_llm_provider: LlmProviderType | None = None
     qc_llm_model: str | None = None
     qc_llm_base_url: str | None = None
@@ -405,6 +406,12 @@ def _from_dict(raw: dict[str, Any]) -> StudioSettings:
         numeric = float(val)
         return numeric if math.isfinite(numeric) and 0.0 <= numeric <= MAX_PRICE_USD else None
 
+    def _opt_max_tokens(key: str) -> int | None:
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and 256 <= val <= 200000:
+            return val
+        return None
+
     return StudioSettings(
         comfy_url=_opt_str("comfy_url"),
         comfy_auth_type=auth_type,
@@ -418,6 +425,7 @@ def _from_dict(raw: dict[str, Any]) -> StudioSettings:
         llm_model=_opt_str("llm_model"),
         llm_base_url=_opt_str("llm_base_url"),
         llm_stream=bool(raw.get("llm_stream", False)),
+        llm_max_tokens=_opt_max_tokens("llm_max_tokens"),
         qc_llm_provider=_opt_provider("qc_llm_provider"),
         qc_llm_model=_opt_str("qc_llm_model"),
         qc_llm_base_url=_opt_str("qc_llm_base_url"),

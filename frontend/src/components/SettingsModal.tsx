@@ -33,7 +33,7 @@ interface SettingsModalProps {
   onUpdatePipelineSettings?: (data: PipelineSettingsUpdate) => Promise<void>;
 }
 
-type SettingsTab = "studio" | "project" | "advanced";
+type SettingsTab = "general" | "advanced";
 
 const LLM_PROVIDERS: Array<{ value: LlmProvider; label: string; modelHint: string }> = [
   { value: "ollama", label: "Ollama (local / LAN)", modelHint: "gemma3:12b" },
@@ -48,6 +48,13 @@ const COMFY_AUTH_TYPES: Array<{ value: ComfyAuthType; label: string }> = [
   { value: "basic", label: "Login & Password (HTTP Basic Auth)" },
   { value: "bearer", label: "Bearer Token (Authorization: Bearer)" },
   { value: "header", label: "Custom Header (e.g. X-API-Key)" },
+];
+
+const LLM_MAX_TOKEN_PRESETS: Array<{ value: string; label: string }> = [
+  { value: "8192", label: "8,192 tokens (local / fast)" },
+  { value: "16384", label: "16,384 tokens (long)" },
+  { value: "32768", label: "32,768 tokens (very long — Claude & Gemini)" },
+  { value: "65536", label: "65,536 tokens (maximum)" },
 ];
 
 interface HelpEntry {
@@ -269,7 +276,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onUpdateEngineSettings,
   onUpdatePipelineSettings,
 }) => {
-  const [tab, setTab] = useState<SettingsTab>("studio");
+  const [tab, setTab] = useState<SettingsTab>("general");
 
   // Studio-wide connection & credentials state
   const [studio, setStudio] = useState<StudioSettings | null>(null);
@@ -290,6 +297,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [studioLlmModel, setStudioLlmModel] = useState("gemma3:12b");
   const [studioLlmBaseUrl, setStudioLlmBaseUrl] = useState("");
   const [studioLlmStream, setStudioLlmStream] = useState(false);
+  const [studioLlmMaxTokens, setStudioLlmMaxTokens] = useState<string>("");
   const [studioQcLlmProvider, setStudioQcLlmProvider] = useState<LlmProvider | "">("");
   const [studioQcLlmModel, setStudioQcLlmModel] = useState("");
   const [studioQcLlmBaseUrl, setStudioQcLlmBaseUrl] = useState("");
@@ -315,19 +323,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [draftDemoMode, setDraftDemoMode] = useState(true);
   const [draftComfyUrl, setDraftComfyUrl] = useState("");
   const [draftLlmProvider, setDraftLlmProvider] = useState<LlmProvider>("ollama");
-  const [draftLlmModel, setDraftLlmModel] = useState("");
   const [draftLlmBaseUrl, setDraftLlmBaseUrl] = useState("");
   const [draftLlmEnabled, setDraftLlmEnabled] = useState(true);
-  const [draftLlmStream, setDraftLlmStream] = useState(false);
-  const [draftQcLlmProvider, setDraftQcLlmProvider] = useState<LlmProvider | "">("");
-  const [draftQcLlmModel, setDraftQcLlmModel] = useState("");
-  const [draftQcLlmBaseUrl, setDraftQcLlmBaseUrl] = useState("");
-  const [draftQcLlmStream, setDraftQcLlmStream] = useState(false);
-  const [draftAudioListen, setDraftAudioListen] = useState<AudioListenMode>("auto");
-  const [draftAudioLlmProvider, setDraftAudioLlmProvider] = useState<LlmProvider | "">("");
-  const [draftAudioLlmModel, setDraftAudioLlmModel] = useState("");
-  const [draftAudioLlmBaseUrl, setDraftAudioLlmBaseUrl] = useState("");
-  const [draftAudioLlmStream, setDraftAudioLlmStream] = useState(false);
 
   const [draftVocals, setDraftVocals] = useState<VocalsMode>("auto");
   const [draftCloseupFacePanel, setDraftCloseupFacePanel] = useState(false);
@@ -406,6 +403,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setStudioLlmModel(data.llm_model ?? "");
     setStudioLlmBaseUrl(data.llm_base_url ?? "");
     setStudioLlmStream(Boolean(data.llm_stream));
+    setStudioLlmMaxTokens(data.llm_max_tokens != null ? String(data.llm_max_tokens) : "");
     setStudioQcLlmProvider(data.qc_llm_provider ?? "");
     setStudioQcLlmModel(data.qc_llm_model ?? "");
     setStudioQcLlmBaseUrl(data.qc_llm_base_url ?? "");
@@ -434,20 +432,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setDraftDemoMode(proj.demo_mode);
     setDraftComfyUrl(proj.comfy_url || "");
     setDraftLlmProvider(proj.llm_provider || "ollama");
-    setDraftLlmModel(proj.llm_model || "");
     setDraftLlmBaseUrl(proj.llm_base_url || "");
     setDraftLlmEnabled(proj.demo_mode ? true : Boolean(proj.llm_enabled ?? true));
-    setDraftLlmStream(Boolean(proj.llm_stream ?? proj.pipeline_settings?.llm_stream));
     const ps = proj.pipeline_settings;
-    setDraftQcLlmProvider(ps?.qc_llm?.provider ?? "");
-    setDraftQcLlmModel(ps?.qc_llm?.model ?? "");
-    setDraftQcLlmBaseUrl(ps?.qc_llm?.base_url ?? "");
-    setDraftQcLlmStream(Boolean(ps?.qc_llm?.stream));
-    setDraftAudioListen(ps?.audio_listen ?? "auto");
-    setDraftAudioLlmProvider(ps?.audio_llm?.provider ?? "");
-    setDraftAudioLlmModel(ps?.audio_llm?.model ?? "");
-    setDraftAudioLlmBaseUrl(ps?.audio_llm?.base_url ?? "");
-    setDraftAudioLlmStream(Boolean(ps?.audio_llm?.stream));
     setDraftVocals(ps?.vocals ?? "auto");
     setDraftCloseupFacePanel(Boolean(ps?.closeup_face_panel));
     setDraftReferenceNotation(ps?.reference_notation ?? "prose");
@@ -498,7 +485,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    setTab(project ? "project" : "studio");
+    setTab("general");
     setEnvReport(null);
     setWiringReport(null);
     setLlmTestResult(null);
@@ -536,11 +523,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     hydrateProjectDraft(project);
   }, [project, open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (activeHelp) {
+        e.preventDefault();
+        setActiveHelp(null);
+        return;
+      }
+      if (saving) return;
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose, activeHelp, saving]);
+
   if (!open) return null;
 
-  const isLocal = isLocalComfyUrl(draftComfyUrl);
-  const isCloudLlm = !draftDemoMode && draftLlmEnabled && draftLlmProvider !== "ollama";
-  const detectedSetupLabel = draftDemoMode
+  const effectiveDemoMode = allowDemoMode && draftDemoMode;
+  const activeComfyUrl = studio !== null ? studioComfyUrl : draftComfyUrl;
+  const activeLlmProvider = studio !== null ? studioLlmProvider : draftLlmProvider;
+  const activeLlmBaseUrl = studio !== null ? studioLlmBaseUrl : draftLlmBaseUrl;
+  const activeLlmEnabled = effectiveDemoMode ? false : studio !== null ? true : draftLlmEnabled;
+
+  const isLocal = isLocalComfyUrl(activeComfyUrl);
+  const isCloudLlm = !effectiveDemoMode && activeLlmEnabled && activeLlmProvider !== "ollama";
+  const detectedSetupLabel = effectiveDemoMode
     ? "Local Demo Mode"
     : !isLocal && isCloudLlm
       ? "100% Cloud (Remote GPU + Cloud LLM)"
@@ -550,21 +560,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ? "Hybrid (Local GPU + Cloud LLM)"
           : "Hybrid (Remote GPU + Local LLM)";
 
-  const handleComfyUrlChange = (nextUrl: string) => {
-    setDraftComfyUrl(nextUrl);
-    setDraftDedupUploads(!isLocalComfyUrl(nextUrl));
-  };
-
   const handleAutoOptimizePipeline = async () => {
     if (!project) return;
     setOptimizing(true);
     setError(null);
     setSavedNotice(null);
     try {
-      const effectiveDemoMode = allowDemoMode && draftDemoMode;
       const res = await api.autoOptimizeProject(project.id, {
-        comfy_url: !effectiveDemoMode && draftComfyUrl.trim() ? draftComfyUrl.trim() : undefined,
-        llm_enabled: effectiveDemoMode ? false : draftLlmEnabled,
+        comfy_url: !effectiveDemoMode && activeComfyUrl.trim() ? activeComfyUrl.trim() : undefined,
+        llm_enabled: activeLlmEnabled,
         apply: false,
         respect_existing: false,
       });
@@ -603,6 +607,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       llm_model: studioLlmModel.trim() || "",
       llm_base_url: providerUsesBaseUrl(studioLlmProvider) ? studioLlmBaseUrl.trim() || "" : "",
       llm_stream: providerSupportsStream(studioLlmProvider) ? studioLlmStream : false,
+      llm_max_tokens: studioLlmMaxTokens ? Number(studioLlmMaxTokens) : null,
       qc_llm_provider: studioQcLlmProvider,
       qc_llm_model: studioQcLlmProvider ? studioQcLlmModel.trim() || "" : "",
       qc_llm_base_url:
@@ -675,7 +680,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       let probeComfyUrl: string | undefined;
       let probeOllamaUrl: string | undefined;
-      if (tab === "studio") {
+      if (tab === "general" && studio !== null) {
         // Persist Studio connection/auth settings first so diagnostics test the exact values entered.
         const updated = await api.updateStudioSettings(buildStudioUpdatePayload());
         hydrateStudioDraft(updated);
@@ -686,10 +691,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             : undefined;
       } else {
         probeComfyUrl =
-          !draftDemoMode && draftComfyUrl.trim() ? draftComfyUrl.trim() : undefined;
+          !effectiveDemoMode && activeComfyUrl.trim() ? activeComfyUrl.trim() : undefined;
         probeOllamaUrl =
-          !draftDemoMode && draftLlmProvider === "ollama" && draftLlmBaseUrl.trim()
-            ? draftLlmBaseUrl.trim()
+          !effectiveDemoMode && activeLlmProvider === "ollama" && activeLlmBaseUrl.trim()
+            ? activeLlmBaseUrl.trim()
             : undefined;
       }
       const report = await api.getEnvironment({
@@ -738,20 +743,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setLlmTestResult(null);
     setPullNotice(null);
     try {
-      const provider =
-        override?.provider ?? (tab === "studio" ? studioLlmProvider : draftLlmProvider);
-      const model = (
-        override?.model ?? (tab === "studio" ? studioLlmModel : draftLlmModel)
-      ).trim();
+      const provider = override?.provider ?? studioLlmProvider;
+      const model = (override?.model ?? studioLlmModel).trim();
       const baseUrl = providerUsesBaseUrl(provider)
-        ? (override?.baseUrl ?? (tab === "studio" ? studioLlmBaseUrl : draftLlmBaseUrl)).trim()
+        ? (override?.baseUrl ?? studioLlmBaseUrl).trim()
         : "";
       const stream = providerSupportsStream(provider)
         ? override !== undefined
           ? override.stream
-          : tab === "studio"
-            ? studioLlmStream
-            : draftLlmStream
+          : studioLlmStream
         : undefined;
       const target = {
         provider,
@@ -782,10 +782,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setError(null);
     setPullNotice(null);
     try {
-      const baseUrl = (
-        lastTestedLlmTarget?.baseUrl ??
-        (tab === "studio" ? studioLlmBaseUrl : draftLlmBaseUrl)
-      ).trim();
+      const baseUrl = (lastTestedLlmTarget?.baseUrl ?? studioLlmBaseUrl).trim();
       const res = await api.pullOllamaModel({
         model: modelName,
         base_url: baseUrl || undefined,
@@ -817,20 +814,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
 
       if (project) {
-        const effectiveDemoMode = allowDemoMode && draftDemoMode;
-        const enginePayload: EngineSettingsUpdate = effectiveDemoMode
-          ? { demo_mode: true, llm_enabled: false, auto_optimize: false }
-          : {
-              demo_mode: false,
-              comfy_url: draftComfyUrl.trim() || undefined,
-              llm_provider: draftLlmProvider,
-              llm_model: draftLlmModel.trim() || undefined,
-              llm_base_url: providerUsesBaseUrl(draftLlmProvider) ? draftLlmBaseUrl.trim() : "",
-              llm_enabled: draftLlmEnabled,
-              llm_stream: providerSupportsStream(draftLlmProvider) ? draftLlmStream : false,
-              auto_optimize: false,
-            };
-        await onUpdateEngineSettings(enginePayload);
+        if (studio !== null) {
+          const enginePayload: EngineSettingsUpdate = effectiveDemoMode
+            ? { demo_mode: true, llm_enabled: false, auto_optimize: false }
+            : {
+                demo_mode: false,
+                comfy_url: studioComfyUrl.trim() || undefined,
+                llm_provider: studioLlmProvider,
+                llm_model: studioLlmModel.trim() || undefined,
+                llm_base_url: providerUsesBaseUrl(studioLlmProvider) ? studioLlmBaseUrl.trim() : "",
+                llm_enabled: true,
+                llm_stream: providerSupportsStream(studioLlmProvider) ? studioLlmStream : false,
+                llm_max_tokens: studioLlmMaxTokens ? Number(studioLlmMaxTokens) : null,
+                auto_optimize: false,
+              };
+          await onUpdateEngineSettings(enginePayload);
+        }
         if (onUpdatePipelineSettings) {
           const parsedVram = parseOptionalNumber(draftMinFreeVram, "Min Free VRAM (GiB)");
           const parsedPromptChars = parseOptionalNumber(draftMaxPromptChars, "Max Prompt Chars", {
@@ -900,22 +899,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               ? { lipsync_workflow: draftLipsyncWorkflow }
               : {}),
             ...(!effectiveDemoMode ? { upscale_workflow: draftUpscaleWorkflow } : {}),
-            llm_stream: providerSupportsStream(draftLlmProvider) ? draftLlmStream : false,
-            qc_llm: buildOptionalLlmPayload(
-              draftQcLlmProvider,
-              draftQcLlmModel,
-              draftQcLlmBaseUrl,
-              draftQcLlmStream
-            ),
-            audio_listen: draftAudioListen,
-            ...(draftAudioListen !== "never"
+            ...(studio !== null
               ? {
-                  audio_llm: buildOptionalLlmPayload(
-                    draftAudioLlmProvider,
-                    draftAudioLlmModel,
-                    draftAudioLlmBaseUrl,
-                    draftAudioLlmStream
+                  llm_stream: providerSupportsStream(studioLlmProvider) ? studioLlmStream : false,
+                  qc_llm: buildOptionalLlmPayload(
+                    studioQcLlmProvider,
+                    studioQcLlmModel,
+                    studioQcLlmBaseUrl,
+                    studioQcLlmStream
                   ),
+                  audio_listen: studioAudioListen,
+                  ...(studioAudioListen !== "never"
+                    ? {
+                        audio_llm: buildOptionalLlmPayload(
+                          studioAudioLlmProvider,
+                          studioAudioLlmModel,
+                          studioAudioLlmBaseUrl,
+                          studioAudioLlmStream
+                        ),
+                      }
+                    : {}),
                 }
               : {}),
             broll_min_clip_seconds: parsedBrollMin,
@@ -1413,36 +1416,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Tabs */}
-        <div className="grid grid-cols-3 gap-1 p-1.5 mx-5 mt-4 rounded-xl bg-[#12110F] border border-[#2E2B26] text-xs shrink-0">
+        <div className="grid grid-cols-2 gap-1 p-1.5 mx-5 mt-4 rounded-xl bg-[#12110F] border border-[#2E2B26] text-xs shrink-0">
           <button
             type="button"
             onClick={() => {
               setActiveHelp(null);
-              setTab("studio");
+              setTab("general");
             }}
-            className={`py-1.5 rounded-lg font-semibold transition cursor-pointer ${
-              tab === "studio"
+            className={`py-1.5 rounded-lg font-semibold transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#F26430] ${
+              tab === "general"
                 ? "bg-[#26231F] text-[#F4EFE6] shadow"
                 : "text-[#A8A095] hover:text-[#F4EFE6]"
             }`}
           >
-            Studio &amp; Keys
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setActiveHelp(null);
-              setTab("project");
-            }}
-            className={`py-1.5 rounded-lg font-semibold transition cursor-pointer ${
-              tab === "project"
-                ? "bg-[#26231F] text-[#F4EFE6] shadow"
-                : project
-                  ? "text-[#A8A095] hover:text-[#F4EFE6]"
-                  : "text-[#6E685F] hover:text-[#A8A095]"
-            }`}
-          >
-            Project Engine
+            General
           </button>
           <button
             type="button"
@@ -1450,7 +1437,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               setActiveHelp(null);
               setTab("advanced");
             }}
-            className={`py-1.5 rounded-lg font-semibold transition cursor-pointer ${
+            className={`py-1.5 rounded-lg font-semibold transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#F26430] ${
               tab === "advanced"
                 ? "bg-[#26231F] text-[#F4EFE6] shadow"
                 : project
@@ -1458,7 +1445,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   : "text-[#6E685F] hover:text-[#A8A095]"
             }`}
           >
-            Advanced Pipeline
+            Advanced
           </button>
         </div>
 
@@ -1467,11 +1454,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           className="p-5 pb-6 space-y-4 overflow-y-auto flex-1 min-h-0 text-xs"
           onScroll={() => setActiveHelp(null)}
         >
-          {tab === "studio" ? (
+          {tab === "general" ? (
             loadingStudio ? (
               <div className="py-8 text-center text-[#A8A095]">Loading studio settings...</div>
             ) : (
               <>
+                {project && allowDemoMode && (
+                  <div className="p-4 rounded-xl bg-[#161412] border border-[#2E2B26] space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#F4EFE6]">Project Mode</span>
+                      <span className="text-[10px] text-[#8E877D]">
+                        Applies to &ldquo;{project.title}&rdquo;
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        aria-pressed={draftDemoMode}
+                        onClick={() => setDraftDemoMode(true)}
+                        className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                          draftDemoMode
+                            ? "bg-[#F0A500]/15 border-[#F0A500] text-[#F4EFE6]"
+                            : "bg-[#12110F] border-[#2E2B26] text-[#D8D1C6] hover:border-[#47423A]"
+                        }`}
+                      >
+                        <div className="font-semibold">Local Demo Mode</div>
+                        <div className="text-[11px] text-[#A8A095] mt-0.5">
+                          No GPU or API keys needed
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={!draftDemoMode}
+                        onClick={() => {
+                          if (draftDemoMode) {
+                            const nextComfy = studioComfyUrl.trim() || studio?.comfy_url || "";
+                            if (nextComfy) {
+                              setDraftDedupUploads(!isLocalComfyUrl(nextComfy));
+                            }
+                          }
+                          setDraftDemoMode(false);
+                        }}
+                        className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                          !draftDemoMode
+                            ? "bg-[#2DD4BF]/15 border-[#2DD4BF] text-[#F4EFE6]"
+                            : "bg-[#12110F] border-[#2E2B26] text-[#D8D1C6] hover:border-[#47423A]"
+                        }`}
+                      >
+                        <div className="font-semibold">Live GPU Mode</div>
+                        <div className="text-[11px] text-[#A8A095] mt-0.5">
+                          Uses ComfyUI &amp; LLM settings below
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* ComfyUI Server & Auth */}
                 <div className="p-4 rounded-xl bg-[#161412] border border-[#2E2B26] space-y-3">
                   <div className="flex items-center gap-2 text-[#F0A500] font-semibold">
@@ -1671,6 +1709,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       />
                     </div>
                   )}
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="studio-llm-max-tokens"
+                      className="text-[11px] font-medium text-[#A8A095]"
+                    >
+                      Max Response Length
+                    </label>
+                    <select
+                      id="studio-llm-max-tokens"
+                      value={studioLlmMaxTokens}
+                      onChange={(e) => setStudioLlmMaxTokens(e.target.value)}
+                      className="w-full px-3 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] focus:outline-none focus:border-[#1FB6A6]"
+                    >
+                      <option value="">Auto (recommended for model)</option>
+                      {LLM_MAX_TOKEN_PRESETS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                      {studioLlmMaxTokens &&
+                        !LLM_MAX_TOKEN_PRESETS.some((opt) => opt.value === studioLlmMaxTokens) && (
+                          <option value={studioLlmMaxTokens}>
+                            {Number(studioLlmMaxTokens).toLocaleString()} tokens (custom)
+                          </option>
+                        )}
+                    </select>
+                  </div>
 
                   {providerSupportsStream(studioLlmProvider) && (
                     <label className="flex items-start gap-2 text-[11px] text-[#E6DFD3] cursor-pointer">
@@ -1880,250 +1946,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )
           ) : !project ? (
             <div className="p-4 rounded-xl bg-[#161412] border border-[#2E2B26] space-y-2">
-              <div className="font-semibold text-[#F4EFE6]">
-                {tab === "project" ? "Project Engine Settings" : "Advanced Pipeline Settings"}
-              </div>
+              <div className="font-semibold text-[#F4EFE6]">Advanced Pipeline Settings</div>
               <p className="text-[11px] text-[#A8A095] leading-relaxed">
-                {tab === "project"
-                  ? "Project Engine settings (Demo vs. Live GPU mode and per-project ComfyUI / LLM overrides) apply to an individual project."
-                  : "Advanced Pipeline settings (render cache, reference upload deduplication, VRAM floor, vision QC, and lip-sync repair) apply to an individual project."}
+                Advanced Pipeline settings (render cache, reference upload deduplication, VRAM floor,
+                vision QC, and lip-sync repair) apply to an individual project.
               </p>
               <p className="text-[11px] text-[#2DD4BF]">
                 Open an existing project or create a new one, then open Settings to configure this
                 tab.
               </p>
             </div>
-          ) : tab === "project" ? (
-            <>
-              {allowDemoMode && (
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setDraftDemoMode(true)}
-                    className={`p-3 rounded-xl border text-left transition cursor-pointer ${
-                      draftDemoMode
-                        ? "bg-[#F0A500]/15 border-[#F0A500] text-[#F4EFE6]"
-                        : "bg-[#12110F] border-[#2E2B26] text-[#D8D1C6] hover:border-[#47423A]"
-                    }`}
-                  >
-                    <div className="font-semibold">Local Demo Mode</div>
-                    <div className="text-[11px] text-[#A8A095] mt-0.5">
-                      No GPU or API keys needed
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (draftDemoMode) {
-                        const nextComfy = studioComfyUrl.trim() || studio?.comfy_url || "";
-                        if (nextComfy) handleComfyUrlChange(nextComfy);
-                        setDraftLlmProvider(studioLlmProvider);
-                        setDraftLlmModel(studioLlmModel);
-                        setDraftLlmBaseUrl(studioLlmBaseUrl);
-                        setDraftLlmStream(studioLlmStream);
-                        setDraftQcLlmProvider(studioQcLlmProvider);
-                        setDraftQcLlmModel(studioQcLlmModel);
-                        setDraftQcLlmBaseUrl(studioQcLlmBaseUrl);
-                        setDraftQcLlmStream(studioQcLlmStream);
-                        setDraftAudioListen(studioAudioListen);
-                        setDraftAudioLlmProvider(studioAudioLlmProvider);
-                        setDraftAudioLlmModel(studioAudioLlmModel);
-                        setDraftAudioLlmBaseUrl(studioAudioLlmBaseUrl);
-                        setDraftAudioLlmStream(studioAudioLlmStream);
-                      }
-                      setDraftDemoMode(false);
-                    }}
-                    className={`p-3 rounded-xl border text-left transition cursor-pointer ${
-                      !draftDemoMode
-                        ? "bg-[#1FB6A6]/15 border-[#1FB6A6] text-[#F4EFE6]"
-                        : "bg-[#12110F] border-[#2E2B26] text-[#D8D1C6] hover:border-[#47423A]"
-                    }`}
-                  >
-                    <div className="font-semibold">Live GPU (ComfyUI + LLM)</div>
-                    <div className="text-[11px] text-[#A8A095] mt-0.5">
-                      Local PC, LAN, or cloud GPU
-                    </div>
-                  </button>
-                </div>
-              )}
-
-              {!allowDemoMode || !draftDemoMode ? (
-                <div className="space-y-3">
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-[11px] font-medium text-[#E6DFD3]">
-                        Project ComfyUI Endpoint
-                      </label>
-                      <span className="text-[11px] text-[#2DD4BF]">
-                        {isLocal ? "Local · Upload Dedup OFF" : "Remote · Upload Dedup ON"}
-                      </span>
-                    </div>
-                    <input
-                      type="url"
-                      value={draftComfyUrl}
-                      onChange={(e) => handleComfyUrlChange(e.target.value)}
-                      placeholder={studio?.comfy_url || "http://127.0.0.1:8188"}
-                      className="w-full px-3 py-2 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] font-mono placeholder-[#6E685F] focus:outline-none focus:border-[#1FB6A6]"
-                    />
-                    <p className="text-[10px] text-[#8E877D] mt-1">
-                      Uses authentication and Comfy.org API key from{" "}
-                      <button
-                        type="button"
-                        onClick={() => setTab("studio")}
-                        className="text-[#2DD4BF] underline cursor-pointer"
-                      >
-                        Studio &amp; Keys
-                      </button>
-                      .
-                    </p>
-                  </div>
-
-                  <label className="flex items-center gap-2 text-xs text-[#E6DFD3] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={draftLlmEnabled}
-                      onChange={(e) => setDraftLlmEnabled(e.target.checked)}
-                      className="rounded border-[#3A3630] bg-[#12110F] accent-[#F26430]"
-                    />
-                    Enable LLM direction, prompt rewrites &amp; vision QC
-                  </label>
-
-                  {draftLlmEnabled && (
-                    <div className="space-y-2.5">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <div>
-                          <label className="block text-[11px] font-medium text-[#E6DFD3] mb-1">
-                            LLM Provider
-                          </label>
-                          <select
-                            value={draftLlmProvider}
-                            onChange={(e) => {
-                              const next = e.target.value as LlmProvider;
-                              setDraftLlmProvider(next);
-                              setDraftLlmModel(defaultModelForProvider(next));
-                            }}
-                            className="w-full px-2.5 py-2 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] focus:outline-none focus:border-[#1FB6A6]"
-                          >
-                            {LLM_PROVIDERS.map((p) => (
-                              <option key={p.value} value={p.value}>
-                                {p.label}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-medium text-[#E6DFD3] mb-1">
-                            LLM Model
-                          </label>
-                          <input
-                            type="text"
-                            value={draftLlmModel}
-                            onChange={(e) => setDraftLlmModel(e.target.value)}
-                            placeholder={modelPlaceholderFor(draftLlmProvider)}
-                            className="w-full px-3 py-2 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] font-mono placeholder-[#6E685F] focus:outline-none focus:border-[#1FB6A6]"
-                          />
-                        </div>
-                      </div>
-
-                      {providerUsesBaseUrl(draftLlmProvider) && (
-                        <div>
-                          <label className="block text-[11px] font-medium text-[#E6DFD3] mb-1">
-                            LLM Base URL Override{" "}
-                            <span className="text-[#8E877D]">(optional)</span>
-                          </label>
-                          <input
-                            type="url"
-                            value={draftLlmBaseUrl}
-                            onChange={(e) => setDraftLlmBaseUrl(e.target.value)}
-                            placeholder={
-                              studio?.llm_base_url ||
-                              (draftLlmProvider === "openai_compatible"
-                                ? "http://127.0.0.1:1234/v1"
-                                : "http://127.0.0.1:11434")
-                            }
-                            className="w-full px-3 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] font-mono placeholder-[#6E685F] focus:outline-none focus:border-[#1FB6A6]"
-                          />
-                        </div>
-                      )}
-
-                      {providerSupportsStream(draftLlmProvider) && (
-                        <label className="flex items-start gap-2 text-[11px] text-[#E6DFD3] cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={draftLlmStream}
-                            onChange={(e) => setDraftLlmStream(e.target.checked)}
-                            className="mt-0.5 rounded border-[#3A3630] bg-[#12110F] accent-[#F26430]"
-                          />
-                          <span>
-                            <strong>Stream Responses (SSE)</strong>{" "}
-                            <span className="text-[#8E877D]">
-                              — avoids proxy idle timeouts on long planning replies
-                            </span>
-                          </span>
-                        </label>
-                      )}
-
-                      {renderAuxLlmFields({
-                        title: "Project Split Vision QC LLM (Optional)",
-                        subtitle: "Override Vision QC to a separate faster/cheaper vision model.",
-                        inheritLabel: "Same as project primary LLM",
-                        provider: draftQcLlmProvider,
-                        onProviderChange: setDraftQcLlmProvider,
-                        model: draftQcLlmModel,
-                        onModelChange: setDraftQcLlmModel,
-                        baseUrl: draftQcLlmBaseUrl,
-                        onBaseUrlChange: setDraftQcLlmBaseUrl,
-                        stream: draftQcLlmStream,
-                        onStreamChange: setDraftQcLlmStream,
-                        checkVision: true,
-                      })}
-
-                      <div className="pt-2 border-t border-[#2E2B26] space-y-2">
-                        <div>
-                          <label className="block text-[11px] font-medium text-[#E6DFD3] mb-1">
-                            Native Audio Listening Pass
-                          </label>
-                          <select
-                            value={draftAudioListen}
-                            onChange={(e) =>
-                              setDraftAudioListen(e.target.value as AudioListenMode)
-                            }
-                            className="w-full px-2.5 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] focus:outline-none focus:border-[#1FB6A6]"
-                          >
-                            <option value="auto">Auto (when planner lacks native audio)</option>
-                            <option value="always">Always run listening pass</option>
-                            <option value="never">Never (text &amp; DSP features only)</option>
-                          </select>
-                        </div>
-                        {draftAudioListen !== "never" &&
-                          renderAuxLlmFields({
-                            title: "Project Audio Listening LLM (Optional)",
-                            subtitle:
-                              "Audio-capable model for the pre-plan MP3 listening pass (defaults to Gemini QC LLM).",
-                            inheritLabel: "Auto (use Gemini QC LLM if set)",
-                            provider: draftAudioLlmProvider,
-                            onProviderChange: setDraftAudioLlmProvider,
-                            model: draftAudioLlmModel,
-                            onModelChange: setDraftAudioLlmModel,
-                            baseUrl: draftAudioLlmBaseUrl,
-                            onBaseUrlChange: setDraftAudioLlmBaseUrl,
-                            stream: draftAudioLlmStream,
-                            onStreamChange: setDraftAudioLlmStream,
-                            checkVision: false,
-                          })}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <p className="text-[11px] text-[#A8A095] leading-relaxed">
-                  Runs the built-in synthetic ComfyUI &amp; rule director locally so you can test
-                  the full workflow without a GPU or API keys.
-                </p>
-              )}
-
-              {renderDiagnosticsPanel()}
-            </>
           ) : (
             <div className="space-y-3">
               <div className="p-3 rounded-xl bg-[#3B82F6]/12 border border-[#3B82F6]/35 flex flex-wrap items-center justify-between gap-2.5 text-[11px] text-[#BFDBFE]">
@@ -2665,7 +2497,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={saving || (!project && tab !== "studio")}
+            disabled={saving || (!project && tab !== "general")}
             className="px-4 py-1.5 rounded-lg text-xs font-bold bg-[#F26430] hover:bg-[#FF7847] text-[#141311] disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
           >
             {saving ? "Saving..." : "Save Settings"}

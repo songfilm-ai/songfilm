@@ -682,6 +682,7 @@ export interface StudioSettings {
   llm_model: string | null;
   llm_base_url: string | null;
   llm_stream: boolean;
+  llm_max_tokens?: number | null;
 
   qc_llm_provider: LlmProvider | null;
   qc_llm_model: string | null;
@@ -722,6 +723,7 @@ export interface UpdateStudioSettingsRequest {
   llm_model?: string | null;
   llm_base_url?: string | null;
   llm_stream?: boolean;
+  llm_max_tokens?: number | null;
 
   qc_llm_provider?: LlmProvider | "" | null;
   qc_llm_model?: string | null;
@@ -825,6 +827,7 @@ export interface EngineSettingsUpdate {
   llm_base_url?: string;
   llm_enabled?: boolean;
   llm_stream?: boolean;
+  llm_max_tokens?: number | null;
   auto_optimize?: boolean;
   lipsync_backend?: LipsyncBackend;
   mix_config?: MixConfigUpdate;
@@ -844,6 +847,7 @@ export interface PipelineSettings {
   vocals?: VocalsMode;
   closeup_face_panel?: boolean;
   llm_stream?: boolean;
+  llm_max_tokens?: number | null;
   phrase_dp_slicing: boolean;
   prefer_vocal_onset: boolean;
   min_clip_seconds?: number;
@@ -987,6 +991,7 @@ export interface ProjectDetail {
   llm_base_url?: string | null;
   llm_enabled?: boolean;
   llm_stream?: boolean;
+  llm_max_tokens?: number | null;
   lipsync_backend?: LipsyncBackend;
   mix_config?: MixConfig;
   cached_segments_count?: number;

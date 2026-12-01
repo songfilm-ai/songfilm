@@ -8,8 +8,21 @@
  * themselves are still what gets saved and sent to the API.
  */
 
+/** Engine terms that would not read well even with spaces added. */
+const KNOWN_TERMS: Record<string, string> = {
+  broll: "Mood shot",
+  b_roll: "Mood shot",
+  lipsync: "Singing",
+  performance: "Performance",
+  close_up: "Close-up",
+};
+
 /** `street_coat` → `Street coat`; `stage-leather2` → `Stage leather 2`. Falls back to the id. */
 export function friendlyName(id: string): string {
+  const normalizedKey = id.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (Object.hasOwn(KNOWN_TERMS, normalizedKey)) {
+    return KNOWN_TERMS[normalizedKey];
+  }
   const words = id
     .replace(/[_\-]+/g, " ")
     .replace(/([a-z])(\d)/gi, "$1 $2")
