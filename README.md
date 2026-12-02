@@ -5,7 +5,7 @@ SongFilm is a web studio for turning a song into a music video with a human in t
 It is a UI and local API on top of [`mvdirector`](https://github.com/sherwinlu/mvdirector) (audio analysis, planning, ComfyUI generation, quality checks, and assembly) and [`weaveshift`](https://github.com/sherwinlu/weaveshift) (profile-driven continuous audio mixing, transition scoring/previews, and video cue sheets).
 
 > [!NOTE]
-> **Project status: alpha (v0.1).** APIs, the database schema, and the on-disk project layout may change without migrations until v1.0. SongFilm is built for local and small-team use. Read [`SECURITY.md`](SECURITY.md) and the [deployment notes](docs/configuration.md#deployment-notes) before exposing it to the internet.
+> **Project status: v1.0.0 (stable).** SongFilm follows [Semantic Versioning](https://semver.org/): breaking changes to the REST API, SQLite schema, or on-disk project layout require a major version bump. SongFilm is built for local and small-team use. Read [`SECURITY.md`](SECURITY.md) and the [deployment notes](docs/configuration.md#deployment-notes) before exposing it to the internet.
 
 ---
 

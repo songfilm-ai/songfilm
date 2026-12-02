@@ -43,7 +43,7 @@ flowchart TB
     end
 
     subgraph Engines["Python Engines + External Providers"]
-        MVD["mvdirector (>=0.8.0b4)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
+        MVD["mvdirector (>=1.1.0,<2.0)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
         WS["weaveshift (>=1.0.0)\n(track analysis, transition scoring, render, cue sheets)"]
         Providers["Execution Backends\nDemoComfyProvider | Local Ollama + ComfyUI (or LTX GGUF)\n| Cloud LLMs + Remote GPU ComfyUI"]
     end

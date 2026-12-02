@@ -42,7 +42,7 @@ Projects in **Live Mode** call a real ComfyUI server and a language model throug
 | Variable | Default | Description |
 | --- | --- | --- |
 | `COMFY_URL` | `http://127.0.0.1:8188` | ComfyUI server used by projects that have not set an explicit `comfy_url`. |
-| `ANTHROPIC_API_KEY` | *(none)* | Key for the `anthropic` LLM provider (`pip install "mvdirector[anthropic]"`). By default `mvdirector 0.8.0b4` uses local `ollama` (`gemma3:12b`). |
+| `ANTHROPIC_API_KEY` | *(none)* | Key for the `anthropic` LLM provider (`pip install "mvdirector[anthropic]"`). By default `mvdirector` uses local `ollama` (`gemma3:12b`). |
 | `OPENAI_API_KEY` / `GEMINI_API_KEY` / `GOOGLE_API_KEY` | *(none)* | Keys for the `openai` and `gemini` providers. Switch planner or dedicated Vision QC providers per studio (`PATCH /api/settings`) or per project (`PATCH /api/projects/{id}/mode`, `PATCH /api/projects/{id}/settings`). |
 
 See the [mvdirector documentation](https://github.com/sherwinlu/mvdirector#readme) for the full list, including `MVD_ALLOWED_ENV_VARS` and the `ollama` / `openai_compatible` providers.
@@ -72,7 +72,7 @@ Each project workspace contains an `mvdirector` `project.yaml`. SongFilm writes 
 | `planning.max_props` | `3` (`0..30`) | Controls maximum Visual Bible hero props and N-slot prop reference binding. |
 | `planning.opening_seconds` / `retry.opening_extra_attempts` | `8.0` / `2` | Gives opening-hook shots extra retry budget, stricter QC margin, and opening-first review ordering. |
 | `retry.keep_still_on_video_fail` / `planning.pin_character_details` | `true` / `true` | Preserves approved stills across video retries and keeps character invariants pinned in prompts. |
-| `llm.provider` / `llm.model` | `"ollama"` / `"gemma3:12b"` | Zero-cost local vision LLM default in `mvdirector 0.8.0b4`. |
+| `llm.provider` / `llm.model` | `"ollama"` / `"gemma3:12b"` | Zero-cost local vision LLM default in `mvdirector`. |
 | `qc.lipsync_backend` | `"stable_syncnet"` for new Live projects when PyTorch is installed (`backend[syncnet]`), else `"mediapipe"` | Selects neural StableSyncNet lip-sync scoring or MediaPipe mouth-vs-loudness correlation. Lip-sync QC never triggers retries except on an mvdirector without decoy scoring, where SyncNet blocks a take below `qc.video.lipsync_min`. MediaPipe flags a low score for review. SyncNet also scores each clip against its vocal shifted out of time and flags it when the real vocal doesn't beat every shifted copy. A SyncNet project on a host without PyTorch runs on MediaPipe. |
 | `qc.video.lipsync_decoy_shifts` | `[0.6, 0.9, 1.2, 1.5]` for SyncNet projects, `[]` for MediaPipe (needs mvdirector with decoy scoring) | Circular vocal shifts (seconds) used as decoys. A saved non-empty list is kept. `decoy_best` and `decoy_margin` are recorded on each take's `lipsync` check. |
 | `retry.keep_vision_passing_lipsync` | `true` (mvdirector default; needs a recent mvdirector) | When a singing shot runs out of retries and its best take failed only lip-sync QC while passing Vision QC, keep that take and queue it for review instead of applying `retry.lipsync_fallback_mode`. Settings → **Keep Good Singing Takes**. |

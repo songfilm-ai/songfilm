@@ -2,11 +2,11 @@
 
 ## Supported versions
 
-SongFilm is pre-1.0. Security fixes go into the latest release and the `main` branch only.
+Security fixes go into the latest release and the `main` branch only.
 
 | Version | Supported |
 | ------- | --------- |
-| `0.1.x` | Yes |
+| `1.0.x` | Yes |
 
 ## Reporting a vulnerability
 

@@ -2,7 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Until 1.0, minor versions may contain breaking changes.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). From `1.0.0` on, breaking changes to the public REST API, SQLite schema, or on-disk project layout require a new major version.
+
+## [1.0.0] - 2026-12-01
+
+First stable `1.0.0` release of SongFilm Studio, pinning the engine dependency to **`mvdirector>=1.1.0,<2.0`**.
+
+### Added
+
+- **Forensic Co-Director, Visual Bible rules & `mvdirector 1.1.0` studio passthroughs:** upgraded the AI Co-Director with forensic inspection, added Visual Bible rule enforcement (`visualBibleRules`), and wired `mvdirector 1.1.0` configuration passthroughs across the backend and UI.
+- **Hardware requirements guide ([`docs/hardware.md`](docs/hardware.md)):** added minimum, recommended, and ideal hardware sizing (VRAM, system RAM, install sizes, and per-project disk space) for the GPU machine, studio machine, and local LLM.
+- **Model-aware `llm.max_tokens` & vocal slicing defaults:** wired `llm_max_tokens` across studio and project settings (supporting `mvdirector` auto-detection) and updated default vocal slicing settings.
+
+### Changed
+
+- **Engine dependency pin:** updated `backend/pyproject.toml` to require `mvdirector>=1.1.0,<2.0`.
+- **Plain-language UI & simplified Settings modal:** replaced internal IDs and pipeline jargon with plain labels (`Shot 4`, *Mood shot* / *Singing*, *Keep out of the video*, *Ask the AI*) and streamlined the Settings modal tabs.
+- **CI maintenance:** upgraded GitHub Actions workflows to Node.js 24-compatible action versions.
+
+### Security
+
+- **CodeQL hardening:** resolved all 16 GitHub CodeQL code scanning alerts across the backend and frontend.
 
 ## [0.9.0] - 2026-11-30
 
@@ -97,5 +117,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial SongFilm studio: FastAPI + SQLite backend wrapping `mvdirector`, React + Vite frontend, five-stage human-in-the-loop workflow, Demo Mode provider, AI Co-Director, and end-to-end tests.
 
+[1.0.0]: https://github.com/songfilm-ai/songfilm/releases/tag/v1.0.0
 [0.9.0]: https://github.com/songfilm-ai/songfilm/releases/tag/v0.9.0
 [0.1.0]: https://github.com/songfilm-ai/songfilm/releases/tag/v0.1.0
