@@ -512,6 +512,26 @@ def clear_shot_sfx(project_id: str, shot_id: str) -> ProjectDetail:
     return service.clear_shot_sfx(project_id=project_id, shot_id=shot_id)
 
 
+@router.post("/{project_id}/shots/{shot_id}/driving-video", response_model=ProjectDetail)
+def upload_shot_driving_video(
+    project_id: str,
+    shot_id: str,
+    file: UploadFile = File(...),
+    lock_mouth: bool = Form(default=True),
+) -> ProjectDetail:
+    return service.upload_shot_driving_video(
+        project_id=project_id,
+        shot_id=shot_id,
+        file=file,
+        lock_mouth=lock_mouth,
+    )
+
+
+@router.delete("/{project_id}/shots/{shot_id}/driving-video", response_model=ProjectDetail)
+def clear_shot_driving_video(project_id: str, shot_id: str) -> ProjectDetail:
+    return service.clear_shot_driving_video(project_id=project_id, shot_id=shot_id)
+
+
 @router.post("/{project_id}/shots/{shot_id}/sketch", response_model=ProjectDetail)
 def upload_shot_sketch(
     project_id: str,
@@ -597,7 +617,7 @@ def upload_multi_references(
     state: str | None = Form(default=None, max_length=64),
     character: str | None = Form(default=None, max_length=64),
     mode: Literal["direct", "generate"] = Form(default="direct"),
-    layout: Literal["row", "grid", "columns"] | None = Form(default=None),
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = Form(default=None),
     include_back: bool = Form(default=True),
     count: int = Form(default=1, ge=1, le=8),
     lock: bool = Form(default=True),
@@ -823,6 +843,7 @@ def generate_videos(project_id: str, req: GenerateVideosRequest) -> ProjectDetai
         chapter_id=req.chapter_id,
         chapters=req.chapters,
         draft=req.draft,
+        canary=req.canary,
     )
 
 

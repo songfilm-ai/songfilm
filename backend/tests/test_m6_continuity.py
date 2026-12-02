@@ -189,8 +189,9 @@ def test_upload_multi_references_generate_mode_filters_seed_input(client: TestCl
             workload: WorkloadKind,
             shot_ids: list[str] | None,
             ctx: RequestContext,
+            shot_class: str | None = None,
         ) -> ComfyEndpointProvider | None:
-            del project_id, project, demo_mode, shot_ids, ctx
+            del project_id, project, demo_mode, shot_ids, ctx, shot_class
             recorded_comfy.append(workload)
             return DemoComfyProvider()
 

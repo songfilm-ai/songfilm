@@ -15,6 +15,7 @@ import contextlib
 import logging
 import re
 import uuid
+from pathlib import Path
 from typing import Literal
 
 from fastapi import HTTPException, status
@@ -40,12 +41,15 @@ from songfilm_api import service
 from songfilm_api.config import redact_data_paths
 from songfilm_api.extensions import OperationContext, current_request_context, get_extensions
 from songfilm_api.schemas import (
+    MAX_LIST_ITEMS,
+    MAX_PROMPT_CHARS,
     ApplySuggestedFixRequest,
     AssistantChatRequest,
     AssistantChatResponse,
     ChatMessageOut,
     ProjectDetail,
     SuggestedShotFix,
+    sanitize_single_line_text,
 )
 
 log = logging.getLogger(__name__)
@@ -57,13 +61,52 @@ _CO_DIRECTOR_SYSTEM = (
     "character concepts, settings, and camera language from the song's lyrics and musical style "
     "(including in Stage 1 before a shot manifest exists — leave `suggested_fix` null when no "
     "shots exist yet).\n"
-    "- Inspecting and describing generated stills, character reference sheets, and sampled "
-    "video clip frames.\n"
+    "- Inspecting and describing generated stills, locked character reference sheets, locked set "
+    "plates, and sampled video clip frames.\n"
     "- Diagnosing why a generated still or video clip looks wrong (e.g., bad framing, "
     "lip-sync drift, static or erratic camera motion, wrong duet performer, costume/wardrobe "
-    "mismatch, visual artifacts, or lighting issues).\n"
+    "mismatch, set drift, visual artifacts, or lighting issues).\n"
     "- Suggesting and writing concrete prompt fixes (`still_prompt`, `motion_prompt`, `framing`, "
     "`shot_type`, `setting`) that work best with mvdirector and ComfyUI workflows.\n\n"
+    "FORENSIC MULTI-TELL FRAME INSPECTION RUBRIC:\n"
+    "Whenever inspecting stills, reference sheets, set plates, or sampled video frames, actively "
+    "audit for these high-signal AI video/image tells and continuity breaks:\n"
+    "1. Medium-shot teeth collapse: upper/lower teeth fusing into a uniform white bar or blurry "
+    "chicklet strip at medium distance.\n"
+    "2. Eyeline drift & blink anomalies: cross-eyed convergence, drifting pupil focus between "
+    "frames, or an unnaturally unblinking/staring gaze.\n"
+    "3. Contact physics & anatomy: floating feet, detached heels, hand/prop clipping, fused or "
+    "extra fingers, and weightless posture.\n"
+    "4. Lockstep cloned crowds: background extras moving in eerie synchrony or repeating identical "
+    "faces/silhouettes.\n"
+    "5. Shadow pops & lighting physics: shadows detaching from feet/objects, jumping between "
+    "frames, or contradicting the motivated key light direction.\n"
+    "6. Waxy / oily / porcelain skin: overly smoothed airbrushed skin lacking pores, "
+    "micro-texture, or realistic specular roll-off.\n"
+    "7. Left/right chirality flips: mirrored hair part, handedness, jewelry, guitar/instrument "
+    "orientation, or garment asymmetry vs. the locked character reference sheet.\n"
+    "8. Extra hallucinated handheld props: unscripted microphones, phones, cups, or stray objects "
+    "appearing in hands or foreground.\n"
+    "Compare the generated still and sampled clip frames directly against any attached locked "
+    "character reference sheet(s) and locked set plate for identity, wardrobe, chirality, and "
+    "environment continuity.\n\n"
+    "CLEAN-SLATE AFFIRMATIVE REWRITE DISCIPLINE:\n"
+    "- Never stack negative commands (`don't`, `do not`, `no`, `never`, `avoid`) onto an "
+    "already-failed prompt. Diffusion and video models attend to negated nouns and degrade.\n"
+    "- Instead, write a concise, clean-slate affirmative replacement `still_prompt` and/or "
+    "`motion_prompt` describing the exact desired visual state, anatomy, lighting, texture, and "
+    "camera choreography positively.\n\n"
+    "VISUAL BIBLE RULE EXTRACTION (`suggested_bible_rule`):\n"
+    "- When diagnosing a recurring style, lighting, framing, skin-texture, shadow, or chirality "
+    "defect that applies beyond a single shot, set `suggested_bible_rule` to ONE short affirmative "
+    "rule (<= 160 chars) so the director can save it to the project Visual Bible in 1 click.\n"
+    "- Leave `suggested_bible_rule` null for purely shot-specific tweaks or rules already present "
+    "in `VISUAL BIBLE RULES`.\n\n"
+    "IN-PLACE STILL REPAIR (`repair_instruction`):\n"
+    "- When a generated hero still has a localized defect (bad hand/fingers, stray hallucinated "
+    "prop, small facial blemish, minor wardrobe snag) while overall composition, identity, and "
+    "lighting are strong, populate `repair_instruction` with a concise targeted edit instruction "
+    "so the director can trigger an in-place frame edit instead of regenerating from scratch.\n\n"
     "STRICT GUARDRAIL:\n"
     "You must ONLY answer questions related to music video generation, filmmaking, visual "
     "direction, audio/lyric alignment, character/duet continuity, ComfyUI workflows, or fixing "
@@ -78,7 +121,7 @@ _CO_DIRECTOR_SYSTEM = (
     "your change will fix it.\n"
     "2. A populated `suggested_fix` object targeting the shot's `shot_id` with the updated "
     "`still_prompt` and/or `motion_prompt` (and optional `framing`, `shot_type`, `setting`, "
-    "`target_asset`)."
+    "`target_asset`, `suggested_bible_rule`, `repair_instruction`)."
 )
 
 _OFF_TOPIC_PATTERNS = re.compile(
@@ -125,10 +168,55 @@ _CREATIVE_DIRECTION_KEYWORDS = re.compile(
     r"candle|candlelight|sunset|sunrise|night|zoom|pan|tilt|crane|tracking|handheld|"
     r"slower|faster|smooth|smoother|tighter|closer|wider|angle|lens|expression|smile|pose|gaze|"
     r"hair|dress|jacket|coat|tone|mood|aesthetic|texture|grain|film|"
+    r"skin|waxy|oily|porcelain|plastic|teeth|eyeline|eyelines|blink|stare|hands|fingers|feet|"
+    r"crowd|chirality|blemish|tells|"
     r"yes|yeah|yep|ok|okay|sure|thanks|thank\s+you|please|go\s+ahead|do\s+it"
     r")\b",
     re.IGNORECASE,
 )
+
+_MAX_BIBLE_RULE_CHARS = 200
+_MAX_REPAIR_INSTRUCTION_CHARS = 2000
+_MAX_SETTING_CHARS = 200
+_MAX_RATIONALE_CHARS = 2000
+_MAX_ATTACHED_IMAGES = 7
+_MAX_CHAR_REF_SHEETS = 2
+
+
+def _sanitize_single_line_text(raw: str | None, *, max_chars: int) -> str | None:
+    """Strip control/bidi characters, collapse whitespace, and cap length."""
+    return sanitize_single_line_text(raw, max_chars=max_chars)
+
+
+def _clamp_multiline_text(raw: str | None, *, max_chars: int) -> str | None:
+    """Strip NUL bytes, trim whitespace, and cap length."""
+    if raw is None:
+        return None
+    cleaned = raw.replace("\x00", "").strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip()
+    return cleaned or None
+
+
+def _sanitize_bible_rule(raw: str | None) -> str | None:
+    return _sanitize_single_line_text(raw, max_chars=_MAX_BIBLE_RULE_CHARS)
+
+
+def _sanitize_repair_instruction(raw: str | None) -> str | None:
+    return _sanitize_single_line_text(raw, max_chars=_MAX_REPAIR_INSTRUCTION_CHARS)
+
+
+def _safe_asset_path(project: Project, relative: str | None) -> Path | None:
+    """Resolve a project-relative media path safely inside ``project.root``."""
+    if not relative or not relative.strip():
+        return None
+    try:
+        resolved = project.path(relative)
+    except (MVDError, ValueError, OSError):
+        return None
+    return resolved if resolved.is_file() else None
 
 
 class _LLMFixSchema(BaseModel):
@@ -141,6 +229,8 @@ class _LLMFixSchema(BaseModel):
     setting: str | None = None
     target_asset: Literal["still", "video", "prompt_only"] = "prompt_only"
     rationale: str = ""
+    suggested_bible_rule: str | None = None
+    repair_instruction: str | None = None
 
 
 class _LLMCoDirectorReply(BaseModel):
@@ -324,6 +414,8 @@ def _build_content_blocks(
                 f"SETS: {', '.join(s.name for s in vb.settings) or 'default'}",
             ]
         )
+        if vb.rules:
+            context_lines.append("VISUAL BIBLE RULES: " + "; ".join(vb.rules[:20]))
         if vb.interpretation is not None:
             interp = vb.interpretation
             motifs = ", ".join(interp.visual_motifs) if interp.visual_motifs else "none"
@@ -418,37 +510,204 @@ def _build_content_blocks(
     blocks.append(text_block("\n".join(context_lines)))
 
     if inspect_media and shot is not None and manifest is not None:
+        attached_paths: set[Path] = set()
+        attached_images = 0
+
+        def _attach_image(label: str, rel_path: str | None) -> bool:
+            nonlocal attached_images
+            if attached_images >= _MAX_ATTACHED_IMAGES:
+                return False
+            resolved = _safe_asset_path(project, rel_path)
+            if resolved is None or resolved in attached_paths:
+                return False
+            try:
+                img_block = image_block(resolved)
+            except (OSError, ValueError, MVDError):
+                return False
+            attached_paths.add(resolved)
+            attached_images += 1
+            blocks.append(text_block(label))
+            blocks.append(img_block)
+            return True
+
+        if shot.type.shows_singer:
+            sheets_attached = 0
+            for char_id, char, wardrobe_state in manifest.visible_characters(shot):
+                if sheets_attached >= _MAX_CHAR_REF_SHEETS:
+                    break
+                ref_set = char.reference_for(wardrobe_state)
+                if ref_set is None:
+                    continue
+                candidate_paths = [
+                    ref_set.sheet,
+                    ref_set.panel("front"),
+                    *ref_set.identity_images(),
+                ]
+                char_name = char.name or char_id or "Lead"
+                char_tag = f"{char_name} ({char_id})" if char_id and char.name else char_name
+                wardrobe_tag = f", wardrobe={wardrobe_state}" if wardrobe_state else ""
+                for ref_rel in candidate_paths:
+                    if not ref_rel:
+                        continue
+                    if _attach_image(
+                        f"LOCKED CHARACTER REFERENCE SHEET FOR {char_tag}{wardrobe_tag}:",
+                        ref_rel,
+                    ):
+                        sheets_attached += 1
+                        break
+
+        if shot.setting:
+            set_design = manifest.visual_bible.find_set(shot.setting)
+            if set_design is not None:
+                angle_tag = f", angle={shot.plate_angle}" if shot.plate_angle else ""
+                for plate_rel in (
+                    set_design.panel(shot.plate_angle),
+                    set_design.plate,
+                    set_design.sheet,
+                ):
+                    if not plate_rel:
+                        continue
+                    if _attach_image(
+                        f"LOCKED SET PLATE FOR '{set_design.name}'{angle_tag}:",
+                        plate_rel,
+                    ):
+                        break
+
         still_attempt = _latest_attempt(shot.still)
         if still_attempt and still_attempt.path:
-            still_path = project.path(still_attempt.path)
-            if still_path.is_file():
-                blocks.append(
-                    text_block(
-                        f"GENERATED STILL IMAGE FOR {shot.id} (attempt #{still_attempt.number}):"
-                    )
-                )
-                blocks.append(image_block(still_path))
+            _attach_image(
+                f"GENERATED STILL IMAGE FOR {shot.id} (attempt #{still_attempt.number}):",
+                still_attempt.path,
+            )
 
         video_attempt = _latest_attempt(shot.video)
-        if video_attempt and video_attempt.path:
-            video_path = project.path(video_attempt.path)
-            if video_path.is_file():
+        if video_attempt and video_attempt.path and attached_images < _MAX_ATTACHED_IMAGES:
+            video_path = _safe_asset_path(project, video_attempt.path)
+            if video_path is not None:
                 with contextlib.suppress(MVDError):
                     frames = media.extract_frames(video_path, 512)
                     if frames:
-                        step = max(1, len(frames) // 3)
-                        sampled = frames[::step][:3]
-                        blocks.append(
-                            text_block(
-                                f"SAMPLED FRAMES FROM GENERATED VIDEO CLIP FOR {shot.id} "
-                                f"(attempt #{video_attempt.number}):"
-                            )
-                        )
+                        remaining = min(3, _MAX_ATTACHED_IMAGES - attached_images)
+                        step = max(1, len(frames) // max(1, remaining))
+                        sampled = frames[::step][:remaining]
+                        frame_blocks: list[ContentBlock] = []
                         for frame in sampled:
-                            blocks.append(image_block(frame))
+                            try:
+                                frame_blocks.append(image_block(frame))
+                            except (OSError, ValueError, MVDError):
+                                continue
+                        if frame_blocks:
+                            blocks.append(
+                                text_block(
+                                    f"SAMPLED FRAMES FROM GENERATED VIDEO CLIP FOR {shot.id} "
+                                    f"(attempt #{video_attempt.number}):"
+                                )
+                            )
+                            blocks.extend(frame_blocks)
+                            attached_images += len(frame_blocks)
 
     blocks.append(text_block(f"DIRECTOR QUESTION / REQUEST:\n{user_message}"))
     return blocks
+
+
+_NEGATIVE_CLAUSE_RE = re.compile(
+    r"\b(?:don't|dont|do\s+not|never|avoid|no|without|zero)\b|"
+    r"^incorporate\s+director\s+note:",
+    re.IGNORECASE,
+)
+
+_DIAGNOSTIC_COMMAND_RE = re.compile(
+    r"^(?:audit|check|inspect|diagnose|review|look\s+at|describe)\b",
+    re.IGNORECASE,
+)
+
+_CLAUSE_CATEGORY_PATTERNS: dict[str, re.Pattern[str]] = {
+    "framing": re.compile(
+        r"\b(?:close[- ]?up|wide|medium[- ]?close|architectural\s+framing|two-shot)\b",
+        re.IGNORECASE,
+    ),
+    "lighting": re.compile(
+        r"\b(?:warm\s+golden|golden-amber|chiaroscuro|rim\s+light|backlighting|neon\s+edge)\b",
+        re.IGNORECASE,
+    ),
+    "skin": re.compile(
+        r"\b(?:skin\s+texture|pores|specular\s+roll-off|waxy|oily|porcelain|plastic\s+skin)\b",
+        re.IGNORECASE,
+    ),
+    "teeth": re.compile(r"\b(?:teeth|lip\s+separation|jaw\s+opening)\b", re.IGNORECASE),
+    "eyeline": re.compile(r"\b(?:eyeline|gaze|catchlights|blinks?|eyelids)\b", re.IGNORECASE),
+    "contact": re.compile(
+        r"\b(?:five-fingered|floor\s+contact|grounded\s+anatomical|floating\s+feet)\b",
+        re.IGNORECASE,
+    ),
+    "props": re.compile(
+        r"\b(?:unobstructed\s+hands|scripted\s+scene\s+objects|stray\s+prop)\b",
+        re.IGNORECASE,
+    ),
+    "shadows": re.compile(
+        r"\b(?:contact\s+shadows|motivated\s+key\s+light)\b",
+        re.IGNORECASE,
+    ),
+    "crowd": re.compile(
+        r"\b(?:background\s+extras|asynchronous\s+independent\s+background)\b",
+        re.IGNORECASE,
+    ),
+    "chirality": re.compile(
+        r"\b(?:left-to-right|chirality|spatial\s+orientation)\b",
+        re.IGNORECASE,
+    ),
+    "motion": re.compile(
+        r"\b(?:camera\s+push-in|dolly\s+glide|beat-synced\s+camera|"
+        r"facing\s+directly\s+toward\s+the\s+lens)\b",
+        re.IGNORECASE,
+    ),
+}
+
+
+def _rewrite_prompt_cleanly(
+    base_prompt: str,
+    replacements: list[tuple[str | None, str]],
+) -> str:
+    """Replace redundant/negative clauses cleanly instead of stacking phrases."""
+    raw_clauses = [
+        part.strip().rstrip(".")
+        for part in re.split(r"\.\s+|\.$", base_prompt.strip())
+        if part.strip()
+    ]
+    replaced_categories = {cat for cat, _ in replacements if cat is not None}
+
+    kept: list[str] = []
+    seen_lower: set[str] = set()
+    for idx, clause in enumerate(raw_clauses):
+        if _NEGATIVE_CLAUSE_RE.search(clause):
+            continue
+        if idx > 0 and any(
+            (pattern := _CLAUSE_CATEGORY_PATTERNS.get(cat)) is not None and pattern.search(clause)
+            for cat in replaced_categories
+        ):
+            continue
+        key = clause.casefold()
+        if key not in seen_lower:
+            seen_lower.add(key)
+            kept.append(clause)
+
+    for _cat, addition in replacements:
+        cleaned = addition.strip().rstrip(".")
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key not in seen_lower and all(key not in existing.casefold() for existing in kept):
+            seen_lower.add(key)
+            kept.append(cleaned)
+
+    if not kept:
+        return base_prompt.strip()
+    return ". ".join(kept) + "."
+
+
+def _rule_exists_in_bible(manifest: Manifest, candidate: str) -> bool:
+    key = candidate.strip().rstrip(".").casefold()
+    return any(r.strip().rstrip(".").casefold() == key for r in manifest.visual_bible.rules)
 
 
 def _synthesize_local_co_director_reply(
@@ -575,6 +834,32 @@ def _synthesize_local_co_director_reply(
         "static",
         "bad",
         "wrong",
+        "audit",
+        "tell",
+        "tells",
+        "teeth",
+        "eyeline",
+        "cross-eye",
+        "blink",
+        "stare",
+        "floating",
+        "clipping",
+        "hand",
+        "finger",
+        "crowd",
+        "clone",
+        "shadow",
+        "waxy",
+        "oily",
+        "plastic",
+        "porcelain",
+        "skin",
+        "chirality",
+        "flipped",
+        "mirror",
+        "stray",
+        "hallucinated",
+        "blemish",
     )
     wants_fix = any(kw in lower for kw in fix_triggers)
 
@@ -591,9 +876,20 @@ def _synthesize_local_co_director_reply(
     new_framing: Framing = target.framing
     new_type: ShotType = target.type
     new_setting: str = target.setting
-    still_additions: list[str] = []
-    motion_additions: list[str] = []
+    still_replacements: list[tuple[str | None, str]] = []
+    motion_replacements: list[tuple[str | None, str]] = []
     rationale_notes: list[str] = []
+    suggested_bible_rule: str | None = None
+    repair_instruction: str | None = None
+    localized_still_defect = False
+
+    def _propose_rule(rule: str) -> None:
+        nonlocal suggested_bible_rule
+        if suggested_bible_rule is not None:
+            return
+        sanitized = _sanitize_bible_rule(rule)
+        if sanitized and not _rule_exists_in_bible(manifest, sanitized):
+            suggested_bible_rule = sanitized
 
     tight_cues = (
         "close up",
@@ -607,13 +903,19 @@ def _synthesize_local_co_director_reply(
     )
     if any(w in lower for w in tight_cues):
         new_framing = Framing.CLOSE_UP
-        still_additions.append(
-            "Tight close-up framing on the singer's face, unobstructed mouth and clear "
-            "catchlights in the eyes"
+        still_replacements.append(
+            (
+                "framing",
+                "Tight close-up framing on the singer's face, unobstructed mouth and clear "
+                "catchlights in the eyes",
+            )
         )
-        motion_additions.append(
-            "Keep the singer facing directly toward the lens with minimal head turn so "
-            "lip-sync stays locked to the vocal stem"
+        motion_replacements.append(
+            (
+                "motion",
+                "Keep the singer facing directly toward the lens with minimal head turn so "
+                "lip-sync stays locked to the vocal stem",
+            )
         )
         rationale_notes.append(
             "Tightened framing to `close_up` and stabilized head orientation so the lip-sync "
@@ -621,8 +923,11 @@ def _synthesize_local_co_director_reply(
         )
     elif "wide" in lower or "establish" in lower:
         new_framing = Framing.WIDE if target.type is not ShotType.LIPSYNC else Framing.MEDIUM_CLOSE
-        still_additions.append(
-            "Expansive architectural framing showcasing the full depth of the environment"
+        still_replacements.append(
+            (
+                "framing",
+                "Expansive architectural framing showcasing the full depth of the environment",
+            )
         )
         rationale_notes.append(
             f"Adjusted framing to `{new_framing.value}` to emphasize environment scale."
@@ -631,13 +936,19 @@ def _synthesize_local_co_director_reply(
     if any(w in lower for w in ("duet", "both singers", "two-shot", "two shot", "partner")):
         if new_framing is Framing.CLOSE_UP:
             new_framing = Framing.MEDIUM_CLOSE
-        still_additions.append(
-            "Balanced two-shot composition with primary vocalist in sharp foreground focus "
-            "and duet partner visible in mid-ground profile"
+        still_replacements.append(
+            (
+                "framing",
+                "Balanced two-shot composition with primary vocalist in sharp foreground focus "
+                "and duet partner visible in mid-ground profile",
+            )
         )
-        motion_additions.append(
-            "Primary vocalist sings the lead phrase to camera while duet partner reacts "
-            "naturally without competing mouth movement"
+        motion_replacements.append(
+            (
+                "motion",
+                "Primary vocalist sings the lead phrase to camera while duet partner reacts "
+                "naturally with poised closed-lip listening",
+            )
         )
         rationale_notes.append(
             "Staged a clear duet composition separating primary singer mouth motion from "
@@ -648,20 +959,30 @@ def _synthesize_local_co_director_reply(
         new_type = ShotType.BROLL
     elif any(w in lower for w in ("b-roll", "broll", "no singer", "empty set", "instrumental")):
         new_type = ShotType.BROLL
-        still_additions.append(
-            "Atmospheric environment shot with no performer on camera, sharp mid-depth detail"
+        still_replacements.append(
+            (
+                "framing",
+                "Atmospheric empty environment shot showcasing crisp architectural and mid-depth "
+                "detail",
+            )
         )
-        motion_additions.append(
-            "Smooth kinematic dolly glide through the space with subtle ambient light movement"
+        motion_replacements.append(
+            (
+                "motion",
+                "Smooth kinematic dolly glide through the space with subtle ambient light movement",
+            )
         )
         rationale_notes.append("Converted shot to `broll` to cut away from the singer.")
     elif "not singing" in lower or "performance" in lower:
         new_type = ShotType.PERFORMANCE
-        motion_additions.append(
-            "Performer moves expressively to the beat with lips closed (not singing)"
+        motion_replacements.append(
+            (
+                "motion",
+                "Performer moves expressively to the beat with relaxed closed lips",
+            )
         )
         rationale_notes.append(
-            "Switched to `performance` mode (lips closed) to avoid lip-sync mismatch."
+            "Switched to `performance` mode (lips closed) to maintain vocal timing accuracy."
         )
 
     if any(
@@ -677,79 +998,269 @@ def _synthesize_local_co_director_reply(
             "intense",
         )
     ):
-        still_additions.append(
-            "High-energy composition with vibrant backlighting, crisp specular highlights, "
-            "and dynamic diagonal framing"
+        still_replacements.append(
+            (
+                "lighting",
+                "High-energy composition with vibrant backlighting, crisp specular highlights, "
+                "and dynamic diagonal framing",
+            )
         )
-        motion_additions.append(
-            "Energetic beat-synced camera push-in with brisk kinetic motion and pulsing "
-            "light accents"
+        motion_replacements.append(
+            (
+                "motion",
+                "Energetic beat-synced camera push-in with brisk kinetic motion and pulsing "
+                "light accents",
+            )
         )
         rationale_notes.append(
             "Boosted visual energy with high-contrast lighting and kinetic beat-synced "
             "camera motion."
         )
 
+    global_rule_cue = any(
+        w in lower
+        for w in ("rule", "bible", "all shots", "every shot", "always", "across", "consistent")
+    )
+
     if any(w in lower for w in ("warm", "warmer", "golden", "sunset", "amber")):
-        still_additions.append("Warm golden-amber key light with soft glowing rim highlights")
+        still_replacements.append(
+            ("lighting", "Warm golden-amber key light with soft glowing rim highlights")
+        )
         rationale_notes.append("Shifted lighting palette toward warm golden-amber tones.")
-    elif any(w in lower for w in ("dark", "darker", "moody", "noir", "shadow")):
-        still_additions.append(
-            "Deep moody chiaroscuro shadows with subtle rim-lit silhouette contrast"
+        if global_rule_cue or "lighting" in lower:
+            _propose_rule(
+                "Use warm golden-amber key lighting with soft motivated rim highlights across "
+                "matching scenes."
+            )
+    elif any(w in lower for w in ("dark", "darker", "moody", "noir")):
+        still_replacements.append(
+            (
+                "lighting",
+                "Deep moody chiaroscuro shadows with subtle rim-lit silhouette contrast",
+            )
         )
         rationale_notes.append("Deepened shadows and contrast for a moodier atmosphere.")
+        if global_rule_cue or "lighting" in lower:
+            _propose_rule(
+                "Hold deep moody chiaroscuro contrast with motivated rim-lit subject separation."
+            )
 
     if any(w in lower for w in ("neon", "rim light", "rim lighting", "cyberpunk")):
-        still_additions.append("Crisp neon edge rim lighting reflecting off wet surfaces")
+        still_replacements.append(
+            ("lighting", "Crisp neon edge rim lighting reflecting off wet surfaces")
+        )
         rationale_notes.append("Added crisp neon rim-light accents.")
+        if global_rule_cue:
+            _propose_rule(
+                "Keep crisp motivated neon rim lighting reflecting cleanly across damp surfaces."
+            )
 
-    cleaned_user_direction = re.sub(
+    # Forensic multi-tell diagnostics (clean affirmative replacements + global rule extraction)
+    if any(w in lower for w in ("waxy", "oily", "plastic", "porcelain", "skin")):
+        still_replacements.append(
+            (
+                "skin",
+                "Natural matte skin texture with visible pores, subtle facial micro-texture, "
+                "and soft realistic specular roll-off",
+            )
+        )
+        rationale_notes.append(
+            "Replaced waxy/plastic skin finish with affirmative natural matte pore texture."
+        )
+        _propose_rule(
+            "Render natural matte skin texture with visible pores and soft realistic specular "
+            "roll-off."
+        )
+
+    if "teeth" in lower:
+        if new_framing is Framing.MEDIUM:
+            new_framing = Framing.MEDIUM_CLOSE
+        still_replacements.append(
+            (
+                "teeth",
+                "Subtle natural lip separation with individually defined, softly shaded teeth",
+            )
+        )
+        motion_replacements.append(
+            (
+                "teeth",
+                "Natural relaxed mouth articulation with restrained jaw opening on vowels",
+            )
+        )
+        rationale_notes.append(
+            "Addressed medium-shot teeth collapse with defined shading and restrained articulation."
+        )
+
+    if any(w in lower for w in ("eyeline", "eyelines", "cross-eye", "blink", "stare")):
+        still_replacements.append(
+            (
+                "eyeline",
+                "Aligned natural gaze with crisp symmetrical catchlights and relaxed eyelids",
+            )
+        )
+        motion_replacements.append(
+            (
+                "eyeline",
+                "Steady eyeline locked to a single focal point with natural periodic blinks",
+            )
+        )
+        rationale_notes.append(
+            "Anchored eyeline alignment and natural periodic blinking across frames."
+        )
+
+    if any(
+        w in lower for w in ("hand", "hands", "finger", "fingers", "floating", "feet", "clipping")
+    ):
+        still_replacements.append(
+            (
+                "contact",
+                "Grounded anatomical posture with natural five-fingered hands and solid floor "
+                "contact",
+            )
+        )
+        rationale_notes.append(
+            "Enforced grounded contact physics and clean five-fingered hand anatomy."
+        )
+        localized_still_defect = True
+        if still_attempt is not None and repair_instruction is None:
+            repair_instruction = (
+                "Refine hand anatomy, finger count, and grounded contact physics in place while "
+                "preserving face identity, framing, and lighting."
+            )
+
+    if any(
+        w in lower
+        for w in ("stray", "hallucinated", "extra prop", "microphone", "blemish", "handheld prop")
+    ):
+        still_replacements.append(
+            (
+                "props",
+                "Clean unobstructed hands holding only the scripted scene objects",
+            )
+        )
+        rationale_notes.append(
+            "Cleared unintended handheld props and isolated localized blemishes."
+        )
+        localized_still_defect = True
+        if still_attempt is not None:
+            repair_instruction = (
+                "Remove the stray unintended prop or facial blemish in place while keeping the "
+                "performer, wardrobe, composition, and lighting intact."
+            )
+
+    if any(w in lower for w in ("shadow", "shadows")):
+        still_replacements.append(
+            (
+                "shadows",
+                "Physically grounded contact shadows aligned with a single motivated key light "
+                "direction",
+            )
+        )
+        rationale_notes.append("Anchored contact shadows to a single motivated key light source.")
+        _propose_rule(
+            "Maintain motivated directional key lighting with physically grounded contact shadows."
+        )
+
+    if any(w in lower for w in ("crowd", "clone", "cloned", "lockstep")):
+        still_replacements.append(
+            (
+                "crowd",
+                "Varied background extras in distinct silhouettes, wardrobe, and staggered depth",
+            )
+        )
+        motion_replacements.append(
+            (
+                "crowd",
+                "Asynchronous independent background movement with natural timing variation",
+            )
+        )
+        rationale_notes.append(
+            "Broke up cloned crowd regularity with varied silhouettes and asynchronous motion."
+        )
+
+    if any(w in lower for w in ("chirality", "flipped", "left/right", "left-right", "mirror")):
+        still_replacements.append(
+            (
+                "chirality",
+                "Consistent left-to-right spatial orientation matching the locked character "
+                "reference sheet",
+            )
+        )
+        rationale_notes.append(
+            "Locked left-to-right chirality to match the character reference sheet."
+        )
+        _propose_rule(
+            "Preserve consistent left-to-right chirality matching the locked character reference "
+            "sheet across cuts."
+        )
+
+    if "camera" in lower and (
+        global_rule_cue or any(w in lower for w in ("smooth", "steady", "push-in", "dolly"))
+    ):
+        motion_replacements.append(
+            (
+                "motion",
+                "Smooth continuous single-take camera push-in with steady framing and temporal "
+                "lighting stability",
+            )
+        )
+        _propose_rule(
+            "Keep camera choreography to one continuous motivated dolly or slow push-in per shot."
+        )
+
+    raw_user_direction = re.sub(
         r"^(?:i\s+don'?t\s+like\s+this\s+(?:scene|shot|clip|video|still)[,.]?\s*|"
         r"describe\s+how\s+it\s+looks\s+(?:and\s+)?|"
         r"please\s+|can\s+you\s+|fix\s+(?:it|this\s+shot|this\s+scene)\s*(?:by|to|with)?\s*)+",
         "",
-        user_message.strip(),
+        _sanitize_single_line_text(user_message, max_chars=2000) or "",
         flags=re.IGNORECASE,
+    )
+    cleaned_user_direction = (
+        _sanitize_single_line_text(raw_user_direction, max_chars=2000) or ""
     ).strip(" .")
 
     is_question = cleaned_user_direction.endswith("?") or bool(
         re.match(r"^(?:how|what|why|could|should|would)\b", cleaned_user_direction, re.IGNORECASE)
     )
-    if cleaned_user_direction and not is_question:
-        still_additions.append(cleaned_user_direction)
-        motion_additions.append(f"Incorporate director note: {cleaned_user_direction}")
+    has_negative_phrasing = bool(_NEGATIVE_CLAUSE_RE.search(cleaned_user_direction))
+    is_diagnostic_command = bool(_DIAGNOSTIC_COMMAND_RE.match(cleaned_user_direction))
+    if (
+        cleaned_user_direction
+        and not is_question
+        and not has_negative_phrasing
+        and not is_diagnostic_command
+    ):
+        still_replacements.append((None, cleaned_user_direction))
+        motion_replacements.append((None, cleaned_user_direction))
         rationale_notes.append(
             f"Integrated your custom visual guidance ({cleaned_user_direction!r})."
         )
 
-    if not still_additions:
-        still_additions.append(
-            "Enhanced chiaroscuro key lighting, tack-sharp focus on the subject, rich "
-            "anamorphic depth of field"
+    if not still_replacements:
+        still_replacements.append(
+            (
+                "lighting",
+                "Enhanced chiaroscuro key lighting, tack-sharp focus on the subject, rich "
+                "anamorphic depth of field",
+            )
         )
-    if not motion_additions:
-        motion_additions.append(
-            "Smooth, continuous single-take camera push-in with natural performer movement "
-            "and zero flicker"
+    if not motion_replacements:
+        motion_replacements.append(
+            (
+                "motion",
+                "Smooth, continuous single-take camera push-in with natural performer movement "
+                "and steady temporal lighting",
+            )
         )
 
-    base_still = target.still_prompt.rstrip(".")
-    base_motion = target.motion_prompt.rstrip(".")
-    new_still_parts = [a for a in still_additions if a.lower() not in base_still.lower()]
-    new_motion_parts = [a for a in motion_additions if a.lower() not in base_motion.lower()]
-    updated_still = (
-        f"{base_still}. {'. '.join(new_still_parts)}.".replace("..", ".")
-        if new_still_parts
-        else f"{base_still}."
-    )
-    updated_motion = (
-        f"{base_motion}. {'. '.join(new_motion_parts)}.".replace("..", ".")
-        if new_motion_parts
-        else f"{base_motion}."
-    )
+    updated_still = _rewrite_prompt_cleanly(target.still_prompt, still_replacements)
+    updated_motion = _rewrite_prompt_cleanly(target.motion_prompt, motion_replacements)
 
-    video_cues = ("video", "clip", "motion", "lipsync", "lip-sync", "flicker")
-    if video_attempt is not None or any(w in lower for w in video_cues):
+    video_cues = ("video", "clip", "motion", "lipsync", "lip-sync", "flicker", "blink", "crowd")
+    if not localized_still_defect and (
+        video_attempt is not None or any(w in lower for w in video_cues)
+    ):
         target_asset: Literal["still", "video", "prompt_only"] = (
             "video" if video_attempt is not None else "prompt_only"
         )
@@ -759,7 +1270,8 @@ def _synthesize_local_co_director_reply(
         target_asset = "prompt_only"
 
     rationale = " ".join(rationale_notes) or (
-        "Refined still and motion prompts with clearer lighting, framing, and motion stability."
+        "Refined still and motion prompts with clean affirmative lighting, framing, and motion "
+        "stability."
     )
 
     reply_md = (
@@ -767,9 +1279,9 @@ def _synthesize_local_co_director_reply(
         + "\n".join(visual_desc_parts)
         + "\n\n### Proposed Fix\n"
         + f"{rationale}\n\n"
-        + "I've prepared the updated `still_prompt` and `motion_prompt` below. You can click "
-        "**Apply Prompt Fix** to update `manifest.json` or **Apply & Regenerate** to re-render "
-        "the shot immediately."
+        + "I've prepared a clean-slate affirmative update to `still_prompt` and `motion_prompt` "
+        "below. You can click **Apply Prompt Fix** to update `manifest.json` or "
+        "**Apply & Redo** to re-render the shot immediately."
     )
 
     return _LLMCoDirectorReply(
@@ -784,6 +1296,8 @@ def _synthesize_local_co_director_reply(
             setting=new_setting,
             target_asset=target_asset,
             rationale=rationale,
+            suggested_bible_rule=suggested_bible_rule,
+            repair_instruction=repair_instruction,
         ),
     )
 
@@ -847,6 +1361,12 @@ def apply_shot_fix(
             detail="Project has no manifest yet. Generate prompts first.",
         )
 
+    cleaned_repair = _sanitize_repair_instruction(req.repair_instruction)
+    cleaned_bible_rule = _sanitize_bible_rule(req.suggested_bible_rule)
+    will_repair_still = (
+        req.regenerate_now and req.target_asset == "still" and cleaned_repair is not None
+    )
+
     still_changed = False
     video_changed = False
     with project.edit_manifest() as manifest:
@@ -857,6 +1377,14 @@ def apply_shot_fix(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Shot '{req.shot_id}' not found in manifest.",
             ) from exc
+
+        if req.shot_type is not None:
+            service.validate_shot_type_for_style(req.shot_type, project.config.planning.video_style)
+        if will_repair_still and shot.still.active_attempt() is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Shot '{req.shot_id}' does not have a generated still to repair.",
+            )
 
         if req.still_prompt is not None and req.still_prompt.strip():
             cleaned_still = req.still_prompt.strip()
@@ -875,8 +1403,6 @@ def apply_shot_fix(
             shot.framing = req.framing
             still_changed = True
             video_changed = True
-        if req.shot_type is not None:
-            service.validate_shot_type_for_style(req.shot_type, project.config.planning.video_style)
         if req.shot_type is not None and req.shot_type != shot.type:
             shot.type = req.shot_type
             if req.shot_type is ShotType.BROLL:
@@ -889,6 +1415,12 @@ def apply_shot_fix(
                 still_changed = True
                 video_changed = True
             shot.setting = cleaned_setting
+        if (
+            cleaned_bible_rule is not None
+            and not _rule_exists_in_bible(manifest, cleaned_bible_rule)
+            and len(manifest.visual_bible.rules) < MAX_LIST_ITEMS
+        ):
+            manifest.visual_bible.rules.append(cleaned_bible_rule)
 
         has_any_stills = any(s.still.attempts for s in manifest.shots)
         stills_only = service.uses_stills_only(manifest, project.config)
@@ -904,6 +1436,13 @@ def apply_shot_fix(
                 prompt_override=req.motion_prompt,
                 regenerate_now=True,
                 clear_director_note=True,
+            )
+        if will_repair_still and cleaned_repair is not None:
+            return service.repair_project_still(
+                project_id=project_id,
+                shot_id=req.shot_id,
+                instruction=cleaned_repair,
+                prompt_override=req.still_prompt,
             )
         if req.target_asset == "still" or (req.target_asset == "video" and stills_only):
             return service.review_project_still(
@@ -1078,7 +1617,12 @@ def chat_with_co_director(
             )
 
     suggested_fix: SuggestedShotFix | None = None
-    if llm_reply.on_topic and llm_reply.suggested_fix is not None and manifest is not None:
+    if (
+        llm_reply.on_topic
+        and llm_reply.suggested_fix is not None
+        and manifest is not None
+        and manifest.shots
+    ):
         raw_fix = llm_reply.suggested_fix
         fix_shot_id = raw_fix.shot_id
         try:
@@ -1087,13 +1631,16 @@ def chat_with_co_director(
             fix_shot_id = target_shot.id if target_shot else manifest.shots[0].id
         suggested_fix = SuggestedShotFix(
             shot_id=fix_shot_id,
-            still_prompt=raw_fix.still_prompt,
-            motion_prompt=raw_fix.motion_prompt,
+            still_prompt=_clamp_multiline_text(raw_fix.still_prompt, max_chars=MAX_PROMPT_CHARS),
+            motion_prompt=_clamp_multiline_text(raw_fix.motion_prompt, max_chars=MAX_PROMPT_CHARS),
             framing=raw_fix.framing,
             shot_type=raw_fix.shot_type,
-            setting=raw_fix.setting,
+            setting=_sanitize_single_line_text(raw_fix.setting, max_chars=_MAX_SETTING_CHARS),
             target_asset=raw_fix.target_asset,
-            rationale=raw_fix.rationale,
+            rationale=_clamp_multiline_text(raw_fix.rationale, max_chars=_MAX_RATIONALE_CHARS)
+            or "",
+            suggested_bible_rule=_sanitize_bible_rule(raw_fix.suggested_bible_rule),
+            repair_instruction=_sanitize_repair_instruction(raw_fix.repair_instruction),
         )
 
     applied = False

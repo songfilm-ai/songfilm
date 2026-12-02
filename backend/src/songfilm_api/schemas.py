@@ -74,6 +74,31 @@ def _accept_optional_do_not_show_alias(data: Any) -> Any:
 _BIDI_CONTROL_CHARS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
+def sanitize_single_line_text(raw: str | None, *, max_chars: int | None = None) -> str | None:
+    """Strip NUL/C0/C1/newline/bidi controls, collapse whitespace, and optionally cap length."""
+    if raw is None:
+        return None
+    normalized = (
+        raw.replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\t", " ")
+        .replace("\x85", " ")
+        .replace("\u2028", " ")
+        .replace("\u2029", " ")
+    )
+    cleaned_chars = [
+        ch
+        for ch in normalized
+        if not (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or ch in _BIDI_CONTROL_CHARS)
+    ]
+    collapsed = " ".join("".join(cleaned_chars).split())
+    if not collapsed:
+        return None
+    if max_chars is not None and len(collapsed) > max_chars:
+        collapsed = collapsed[:max_chars].rstrip()
+    return collapsed or None
+
+
 def validate_exclusions_list(value: Any) -> list[str]:
     cleaned = normalize_exclusions(value)
     if len(cleaned) > MAX_LIST_ITEMS:
@@ -310,6 +335,7 @@ class ShotPromptUpdate(StrictSchema):
     camera_path_zoom: float | None = Field(default=None, gt=1.0, le=3.0, allow_inf_nan=False)
     sfx_gain_db: float | None = Field(default=None, ge=-40.0, le=24.0, allow_inf_nan=False)
     sfx_duck_db: float | None = Field(default=None, ge=-40.0, le=0.0, allow_inf_nan=False)
+    lock_mouth: bool | None = None
 
     @field_validator("characters")
     @classmethod
@@ -422,6 +448,18 @@ class VisualBibleUpdate(StrictSchema):
     @classmethod
     def _clean_exclusions(cls, value: Any) -> list[str] | None:
         return None if value is None else validate_exclusions_list(value)
+
+    @field_validator("rules")
+    @classmethod
+    def _clean_rules(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for item in value:
+            sanitized = sanitize_single_line_text(item, max_chars=1000)
+            if sanitized:
+                cleaned.append(sanitized)
+        return cleaned
 
     @field_validator("props")
     @classmethod
@@ -590,6 +628,7 @@ class GenerateVideosRequest(StrictSchema):
     chapter_id: str | None = Field(default=None, max_length=64)
     chapters: list[str] | None = None
     draft: bool = True
+    canary: bool = False
 
 
 class ApproveBatchRequest(StrictSchema):
@@ -727,6 +766,8 @@ class SuggestedShotFix(BaseModel):
     setting: str | None = None
     target_asset: Literal["still", "video", "prompt_only"] = "prompt_only"
     rationale: str = ""
+    suggested_bible_rule: str | None = None
+    repair_instruction: str | None = None
 
 
 class AssistantChatRequest(StrictSchema):
@@ -738,14 +779,25 @@ class AssistantChatRequest(StrictSchema):
 
 class ApplySuggestedFixRequest(StrictSchema):
     shot_id: str = Field(min_length=1, max_length=64)
-    still_prompt: str | None = Field(default=None, max_length=4000)
-    motion_prompt: str | None = Field(default=None, max_length=4000)
+    still_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    motion_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
     framing: Framing | None = None
     shot_type: ShotType | None = None
     setting: str | None = Field(default=None, max_length=200)
     target_asset: Literal["still", "video", "prompt_only"] = "prompt_only"
     regenerate_now: bool = False
     rationale: str = Field(default="", max_length=2000)
+    suggested_bible_rule: str | None = Field(default=None, max_length=200)
+    repair_instruction: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("suggested_bible_rule", "repair_instruction")
+    @classmethod
+    def _reject_nul_bytes(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError(
+                "Suggested bible rules and repair instructions must not contain NUL bytes."
+            )
+        return value
 
 
 class ChatMessageOut(BaseModel):
@@ -835,6 +887,9 @@ VocalsMode = Literal["auto", "solo", "multi"]
 AudioListenMode = Literal["auto", "always", "never"]
 VideoEncoder = Literal["libx264", "auto", "h264_nvenc", "h264_videotoolbox"]
 ReferenceNotation = Literal["prose", "tags"]
+ReferenceBackground = Literal["white", "grey"]
+ReferenceLayout = Literal["row", "grid", "columns", "headless_3panel"]
+LetterboxAspect = Literal["none", "21:9", "2.39:1"]
 LlmErrorKind = Literal["", "auth", "quota", "rate_limit", "not_found", "unreachable", "error"]
 MixVisualSource = Literal["clips", "stills"]
 MixLoopBlend = Literal["xfade", "smoothstep"]
@@ -878,6 +933,8 @@ class PipelineSettings(BaseModel):
     # Planning & slicing
     vocals: VocalsMode = "auto"
     closeup_face_panel: bool = False
+    reference_background: ReferenceBackground = "white"
+    reference_layout: ReferenceLayout = "row"
     llm_stream: bool = False
     llm_max_tokens: int | None = None
     phrase_dp_slicing: bool = False
@@ -900,6 +957,7 @@ class PipelineSettings(BaseModel):
     transition_seconds: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     color_grade: ColorGradePreset = "none"
     film_grain: float = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
+    letterbox_aspect: LetterboxAspect = "none"
     color_drift_correction: bool = False
     strip_metadata: bool = True
     encoder: VideoEncoder = "libx264"
@@ -931,6 +989,11 @@ class PipelineSettings(BaseModel):
     reference_notation: ReferenceNotation = "prose"
     lipsync_workflow: str | None = None
     upscale_workflow: str | None = None
+    hero_video_workflow: str | None = None
+    broll_video_workflow: str | None = None
+    plates_image_workflow: str | None = None
+    draft_video_workflow: str | None = None
+    skin_fix_workflow: str | None = None
     i2v_fps: int | None = Field(default=None, ge=1, le=60)
     nag_enabled: bool = False
     cache_enabled: bool = False
@@ -955,6 +1018,8 @@ class PipelineSettings(BaseModel):
 class UpdatePipelineSettingsRequest(StrictSchema):
     vocals: VocalsMode | None = None
     closeup_face_panel: bool | None = None
+    reference_background: ReferenceBackground | None = None
+    reference_layout: ReferenceLayout | None = None
     llm_stream: bool | None = None
     llm_max_tokens: int | None = Field(default=None, ge=256, le=200000)
     phrase_dp_slicing: bool | None = None
@@ -978,6 +1043,7 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     transition_seconds: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     color_grade: ColorGradePreset | None = None
     film_grain: float | None = Field(default=None, ge=0.0, le=25.0, allow_inf_nan=False)
+    letterbox_aspect: LetterboxAspect | None = None
     color_drift_correction: bool | None = None
     strip_metadata: bool | None = None
     encoder: VideoEncoder | None = None
@@ -1010,6 +1076,11 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     reference_notation: ReferenceNotation | None = None
     lipsync_workflow: str | None = Field(default=None, max_length=140)
     upscale_workflow: str | None = Field(default=None, max_length=140)
+    hero_video_workflow: str | None = Field(default=None, max_length=140)
+    broll_video_workflow: str | None = Field(default=None, max_length=140)
+    plates_image_workflow: str | None = Field(default=None, max_length=140)
+    draft_video_workflow: str | None = Field(default=None, max_length=140)
+    skin_fix_workflow: str | None = Field(default=None, max_length=140)
     i2v_fps: int | None = Field(default=None, ge=1, le=60)
     nag_enabled: bool | None = None
     cache_enabled: bool | None = None
@@ -1323,6 +1394,14 @@ class WorkflowCapabilitiesOut(BaseModel):
     available_workflows: list[str] = Field(default_factory=list)
 
 
+class TurnaroundQCOut(BaseModel):
+    """Vision QC sidecar summary for a character turnaround reference video."""
+
+    passed: bool
+    score: float = 0.0
+    issues: list[str] = Field(default_factory=list)
+
+
 class ProjectDetail(BaseModel):
     id: str
     title: str
@@ -1371,6 +1450,7 @@ class ProjectDetail(BaseModel):
     still_chosen_at: dict[str, str] = Field(default_factory=dict)
     composed_prompts: dict[str, ComposedShotPrompts] = Field(default_factory=dict)
     reference_candidates: list[str] = Field(default_factory=list)
+    turnaround_qc: dict[str, TurnaroundQCOut] = Field(default_factory=dict)
     plate_candidates: list[str] = Field(default_factory=list)
     prop_candidates: list[str] = Field(default_factory=list)
     opening_shot_ids: list[str] = Field(default_factory=list)
@@ -1389,7 +1469,29 @@ class ProjectDetail(BaseModel):
             shot_obj = shots_by_id.get(shot_dict.get("id"))
             if shot_obj is not None:
                 shot_dict["is_opening"] = shot_obj.is_opening_at(opening_seconds)
+        if self.turnaround_qc:
+            self._attach_turnaround_qc(data)
         return data
+
+    def _attach_turnaround_qc(self, manifest_data: dict[str, Any]) -> None:
+        def _inject_refs(char_dict: Any) -> None:
+            if not isinstance(char_dict, dict):
+                return
+            refs = char_dict.get("references")
+            if not isinstance(refs, dict):
+                return
+            for ref_dict in refs.values():
+                if not isinstance(ref_dict, dict):
+                    continue
+                vid_path = ref_dict.get("video")
+                if isinstance(vid_path, str) and vid_path in self.turnaround_qc:
+                    ref_dict["turnaround_qc"] = self.turnaround_qc[vid_path].model_dump(mode="json")
+
+        _inject_refs(manifest_data.get("character"))
+        chars = manifest_data.get("characters")
+        if isinstance(chars, dict):
+            for ch in chars.values():
+                _inject_refs(ch)
 
 
 class TuneResultOut(BaseModel):

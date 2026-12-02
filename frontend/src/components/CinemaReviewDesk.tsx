@@ -323,6 +323,27 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
     }
   };
 
+  /** Render 1 representative hero shot first to validate framing, likeness, and motion. */
+  const handleGenerateCanary = async () => {
+    if (phase !== "videos" || shots.length === 0) return;
+    setError(null);
+    setGeneratingAll(true);
+    try {
+      if (!project.video_prompts_approved) {
+        await api.approveVideoPrompts(project.id);
+      }
+      const updated = await api.generateVideos(project.id, {
+        canary: true,
+        draft: draftMode,
+      });
+      onUpdated(updated, false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to generate canary test clip");
+    } finally {
+      setGeneratingAll(false);
+    }
+  };
+
   /** Render just this shot's first still / clip (the empty-preview button). */
   const handleGenerateShot = async (shot: Shot) => {
     setError(null);
@@ -700,6 +721,18 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
           <span className="text-xs font-mono text-[#A8A095]">
             {approvedCount}/{shots.length} approved
           </span>
+          {phase === "videos" && shots.length > 0 && (
+            <button
+              type="button"
+              disabled={generationRunning}
+              onClick={() => void handleGenerateCanary()}
+              title="Generate 1 representative hero shot first to check likeness, framing, and motion before batch rendering."
+              className="px-3.5 py-1.5 rounded-xl bg-[#26231F] hover:bg-[#332F29] border border-[#2DD4BF]/50 text-[#6CE5D7] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Film className="w-3.5 h-3.5" />
+              Test 1 Shot (Canary)
+            </button>
+          )}
           {pendingLipsyncIds.length > 0 && (
             <button
               type="button"
@@ -1508,6 +1541,120 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                         <span>Un-approve the picture when the sketch changes</span>
                       </label>
                     </div>
+                  </div>
+                )}
+
+                {phase === "videos" && (
+                  <div className="pt-3 border-t border-[#2E2B26] space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-[#E6DFD3] flex items-center gap-1.5">
+                        <Film className="w-3.5 h-3.5 text-[#2DD4BF]" />
+                        Choreography driving video (optional)
+                      </span>
+                      {selectedShot.driving_video ? (
+                        <button
+                          type="button"
+                          disabled={generationRunning}
+                          onClick={async () => {
+                            setError(null);
+                            try {
+                              const upd = await api.deleteDrivingVideo(project.id, selectedShot.id);
+                              onUpdated(upd, false);
+                            } catch (err) {
+                              setError(
+                                err instanceof Error
+                                  ? err.message
+                                  : "Failed to remove driving video"
+                              );
+                            }
+                          }}
+                          className="text-[#E5534B] hover:text-[#F6A6A1] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3 h-3" /> Remove
+                        </button>
+                      ) : (
+                        <label
+                          className={`font-semibold inline-flex items-center gap-1 ${
+                            generationRunning
+                              ? "text-[#7D766D] opacity-50 cursor-not-allowed"
+                              : "text-[#2DD4BF] hover:text-[#6CE5D7] cursor-pointer"
+                          }`}
+                        >
+                          <Upload className="w-3 h-3" /> Upload driving video
+                          <input
+                            type="file"
+                            disabled={generationRunning}
+                            accept=".mp4,.mov,.webm,.mkv,video/mp4,video/quicktime,video/webm,video/x-matroska"
+                            className="hidden"
+                            onChange={async (e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = "";
+                              if (!file) return;
+                              setError(null);
+                              try {
+                                const defaultLockMouth =
+                                  selectedShot.type !== "lipsync"
+                                    ? true
+                                    : Boolean(selectedShot.lock_mouth);
+                                const upd = await api.uploadDrivingVideo(
+                                  project.id,
+                                  selectedShot.id,
+                                  file,
+                                  { lock_mouth: defaultLockMouth }
+                                );
+                                onUpdated(upd, false);
+                              } catch (err) {
+                                setError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : "Failed to upload driving video"
+                                );
+                              }
+                            }}
+                          />
+                        </label>
+                      )}
+                    </div>
+                    {selectedShot.driving_video ? (
+                      <div className="p-2.5 rounded-xl bg-[#12110F] border border-[#2E2B26] text-[11px] text-[#D8D1C6] font-mono truncate">
+                        {selectedShot.driving_video}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#7D766D]">
+                        Optional short motion reference clip (.mp4, .mov, .webm, .mkv; 0.2–30s) to
+                        drive choreography or body performance.
+                      </p>
+                    )}
+                    <label className="inline-flex items-center gap-2 text-[11px] text-[#D8D1C6] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        disabled={generationRunning}
+                        checked={Boolean(selectedShot.lock_mouth)}
+                        onChange={async (e) => {
+                          const nextLock = e.target.checked;
+                          setError(null);
+                          try {
+                            const upd = await api.updatePrompts(project.id, {
+                              shots: [{ id: selectedShot.id, lock_mouth: nextLock }],
+                            });
+                            onUpdated(upd, false);
+                          } catch (err) {
+                            setError(
+                              err instanceof Error
+                                ? err.message
+                                : "Failed to update lock mouth setting"
+                            );
+                          }
+                        }}
+                        className="rounded border-[#3A3630] bg-[#12110F] accent-[#2DD4BF]"
+                      />
+                      <span>
+                        Lock mouth closed
+                        {selectedShot.type !== "lipsync"
+                          ? " (recommended for non-singing shots)"
+                          : ""}
+                      </span>
+                    </label>
                   </div>
                 )}
 

@@ -23,7 +23,9 @@ export type ContinuityMode = "cut" | "reframe" | "continue";
 export type PlateAngle = "wide" | "reverse" | "side" | "detail";
 export type SeedPhotoAngle = "front" | "profile" | "three_quarter" | "face" | "back";
 export type ReferenceSeedMode = "direct" | "generate";
-export type ReferenceSheetLayout = "row" | "grid" | "columns";
+export type ReferenceSheetLayout = "row" | "grid" | "columns" | "headless_3panel";
+export type ReferenceBackground = "white" | "grey";
+export type LetterboxAspect = "none" | "21:9" | "2.39:1";
 export type DraftGridLayout = "auto" | "2x2" | "3x2";
 export type DraftGridMode = "sheet" | "stills" | "r2v" | "both";
 export type TransitionMode = "cut" | "blend" | "whip" | "flash";
@@ -326,6 +328,8 @@ export interface Shot {
   sfx_path?: string | null;
   sfx_gain_db?: number;
   sfx_duck_db?: number;
+  driving_video?: string | null;
+  lock_mouth?: boolean;
   audio_slice: AudioSlice;
   num_frames: number;
   still: AssetState;
@@ -402,10 +406,17 @@ export interface WardrobeState {
   description: string;
 }
 
+export interface TurnaroundQC {
+  passed: boolean;
+  score: number;
+  issues: string[];
+}
+
 export interface ReferenceSet {
   sheet?: string | null;
   panels: Record<string, string>;
   video?: string | null;
+  turnaround_qc?: TurnaroundQC | null;
 }
 
 export interface Character {
@@ -846,6 +857,8 @@ export interface OptionalLlmConfig {
 export interface PipelineSettings {
   vocals?: VocalsMode;
   closeup_face_panel?: boolean;
+  reference_background?: ReferenceBackground;
+  reference_layout?: ReferenceSheetLayout;
   llm_stream?: boolean;
   llm_max_tokens?: number | null;
   phrase_dp_slicing: boolean;
@@ -866,6 +879,7 @@ export interface PipelineSettings {
   transition_seconds: number;
   color_grade: ColorGradePreset;
   film_grain: number;
+  letterbox_aspect?: LetterboxAspect;
   color_drift_correction: boolean;
   strip_metadata: boolean;
   encoder?: VideoEncoder;
@@ -894,6 +908,11 @@ export interface PipelineSettings {
   reference_notation?: ReferenceNotation;
   lipsync_workflow?: string | null;
   upscale_workflow?: string | null;
+  hero_video_workflow?: string | null;
+  broll_video_workflow?: string | null;
+  plates_image_workflow?: string | null;
+  draft_video_workflow?: string | null;
+  skin_fix_workflow?: string | null;
   i2v_fps?: number | null;
   nag_enabled?: boolean;
   cache_enabled: boolean;
@@ -1009,6 +1028,7 @@ export interface ProjectDetail {
   still_chosen_at?: Record<string, string>;
   composed_prompts: Record<string, ComposedShotPrompts>;
   reference_candidates: string[];
+  turnaround_qc?: Record<string, TurnaroundQC>;
   plate_candidates: string[];
   prop_candidates?: string[];
   opening_shot_ids?: string[];
@@ -1081,6 +1101,22 @@ export interface SuggestedShotFix {
   setting?: string | null;
   target_asset: "still" | "video" | "prompt_only";
   rationale: string;
+  suggested_bible_rule?: string | null;
+  repair_instruction?: string | null;
+}
+
+export interface ApplySuggestedFixRequest {
+  shot_id: string;
+  still_prompt?: string | null;
+  motion_prompt?: string | null;
+  framing?: Framing | null;
+  shot_type?: ShotType | null;
+  setting?: string | null;
+  target_asset?: "still" | "video" | "prompt_only";
+  regenerate_now?: boolean;
+  rationale?: string;
+  suggested_bible_rule?: string | null;
+  repair_instruction?: string | null;
 }
 
 export interface ChatMessage {

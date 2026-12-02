@@ -164,8 +164,9 @@ class _RecordingComfyResolver:
         workload: WorkloadKind,
         shot_ids: list[str] | None,
         ctx: RequestContext,
+        shot_class: str | None = None,
     ) -> ComfyEndpointProvider | None:
-        del project_id, project
+        del project_id, project, shot_class
         self.calls.append((ctx.tenant_id, workload, list(shot_ids) if shot_ids else None))
         return DemoComfyProvider() if demo_mode else None
 

@@ -39,7 +39,11 @@ Sizes are the weight files on disk. Peak VRAM is higher, because activations and
 | `infinitetalk_lipsync` *(alternative)* | Singing clips | Wan 2.1 I2V 14B fp8 + UMT5-XXL fp8 + LightX2V LoRA + InfiniteTalk | ~25 GB |
 | `flashvsr_upscale` | Final upscale | FlashVSR 1.1 (CUDA only: needs the SpargeAttn kernel) | a few GB |
 
-**Why 48 GB is the recommended tier:** a 22B video transformer at int8 / fp8 is about 22–27 GB by itself, and the text encoder adds 9–13 GB. On 48 GB both fit with room for the VAE decode, so nothing is offloaded. On 24 GB, ComfyUI swaps parts of the model to system RAM on every clip, which works but is much slower and needs plenty of system RAM. The Q4 GGUF adapter (`SONGFILM_LOCAL_LTX_GGUF=true`) brings LTX's peak from about 40–48 GB down to about 18–22 GB, at some cost in quality, and caps clip resolution at `SONGFILM_LOCAL_LTX_MAX_EDGE` (768 px by default).
+**Why 48 GB is the recommended tier:** a 22B video transformer at int8 / fp8 is about 22–27 GB by itself, and the text encoder adds 9–13 GB. On 48 GB both fit with room for the VAE decode, so nothing is offloaded. On 24 GB, ComfyUI swaps parts of the model to system RAM on every clip, which works but is much slower and needs plenty of system RAM. The Q4 GGUF adapter (`SONGFILM_LOCAL_LTX_GGUF=true`) brings LTX's peak from about 40–48 GB down to about 18–22 GB, at some cost in quality, and caps clip resolution at `SONGFILM_LOCAL_LTX_MAX_EDGE` (768 px by default). When rendering local LTX-2.5 GGUF singing clips, keep singing shots in `close_up` or `medium_close` framing (`planning.lipsync_widest_framing`); wider `medium` shots leave too few pixels on the mouth at Q4 quantization and tend to fuse teeth during lip-sync.
+
+**Lighter optional local workflows:**
+- **Stills (`MOSS-Image Turbo`):** fits in ~8 GB VRAM, making it a practical local alternative when Qwen-Image 2.1's ~26 GB footprint is too large for an 8–16 GB GPU or smaller unified-memory machine.
+- **Upscaling (`Relay VSR 2×`):** optional local 2× video upscaler with lower VRAM and host-RAM pressure than FlashVSR; cap clip chunks with `max_chunk_seconds: 10` so long takes stay within VRAM limits.
 
 SongFilm already sends ComfyUI's `/free` between the still and video phases, so image and video models never need to be loaded at the same time. A free-VRAM guard (`min_free_vram_gb`) is suggested automatically from the probed card size.
 
@@ -70,6 +74,7 @@ From these per-clip times, upscaling a whole 71-shot video one clip at a time is
 
 Run ComfyUI and Ollama natively on macOS: Docker on a Mac cannot reach the Apple GPU.
 
+- **16 GB** unified memory runs the SongFilm studio machine comfortably and can handle lightweight local stills (such as `MOSS-Image Turbo`), but does not fit local 22B LTX video models — pair a 16 GB Mac with a cloud GPU for video clips and upscaling.
 - **36 GB** unified memory is the floor for local video, and only with the GGUF adapter. Stills with Qwen-Image fit comfortably.
 - **64 GB+** (M-series Max) is a better fit, and **128 GB+** (Max / Ultra) can keep the int8 weights without GGUF.
 - Expect renders to be several times slower than on a 48 GB NVIDIA card. A Mac is good for drafts and stills; for final renders, point SongFilm at a cloud GPU (see [Cloud / Live Mode](getting-started.md#5-running-cloud--live-mode-laptop-app--real-cloud-llm--cloud-gpu)).

@@ -222,6 +222,7 @@ class ComfyProviderResolver(Protocol):
         workload: WorkloadKind,
         shot_ids: list[str] | None,
         ctx: RequestContext,
+        shot_class: str | None = None,
     ) -> ComfyEndpointProvider | None: ...
 
 
@@ -824,8 +825,9 @@ class DefaultComfyProviderResolver:
         workload: WorkloadKind,
         shot_ids: list[str] | None,
         ctx: RequestContext,
+        shot_class: str | None = None,
     ) -> ComfyEndpointProvider | None:
-        del project_id, project, workload, shot_ids, ctx
+        del project_id, project, workload, shot_ids, ctx, shot_class
         return DemoComfyProvider() if demo_mode else None
 
 
