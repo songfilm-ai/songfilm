@@ -613,3 +613,212 @@ def test_local_fallback_sanitizes_direction_and_filters_mid_sentence_negatives(
     assert "\x00" not in still_out
     assert "\u202e" not in still_out
     assert "\n" not in still_out
+
+
+def test_local_lock_provider_times_out_with_project_locked() -> None:
+    import threading
+
+    from mvdirector.errors import ProjectLocked
+
+    from songfilm_api.extensions import DEFAULT_REQUEST_CONTEXT, LocalLockProvider
+
+    lp = LocalLockProvider(wait_timeout_seconds=0.1)
+    held = threading.Event()
+    release = threading.Event()
+
+    def _holder() -> None:
+        with lp.acquire("proj_lock_timeout", DEFAULT_REQUEST_CONTEXT):
+            held.set()
+            release.wait(timeout=5.0)
+
+    t = threading.Thread(target=_holder, daemon=True)
+    t.start()
+    try:
+        assert held.wait(timeout=2.0)
+        with (
+            pytest.raises(ProjectLocked),
+            lp.acquire("proj_lock_timeout", DEFAULT_REQUEST_CONTEXT),
+        ):
+            pass
+    finally:
+        release.set()
+        t.join(timeout=2.0)
+
+
+def test_auto_apply_defers_cleanly_while_build_is_active_or_locked(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mvdirector.errors import ProjectLocked
+
+    pid, shot_id = _planned_project_with_stills(client)
+
+    # 1. Fast path: tracked generation active -> defers without calling apply_shot_fix
+    called_apply = False
+
+    def _spy_apply(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called_apply
+        called_apply = True
+        raise AssertionError("apply_shot_fix should not be called while project is busy")
+
+    monkeypatch.setattr(assistant, "apply_shot_fix", _spy_apply)
+    with service._track_live_progress(
+        pid, operation="videos", label="Generating video clips", total_items=4
+    ):
+        res_busy = client.post(
+            f"/api/projects/{pid}/assistant/chat",
+            json={"message": "Make this shot warmer", "shot_id": shot_id, "auto_apply": True},
+        )
+    assert res_busy.status_code == 200, res_busy.text
+    body_busy = res_busy.json()
+    assert body_busy["applied"] is False
+    assert called_apply is False
+    assert body_busy["message"]["suggested_fix"] is not None
+    assert "Build in progress" in body_busy["message"]["content"]
+
+    # 2. Fallback path: remote replica holds lock -> ProjectLocked caught, reply still returned
+    def _locked_apply(*args: Any, **kwargs: Any) -> Any:
+        raise ProjectLocked("Another generation or render job is currently running.")
+
+    monkeypatch.setattr(assistant, "apply_shot_fix", _locked_apply)
+    res_locked = client.post(
+        f"/api/projects/{pid}/assistant/chat",
+        json={"message": "Make this shot brighter", "shot_id": shot_id, "auto_apply": True},
+    )
+    assert res_locked.status_code == 200, res_locked.text
+    body_locked = res_locked.json()
+    assert body_locked["applied"] is False
+    assert body_locked["message"]["suggested_fix"] is not None
+    assert "Build in progress" in body_locked["message"]["content"]
+
+
+def test_local_lock_provider_rejects_non_finite_timeout_and_handles_concurrent_stress() -> None:
+    import math
+    import threading
+
+    from mvdirector.errors import ProjectLocked
+
+    from songfilm_api.extensions import DEFAULT_REQUEST_CONTEXT, LocalLockProvider
+
+    for bad_timeout in (float("inf"), float("-inf"), float("nan"), True, False):
+        with pytest.raises(ValueError, match="finite"):
+            LocalLockProvider(wait_timeout_seconds=bad_timeout)
+
+    lp = LocalLockProvider(wait_timeout_seconds=0.08)
+
+    # Same-thread re-entrancy succeeds without blocking
+    with (
+        lp.acquire("proj_reentrant", DEFAULT_REQUEST_CONTEXT),
+        lp.acquire("proj_reentrant", DEFAULT_REQUEST_CONTEXT),
+    ):
+        pass
+
+    # Concurrent burst on the same project fails fast with ProjectLocked; other projects unaffected
+    held = threading.Event()
+    release = threading.Event()
+    locked_errors: list[BaseException] = []
+    other_project_ok = threading.Event()
+    err_lock = threading.Lock()
+
+    def _holder() -> None:
+        with lp.acquire("proj_stress", DEFAULT_REQUEST_CONTEXT):
+            held.set()
+            release.wait(timeout=5.0)
+
+    def _contender() -> None:
+        try:
+            with lp.acquire("proj_stress", DEFAULT_REQUEST_CONTEXT):
+                pass
+        except BaseException as exc:
+            with err_lock:
+                locked_errors.append(exc)
+
+    def _other_project() -> None:
+        with lp.acquire("proj_independent", DEFAULT_REQUEST_CONTEXT):
+            other_project_ok.set()
+
+    holder = threading.Thread(target=_holder, daemon=True)
+    holder.start()
+    try:
+        assert held.wait(timeout=2.0)
+        other = threading.Thread(target=_other_project, daemon=True)
+        other.start()
+        assert other_project_ok.wait(timeout=2.0)
+        other.join(timeout=2.0)
+
+        contenders = [threading.Thread(target=_contender, daemon=True) for _ in range(12)]
+        for t in contenders:
+            t.start()
+        for t in contenders:
+            t.join(timeout=3.0)
+            assert not t.is_alive()
+
+        assert len(locked_errors) == 12
+        assert all(isinstance(e, ProjectLocked) for e in locked_errors)
+    finally:
+        release.set()
+        holder.join(timeout=2.0)
+
+    # Lock is cleanly reusable after holder releases
+    with lp.acquire("proj_stress", DEFAULT_REQUEST_CONTEXT):
+        pass
+    lp.release_project("proj_stress", DEFAULT_REQUEST_CONTEXT)
+    assert math.isfinite(lp._wait_timeout_seconds)
+
+
+def test_is_project_busy_and_format_job_exception_resilience(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from fastapi import HTTPException
+
+    pid = "proj_busy_check"
+    assert service.is_project_busy(pid) is False
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        service._track_live_progress(pid, operation="stills", label="Generating", total_items=2),
+    ):
+        assert service.is_project_busy(pid) is True
+        raise RuntimeError("boom")
+    assert service.is_project_busy(pid) is False
+
+    # HTTPException dict with message -> extracts message cleanly
+    exc_dict = HTTPException(
+        status_code=402,
+        detail={"code": "teaser_gpu_cap_reached", "message": "  Unlock this song to continue.  "},
+    )
+    assert service._format_job_exception(exc_dict) == "Unlock this song to continue."
+
+    # HTTPException dict without message -> JSON fallback
+    exc_no_msg = HTTPException(status_code=400, detail={"code": "bad_input", "count": 3})
+    assert '"bad_input"' in service._format_job_exception(exc_no_msg)
+
+    # Plain string HTTPException and empty generic exception
+    assert (
+        service._format_job_exception(HTTPException(status_code=400, detail="Bad audio"))
+        == "Bad audio"
+    )
+    assert service._format_job_exception(RuntimeError()) == "RuntimeError"
+
+    # Optional enterprise sanitizer is used when available, and a crash inside it falls back safely
+    fake_pkg = types.ModuleType("songfilm_enterprise")
+    fake_mod = types.ModuleType("songfilm_enterprise.support_errors")
+
+    def _ok_sanitizer(exc: BaseException) -> str | None:
+        return "Friendly support error SF-GPU-402."
+
+    fake_mod.sanitize_job_error = _ok_sanitizer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "songfilm_enterprise", fake_pkg)
+    monkeypatch.setitem(sys.modules, "songfilm_enterprise.support_errors", fake_mod)
+    assert (
+        service._format_job_exception(RuntimeError("raw secret"))
+        == "Friendly support error SF-GPU-402."
+    )
+
+    def _crashing_sanitizer(exc: BaseException) -> str | None:
+        raise KeyError("unexpected sanitizer bug")
+
+    fake_mod.sanitize_job_error = _crashing_sanitizer  # type: ignore[attr-defined]
+    assert service._format_job_exception(RuntimeError("fallback msg")) == "fallback msg"

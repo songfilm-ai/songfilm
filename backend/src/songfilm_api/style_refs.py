@@ -360,8 +360,8 @@ def _describe_rgb(r: int, g: int, b: int) -> str:
         if v > 0.85:
             return f"bright ivory ({hex_code})"
         if v > 0.5:
-            return f"cool silver-grey ({hex_code})"
-        return f"slate grey ({hex_code})"
+            return f"cool silver-gray ({hex_code})"
+        return f"slate gray ({hex_code})"
 
     deg = h * 360.0
     if deg < 18 or deg >= 342:

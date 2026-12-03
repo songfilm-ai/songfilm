@@ -74,7 +74,7 @@ const REFERENCE_LAYOUT_LABELS: Record<ReferenceSheetLayout, string> = {
 
 const REFERENCE_BG_LABELS: Record<ReferenceBackground, string> = {
   white: "White studio (default)",
-  grey: "18% Mid-Grey flat-lit",
+  grey: "18% Mid-Gray flat-lit",
 };
 
 function renderTurnaroundQcBadge(qc: TurnaroundQC) {
@@ -742,7 +742,7 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
               className="px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-[#E6DFD3]"
             >
               <option value="white">White studio (default)</option>
-              <option value="grey">18% Mid-Grey flat-lit</option>
+              <option value="grey">18% Mid-Gray flat-lit</option>
             </select>
             <select
               aria-label="Sheet layout"

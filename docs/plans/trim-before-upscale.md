@@ -59,7 +59,7 @@ All in `mvdirector/src/mvdirector/assemble.py` (function names are stable; line 
 - The ffmpeg command (search for `effective_ss`) seeks `-ss max(0, head_handle + sync_delay)`, conforms
   with `fps=`, optionally `trim=start_frame=1` for `drop_first_frame`, pads with `tpad`, and takes
   exactly `plan.frames (+ extra_frames)` frames.
-- Other readers of the same numbers: the colour-drift step (`source_frame_index(head_handle +
+- Other readers of the same numbers: the color-drift step (`source_frame_index(head_handle +
   sync_delay, drop_first_frame, 0, fps, source_fps)`), the xfade overlap
   (`tail_handle - max(0, sync_delay)`), and the intercut windows
   (`_partition_intercut_windows`, `_intercut_window`: sub-clips of one source cut at moving
@@ -79,11 +79,11 @@ played_window(shot, video, still, *, fps, source_fps, frames, margin_frames,
 ```
 
 It derives the source-clip frame range from `clip_timing` and `source_frame_index` (never re-implement
-the timing maths), adds `1` frame when `drop_first_frame`, then widens by `margin_frames` per side,
+the timing math), adds `1` frame when `drop_first_frame`, then widens by `margin_frames` per side,
 clamped to the clip (`0 .. clip_frames`). Both the upscaler (to trim) and `plan_clips` (to read) call it.
 
 ### 2. Trim before upload
-New `media.with_window(video_path, cache_dir, start_frame, frame_count)`, modelled on `media.with_size`
+New `media.with_window(video_path, cache_dir, start_frame, frame_count)`, modeled on `media.with_size`
 (added in mvdirector PR 64): cached per source and window, atomic write, source untouched. Use a
 frame-accurate `trim=start_frame=N:end_frame=M,setpts=PTS-STARTPTS` re-encode (`libx264`, `-crf` about 12,
 `yuv420p`). Call it in `upscale_videos` before `ensure_upload_audio_track`, after the oversize guard.
@@ -128,7 +128,7 @@ the Day 1 experiment and pick the margin from what you see, not from this docume
 
 ## Tests to write
 
-1. **Window maths** (pure): for a grid of `head_handle`, `sync_delay` (negative, zero, positive, clamped),
+1. **Window math** (pure): for a grid of `head_handle`, `sync_delay` (negative, zero, positive, clamped),
    `drop_first_frame`, `frames`, `fps`, `source_fps`, assert the frames played from the trimmed window
    equal the frames played from the original clip. Reuse `ClipTiming.source_frame` as the oracle.
 2. **Golden assembly**: generate a clip with a burned-in frame counter (`ffmpeg -f lavfi -i testsrc2`

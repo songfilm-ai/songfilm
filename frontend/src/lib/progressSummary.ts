@@ -59,7 +59,7 @@ export function formatDuration(seconds: number): string {
 }
 
 /**
- * Status line shown after "Stop GPU" is pressed. ComfyUI only honours a stop between steps, so a
+ * Status line shown after "Stop GPU" is pressed. ComfyUI only honors a stop between steps, so a
  * long step (an upscale's decode, a video sample) can keep running for a minute or more; this
  * keeps the screen saying so instead of looking like the click did nothing.
  */

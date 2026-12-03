@@ -2,7 +2,7 @@
 
 SongFilm is a web studio for turning a song into a music video with a human in the loop. You upload a track, stems, and lyrics. SongFilm plans a shot list, generates first-frame stills and video clips, lets you approve or redo every shot, and assembles a frame-accurate master cut. An AI Co-Director sidebar can inspect any shot and propose prompt fixes.
 
-It is a UI and local API on top of [`mvdirector`](https://github.com/sherwinlu/mvdirector) (audio analysis, planning, ComfyUI generation, quality checks, and assembly) and [`weaveshift`](https://github.com/sherwinlu/weaveshift) (profile-driven continuous audio mixing, transition scoring/previews, and video cue sheets).
+It is a UI and local API on top of [`mvdirector`](https://github.com/songfilm-ai/mvdirector) (audio analysis, planning, ComfyUI generation, quality checks, and assembly) and [`weaveshift`](https://github.com/songfilm-ai/weaveshift) (profile-driven continuous audio mixing, transition scoring/previews, and video cue sheets).
 
 > [!NOTE]
 > **Project status: v1.0.0 (stable).** SongFilm follows [Semantic Versioning](https://semver.org/): breaking changes to the REST API, SQLite schema, or on-disk project layout require a major version bump. SongFilm is built for local and small-team use. Read [`SECURITY.md`](SECURITY.md) and the [deployment notes](docs/configuration.md#deployment-notes) before exposing it to the internet.
@@ -78,8 +78,8 @@ Publishing on `127.0.0.1` keeps the unauthenticated app off your network. Open *
 
 ```bash
 git clone https://github.com/songfilm-ai/songfilm.git
-git clone --branch latest https://github.com/sherwinlu/mvdirector.git
-git clone https://github.com/sherwinlu/weaveshift.git
+git clone --branch latest https://github.com/songfilm-ai/mvdirector.git
+git clone https://github.com/songfilm-ai/weaveshift.git
 ```
 
 ```text
@@ -162,7 +162,7 @@ CI runs the same checks on every pull request via CircleCI ([`.circleci/config.y
 
 Contributions are welcome. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for setup, conventions, and the pull request checklist. Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-Bugs in the generation engine itself (planning, ComfyUI bindings, QC, assembly) usually belong in [`mvdirector`](https://github.com/sherwinlu/mvdirector/issues).
+Bugs in the generation engine itself (planning, ComfyUI bindings, QC, assembly) usually belong in [`mvdirector`](https://github.com/songfilm-ai/mvdirector/issues).
 
 ## Security
 
@@ -172,11 +172,11 @@ Please do **not** open public issues for vulnerabilities. See [`SECURITY.md`](SE
 
 SongFilm is licensed under the [Mozilla Public License 2.0](LICENSE). You can use it in commercial and closed-source products. If you modify an MPL-covered file and distribute the result, you must make that file's source available under the MPL.
 
-The underlying [`mvdirector`](https://github.com/sherwinlu/mvdirector) engine is also licensed under the Mozilla Public License 2.0. Models and ComfyUI workflows you connect in Live Mode have their own licenses; check that they allow your intended use, especially for commercial work.
+The underlying [`mvdirector`](https://github.com/songfilm-ai/mvdirector) engine is also licensed under the Mozilla Public License 2.0. Models and ComfyUI workflows you connect in Live Mode have their own licenses; check that they allow your intended use, especially for commercial work.
 
-## Acknowledgements
+## Acknowledgments
 
-- [`mvdirector`](https://github.com/sherwinlu/mvdirector), the music video engine underneath SongFilm (MPL-2.0).
-- [`weaveshift`](https://github.com/sherwinlu/weaveshift), the continuous audio mix and cue-sheet engine by Sherwin Lu (MIT).
+- [`mvdirector`](https://github.com/songfilm-ai/mvdirector), the music video engine underneath SongFilm (MPL-2.0).
+- [`weaveshift`](https://github.com/songfilm-ai/weaveshift), the continuous audio mix and cue-sheet engine by Sherwin Lu (MIT).
 - [ComfyUI](https://github.com/comfyanonymous/ComfyUI) for image and video generation.
 - [FastAPI](https://fastapi.tiangolo.com/), [React](https://react.dev/), [Vite](https://vite.dev/), [Tailwind CSS](https://tailwindcss.com/), and [Lucide](https://lucide.dev/).

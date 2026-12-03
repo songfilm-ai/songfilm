@@ -61,9 +61,9 @@ async function pollUntilSettled<TResult>(
   onStatus: (status: MixJobStatus) => void
 ): Promise<MixJob<TResult>> {
   for (;;) {
-    if (!isCurrent()) throw new Error("cancelled");
+    if (!isCurrent()) throw new Error("canceled");
     const job = await mixApi.getJob<TResult>(jobId);
-    if (!isCurrent()) throw new Error("cancelled");
+    if (!isCurrent()) throw new Error("canceled");
     onStatus(job.status);
     if (job.status === "done") return job;
     if (job.status === "failed") throw new Error(job.error ?? "Mix job failed");
@@ -184,7 +184,7 @@ export function useMixJob() {
         } catch (err) {
           if (!isCurrent()) return;
           const message = err instanceof Error ? err.message : "Mix planning failed";
-          if (message === "cancelled") return;
+          if (message === "canceled") return;
           setState((s) => ({ ...s, phase: "failed", jobStatus: "failed", error: message }));
         }
       }
@@ -246,7 +246,7 @@ export function useMixJob() {
         } catch (err) {
           if (!isCurrent()) return;
           const message = err instanceof Error ? err.message : "Mix render failed";
-          if (message === "cancelled") return;
+          if (message === "canceled") return;
           setState((s) => ({ ...s, phase: "failed", jobStatus: "failed", error: message }));
         }
       }
@@ -294,7 +294,7 @@ export function useMixJob() {
             },
           }));
         } catch (err) {
-          if (!isCurrent() || (err instanceof Error && err.message === "cancelled")) return;
+          if (!isCurrent() || (err instanceof Error && err.message === "canceled")) return;
           setState((s) => ({
             ...s,
             previewsByCandidate: {
@@ -334,7 +334,7 @@ export function useMixJob() {
           setlistPreview: { status: "done", snippets: settled.result!.snippets ?? [] },
         }));
       } catch (err) {
-        if (!isCurrent() || (err instanceof Error && err.message === "cancelled")) return;
+        if (!isCurrent() || (err instanceof Error && err.message === "canceled")) return;
         setState((s) => ({ ...s, setlistPreview: { status: "failed", snippets: [] } }));
       }
     }
@@ -530,7 +530,7 @@ export function useMixJob() {
       } catch (err) {
         if (!isCurrent()) return;
         const message = err instanceof Error ? err.message : "Mix job failed";
-        if (message === "cancelled") return;
+        if (message === "canceled") return;
         setState((s) => ({ ...s, phase: "failed", jobStatus: "failed", error: message }));
       }
     }

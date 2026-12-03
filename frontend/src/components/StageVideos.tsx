@@ -78,17 +78,17 @@ export const StageVideos: React.FC<StageVideosProps> = ({
   // Poll project status while video clips are generating so completed clips & QC badges appear live.
   useEffect(() => {
     if (!generatingVideos) return;
-    let cancelled = false;
+    let canceled = false;
     const timer = window.setInterval(async () => {
       try {
         const latest = await api.getProject(project.id);
-        if (!cancelled) onUpdated(latest, false);
+        if (!canceled) onUpdated(latest, false);
       } catch {
         // Ignore transient poll errors while generation is running.
       }
     }, 5000);
     return () => {
-      cancelled = true;
+      canceled = true;
       window.clearInterval(timer);
     };
   }, [generatingVideos, project.id, onUpdated]);

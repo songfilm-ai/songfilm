@@ -9,7 +9,7 @@ Thanks for your interest in improving SongFilm! This guide covers local setup, t
 - **Improve the docs.** Typos, unclear steps, and missing explanations are all worth a PR.
 - **Send code** for bugs or accepted feature requests.
 
-If the problem is in planning, ComfyUI bindings, QC scoring, or assembly, it probably belongs in [`mvdirector`](https://github.com/sherwinlu/mvdirector) rather than here.
+If the problem is in planning, ComfyUI bindings, QC scoring, or assembly, it probably belongs in [`mvdirector`](https://github.com/songfilm-ai/mvdirector) rather than here.
 
 ## Development setup
 
@@ -79,7 +79,7 @@ npm run build
 - Routers (`routers/*.py`) validate input and delegate. Business logic and stage gates live in `service.py`, and Co-Director logic lives in `assistant.py`.
 - Call `mvdirector` through its public `mvdirector.api` functions wherever possible.
 - Validate every identifier that ends up in a filesystem path with `_require_safe_id` / `validate_safe_id`, and resolve project files through `Project.path()`.
-- Add or extend a test in `backend/tests/` for every behaviour change. Tests run in Demo Mode against a temporary data directory.
+- Add or extend a test in `backend/tests/` for every behavior change. Tests run in Demo Mode against a temporary data directory.
 
 ### Frontend
 

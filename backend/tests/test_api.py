@@ -604,7 +604,7 @@ def test_plan_reports_stages_to_progress_feed(
     assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
     stages = [(s["operation"], s["completed_items"], s["total_items"]) for s in seen]
     assert stages == [("plan", 0, 3), ("plan", 1, 3), ("plan", 2, 3)]
-    assert "Analysing the audio" in seen[0]["label"]
+    assert "Analyzing the audio" in seen[0]["label"]
     assert seen[1]["label"].startswith("Writing the shot list")
     assert seen[2]["label"].startswith("Composing prompts for ")
     # Not a ComfyUI job: the status line is the stage label, never a queue message.
@@ -709,7 +709,7 @@ def test_replan_reuses_analysis_until_inputs_change(
     )
     assert resp.status_code == 200, resp.text
     plan()
-    assert len(calls) == 3  # lyrics changed -> re-analyse
+    assert len(calls) == 3  # lyrics changed -> re-analyze
 
     # Re-upload / polish changes the audio itself; a bare mtime bump on a small file does not.
     import soundfile as sf

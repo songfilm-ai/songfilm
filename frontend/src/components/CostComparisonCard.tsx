@@ -22,18 +22,18 @@ export const CostComparisonCard: React.FC<CostComparisonCardProps> = ({
   const [estimate, setEstimate] = useState<CostEstimate | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
+    let canceled = false;
     const load = async () => {
       try {
         const res = await api.fetchCostEstimate(projectId);
-        if (!cancelled) setEstimate(res);
+        if (!canceled) setEstimate(res);
       } catch {
         // Hide card silently if estimate cannot be loaded.
       }
     };
     void load();
     return () => {
-      cancelled = true;
+      canceled = true;
     };
   }, [projectId, dependencyKey]);
 

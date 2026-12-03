@@ -62,24 +62,24 @@ export const AudioMixStudio: React.FC<AudioMixStudioProps> = ({
   const prevPhaseRef = useRef<MixPhase>(mixJob.phase);
 
   useEffect(() => {
-    let cancelled = false;
+    let canceled = false;
     setProfilesLoading(true);
     Promise.all([mixApi.listBuiltinProfiles(), mixApi.getCapabilities()])
       .then(([builtin, caps]) => {
-        if (cancelled) return;
+        if (canceled) return;
         setProfiles(builtin);
         setCapabilities(caps);
         setProfilesError(null);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (canceled) return;
         setProfilesError(err instanceof Error ? err.message : "Could not load mix profiles.");
       })
       .finally(() => {
-        if (!cancelled) setProfilesLoading(false);
+        if (!canceled) setProfilesLoading(false);
       });
     return () => {
-      cancelled = true;
+      canceled = true;
     };
   }, []);
 
