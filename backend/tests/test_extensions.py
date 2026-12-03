@@ -585,3 +585,256 @@ def test_project_scoper_injects_ephemeral_llm_config(tmp_path: Path) -> None:
         # Persisted project.yaml is untouched by ephemeral scoping
         detail = tc.get(f"/api/projects/{pid}").json()
         assert detail["llm_enabled"] is False
+
+
+def test_list_projects_persists_mode_and_avoids_yaml_reparse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET /api/projects reads persisted mode from metadata without parsing project.yaml."""
+    from songfilm_api import service
+
+    app = create_app(settings=Settings(data_dir=tmp_path / "data"))
+    with TestClient(app) as tc:
+        std_pid = tc.post("/api/projects", json={"title": "Standard Song"}).json()["id"]
+        mix_pid = tc.post("/api/projects", json={"title": "Mix Set", "mode": "mix"}).json()["id"]
+        switch_pid = tc.post("/api/projects", json={"title": "Switched"}).json()["id"]
+        assert (
+            tc.patch(
+                f"/api/projects/{switch_pid}/mode",
+                json={"demo_mode": True, "mode": "mix"},
+            ).status_code
+            == 200
+        )
+
+        # Neither safe_load_yaml nor _open_project_for_read should run during GET /api/projects.
+        def _forbid(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Unexpected YAML/project open during GET /api/projects")
+
+        monkeypatch.setattr(service, "safe_load_yaml", _forbid)
+        monkeypatch.setattr(service, "_open_project_for_read", _forbid)
+
+        summaries = tc.get("/api/projects").json()
+        by_id = {p["id"]: p for p in summaries}
+        assert by_id[std_pid]["mode"] == "standard"
+        assert by_id[mix_pid]["mode"] == "mix"
+        assert by_id[switch_pid]["mode"] == "mix"
+
+
+def test_list_projects_legacy_null_mode_caches_yaml_and_honors_manifest_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Legacy SQLite rows (mode=NULL) parse project.yaml at most once per file version."""
+    import json
+
+    from songfilm_api import service
+    from songfilm_api.db import get_db
+
+    service._PROJECT_MODE_CACHE.clear()
+    service._MANIFEST_SUMMARY_CACHE.clear()
+
+    app = create_app(settings=Settings(data_dir=tmp_path / "data"))
+    with TestClient(app) as tc:
+        mix_pid = tc.post("/api/projects", json={"title": "Legacy Mix", "mode": "mix"}).json()["id"]
+        fallback_pid = tc.post("/api/projects", json={"title": "Manifest Fallback"}).json()["id"]
+
+        # Simulate pre-migration rows where the new mode column is NULL.
+        with get_db() as conn:
+            conn.execute("UPDATE projects SET mode = NULL")
+
+        # For fallback_pid, remove mode from project.yaml and place mode=mix in manifest.json.
+        fb_root = service._project_root(fallback_pid)
+        (fb_root / "project.yaml").write_text("title: Manifest Fallback\n", encoding="utf-8")
+        (fb_root / "manifest.json").write_text(
+            json.dumps({"mode": "mix", "shots": [{"id": "s01"}], "chapters": [{"id": "ch01"}]}),
+            encoding="utf-8",
+        )
+
+        yaml_calls = 0
+        real_safe_load = service.safe_load_yaml
+
+        def _counting_safe_load(text: str) -> Any:
+            nonlocal yaml_calls
+            yaml_calls += 1
+            return real_safe_load(text)
+
+        monkeypatch.setattr(service, "safe_load_yaml", _counting_safe_load)
+
+        first = {p["id"]: p for p in tc.get("/api/projects").json()}
+        assert first[mix_pid]["mode"] == "mix"
+        assert first[fallback_pid]["mode"] == "mix"
+        assert first[fallback_pid]["shot_count"] == 1
+        assert first[fallback_pid]["chapter_count"] == 1
+        assert yaml_calls == 2  # Exactly one parse per NULL-mode project on cold cache.
+
+        # Repeated bursts hit the stat cache with zero additional YAML parses.
+        for _ in range(5):
+            again = {p["id"]: p for p in tc.get("/api/projects").json()}
+            assert again[mix_pid]["mode"] == "mix"
+            assert again[fallback_pid]["mode"] == "mix"
+        assert yaml_calls == 2
+
+        # Rewriting project.yaml invalidates the stat cache immediately.
+        mix_cfg = service._project_root(mix_pid) / "project.yaml"
+        mix_cfg.write_text("title: Legacy Mix\nmode: standard\n", encoding="utf-8")
+        refreshed = {p["id"]: p for p in tc.get("/api/projects").json()}
+        assert refreshed[mix_pid]["mode"] == "standard"
+        assert yaml_calls == 3
+
+
+def test_list_projects_legacy_metadata_store_without_mode_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """External MetadataStores without a 'mode' column remain compatible and use stat caching."""
+    from songfilm_api import service
+
+    class _NoModeTenantStore(_InMemoryTenantMetadataStore):
+        _ALLOWED = {
+            "title",
+            "music_style",
+            "director_guidance",
+            "exclusions",
+            "demo_mode",
+            "stage",
+            "prompts_approved",
+            "video_prompts_approved",
+            "still_approvals",
+            "video_approvals",
+            "last_events",
+            "assembled_video_path",
+            "final_render",
+            "autopilot",
+            "updated_at",
+        }
+
+        def create_project(self, meta: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
+            filtered = {k: v for k, v in meta.items() if k in self._ALLOWED | {"id", "created_at"}}
+            return super().create_project(filtered, ctx)
+
+        def update_project(
+            self, project_id: str, fields: Mapping[str, Any], ctx: RequestContext
+        ) -> dict[str, Any] | None:
+            for key in fields:
+                if key not in self._ALLOWED:
+                    raise ValueError(f"Unsupported project metadata field: {key!r}")
+            return super().update_project(project_id, fields, ctx)
+
+    service._PROJECT_MODE_CACHE.clear()
+    app = create_app(
+        settings=Settings(data_dir=tmp_path / "data"),
+        extensions=SongFilmExtensions(metadata_store=_NoModeTenantStore()),
+    )
+    with TestClient(app) as tc:
+        pid = tc.post("/api/projects", json={"title": "Legacy Postgres"}).json()["id"]
+        assert (
+            tc.patch(
+                f"/api/projects/{pid}/mode",
+                json={"demo_mode": True, "mode": "mix"},
+            ).status_code
+            == 200
+        )
+
+        yaml_calls = 0
+        real_safe_load = service.safe_load_yaml
+
+        def _counting_safe_load(text: str) -> Any:
+            nonlocal yaml_calls
+            yaml_calls += 1
+            return real_safe_load(text)
+
+        monkeypatch.setattr(service, "safe_load_yaml", _counting_safe_load)
+
+        for _ in range(5):
+            summaries = tc.get("/api/projects").json()
+            assert summaries[0]["id"] == pid
+            assert summaries[0]["mode"] == "mix"
+        assert yaml_calls == 1
+
+
+def test_stat_cache_rejects_symlinks_in_list_projects(tmp_path: Path) -> None:
+    """_StatCache uses lstat so symlinked project.yaml/manifest.json cannot escape project root."""
+    from songfilm_api import service
+    from songfilm_api.db import get_db
+
+    service._PROJECT_MODE_CACHE.clear()
+    service._MANIFEST_SUMMARY_CACHE.clear()
+
+    app = create_app(settings=Settings(data_dir=tmp_path / "data"))
+    with TestClient(app) as tc:
+        pid = tc.post("/api/projects", json={"title": "Symlink Guard"}).json()["id"]
+        with get_db() as conn:
+            conn.execute("UPDATE projects SET mode = NULL WHERE id = ?", (pid,))
+
+        outside_yaml = tmp_path / "outside.yaml"
+        outside_yaml.write_text("mode: mix\n", encoding="utf-8")
+        outside_manifest = tmp_path / "outside.json"
+        outside_manifest.write_text(
+            '{"mode": "mix", "shots": [{"id": "s01"}], "chapters": [{"id": "ch01"}]}',
+            encoding="utf-8",
+        )
+
+        root = service._project_root(pid)
+        cfg_path = root / "project.yaml"
+        cfg_path.unlink()
+        cfg_path.symlink_to(outside_yaml)
+        (root / "manifest.json").symlink_to(outside_manifest)
+
+        summaries = {p["id"]: p for p in tc.get("/api/projects").json()}
+        assert summaries[pid]["mode"] == "standard"
+        assert summaries[pid]["shot_count"] == 0
+        assert summaries[pid]["chapter_count"] == 0
+
+
+def test_safe_load_yaml_blocks_unsafe_and_malformed_payloads() -> None:
+    """safe_load_yaml rejects Python object tags, multi-doc streams, and deep nesting."""
+    import yaml
+
+    from songfilm_api.extensions import safe_load_yaml
+
+    assert safe_load_yaml("") is None
+    assert safe_load_yaml("mode: mix\n") == {"mode": "mix"}
+
+    with pytest.raises(yaml.YAMLError):
+        safe_load_yaml("!!python/object/apply:os.system ['echo pwned']")
+
+    with pytest.raises(yaml.YAMLError):
+        safe_load_yaml("a: 1\n---\nb: 2\n")
+
+    with pytest.raises((RecursionError, yaml.YAMLError)):
+        safe_load_yaml("[" * 5000 + "]" * 5000)
+
+
+def test_apply_runtime_lipsync_backend_sets_syncnet_and_ltx_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_apply_runtime_lipsync_backend enables SyncNet compensation and LTX 46 ms VAE offset."""
+    from mvdirector.config import ProjectConfig
+
+    from songfilm_api import service
+
+    monkeypatch.setattr(service, "syncnet_available", lambda: True)
+
+    cfg = ProjectConfig()
+    cfg.qc.lipsync_backend = "stable_syncnet"
+    cfg.comfy.workflows["lipsync"] = "ltx_lipsync.bindings.json"
+    cfg.video.audio_vae_offset_seconds = 0.0
+    cfg.qc.video.lipsync_min_confidence = 0.0
+
+    service._apply_runtime_lipsync_backend(cfg)
+    assert cfg.video.sync_delay_compensation is True
+    assert cfg.qc.video.lipsync_min_confidence == 1.5
+    assert cfg.video.audio_vae_offset_seconds == pytest.approx(0.046)
+
+    # Custom non-zero offset and non-LTX workflow are preserved.
+    custom_cfg = ProjectConfig()
+    custom_cfg.qc.lipsync_backend = "mediapipe"
+    custom_cfg.comfy.workflows["lipsync"] = "infinitetalk_lipsync.bindings.json"
+    custom_cfg.video.audio_vae_offset_seconds = 0.0
+    service._apply_runtime_lipsync_backend(custom_cfg)
+    assert custom_cfg.video.audio_vae_offset_seconds == 0.0
+
+    override_cfg = ProjectConfig()
+    override_cfg.qc.lipsync_backend = "mediapipe"
+    override_cfg.comfy.workflows["lipsync"] = "ltx_lipsync.bindings.json"
+    override_cfg.video.audio_vae_offset_seconds = 0.025
+    service._apply_runtime_lipsync_backend(override_cfg)
+    assert override_cfg.video.audio_vae_offset_seconds == pytest.approx(0.025)
