@@ -748,3 +748,93 @@ def test_list_projects_legacy_metadata_store_without_mode_column(
             assert summaries[0]["id"] == pid
             assert summaries[0]["mode"] == "mix"
         assert yaml_calls == 1
+
+
+def test_stat_cache_rejects_symlinks_in_list_projects(tmp_path: Path) -> None:
+    """_StatCache uses lstat so symlinked project.yaml/manifest.json cannot escape project root."""
+    from songfilm_api import service
+    from songfilm_api.db import get_db
+
+    service._PROJECT_MODE_CACHE.clear()
+    service._MANIFEST_SUMMARY_CACHE.clear()
+
+    app = create_app(settings=Settings(data_dir=tmp_path / "data"))
+    with TestClient(app) as tc:
+        pid = tc.post("/api/projects", json={"title": "Symlink Guard"}).json()["id"]
+        with get_db() as conn:
+            conn.execute("UPDATE projects SET mode = NULL WHERE id = ?", (pid,))
+
+        outside_yaml = tmp_path / "outside.yaml"
+        outside_yaml.write_text("mode: mix\n", encoding="utf-8")
+        outside_manifest = tmp_path / "outside.json"
+        outside_manifest.write_text(
+            '{"mode": "mix", "shots": [{"id": "s01"}], "chapters": [{"id": "ch01"}]}',
+            encoding="utf-8",
+        )
+
+        root = service._project_root(pid)
+        cfg_path = root / "project.yaml"
+        cfg_path.unlink()
+        cfg_path.symlink_to(outside_yaml)
+        (root / "manifest.json").symlink_to(outside_manifest)
+
+        summaries = {p["id"]: p for p in tc.get("/api/projects").json()}
+        assert summaries[pid]["mode"] == "standard"
+        assert summaries[pid]["shot_count"] == 0
+        assert summaries[pid]["chapter_count"] == 0
+
+
+def test_safe_load_yaml_blocks_unsafe_and_malformed_payloads() -> None:
+    """safe_load_yaml rejects Python object tags, multi-doc streams, and deep nesting."""
+    import yaml
+
+    from songfilm_api.extensions import safe_load_yaml
+
+    assert safe_load_yaml("") is None
+    assert safe_load_yaml("mode: mix\n") == {"mode": "mix"}
+
+    with pytest.raises(yaml.YAMLError):
+        safe_load_yaml("!!python/object/apply:os.system ['echo pwned']")
+
+    with pytest.raises(yaml.YAMLError):
+        safe_load_yaml("a: 1\n---\nb: 2\n")
+
+    with pytest.raises((RecursionError, yaml.YAMLError)):
+        safe_load_yaml("[" * 5000 + "]" * 5000)
+
+
+def test_apply_runtime_lipsync_backend_sets_syncnet_and_ltx_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_apply_runtime_lipsync_backend enables SyncNet compensation and LTX 46 ms VAE offset."""
+    from mvdirector.config import ProjectConfig
+
+    from songfilm_api import service
+
+    monkeypatch.setattr(service, "syncnet_available", lambda: True)
+
+    cfg = ProjectConfig()
+    cfg.qc.lipsync_backend = "stable_syncnet"
+    cfg.comfy.workflows["lipsync"] = "ltx_lipsync.bindings.json"
+    cfg.video.audio_vae_offset_seconds = 0.0
+    cfg.qc.video.lipsync_min_confidence = 0.0
+
+    service._apply_runtime_lipsync_backend(cfg)
+    assert cfg.video.sync_delay_compensation is True
+    assert cfg.qc.video.lipsync_min_confidence == 1.5
+    assert cfg.video.audio_vae_offset_seconds == pytest.approx(0.046)
+
+    # Custom non-zero offset and non-LTX workflow are preserved.
+    custom_cfg = ProjectConfig()
+    custom_cfg.qc.lipsync_backend = "mediapipe"
+    custom_cfg.comfy.workflows["lipsync"] = "infinitetalk_lipsync.bindings.json"
+    custom_cfg.video.audio_vae_offset_seconds = 0.0
+    service._apply_runtime_lipsync_backend(custom_cfg)
+    assert custom_cfg.video.audio_vae_offset_seconds == 0.0
+
+    override_cfg = ProjectConfig()
+    override_cfg.qc.lipsync_backend = "mediapipe"
+    override_cfg.comfy.workflows["lipsync"] = "ltx_lipsync.bindings.json"
+    override_cfg.video.audio_vae_offset_seconds = 0.025
+    service._apply_runtime_lipsync_backend(override_cfg)
+    assert override_cfg.video.audio_vae_offset_seconds == pytest.approx(0.025)

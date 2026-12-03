@@ -1003,7 +1003,7 @@ def _apply_runtime_lipsync_backend(config: ProjectConfig) -> None:
 
     # Auto-apply the 46 ms LTX-2.3/2.5 audio-VAE front-crop offset when an LTX lip-sync
     # workflow is selected and the user has not set a custom offset.
-    lipsync_wf = str(getattr(config.comfy.workflows, "lipsync", "") or "").lower()
+    lipsync_wf = str(config.comfy.workflows.get("lipsync") or "").lower()
     if (
         "ltx" in lipsync_wf
         and hasattr(config.video, "audio_vae_offset_seconds")
@@ -1615,7 +1615,7 @@ class _StatCache(Generic[_CacheT]):
         self, path: Path, loader: Callable[[Path], _CacheT], default: _CacheT
     ) -> _CacheT:
         try:
-            st = path.stat()
+            st = path.lstat()
         except OSError:
             return default
         if not stat.S_ISREG(st.st_mode):
