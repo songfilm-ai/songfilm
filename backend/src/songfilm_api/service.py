@@ -8273,9 +8273,13 @@ def _format_job_exception(exc: Exception) -> str:
     except ImportError:
         sanitize_job_error = None
     if sanitize_job_error is not None:
-        sanitized = sanitize_job_error(exc)
-        if sanitized is not None:
-            return sanitized
+        try:
+            sanitized = sanitize_job_error(exc)
+        except Exception:
+            logger.warning("sanitize_job_error failed; falling back to default error formatting")
+            sanitized = None
+        if isinstance(sanitized, str) and sanitized.strip():
+            return sanitized.strip()
     if isinstance(exc, HTTPException):
         if isinstance(exc.detail, dict):
             msg = exc.detail.get("message")

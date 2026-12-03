@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import math
 import os
 import re
 import shutil
@@ -835,6 +836,8 @@ class LocalLockProvider:
     """In-process re-entrant per-(tenant, project) lock."""
 
     def __init__(self, *, wait_timeout_seconds: float = 10.0) -> None:
+        if isinstance(wait_timeout_seconds, bool) or not math.isfinite(float(wait_timeout_seconds)):
+            raise ValueError("wait_timeout_seconds must be a finite number.")
         self._locks: dict[tuple[str, str], threading.RLock] = {}
         self._guard = threading.Lock()
         self._wait_timeout_seconds = max(0.05, float(wait_timeout_seconds))
