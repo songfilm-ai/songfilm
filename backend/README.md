@@ -1,6 +1,6 @@
 # SongFilm Backend (`songfilm-api`)
 
-FastAPI + SQLite backend service that wraps [`mvdirector.api`](https://github.com/sherwinlu/mvdirector) and [`weaveshift`](https://github.com/sherwinlu/weaveshift) for SongFilm Studio.
+FastAPI + SQLite backend service that wraps [`mvdirector.api`](https://github.com/songfilm-ai/mvdirector) and [`weaveshift`](https://github.com/songfilm-ai/weaveshift) for SongFilm Studio.
 
 For a full engineer-to-engineer walkthrough of the architecture, data model, sync/async execution, and `mvdirector` integration details, see **[`docs/architecture-and-design.md`](../docs/architecture-and-design.md)**. For cloudless and cloud local runbooks, see **[`docs/getting-started.md`](../docs/getting-started.md)**.
 

@@ -1,6 +1,6 @@
 # SongFilm Architecture & Engineering Guide
 
-This document is written by engineers, for engineers. It explains how **SongFilm** is built and architected, how the separated [`frontend/`](../frontend/) and [`backend/`](../backend/) packages communicate, how the backend orchestrates [`mvdirector`](https://github.com/sherwinlu/mvdirector) and [`weaveshift`](https://github.com/sherwinlu/weaveshift), how cloudless and cloud execution paths work under the hood, and how to extend the system cleanly.
+This document is written by engineers, for engineers. It explains how **SongFilm** is built and architected, how the separated [`frontend/`](../frontend/) and [`backend/`](../backend/) packages communicate, how the backend orchestrates [`mvdirector`](https://github.com/songfilm-ai/mvdirector) and [`weaveshift`](https://github.com/songfilm-ai/weaveshift), how cloudless and cloud execution paths work under the hood, and how to extend the system cleanly.
 
 ---
 

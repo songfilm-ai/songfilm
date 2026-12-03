@@ -34,7 +34,7 @@ from fastapi import HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from mvdirector.comfy.provider import ComfyEndpointProvider
 from mvdirector.config import CONFIG_FILENAME, ProjectConfig
-from mvdirector.errors import MVDError
+from mvdirector.errors import MVDError, ProjectLocked
 from mvdirector.llm import LLMClient
 from mvdirector.models import validate_safe_id
 from mvdirector.project import Project
@@ -834,9 +834,10 @@ class LocalWorkspaceProvider:
 class LocalLockProvider:
     """In-process re-entrant per-(tenant, project) lock."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, wait_timeout_seconds: float = 10.0) -> None:
         self._locks: dict[tuple[str, str], threading.RLock] = {}
         self._guard = threading.Lock()
+        self._wait_timeout_seconds = max(0.05, float(wait_timeout_seconds))
 
     def _get_lock(self, key: tuple[str, str]) -> threading.RLock:
         with self._guard:
@@ -845,8 +846,15 @@ class LocalLockProvider:
     @contextmanager
     def acquire(self, project_id: str, ctx: RequestContext) -> Iterator[None]:
         lock = self._get_lock((ctx.tenant_id, project_id))
-        with lock:
+        if not lock.acquire(timeout=self._wait_timeout_seconds):
+            raise ProjectLocked(
+                "Another generation or render job is currently running on this project. "
+                "Please wait for it to finish, or cancel it before performing this action."
+            )
+        try:
             yield
+        finally:
+            lock.release()
 
     def release_project(self, project_id: str, ctx: RequestContext) -> None:
         with self._guard:

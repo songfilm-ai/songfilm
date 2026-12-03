@@ -27,7 +27,7 @@ export const CoverageLintCard: React.FC<CoverageLintCardProps> = ({
 
   const propsSignature = JSON.stringify(project.manifest?.visual_bible?.props ?? []);
 
-  const loadLint = async (signal?: { cancelled: boolean }) => {
+  const loadLint = async (signal?: { canceled: boolean }) => {
     if (!project.manifest) {
       setFindings([]);
       return;
@@ -36,25 +36,25 @@ export const CoverageLintCard: React.FC<CoverageLintCardProps> = ({
     setError(null);
     try {
       const res = await api.fetchAssetsLint(project.id);
-      if (!signal?.cancelled) {
+      if (!signal?.canceled) {
         setFindings(res.findings);
       }
     } catch (err) {
-      if (!signal?.cancelled) {
+      if (!signal?.canceled) {
         setError(err instanceof Error ? err.message : "Failed to run coverage lint");
       }
     } finally {
-      if (!signal?.cancelled) {
+      if (!signal?.canceled) {
         setLoading(false);
       }
     }
   };
 
   useEffect(() => {
-    const signal = { cancelled: false };
+    const signal = { canceled: false };
     void loadLint(signal);
     return () => {
-      signal.cancelled = true;
+      signal.canceled = true;
     };
   }, [project.id, project.updated_at, propsSignature]);
 

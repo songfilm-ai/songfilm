@@ -153,4 +153,4 @@ already upscaled" line and skip the GPU lease when nothing needs upscaling.
 - On the single-pod setup, is "wait up to 4 minutes for the in-flight upscale" acceptable, or should
   starting generation interrupt it?
 - Entitlements and billing in the hosted product: is background upscale part of the same
-  `allow_upscale_1080p` entitlement, and does a cancelled upscale bill?
+  `allow_upscale_1080p` entitlement, and does a canceled upscale bill?

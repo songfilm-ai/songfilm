@@ -613,3 +613,80 @@ def test_local_fallback_sanitizes_direction_and_filters_mid_sentence_negatives(
     assert "\x00" not in still_out
     assert "\u202e" not in still_out
     assert "\n" not in still_out
+
+
+def test_local_lock_provider_times_out_with_project_locked() -> None:
+    import threading
+
+    from mvdirector.errors import ProjectLocked
+
+    from songfilm_api.extensions import DEFAULT_REQUEST_CONTEXT, LocalLockProvider
+
+    lp = LocalLockProvider(wait_timeout_seconds=0.1)
+    held = threading.Event()
+    release = threading.Event()
+
+    def _holder() -> None:
+        with lp.acquire("proj_lock_timeout", DEFAULT_REQUEST_CONTEXT):
+            held.set()
+            release.wait(timeout=5.0)
+
+    t = threading.Thread(target=_holder, daemon=True)
+    t.start()
+    try:
+        assert held.wait(timeout=2.0)
+        with (
+            pytest.raises(ProjectLocked),
+            lp.acquire("proj_lock_timeout", DEFAULT_REQUEST_CONTEXT),
+        ):
+            pass
+    finally:
+        release.set()
+        t.join(timeout=2.0)
+
+
+def test_auto_apply_defers_cleanly_while_build_is_active_or_locked(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mvdirector.errors import ProjectLocked
+
+    pid, shot_id = _planned_project_with_stills(client)
+
+    # 1. Fast path: tracked generation active -> defers without calling apply_shot_fix
+    called_apply = False
+
+    def _spy_apply(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called_apply
+        called_apply = True
+        raise AssertionError("apply_shot_fix should not be called while project is busy")
+
+    monkeypatch.setattr(assistant, "apply_shot_fix", _spy_apply)
+    with service._track_live_progress(
+        pid, operation="videos", label="Generating video clips", total_items=4
+    ):
+        res_busy = client.post(
+            f"/api/projects/{pid}/assistant/chat",
+            json={"message": "Make this shot warmer", "shot_id": shot_id, "auto_apply": True},
+        )
+    assert res_busy.status_code == 200, res_busy.text
+    body_busy = res_busy.json()
+    assert body_busy["applied"] is False
+    assert called_apply is False
+    assert body_busy["message"]["suggested_fix"] is not None
+    assert "Build in progress" in body_busy["message"]["content"]
+
+    # 2. Fallback path: remote replica holds lock -> ProjectLocked caught, reply still returned
+    def _locked_apply(*args: Any, **kwargs: Any) -> Any:
+        raise ProjectLocked("Another generation or render job is currently running.")
+
+    monkeypatch.setattr(assistant, "apply_shot_fix", _locked_apply)
+    res_locked = client.post(
+        f"/api/projects/{pid}/assistant/chat",
+        json={"message": "Make this shot brighter", "shot_id": shot_id, "auto_apply": True},
+    )
+    assert res_locked.status_code == 200, res_locked.text
+    body_locked = res_locked.json()
+    assert body_locked["applied"] is False
+    assert body_locked["message"]["suggested_fix"] is not None
+    assert "Build in progress" in body_locked["message"]["content"]

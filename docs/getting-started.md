@@ -80,12 +80,12 @@ node --version && npm --version
 ffmpeg -version && ffprobe -version
 ```
 
-Clone `songfilm`, [`mvdirector`](https://github.com/sherwinlu/mvdirector), and [`weaveshift`](https://github.com/sherwinlu/weaveshift) side by side (the two engines are installed from sibling source checkouts):
+Clone `songfilm`, [`mvdirector`](https://github.com/songfilm-ai/mvdirector), and [`weaveshift`](https://github.com/songfilm-ai/weaveshift) side by side (the two engines are installed from sibling source checkouts):
 
 ```bash
 git clone https://github.com/songfilm-ai/songfilm.git
-git clone --branch latest https://github.com/sherwinlu/mvdirector.git
-git clone https://github.com/sherwinlu/weaveshift.git
+git clone --branch latest https://github.com/songfilm-ai/mvdirector.git
+git clone https://github.com/songfilm-ai/weaveshift.git
 ```
 
 Expected workspace layout:
@@ -153,8 +153,8 @@ Open **`http://localhost:8000`**. The `127.0.0.1:` prefix keeps the unauthentica
 - Pin a branch/tag of `mvdirector` or `weaveshift`:
   ```bash
   docker build \
-    --build-arg MVDIRECTOR_SPEC="git+https://github.com/sherwinlu/mvdirector.git@latest" \
-    --build-arg WEAVESHIFT_SPEC="git+https://github.com/sherwinlu/weaveshift.git@main" \
+    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@latest" \
+    --build-arg WEAVESHIFT_SPEC="git+https://github.com/songfilm-ai/weaveshift.git@main" \
     -t songfilm .
   ```
 - Pass live ComfyUI and LLM credentials into the container:
@@ -182,7 +182,7 @@ You can run real LLM planning, Vision QC, and real ComfyUI still/video generatio
 
 ### Step 4.2 — Start Local ComfyUI & Place Shared Workflows
 
-1. Start [ComfyUI](https://github.com/comfyanonymous/ComfyUI) locally on `http://127.0.0.1:8188` with your image and video models installed (see the [`mvdirector` Local Quickstart](https://github.com/sherwinlu/mvdirector/blob/main/docs/local-quickstart.md) and [Workflows Guide](https://github.com/sherwinlu/mvdirector/blob/main/docs/workflows.md)).
+1. Start [ComfyUI](https://github.com/comfyanonymous/ComfyUI) locally on `http://127.0.0.1:8188` with your image and video models installed (see the [`mvdirector` Local Quickstart](https://github.com/songfilm-ai/mvdirector/blob/main/docs/local-quickstart.md) and [Workflows Guide](https://github.com/songfilm-ai/mvdirector/blob/main/docs/workflows.md)).
 2. Place your exported ComfyUI API workflows (`*.api.json`) and binding maps (`*.bindings.json`) in the **shared Studio workflows folder**:
    ```text
    <SONGFILM_DATA_DIR>/workflows/        # default: songfilm/backend/data/workflows/

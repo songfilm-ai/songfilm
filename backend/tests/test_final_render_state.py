@@ -142,7 +142,7 @@ def test_upscale_concurrency_is_passed_only_when_mvdirector_supports_it(
     monkeypatch.setattr(service.mvd_api, "upscale", new_upscale)
     assert service._upscale_concurrency_kwargs(project) == {"max_concurrency": 1}
 
-    # ... and a registered project scoper's higher setting is honoured.
+    # ... and a registered project scoper's higher setting is honored.
     project.config.comfy.max_concurrency = 4
     monkeypatch.setattr(service, "_effective_comfy_max_concurrency", lambda p: 4)
     assert service._upscale_concurrency_kwargs(project) == {"max_concurrency": 4}

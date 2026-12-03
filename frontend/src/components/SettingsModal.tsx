@@ -498,24 +498,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setError(null);
     setActiveHelp(null);
 
-    let cancelled = false;
+    let canceled = false;
     setLoadingStudio(true);
     api
       .getStudioSettings()
       .then((data) => {
-        if (!cancelled) hydrateStudioDraft(data);
+        if (!canceled) hydrateStudioDraft(data);
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!canceled) {
           setError(err instanceof Error ? err.message : "Could not load studio settings");
         }
       })
       .finally(() => {
-        if (!cancelled) setLoadingStudio(false);
+        if (!canceled) setLoadingStudio(false);
       });
 
     return () => {
-      cancelled = true;
+      canceled = true;
     };
     // Only reset modal UI state and reload studio settings when the modal opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps

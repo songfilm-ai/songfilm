@@ -45,13 +45,13 @@ export const PlanningProgress: React.FC<PlanningProgressProps> = ({
     }
     panelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
 
-    let cancelled = false;
+    let canceled = false;
     const startedAt = Date.now();
     const poll = async () => {
       if (!projectId) return;
       try {
         const latest = await api.getProjectProgress(projectId);
-        if (!cancelled) setProgress(latest);
+        if (!canceled) setProgress(latest);
       } catch {
         // Transient polling failures are fine; the elapsed timer keeps ticking.
       }
@@ -59,10 +59,10 @@ export const PlanningProgress: React.FC<PlanningProgressProps> = ({
     const firstPoll = window.setTimeout(() => void poll(), 300);
     const pollTimer = window.setInterval(() => void poll(), 1000);
     const tick = window.setInterval(() => {
-      if (!cancelled) setElapsed(Math.floor((Date.now() - startedAt) / 1000));
+      if (!canceled) setElapsed(Math.floor((Date.now() - startedAt) / 1000));
     }, 1000);
     return () => {
-      cancelled = true;
+      canceled = true;
       window.clearTimeout(firstPoll);
       window.clearInterval(pollTimer);
       window.clearInterval(tick);

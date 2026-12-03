@@ -12,8 +12,8 @@ RUN npm run build
 # --- Stage 2: Runtime image (FastAPI + mvdirector + weaveshift + FFmpeg + built UI)
 FROM python:3.12-slim
 
-ARG MVDIRECTOR_SPEC="git+https://github.com/sherwinlu/mvdirector.git@latest"
-ARG WEAVESHIFT_SPEC="git+https://github.com/sherwinlu/weaveshift.git"
+ARG MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@latest"
+ARG WEAVESHIFT_SPEC="git+https://github.com/songfilm-ai/weaveshift.git"
 # CPU PyTorch for SyncNet lip-sync QC. Build with --build-arg SYNCNET=0 for a smaller image;
 # Live projects then fall back to MediaPipe lip-sync QC.
 ARG SYNCNET=1

@@ -119,17 +119,17 @@ export const StageStills: React.FC<StageStillsProps> = ({
   // Poll project status while stills are generating so newly completed stills & QC badges appear live.
   useEffect(() => {
     if (!generatingStills) return;
-    let cancelled = false;
+    let canceled = false;
     const timer = window.setInterval(async () => {
       try {
         const latest = await api.getProject(project.id);
-        if (!cancelled) onUpdated(latest, false);
+        if (!canceled) onUpdated(latest, false);
       } catch {
         // Ignore transient poll errors while generation is running.
       }
     }, 5000);
     return () => {
-      cancelled = true;
+      canceled = true;
       window.clearInterval(timer);
     };
   }, [generatingStills, project.id, onUpdated]);

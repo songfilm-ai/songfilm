@@ -175,11 +175,11 @@ export const App: React.FC<AppProps> = ({ config }) => {
     if (!activeProjectId || (!renderActive && !autopilotActive)) {
       return;
     }
-    let cancelled = false;
+    let canceled = false;
     const interval = window.setInterval(async () => {
       try {
         const latest = await api.getProject(activeProjectId);
-        if (cancelled || activeProjectIdRef.current !== activeProjectId) return;
+        if (canceled || activeProjectIdRef.current !== activeProjectId) return;
         setActiveProject(latest);
         if (
           latest.final_render?.status === "completed" ||
@@ -195,7 +195,7 @@ export const App: React.FC<AppProps> = ({ config }) => {
       }
     }, autopilotActive ? 1500 : 3000);
     return () => {
-      cancelled = true;
+      canceled = true;
       window.clearInterval(interval);
     };
   }, [activeProjectId, activeRenderStatus, activeAutopilotStatus, refreshSidebar]);

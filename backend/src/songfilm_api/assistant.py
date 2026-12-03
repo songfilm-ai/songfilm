@@ -20,7 +20,7 @@ from typing import Literal
 
 from fastapi import HTTPException, status
 from mvdirector import media
-from mvdirector.errors import LLMQuotaError, MVDError
+from mvdirector.errors import LLMQuotaError, MVDError, ProjectLocked
 from mvdirector.llm import ContentBlock, build_llm, image_block, text_block
 from mvdirector.models import (
     AssetState,
@@ -1645,21 +1645,34 @@ def chat_with_co_director(
 
     applied = False
     if req.auto_apply and suggested_fix is not None:
-        apply_shot_fix(
-            project_id=project_id,
-            req=ApplySuggestedFixRequest(
-                shot_id=suggested_fix.shot_id,
-                still_prompt=suggested_fix.still_prompt,
-                motion_prompt=suggested_fix.motion_prompt,
-                framing=suggested_fix.framing,
-                shot_type=suggested_fix.shot_type,
-                setting=suggested_fix.setting,
-                target_asset="prompt_only",
-                regenerate_now=False,
-                rationale=suggested_fix.rationale,
-            ),
-        )
-        applied = True
+        deferred_for_active_build = service.is_project_busy(project_id)
+        if not deferred_for_active_build:
+            try:
+                apply_shot_fix(
+                    project_id=project_id,
+                    req=ApplySuggestedFixRequest(
+                        shot_id=suggested_fix.shot_id,
+                        still_prompt=suggested_fix.still_prompt,
+                        motion_prompt=suggested_fix.motion_prompt,
+                        framing=suggested_fix.framing,
+                        shot_type=suggested_fix.shot_type,
+                        setting=suggested_fix.setting,
+                        target_asset="prompt_only",
+                        regenerate_now=False,
+                        rationale=suggested_fix.rationale,
+                    ),
+                )
+                applied = True
+            except ProjectLocked:
+                deferred_for_active_build = True
+        if deferred_for_active_build:
+            llm_reply.reply = (
+                f"{llm_reply.reply}\n\n"
+                "> **Build in progress:** A generation job is currently running on this project, "
+                "so this fix wasn't auto-applied yet. Your suggested fix is ready below—click "
+                "**Apply Fix** (or **Redo Picture** / **Redo Clip**) once the current build "
+                "finishes."
+            )
 
     assistant_msg = _persist_chat_message(
         project_id=project_id,

@@ -27,8 +27,8 @@ jobs:
 
       - name: Clone mvdirector and weaveshift (shallow)
         run: |
-          git clone --depth 1 --branch latest https://github.com/sherwinlu/mvdirector.git mvdirector
-          git clone --depth 1 https://github.com/sherwinlu/weaveshift.git weaveshift
+          git clone --depth 1 --branch latest https://github.com/songfilm-ai/mvdirector.git mvdirector
+          git clone --depth 1 https://github.com/songfilm-ai/weaveshift.git weaveshift
 
       - name: Install system dependencies
         run: |

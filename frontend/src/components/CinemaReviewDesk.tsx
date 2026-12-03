@@ -122,12 +122,12 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
   const generationRunning = generatingAll || busyShotId !== null || externalRun;
 
   useEffect(() => {
-    let cancelled = false;
+    let canceled = false;
     const ownOps = phase === "stills" ? ["stills", "review_still", "repair_still"] : ["videos", "review_video"];
     const check = async () => {
       try {
         const p = await api.getProjectProgress(project.id);
-        if (!cancelled) setExternalRun(Boolean(p.active && p.operation && ownOps.includes(p.operation)));
+        if (!canceled) setExternalRun(Boolean(p.active && p.operation && ownOps.includes(p.operation)));
       } catch {
         // Transient; try again on the next tick.
       }
@@ -135,7 +135,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
     void check();
     const timer = window.setInterval(() => void check(), 5000);
     return () => {
-      cancelled = true;
+      canceled = true;
       window.clearInterval(timer);
     };
   }, [project.id, phase]);
@@ -147,18 +147,18 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
   onUpdatedRef.current = onUpdated;
   useEffect(() => {
     if (!generationRunning) return;
-    let cancelled = false;
+    let canceled = false;
     const refresh = async () => {
       try {
         const latest = await api.getProject(project.id);
-        if (!cancelled) onUpdatedRef.current(latest, false);
+        if (!canceled) onUpdatedRef.current(latest, false);
       } catch {
         // Keep the current view; the next tick retries.
       }
     };
     const timer = window.setInterval(() => void refresh(), 6000);
     return () => {
-      cancelled = true;
+      canceled = true;
       window.clearInterval(timer);
     };
   }, [generationRunning, project.id]);

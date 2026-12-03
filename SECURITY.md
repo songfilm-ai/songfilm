@@ -20,13 +20,13 @@ Use **[GitHub Private Vulnerability Reporting](https://github.com/songfilm-ai/so
 
 You should hear back within 72 hours. We will agree on a fix and disclosure timeline with you, and credit you in the advisory unless you would rather stay anonymous.
 
-Vulnerabilities in the generation engine (workflow bindings, LLM response handling, media processing) may belong to [`mvdirector`](https://github.com/sherwinlu/mvdirector/security). If you're not sure which project is affected, report it here and we'll route it.
+Vulnerabilities in the generation engine (workflow bindings, LLM response handling, media processing) may belong to [`mvdirector`](https://github.com/songfilm-ai/mvdirector/security). If you're not sure which project is affected, report it here and we'll route it.
 
 ---
 
 ## Security model
 
-SongFilm is a **single-user, local studio with no authentication**. The built-in controls are summarised below. The full table, with code locations, is in [Architecture & System Design § 8](docs/architecture-and-design.md#8-security-architecture--threat-mitigations).
+SongFilm is a **single-user, local studio with no authentication**. The built-in controls are summarized below. The full table, with code locations, is in [Architecture & System Design § 8](docs/architecture-and-design.md#8-security-architecture--threat-mitigations).
 
 - **No authentication, by design:** there are no accounts, sessions, or tokens. Anyone who can reach the port has full control of every project. See [Known limitations](#known-limitations). A Google Sign-In implementation is kept on the `feat/google-auth` branch for deployments that need it.
 - **Path safety:** identifiers must match `^[A-Za-z0-9][A-Za-z0-9_-]*$`; every path is resolved (following symlinks) inside the project root; only `inputs/`, `assets/`, and `output/` can be served, and hidden dotfiles (internal markers and in-flight temp files) never are; reference/plate lock endpoints only accept files inside their own folders (`403` otherwise).

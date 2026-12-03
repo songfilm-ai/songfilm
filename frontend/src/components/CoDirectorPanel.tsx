@@ -108,19 +108,19 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
   const videoAttempt = activeShot ? getActiveAttempt(activeShot.video) : null;
 
   useEffect(() => {
-    let cancelled = false;
+    let canceled = false;
     api
       .listAssistantMessages(project.id)
       .then((msgs) => {
-        if (!cancelled) setMessages(msgs);
+        if (!canceled) setMessages(msgs);
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
+        if (!canceled) {
           setError(err instanceof Error ? err.message : "Could not load Co-Director chat history");
         }
       });
     return () => {
-      cancelled = true;
+      canceled = true;
     };
   }, [project.id]);
 

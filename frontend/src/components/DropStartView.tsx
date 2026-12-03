@@ -199,17 +199,17 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
 
   useEffect(() => {
     if (!defaultDemoMode) return;
-    let cancelled = false;
+    let canceled = false;
     api
       .getStudioSettings()
       .then((studio) => {
-        if (!cancelled) setGeneratorConnected(Boolean(studio.comfy_url?.trim()));
+        if (!canceled) setGeneratorConnected(Boolean(studio.comfy_url?.trim()));
       })
       .catch(() => {
-        if (!cancelled) setGeneratorConnected(false);
+        if (!canceled) setGeneratorConnected(false);
       });
     return () => {
-      cancelled = true;
+      canceled = true;
     };
   }, [defaultDemoMode, settingsVersion]);
 

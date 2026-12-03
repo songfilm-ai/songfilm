@@ -37,7 +37,7 @@ A malformed integer, device, mode, or URL value (for example `SONGFILM_MAX_UPLOA
 
 ### Variables consumed by `mvdirector` (Live Mode only)
 
-Projects in **Live Mode** call a real ComfyUI server and a language model through [`mvdirector`](https://github.com/sherwinlu/mvdirector). Demo Mode needs none of these.
+Projects in **Live Mode** call a real ComfyUI server and a language model through [`mvdirector`](https://github.com/songfilm-ai/mvdirector). Demo Mode needs none of these.
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ Projects in **Live Mode** call a real ComfyUI server and a language model throug
 | `ANTHROPIC_API_KEY` | *(none)* | Key for the `anthropic` LLM provider (`pip install "mvdirector[anthropic]"`). By default `mvdirector` uses local `ollama` (`gemma3:12b`). |
 | `OPENAI_API_KEY` / `GEMINI_API_KEY` / `GOOGLE_API_KEY` | *(none)* | Keys for the `openai` and `gemini` providers. Switch planner or dedicated Vision QC providers per studio (`PATCH /api/settings`) or per project (`PATCH /api/projects/{id}/mode`, `PATCH /api/projects/{id}/settings`). |
 
-See the [mvdirector documentation](https://github.com/sherwinlu/mvdirector#readme) for the full list, including `MVD_ALLOWED_ENV_VARS` and the `ollama` / `openai_compatible` providers.
+See the [mvdirector documentation](https://github.com/songfilm-ai/mvdirector#readme) for the full list, including `MVD_ALLOWED_ENV_VARS` and the `ollama` / `openai_compatible` providers.
 
 ### Studio-Wide Defaults (`PATCH /api/settings`)
 

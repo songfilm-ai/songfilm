@@ -62,13 +62,13 @@ export const LiveGenerationBar: React.FC<LiveGenerationBarProps> = ({
       return;
     }
 
-    let cancelled = false;
+    let canceled = false;
     const startedAt = Date.now();
 
     const poll = async () => {
       try {
         const latest = await api.getProjectProgress(projectId);
-        if (cancelled) return;
+        if (canceled) return;
         const shot = latest.active ? latest.shot_id : null;
         if (shot && !seenShotsRef.current.includes(shot)) {
           seenShotsRef.current = [...seenShotsRef.current, shot];
@@ -102,11 +102,11 @@ export const LiveGenerationBar: React.FC<LiveGenerationBarProps> = ({
     const initialTimer = window.setTimeout(() => void poll(), 200);
     const pollInterval = window.setInterval(() => void poll(), 1000);
     const tickInterval = window.setInterval(() => {
-      if (!cancelled) setElapsed(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+      if (!canceled) setElapsed(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
     }, 1000);
 
     return () => {
-      cancelled = true;
+      canceled = true;
       window.clearTimeout(initialTimer);
       window.clearInterval(pollInterval);
       window.clearInterval(tickInterval);

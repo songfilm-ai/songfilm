@@ -631,6 +631,13 @@ class _ProgressTrackingComfyProvider:
                     client.free_memory(unload_models=True, free_memory=True)
 
 
+def is_project_busy(project_id: str) -> bool:
+    """Return True if a long-running tracked generation/render is active on ``project_id``."""
+    with _LIVE_PROGRESS_LOCK:
+        raw = _LIVE_PROGRESS.get(project_id)
+        return bool(raw and raw.get("active"))
+
+
 def get_project_progress(project_id: str) -> LiveProgressOut:
     """Return current live ComfyUI generation progress without blocking on project locks."""
     _ = get_project_row(project_id)
@@ -5030,7 +5037,7 @@ def _analysis_fingerprint(project: Project) -> str:
     ``inputs_cfg`` only to avoid double-counting: ``_sync_style_document`` writes it into
     ``inputs/style.md`` (which track profiling reads), so exclusion changes invalidate the cache
     via ``style.md``. LLM/ComfyUI settings and planning-only knobs do not affect analysis and are
-    left out, so changing them re-plans without re-analysing.
+    left out, so changing them re-plans without re-analyzing.
     """
     cfg = project.config
     inputs_cfg = cfg.inputs.model_dump(mode="json")
@@ -5378,7 +5385,7 @@ def _run_plan_stages(
     apply_tuning: bool,
     effective_style: VideoStyle,
 ) -> ProjectDetail:
-    """Analyse, plan, and build the response, reporting each stage to the live progress feed."""
+    """Analyze, plan, and build the response, reporting each stage to the live progress feed."""
     with scoped_project(project, op) as scoped:
         # 0. Synthesize style reference images (if any) and combine with optional text direction
         style_ref_notes = _sync_style_document(
@@ -5412,7 +5419,7 @@ def _run_plan_stages(
         else:
             _set_live_progress_stage(
                 project_id,
-                label="Analysing the audio: beats, sections and lyric timing",
+                label="Analyzing the audio: beats, sections and lyric timing",
                 completed_items=0,
             )
             scoped, _ = mvd_api.analyze(
@@ -8260,6 +8267,25 @@ def _restore_unfinished_video_state(project: Project, snapshot: _VideoSnapshot) 
             ) = saved
 
 
+def _format_job_exception(exc: Exception) -> str:
+    try:
+        from songfilm_enterprise.support_errors import sanitize_job_error
+    except ImportError:
+        sanitize_job_error = None
+    if sanitize_job_error is not None:
+        sanitized = sanitize_job_error(exc)
+        if sanitized is not None:
+            return sanitized
+    if isinstance(exc, HTTPException):
+        if isinstance(exc.detail, dict):
+            msg = exc.detail.get("message")
+            if isinstance(msg, str) and msg.strip():
+                return msg.strip()
+            return json.dumps(exc.detail, default=str)
+        return str(exc.detail)
+    return str(exc) or type(exc).__name__
+
+
 def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
     ctx = current_request_context()
     try:
@@ -8429,10 +8455,7 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
                 _restore_unfinished_video_state(open_project(project_id), video_snapshot)
         job.status = "failed"
         job.current_shot_id = None
-        raw_err = (
-            str(exc.detail) if isinstance(exc, HTTPException) else (str(exc) or type(exc).__name__)
-        )
-        job.error = redact_data_paths(raw_err)
+        job.error = redact_data_paths(_format_job_exception(exc))
         job.finished_at = _utc_now_ms()
         with suppress(Exception):
             _save_final_render_job(project_id, job)
@@ -8665,9 +8688,7 @@ def _run_autopilot_job(
         )
         job.status = "failed"
         job.current_shot_id = None
-        job.error = (
-            str(exc.detail) if isinstance(exc, HTTPException) else (str(exc) or type(exc).__name__)
-        )
+        job.error = redact_data_paths(_format_job_exception(exc))
         job.finished_at = _utc_now_ms()
         with suppress(Exception):
             _save()

@@ -85,14 +85,14 @@ export const ShortsGeneratorPanel: React.FC<ShortsGeneratorPanelProps> = ({ proj
   const sourceFingerprint = `${project.id}:${project.assembled_video_path ?? ""}:${project.final_render?.status ?? ""}:${project.final_render?.output_path ?? ""}`;
 
   useEffect(() => {
-    let cancelled = false;
+    let canceled = false;
     setLoading(true);
     setError(null);
     setPlan(null);
     api
       .getShorts(project.id)
       .then((res) => {
-        if (cancelled) return;
+        if (canceled) return;
         setState(res);
         if (res.reframe_mode) {
           setReframeMode(res.reframe_mode);
@@ -104,14 +104,14 @@ export const ShortsGeneratorPanel: React.FC<ShortsGeneratorPanelProps> = ({ proj
         }
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (canceled) return;
         setError(err instanceof Error ? err.message : "Failed to load shorts status");
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!canceled) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      canceled = true;
     };
   }, [sourceFingerprint, project.id]);
 
