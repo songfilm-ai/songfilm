@@ -28,6 +28,7 @@ from types import MappingProxyType
 from typing import Any, BinaryIO, Literal, Protocol, runtime_checkable
 
 import anyio
+import mvdirector.config as _mvdirector_config
 import yaml
 from fastapi import HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
@@ -47,6 +48,40 @@ from songfilm_api.schemas import ChatMessageOut, FinalRenderJob, SuggestedShotFi
 
 ALLOWED_SERVE_PREFIXES: tuple[str, ...] = ("inputs/", "assets/", "output/")
 _ENV_VAR_PLACEHOLDER_RE = re.compile(r"\$\{[^}]+\}")
+
+_mvd_safe_load_yaml: Callable[[str], Any] | None = getattr(
+    _mvdirector_config, "safe_load_yaml", None
+)
+if _mvd_safe_load_yaml is not None:
+    safe_load_yaml = _mvd_safe_load_yaml
+else:  # pragma: no cover - compatibility with mvdirector 1.1.0
+    try:
+        from yaml._yaml import CParser as _CParser
+        from yaml.composer import Composer as _Composer
+        from yaml.constructor import SafeConstructor as _SafeConstructor
+        from yaml.resolver import Resolver as _Resolver
+
+        class _FastSafeLoader(_Composer, _CParser, _SafeConstructor, _Resolver):
+            def __init__(self, stream: Any) -> None:
+                _CParser.__init__(self, stream)
+                _Composer.__init__(self)
+                _SafeConstructor.__init__(self)
+                _Resolver.__init__(self)
+
+        def safe_load_yaml(text: str) -> Any:
+            """Parse YAML using libyaml's C parser with SafeConstructor and depth safety."""
+            loader = _FastSafeLoader(text)
+            try:
+                return loader.get_single_data()
+            finally:
+                loader.dispose()
+
+    except ImportError:
+
+        def safe_load_yaml(text: str) -> Any:
+            """Parse YAML using PyYAML's SafeLoader."""
+            return yaml.safe_load(text)
+
 
 WorkloadKind = Literal["reference", "plates", "still", "video", "upscale"]
 LLMPurpose = Literal["co_director", "style_refs"]
@@ -68,6 +103,7 @@ OperationKind = Literal[
 _PROJECT_FIELD_SPECS: Mapping[str, tuple[str, Literal["raw", "int", "json"]]] = MappingProxyType(
     {
         "title": ("title", "raw"),
+        "mode": ("mode", "raw"),
         "music_style": ("music_style", "raw"),
         "director_guidance": ("director_guidance", "raw"),
         "exclusions": ("exclusions_json", "json"),
@@ -331,15 +367,16 @@ class SQLiteMetadataStore:
             conn.execute(
                 """
                 INSERT INTO projects (
-                    id, title, music_style, director_guidance, exclusions_json, demo_mode,
+                    id, title, mode, music_style, director_guidance, exclusions_json, demo_mode,
                     stage, prompts_approved, video_prompts_approved,
                     still_approvals_json, video_approvals_json, last_events_json,
                     assembled_video_path, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     meta["id"],
                     meta["title"],
+                    meta.get("mode"),
                     meta.get("music_style", ""),
                     meta.get("director_guidance", ""),
                     json.dumps(meta.get("exclusions", [])),
@@ -467,11 +504,14 @@ def open_local_project(root: Path, *, read_only: bool = False) -> Project:
         return Project.open(root)
     try:
         return Project.open(root)
-    except MVDError:
+    except MVDError as exc:
         cfg_path = root / CONFIG_FILENAME
         if not cfg_path.is_file():
             raise
-        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        try:
+            raw = safe_load_yaml(cfg_path.read_text(encoding="utf-8")) or {}
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError):
+            raise exc from None
         if not isinstance(raw, dict):
             raise
         comfy = raw.get("comfy")

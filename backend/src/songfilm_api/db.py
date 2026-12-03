@@ -18,6 +18,7 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
+    mode TEXT,
     music_style TEXT NOT NULL DEFAULT '',
     director_guidance TEXT NOT NULL DEFAULT '',
     exclusions_json TEXT NOT NULL DEFAULT '[]',
@@ -125,6 +126,8 @@ def _drop_legacy_user_schema(conn: sqlite3.Connection) -> None:
 
 def _ensure_final_render_column(conn: sqlite3.Connection) -> None:
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(projects)").fetchall()}
+    if "mode" not in cols:
+        conn.execute("ALTER TABLE projects ADD COLUMN mode TEXT")
     if "exclusions_json" not in cols:
         conn.execute("ALTER TABLE projects ADD COLUMN exclusions_json TEXT NOT NULL DEFAULT '[]'")
     if "final_render_json" not in cols:
@@ -195,6 +198,7 @@ def row_to_project_meta(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "title": row["title"],
+        "mode": row["mode"],
         "music_style": row["music_style"],
         "director_guidance": row["director_guidance"],
         "exclusions": json.loads(row["exclusions_json"] or "[]"),

@@ -20,11 +20,13 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import threading
 import time
 import urllib.parse
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict
@@ -33,7 +35,7 @@ from importlib import metadata as importlib_metadata
 from importlib import resources
 from importlib import util as importlib_util
 from pathlib import Path
-from typing import Any, Literal, ParamSpec, TypeVar, cast, get_args
+from typing import Any, Generic, Literal, ParamSpec, TypeVar, cast, get_args
 
 import httpx
 import soundfile as sf
@@ -123,6 +125,7 @@ from songfilm_api.extensions import (
     get_extensions,
     open_local_project,
     resolve_local_project_file,
+    safe_load_yaml,
     validate_servable_relative_path,
 )
 from songfilm_api.local_ltx import LocalLtxGgufComfyProvider
@@ -987,6 +990,27 @@ def _apply_runtime_lipsync_backend(config: ProjectConfig) -> None:
         config.qc.lipsync_backend = "mediapipe"
     _apply_lipsync_gating(config)
 
+    # Auto-enable per-shot SyncNet lag compensation at assembly when StableSyncNet is active.
+    if config.qc.lipsync_backend == "stable_syncnet" and hasattr(
+        config.video, "sync_delay_compensation"
+    ):
+        config.video.sync_delay_compensation = True
+        if (
+            hasattr(config.qc.video, "lipsync_min_confidence")
+            and config.qc.video.lipsync_min_confidence == 0.0
+        ):
+            config.qc.video.lipsync_min_confidence = 1.5
+
+    # Auto-apply the 46 ms LTX-2.3/2.5 audio-VAE front-crop offset when an LTX lip-sync
+    # workflow is selected and the user has not set a custom offset.
+    lipsync_wf = str(getattr(config.comfy.workflows, "lipsync", "") or "").lower()
+    if (
+        "ltx" in lipsync_wf
+        and hasattr(config.video, "audio_vae_offset_seconds")
+        and config.video.audio_vae_offset_seconds == 0.0
+    ):
+        config.video.audio_vae_offset_seconds = 0.046
+
 
 def _effective_comfy_max_concurrency(project: Project) -> int:
     """Return ``ENFORCED_COMFY_MAX_CONCURRENCY`` in OSS, or the scoper's value when registered."""
@@ -1208,7 +1232,7 @@ def _write_project_config(
     preserved_headers: dict[str, str] = {}
     if cfg_path.is_file():
         try:
-            existing_raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            existing_raw = safe_load_yaml(cfg_path.read_text(encoding="utf-8"))
             if isinstance(existing_raw, dict):
                 raw_comfy = existing_raw.get("comfy")
                 if isinstance(raw_comfy, dict):
@@ -1220,7 +1244,7 @@ def _write_project_config(
                         for k, v in raw_headers.items():
                             if isinstance(k, str) and isinstance(v, str) and "${" in v:
                                 preserved_headers[k] = v
-        except (OSError, yaml.YAMLError):
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError):
             preserved_base_url = None
             preserved_headers = {}
 
@@ -1367,6 +1391,7 @@ def _save_project_meta(
     project_id: str,
     *,
     title: str | None = None,
+    mode: ProjectMode | None = None,
     stage: str | None = None,
     music_style: str | None = None,
     director_guidance: str | None = None,
@@ -1415,6 +1440,8 @@ def _save_project_meta(
     }
     if title is not None:
         fields["title"] = title
+    if mode is not None and "mode" in meta:
+        fields["mode"] = mode.value
     if exclusions is not None and "exclusions" in meta:
         fields["exclusions"] = normalize_exclusions(list(exclusions))
     updated = get_extensions().metadata_store.update_project(project_id, fields, ctx)
@@ -1549,6 +1576,7 @@ def create_project(
             {
                 "id": project_id,
                 "title": cleaned_title,
+                "mode": mode.value,
                 "music_style": music_style.strip(),
                 "director_guidance": director_guidance.strip(),
                 "exclusions": cleaned_exclusions,
@@ -1571,6 +1599,85 @@ def create_project(
     return build_project_detail(project_id)
 
 
+_CacheT = TypeVar("_CacheT")
+_VALID_PROJECT_MODES = frozenset((ProjectMode.STANDARD.value, ProjectMode.MIX.value))
+
+
+class _StatCache(Generic[_CacheT]):
+    """Bounded, thread-safe LRU cache keyed by regular file (path, ino, mtime_ns, size)."""
+
+    def __init__(self, max_entries: int = 4096) -> None:
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[str, int, int, int], _CacheT] = OrderedDict()
+
+    def get_or_load(
+        self, path: Path, loader: Callable[[Path], _CacheT], default: _CacheT
+    ) -> _CacheT:
+        try:
+            st = path.stat()
+        except OSError:
+            return default
+        if not stat.S_ISREG(st.st_mode):
+            return default
+        key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return self._entries[key]
+        try:
+            value = loader(path)
+        except OSError:
+            return default
+        with self._lock:
+            self._entries[key] = value
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+        return value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+_PROJECT_MODE_CACHE: _StatCache[ProjectMode | None] = _StatCache()
+_MANIFEST_SUMMARY_CACHE: _StatCache[tuple[int, int, ProjectMode | None]] = _StatCache()
+
+
+def _parse_project_mode_value(raw: Any) -> ProjectMode | None:
+    if isinstance(raw, ProjectMode):
+        return raw
+    if isinstance(raw, str) and raw in _VALID_PROJECT_MODES:
+        return ProjectMode(raw)
+    return None
+
+
+def _load_project_mode_from_yaml(cfg_path: Path) -> ProjectMode | None:
+    try:
+        raw_cfg = safe_load_yaml(cfg_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, ValueError, yaml.YAMLError, RecursionError):
+        return None
+    if isinstance(raw_cfg, dict):
+        return _parse_project_mode_value(raw_cfg.get("mode"))
+    return None
+
+
+def _load_manifest_summary(manifest_path: Path) -> tuple[int, int, ProjectMode | None]:
+    try:
+        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return (0, 0, None)
+    if not isinstance(raw_manifest, dict):
+        return (0, 0, None)
+    shots = raw_manifest.get("shots")
+    chapters = raw_manifest.get("chapters")
+    shot_count = len(shots) if isinstance(shots, list) else 0
+    chapter_count = len(chapters) if isinstance(chapters, list) else 0
+    manifest_mode = _parse_project_mode_value(raw_manifest.get("mode"))
+    return (shot_count, chapter_count, manifest_mode)
+
+
 def list_projects() -> list[ProjectSummary]:
     ctx = current_request_context()
     metas = get_extensions().metadata_store.list_projects(ctx)
@@ -1582,41 +1689,25 @@ def list_projects() -> list[ProjectSummary]:
             if isinstance(explicit_shot_count, int)
             else len(meta["still_approvals"])
         )
-        chapter_count = 0
-        proj_mode = ProjectMode.STANDARD
-        has_cfg_mode = False
+        proj_mode = _parse_project_mode_value(meta.get("mode"))
         root = _project_root(meta["id"])
-        if (root / CONFIG_FILENAME).is_file():
-            with suppress(Exception):
-                proj_mode = _open_project_for_read(root).config.mode
-                has_cfg_mode = True
-        if (root / "manifest.json").is_file():
-            try:
-                raw_manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-                if isinstance(raw_manifest, dict):
-                    if isinstance(raw_manifest.get("shots"), list) and shot_count == 0:
-                        shot_count = len(raw_manifest["shots"])
-                    if isinstance(raw_manifest.get("chapters"), list):
-                        chapter_count = len(raw_manifest["chapters"])
-                    if not has_cfg_mode and raw_manifest.get("mode") in ("standard", "mix"):
-                        proj_mode = ProjectMode(raw_manifest["mode"])
-            except (OSError, ValueError):
-                pass
+        if proj_mode is None:
+            proj_mode = _PROJECT_MODE_CACHE.get_or_load(
+                root / CONFIG_FILENAME, _load_project_mode_from_yaml, None
+            )
+        manifest_shots, chapter_count, manifest_mode = _MANIFEST_SUMMARY_CACHE.get_or_load(
+            root / "manifest.json", _load_manifest_summary, (0, 0, None)
+        )
+        if shot_count == 0 and manifest_shots > 0:
+            shot_count = manifest_shots
+        if proj_mode is None:
+            proj_mode = manifest_mode or ProjectMode.STANDARD
         final_render_raw = meta.get("final_render")
         final_render_status = (
             final_render_raw.get("status") if isinstance(final_render_raw, dict) else None
         )
         autopilot_raw = meta.get("autopilot")
         autopilot_status = autopilot_raw.get("status") if isinstance(autopilot_raw, dict) else None
-        proj_mode = ProjectMode.STANDARD
-        try:
-            cfg_path = _project_root(meta["id"]) / CONFIG_FILENAME
-            if cfg_path.is_file():
-                raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-                if isinstance(raw_cfg, dict) and raw_cfg.get("mode") == ProjectMode.MIX.value:
-                    proj_mode = ProjectMode.MIX
-        except (OSError, ValueError, yaml.YAMLError):
-            proj_mode = ProjectMode.STANDARD
         summaries.append(
             ProjectSummary(
                 id=meta["id"],
@@ -3497,6 +3588,7 @@ def upload_project_inputs(
     project.storage.push()
     _save_project_meta(
         project_id,
+        mode=project.config.mode,
         music_style=new_style.strip(),
         director_guidance=new_guidance.strip(),
         exclusions=project.config.inputs.exclusions if exclusions_updated else None,
@@ -4108,7 +4200,7 @@ def upload_tracklist(
     cfg.inputs.tracklist = project.rel(target_path)
     _write_project_config(project.root, cfg)
     project.storage.push()
-    _save_project_meta(project_id)
+    _save_project_meta(project_id, mode=ProjectMode.MIX)
     return build_project_detail(project_id)
 
 
@@ -4582,7 +4674,7 @@ def update_project_mode(
     _apply_workflow_size_grid(root, cfg)
     _write_project_config(root, cfg, explicit_comfy_url=has_explicit_url)
     project.storage.push()
-    _save_project_meta(project_id, demo_mode=demo_mode)
+    _save_project_meta(project_id, demo_mode=demo_mode, mode=cfg.mode)
     if visual_source_changed:
         _sync_approvals_for_visual_source(project_id, _open_project_for_read(root))
     return build_project_detail(project_id)
@@ -5101,9 +5193,11 @@ def analyze_and_plan_prompts(
             shutil.copyfile(project.manifest_path, root / "manifest.backup.json")
 
     config_changed = False
+    mode_changed = False
     if mode is not None and project.config.mode != mode:
         project.config.mode = mode
         config_changed = True
+        mode_changed = True
     if auto_tune is not None and project.config.auto_tune != auto_tune:
         project.config.auto_tune = auto_tune
         config_changed = True
@@ -5174,6 +5268,8 @@ def analyze_and_plan_prompts(
     if config_changed:
         _write_project_config(root, project.config)
         project = open_project(project_id)
+        if mode_changed and mode is not None:
+            _save_project_meta(project_id, mode=mode)
 
     effective_style = project.config.planning.video_style
 
@@ -5376,6 +5472,7 @@ def _run_plan_stages(
     video_approvals = {shot.id: "pending" for shot in manifest.shots}
     _save_project_meta(
         project_id,
+        mode=project.config.mode,
         stage="prompts_review",
         prompts_approved=False,
         video_prompts_approved=False,
