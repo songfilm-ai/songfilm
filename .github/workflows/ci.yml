@@ -25,9 +25,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Clone mvdirector and weaveshift (shallow)
+      - name: Clone mvdirector (latest >1.0,<2.0 tag) and weaveshift (shallow)
         run: |
-          git clone --depth 1 --branch latest https://github.com/songfilm-ai/mvdirector.git mvdirector
+          MVDIRECTOR_TAG="$(python3 scripts/resolve_mvdirector_tag.py)"
+          echo "Resolved mvdirector tag: ${MVDIRECTOR_TAG}"
+          git clone --depth 1 --branch "${MVDIRECTOR_TAG}" https://github.com/songfilm-ai/mvdirector.git mvdirector
           git clone --depth 1 https://github.com/songfilm-ai/weaveshift.git weaveshift
 
       - name: Install system dependencies

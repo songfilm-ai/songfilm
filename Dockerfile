@@ -9,10 +9,26 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-# --- Stage 2: Runtime image (FastAPI + mvdirector + weaveshift + FFmpeg + built UI)
+# --- Stage 2: Resolve latest compatible mvdirector release tag (>1.0,<2.0) ---
+FROM python:3.12-slim AS mvdirector-resolver
+
+ARG MVDIRECTOR_REPO="https://github.com/songfilm-ai/mvdirector.git"
+# Leave empty to automatically install the latest mvdirector tag matching >1.0 and <2.0.
+# Pass --build-arg MVDIRECTOR_SPEC="git+https://...@<ref>" to pin an explicit ref or fork.
+ARG MVDIRECTOR_SPEC=""
+
+ADD "${MVDIRECTOR_REPO}/info/refs?service=git-upload-pack" /tmp/mvdirector-refs
+COPY scripts/resolve_mvdirector_tag.py /tmp/resolve_mvdirector_tag.py
+RUN python3 /tmp/resolve_mvdirector_tag.py \
+      --from-info-refs /tmp/mvdirector-refs \
+      --repo="${MVDIRECTOR_REPO}" \
+      --override="${MVDIRECTOR_SPEC}" \
+      --format pip-spec \
+    > /mvdirector.spec
+
+# --- Stage 3: Runtime image (FastAPI + mvdirector + weaveshift + FFmpeg + built UI)
 FROM python:3.12-slim
 
-ARG MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@latest"
 ARG WEAVESHIFT_SPEC="git+https://github.com/songfilm-ai/weaveshift.git"
 # CPU PyTorch for SyncNet lip-sync QC. Build with --build-arg SYNCNET=0 for a smaller image;
 # Live projects then fall back to MediaPipe lip-sync QC.
@@ -30,13 +46,17 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY LICENSE ./
-COPY backend/pyproject.toml backend/README.md ./backend/
-COPY backend/src ./backend/src
 RUN pip install --upgrade pip \
     && if [ "${SYNCNET}" = "1" ]; then \
         pip install "torch>=2.1,<3" --index-url https://download.pytorch.org/whl/cpu; \
-    fi \
-    && pip install "${MVDIRECTOR_SPEC}" "${WEAVESHIFT_SPEC}" ./backend
+    fi
+
+# Cache busts automatically whenever a newer >1.0,<2.0 mvdirector tag is published.
+COPY --from=mvdirector-resolver /mvdirector.spec /tmp/mvdirector.spec
+COPY backend/pyproject.toml backend/README.md ./backend/
+COPY backend/src ./backend/src
+RUN pip install "$(cat /tmp/mvdirector.spec)" "${WEAVESHIFT_SPEC}" ./backend \
+    && rm -f /tmp/mvdirector.spec
 
 COPY --from=frontend-builder /app/frontend/dist /app/static
 
