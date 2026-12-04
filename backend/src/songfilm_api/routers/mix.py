@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from pydantic import ValidationError
 
 from songfilm_api import mix_service
+from songfilm_api.config import redact_data_paths
 from songfilm_api.ffmpeg_check import require_compatible_ffmpeg
 from songfilm_api.mix_profiles import (
     ScoringProfileSchema,
@@ -81,7 +82,7 @@ def validate_profile(req: ProfileTomlRequest) -> ScoringProfileSchema:
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(exc),
+            detail=redact_data_paths(str(exc)),
         ) from exc
 
 
@@ -116,7 +117,12 @@ def get_track(track_id: str) -> MixTrackInfo:
 @router.get("/tracks/{track_id}/stream")
 def stream_track(track_id: str) -> FileResponse:
     resolved, download_name, media_type = mix_service.resolve_mix_file(track_id)
-    return FileResponse(resolved, filename=download_name, media_type=media_type)
+    return FileResponse(
+        resolved,
+        filename=download_name,
+        media_type=media_type,
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.delete("/tracks/{track_id}", status_code=status.HTTP_204_NO_CONTENT)

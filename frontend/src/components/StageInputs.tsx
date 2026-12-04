@@ -641,7 +641,11 @@ export const StageInputs: React.FC<StageInputsProps> = ({
               <audio
                 controls
                 preload="metadata"
-                src={projectFileUrl(project.id, "inputs/mix.wav", project.updated_at)}
+                src={projectFileUrl(
+                  project.id,
+                  project.inputs.mix_path || "inputs/mix.wav",
+                  project.updated_at
+                )}
                 className="w-full h-8"
               />
             )}
@@ -1067,11 +1071,11 @@ export const StageInputs: React.FC<StageInputsProps> = ({
                 </div>
                 {tuneResult.adjustments.map((adj) => (
                   <div
-                    key={adj.path}
+                    key={adj.key}
                     className="text-[11px] p-2 rounded-lg bg-slate-900 border border-slate-800 flex flex-wrap items-center justify-between gap-2"
                   >
                     <div>
-                      <code className="font-mono text-indigo-300">{adj.path}</code>:{" "}
+                      <code className="font-mono text-indigo-300">{adj.key}</code>:{" "}
                       <span className="text-slate-400">{JSON.stringify(adj.current)}</span> →{" "}
                       <span className="text-emerald-300 font-semibold">
                         {JSON.stringify(adj.recommended)}

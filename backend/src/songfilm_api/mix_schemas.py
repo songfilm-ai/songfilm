@@ -6,13 +6,18 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from mvdirector.models import VideoStyle
 from pydantic import BaseModel, Field, field_validator
 
 from songfilm_api.mix_profiles import BUILTIN_PROFILE_NAMES
-from songfilm_api.schemas import MAX_DIRECTOR_GUIDANCE_CHARS, StrictSchema
+from songfilm_api.schemas import (
+    MAX_DIRECTOR_GUIDANCE_CHARS,
+    StrictSchema,
+    _reject_title_control_chars,
+)
 
 MixJobKind = Literal[
     "plan_two_track",
@@ -185,6 +190,8 @@ class PlanSetlistRequest(_ProfileSelectionMixin):
             for key, field_val in item.items():
                 if field_val is not None and not isinstance(field_val, (str, int, float, bool)):
                     raise ValueError(f"transition_overrides[{idx}].{key} must be a scalar value")
+                if isinstance(field_val, float) and not math.isfinite(field_val):
+                    raise ValueError(f"transition_overrides[{idx}].{key} must be a finite number")
                 if isinstance(field_val, str) and len(field_val) > 200:
                     raise ValueError(
                         f"transition_overrides[{idx}].{key} must be at most 200 characters"
@@ -245,3 +252,8 @@ class SendMixToVideoRequest(StrictSchema):
     demo_mode: bool = True
     video_style: VideoStyle = VideoStyle.VISUAL
     include_timeline_in_guidance: bool = True
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        return _reject_title_control_chars(value)

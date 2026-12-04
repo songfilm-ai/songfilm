@@ -17,6 +17,17 @@ from weaveshift.profiles import BUILTIN_PROFILES, builtin_profile_path
 BUILTIN_PROFILE_NAMES: tuple[str, ...] = tuple(BUILTIN_PROFILES)
 
 
+def _assert_finite_numbers(value: Any, path: str) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{path} must be a finite number")
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _assert_finite_numbers(v, f"{path}.{k}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _assert_finite_numbers(item, f"{path}[{idx}]")
+
+
 class _FiniteFloatTable(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -24,8 +35,7 @@ class _FiniteFloatTable(BaseModel):
     def _reject_non_finite_floats(self) -> _FiniteFloatTable:
         values = {**self.__dict__, **(self.model_extra or {})}
         for key, val in values.items():
-            if isinstance(val, float) and not math.isfinite(val):
-                raise ValueError(f"{key} must be a finite number")
+            _assert_finite_numbers(val, key)
         return self
 
 
@@ -74,6 +84,7 @@ class ScoringProfileSchema(BaseModel):
     @classmethod
     def from_toml(cls, toml_text: str) -> ScoringProfileSchema:
         data: dict[str, Any] = tomllib.loads(toml_text)
+        _assert_finite_numbers(data, "profile")
         return cls.model_validate(data)
 
     def to_toml(self) -> str:

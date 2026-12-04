@@ -821,7 +821,9 @@ def test_apply_runtime_lipsync_backend_sets_syncnet_and_ltx_defaults(
 
     service._apply_runtime_lipsync_backend(cfg)
     assert cfg.video.sync_delay_compensation is True
-    assert cfg.qc.video.lipsync_min_confidence == 1.5
+    assert cfg.qc.video.lipsync_min_confidence == pytest.approx(0.2)
+    # Must stay within VideoQCConfig's [0.0, 1.0] schema bound so lag compensation stays active.
+    assert 0.0 < cfg.qc.video.lipsync_min_confidence <= 1.0
     assert cfg.video.audio_vae_offset_seconds == pytest.approx(0.046)
 
     # Custom non-zero offset and non-LTX workflow are preserved.
@@ -838,3 +840,110 @@ def test_apply_runtime_lipsync_backend_sets_syncnet_and_ltx_defaults(
     override_cfg.video.audio_vae_offset_seconds = 0.025
     service._apply_runtime_lipsync_backend(override_cfg)
     assert override_cfg.video.audio_vae_offset_seconds == pytest.approx(0.025)
+
+
+def test_brief_in_live_mode_does_not_leak_studio_secrets_or_runtime_overrides(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Brief config updates must persist outside scoped_project so secrets/overrides never leak."""
+    import yaml
+
+    from songfilm_api import service
+
+    monkeypatch.setattr(service, "syncnet_available", lambda: True)
+    resp = client.patch(
+        "/api/settings",
+        json={
+            "comfy_url": "http://127.0.0.1:8188",
+            "comfy_auth_type": "bearer",
+            "comfy_token": "SECRET_STUDIO_BEARER_TOKEN",
+            "comfy_org_api_key": "SECRET_COMFY_ORG_KEY",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+
+    created = client.post("/api/projects", json={"title": "Brief Leak Check", "demo_mode": False})
+    assert created.status_code == 201, created.text
+    pid = created.json()["id"]
+
+    # Rule-based brief in Live mode with llm_enabled=False and unset inputs.lyrics.
+    mode_resp = client.patch(
+        f"/api/projects/{pid}/mode",
+        json={"demo_mode": False, "llm_enabled": False, "auto_optimize": False},
+    )
+    assert mode_resp.status_code == 200, mode_resp.text
+
+    cfg_path = service._project_root(pid) / "project.yaml"
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw["inputs"]["lyrics"] = None
+    cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+    brief_resp = client.post(f"/api/projects/{pid}/brief", json={"idea": "Midnight skyline run"})
+    assert brief_resp.status_code == 200, brief_resp.text
+    assert brief_resp.json()["inputs"]["has_lyrics"] is True
+
+    yaml_after = cfg_path.read_text(encoding="utf-8")
+    assert "SECRET_STUDIO_BEARER_TOKEN" not in yaml_after
+    assert "SECRET_COMFY_ORG_KEY" not in yaml_after
+    parsed_after = yaml.safe_load(yaml_after)
+    assert parsed_after["video"]["sync_delay_compensation"] is False
+    assert parsed_after["qc"]["video"]["lipsync_min_confidence"] == pytest.approx(0.0)
+
+
+def test_pipeline_settings_and_mode_reject_mvdirector_schema_violations_without_bricking(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Invalid mvdirector config values must return 400/422 and never corrupt project.yaml."""
+    from songfilm_api import service
+
+    monkeypatch.delenv("MVD_LLM_URL", raising=False)
+    created = client.post("/api/projects", json={"title": "Schema Guard", "demo_mode": False})
+    assert created.status_code == 201, created.text
+    pid = created.json()["id"]
+
+    # Boundary values for lipsync_min_confidence.
+    for bad_conf in (-0.1, 1.01, 1.5, True, False, "NaN", "Infinity"):
+        r_bad = client.patch(
+            f"/api/projects/{pid}/settings", json={"lipsync_min_confidence": bad_conf}
+        )
+        assert r_bad.status_code == 422, f"expected 422 for {bad_conf!r}, got {r_bad.status_code}"
+
+    for ok_conf in (0.0, 0.2, 1.0):
+        r_ok = client.patch(
+            f"/api/projects/{pid}/settings", json={"lipsync_min_confidence": ok_conf}
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        assert r_ok.json()["pipeline_settings"]["lipsync_min_confidence"] == pytest.approx(ok_conf)
+
+    # Cross-field MixConfig invariant: xfade_seconds must be < clip_seconds / 2.
+    r_mix = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"mix_clip_seconds": 4.0, "mix_xfade_seconds": 2.5},
+    )
+    assert r_mix.status_code == 400, r_mix.text
+    assert client.get(f"/api/projects/{pid}").status_code == 200
+
+    # Unsupported color_grade for installed mvdirector must return 400 instead of bricking.
+    proj = service.open_project(pid)
+    supported_grades = service._supported_color_grades(proj.config)
+    unsupported = [g for g in ("kodak_2383", "teal_amber") if g not in supported_grades]
+    if unsupported:
+        r_grade = client.patch(
+            f"/api/projects/{pid}/settings", json={"color_grade": unsupported[0]}
+        )
+        assert r_grade.status_code == 400, r_grade.text
+        assert client.get(f"/api/projects/{pid}").status_code == 200
+
+    # openai_compatible without base_url must fail cleanly with 400 and keep project readable.
+    r_llm = client.patch(
+        f"/api/projects/{pid}/mode",
+        json={
+            "demo_mode": False,
+            "llm_provider": "openai_compatible",
+            "llm_model": "llama3",
+            "llm_base_url": "",
+            "auto_optimize": False,
+        },
+    )
+    assert r_llm.status_code == 400, r_llm.text
+    assert client.get(f"/api/projects/{pid}").status_code == 200

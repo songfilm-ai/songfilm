@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 from collections.abc import AsyncIterator
 from typing import Literal
 
+import anyio
 from fastapi import (
     APIRouter,
     Body,
@@ -317,19 +319,25 @@ async def prepare_project(
     content_type = request.headers.get("content-type", "").lower()
     if content_type.startswith("multipart/form-data"):
         form = await request.form()
-        uploaded = form.get("file")
-        if not isinstance(uploaded, StarletteUploadFile):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Missing 'file' upload in multipart form.",
+        try:
+            uploaded = form.get("file")
+            if not isinstance(uploaded, StarletteUploadFile):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Missing 'file' upload in multipart form.",
+                )
+            raw_overwrite = str(form.get("overwrite", "false")).strip().lower()
+            overwrite = raw_overwrite in {"1", "true", "yes", "on"}
+            return await anyio.to_thread.run_sync(
+                functools.partial(
+                    service.prepare_project_audio,
+                    project_id,
+                    uploaded,  # type: ignore[arg-type]
+                    overwrite=overwrite,
+                )
             )
-        raw_overwrite = str(form.get("overwrite", "false")).strip().lower()
-        overwrite = raw_overwrite in {"1", "true", "yes", "on"}
-        return service.prepare_project_audio(
-            project_id,
-            uploaded,  # type: ignore[arg-type]
-            overwrite=overwrite,
-        )
+        finally:
+            await form.close()
 
     raw_body = await request.body()
     if raw_body.strip():
@@ -342,10 +350,13 @@ async def prepare_project(
             ) from exc
     else:
         body = PrepareProjectRequest()
-    return service.prepare_project_from_audio(
-        project_id,
-        overwrite=body.overwrite,
-        separate_drums=body.separate_drums,
+    return await anyio.to_thread.run_sync(
+        functools.partial(
+            service.prepare_project_from_audio,
+            project_id,
+            overwrite=body.overwrite,
+            separate_drums=body.separate_drums,
+        )
     )
 
 

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { CheckCircle2, HelpCircle, KeyRound, Server, Settings, Sparkles, X } from "lucide-react";
 import { api } from "../api";
 import type {
@@ -521,10 +521,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const projectId = project?.id ?? null;
+
   useEffect(() => {
-    if (!open || !project) return;
-    hydrateProjectDraft(project);
-  }, [project, open]);
+    if (!open || !projectRef.current) return;
+    hydrateProjectDraft(projectRef.current);
+  }, [open, projectId]);
 
   useEffect(() => {
     if (!open) return;

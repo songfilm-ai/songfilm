@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { mixApi } from "../api";
 import type {
   MixJob,
@@ -95,6 +95,12 @@ const INITIAL_STATE: MixJobState = {
 export function useMixJob() {
   const [state, setState] = useState<MixJobState>(INITIAL_STATE);
   const runId = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      runId.current += 1;
+    };
+  }, []);
 
   const reset = useCallback(() => {
     runId.current += 1;
@@ -380,6 +386,16 @@ export function useMixJob() {
     }
 
     if (entry.status === "done" && !isPlanKind) {
+      if (!entry.result) {
+        setState({
+          ...INITIAL_STATE,
+          phase: "failed",
+          jobStatus: "failed",
+          mixMode,
+          error: "Completed mix job is missing its result payload.",
+        });
+        return;
+      }
       if (mixMode === "junction") {
         const result = entry.result as unknown as TwoTrackExecuteResult;
         setState({
@@ -435,6 +451,16 @@ export function useMixJob() {
     }
 
     if (entry.status === "done" && isPlanKind) {
+      if (!entry.result) {
+        setState({
+          ...INITIAL_STATE,
+          phase: "failed",
+          jobStatus: "failed",
+          mixMode,
+          error: "Completed plan job is missing its result payload.",
+        });
+        return;
+      }
       if (mixMode === "junction") {
         const planRes = entry.result as unknown as TwoTrackPlanResult;
         setState({
@@ -502,6 +528,9 @@ export function useMixJob() {
               onStatus
             );
             if (!isCurrent()) return;
+            if (!settled.result) {
+              throw new Error("Mix render finished without an output file.");
+            }
             setState((s) => ({
               ...s,
               phase: "done",
@@ -517,6 +546,9 @@ export function useMixJob() {
               onStatus
             );
             if (!isCurrent()) return;
+            if (!settled.result) {
+              throw new Error("Setlist render finished without an output file.");
+            }
             setState((s) => ({
               ...s,
               phase: "done",

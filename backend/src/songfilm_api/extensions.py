@@ -546,7 +546,11 @@ def open_local_project(root: Path, *, read_only: bool = False) -> Project:
         planning_raw = raw.get("planning")
         if isinstance(planning_raw, dict):
             _scrub_llm_section(planning_raw.get("audio_llm"))
-        return Project(root, ProjectConfig.model_validate(raw))
+        try:
+            validated = ProjectConfig.model_validate(raw)
+        except Exception:
+            raise exc from None
+        return Project(root, validated)
 
 
 def validate_servable_relative_path(relative_path: str) -> str:
@@ -829,7 +833,7 @@ class LocalWorkspaceProvider:
                 not_found_detail="No original audio to compare: the mix is not polished.",
             )
         resolved = resolve_local_project_file(root, project, relative_path)
-        return FileResponse(resolved)
+        return FileResponse(resolved, headers={"X-Content-Type-Options": "nosniff"})
 
 
 class LocalLockProvider:

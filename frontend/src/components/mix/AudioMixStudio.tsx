@@ -227,6 +227,9 @@ export const AudioMixStudio: React.FC<AudioMixStudioProps> = ({
           onReplan={() => {
             mixJob.reset();
             setResumedTrackCount(null);
+            if (trackQueue.readyTrackIds.length < 2) {
+              onStepChange(1);
+            }
           }}
           onViewResult={() => onStepChange(4)}
           onBack={() => {

@@ -189,11 +189,11 @@ class UpdateProjectModeRequest(StrictSchema):
     demo_mode: bool
     mode: ProjectMode | None = None
     auto_tune: bool | None = None
-    comfy_url: str | None = None
+    comfy_url: str | None = Field(default=None, max_length=500)
     llm_provider: Literal["anthropic", "openai", "gemini", "ollama", "openai_compatible"] | None = (
         None
     )
-    llm_model: str | None = None
+    llm_model: str | None = Field(default=None, max_length=200)
     llm_base_url: str | None = Field(default=None, max_length=500)
     llm_enabled: bool | None = None
     llm_stream: bool | None = None
@@ -1015,8 +1015,8 @@ class PipelineSettings(BaseModel):
     # Long-Form Mix / WeaveShift settings
     mix_visual_source: MixVisualSource = "clips"
     mix_clips_per_segment: int = Field(default=3, ge=1, le=6)
-    mix_clip_seconds: float = Field(default=6.0, ge=2.0, le=12.0, allow_inf_nan=False)
-    mix_xfade_seconds: float = Field(default=1.0, ge=0.0, le=4.0, allow_inf_nan=False)
+    mix_clip_seconds: float = Field(default=6.0, ge=4.0, le=8.0, allow_inf_nan=False)
+    mix_xfade_seconds: float = Field(default=1.0, ge=0.25, le=3.0, allow_inf_nan=False)
     mix_loop_blend: MixLoopBlend = "xfade"
     mix_beat_pulse: float = Field(default=0.35, ge=0.0, le=1.0, allow_inf_nan=False)
     mix_hud_enabled: bool = True
@@ -1101,8 +1101,8 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     max_prompt_chars: int | None = Field(default=None, ge=120, le=8000)
     mix_visual_source: MixVisualSource | None = None
     mix_clips_per_segment: int | None = Field(default=None, ge=1, le=6)
-    mix_clip_seconds: float | None = Field(default=None, ge=2.0, le=12.0, allow_inf_nan=False)
-    mix_xfade_seconds: float | None = Field(default=None, ge=0.0, le=4.0, allow_inf_nan=False)
+    mix_clip_seconds: float | None = Field(default=None, ge=4.0, le=8.0, allow_inf_nan=False)
+    mix_xfade_seconds: float | None = Field(default=None, ge=0.25, le=3.0, allow_inf_nan=False)
     mix_loop_blend: MixLoopBlend | None = None
     mix_beat_pulse: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     mix_hud_enabled: bool | None = None

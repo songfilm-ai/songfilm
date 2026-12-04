@@ -1669,8 +1669,8 @@ def chat_with_co_director(
             defer_notice = (
                 "> **Build in progress:** A generation job is currently running on this project, "
                 "so this fix wasn't auto-applied yet. Your suggested fix is ready below—click "
-                "**Apply Fix** (or **Redo Picture** / **Redo Clip**) once the current build "
-                "finishes."
+                "**Apply Prompt Fix** (or **Apply & Redo Still** / **Apply & Redo Video**) once "
+                "the current build finishes."
             )
             base_reply = llm_reply.reply.rstrip()
             llm_reply.reply = f"{base_reply}\n\n{defer_notice}" if base_reply else defer_notice

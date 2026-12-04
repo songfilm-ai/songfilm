@@ -193,3 +193,53 @@ def test_going_live_picks_the_default_but_keeps_a_live_projects_choice(
     assert chosen.lipsync_backend == "mediapipe"
     again = service.update_project_mode(demo["id"], demo_mode=False, auto_optimize=False)
     assert again.lipsync_backend == "mediapipe"
+
+
+def test_runtime_credentials_restores_syncnet_compensation_confidence_and_ltx_offset(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service, "syncnet_available", lambda: True)
+    created = client.post("/api/projects", json={"title": "Restore Runtime", "demo_mode": False})
+    assert created.status_code == 201
+    project = service.open_project(created.json()["id"])
+    project.config.qc.lipsync_backend = "stable_syncnet"
+    project.config.comfy.workflows["lipsync"] = "ltx_lipsync.bindings.json"
+    project.config.video.sync_delay_compensation = False
+    project.config.qc.video.lipsync_min_confidence = 0.0
+    project.config.video.audio_vae_offset_seconds = 0.0
+
+    with service._apply_studio_runtime_credentials(project, demo_mode=False) as scoped:
+        assert scoped.config.video.sync_delay_compensation is True
+        assert scoped.config.qc.video.lipsync_min_confidence == pytest.approx(0.2)
+        assert scoped.config.video.audio_vae_offset_seconds == pytest.approx(0.046)
+        # Runtime-mutated config must remain schema-valid against mvdirector ProjectConfig.
+        ProjectConfig.model_validate(scoped.config.model_dump(mode="json"))
+
+    assert project.config.video.sync_delay_compensation is False
+    assert project.config.qc.video.lipsync_min_confidence == pytest.approx(0.0)
+    assert project.config.video.audio_vae_offset_seconds == pytest.approx(0.0)
+
+
+def test_runtime_lipsync_preserves_custom_confidence_and_falls_back_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "syncnet_available", lambda: True)
+    custom = ProjectConfig()
+    custom.qc.lipsync_backend = "stable_syncnet"
+    custom.qc.video.lipsync_min_confidence = 0.5
+    service._apply_runtime_lipsync_backend(custom)
+    assert custom.video.sync_delay_compensation is True
+    assert custom.qc.video.lipsync_min_confidence == pytest.approx(0.5)
+    ProjectConfig.model_validate(custom.model_dump(mode="json"))
+
+    # Without PyTorch, stable_syncnet falls back to mediapipe and does not enable SyncNet defaults.
+    monkeypatch.setattr(service, "syncnet_available", lambda: False)
+    fallback = ProjectConfig()
+    fallback.qc.lipsync_backend = "stable_syncnet"
+    fallback.video.sync_delay_compensation = False
+    fallback.qc.video.lipsync_min_confidence = 0.0
+    service._apply_runtime_lipsync_backend(fallback)
+    assert fallback.qc.lipsync_backend == "mediapipe"
+    assert fallback.video.sync_delay_compensation is False
+    assert fallback.qc.video.lipsync_min_confidence == pytest.approx(0.0)
+    ProjectConfig.model_validate(fallback.model_dump(mode="json"))

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { CheckCircle2, Loader2, RotateCcw, Sparkles } from "lucide-react";
 import { api } from "../api";
 import type { AudioPolishPreset, AudioPolishResult, ProjectDetail } from "../types";
@@ -45,10 +45,14 @@ export const AudioPolishPanel: React.FC<AudioPolishPanelProps> = ({
   const [polishing, setPolishing] = useState(false);
   const [reverting, setReverting] = useState(false);
   const [lastResult, setLastResult] = useState<AudioPolishResult | null>(null);
+  const activeProjectIdRef = useRef(project.id);
+  activeProjectIdRef.current = project.id;
 
   useEffect(() => {
     setPreset(project.inputs.audio_polish_preset ?? "streaming");
     setLastResult(null);
+    setPolishing(false);
+    setReverting(false);
     // Only reset local before/after readout when switching to a different project.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.id]);
@@ -59,28 +63,38 @@ export const AudioPolishPanel: React.FC<AudioPolishPanelProps> = ({
   const activePresetInfo = PRESETS.find((p) => p.value === preset) ?? PRESETS[0];
 
   const handlePolish = async () => {
+    const targetId = project.id;
     setPolishing(true);
     try {
-      const res = await api.polishAudio(project.id, preset);
+      const res = await api.polishAudio(targetId, preset);
+      if (activeProjectIdRef.current !== targetId) return;
       setLastResult(res);
       onUpdated(res.project);
     } catch (err) {
+      if (activeProjectIdRef.current !== targetId) return;
       onError?.(err instanceof Error ? err.message : "Failed to polish audio track");
     } finally {
-      setPolishing(false);
+      if (activeProjectIdRef.current === targetId) {
+        setPolishing(false);
+      }
     }
   };
 
   const handleRevert = async () => {
+    const targetId = project.id;
     setReverting(true);
     try {
-      const updated = await api.revertPolishAudio(project.id);
+      const updated = await api.revertPolishAudio(targetId);
+      if (activeProjectIdRef.current !== targetId) return;
       setLastResult(null);
       onUpdated(updated);
     } catch (err) {
+      if (activeProjectIdRef.current !== targetId) return;
       onError?.(err instanceof Error ? err.message : "Failed to revert audio polish");
     } finally {
-      setReverting(false);
+      if (activeProjectIdRef.current === targetId) {
+        setReverting(false);
+      }
     }
   };
 

@@ -71,7 +71,12 @@ export function resolveProjectFileUrl(
   if (activeConfig.buildFileUrl) {
     return activeConfig.buildFileUrl(projectId, relativePath, cacheBust);
   }
-  const clean = relativePath.replace(/^\/+/, "");
+  const clean = relativePath
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((seg) => seg.length > 0 && seg !== "." && seg !== "..")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
   const base = resolveApiUrl(
     `/api/projects/${encodeURIComponent(projectId)}/files/${clean}`,
     defaultBaseUrl

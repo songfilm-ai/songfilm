@@ -1823,13 +1823,22 @@ def _render_medley_clip(
 
     args: list[str] = []
     valid_segs: list[tuple[float, float]] = []
+    remaining_budget = MAX_SHORT_SECONDS
     for seg in segments:
-        dur = seg.end - seg.start
+        dur = min(seg.end - seg.start, remaining_budget)
         if dur >= _MIN_RENDERABLE_SECONDS:
             valid_segs.append((seg.start, dur))
             args.extend(["-ss", f"{seg.start:.3f}", "-t", f"{dur:.3f}", "-i", str(source_path)])
+            remaining_budget -= dur
+            if remaining_budget < _MIN_RENDERABLE_SECONDS:
+                break
 
     n = len(valid_segs)
+    if n == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Medley clip has no renderable segments (each must be at least 2.0s).",
+        )
     total_dur = sum(d for _, d in valid_segs)
 
     filter_parts: list[str] = []

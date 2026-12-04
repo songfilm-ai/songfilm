@@ -351,6 +351,9 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     try {
       const current = await ensureProject("Demo Track", undefined, defaultDemoMode);
       const updated = await api.loadSampleInputs(current.id);
+      if (activeProjectIdRef.current !== current.id) {
+        return;
+      }
       setLyrics(updated.inputs.lyrics_text);
       setStatusMsg("Sample song loaded. Next, choose a look (step 2).");
       onUpdated(updated);
@@ -374,6 +377,9 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
         vibe: [musicStyle.trim(), vibe.trim()].filter(Boolean).join(" — ") || undefined,
         exclusions,
       });
+      if (activeProjectIdRef.current !== current.id) {
+        return;
+      }
       setLyrics(updated.inputs.lyrics_text);
       const drafted = hydrateStyleFields(updated);
       setMusicStyle(drafted.musicStyle);
@@ -457,6 +463,10 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     setPendingCta("review");
     autoSaveSeqRef.current += 1;
     try {
+      const targetId = project.id;
+      if (mode !== project.mode) {
+        await api.updateMode(targetId, { demo_mode: project.demo_mode, mode });
+      }
       await persistTextInputs(project);
       setBusyLabel("Listening to your song and planning the shots...");
       const maxShare =
@@ -465,11 +475,14 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
             ? null
             : Number(lipsyncShare)
           : undefined;
-      const planned = await api.planProject(project.id, true, maxShare, videoStyle, {
+      const planned = await api.planProject(targetId, true, maxShare, videoStyle, {
         phrase_dp_slicing: phraseDp,
         prefer_vocal_onset: preferVocalOnset,
         exclusions,
       });
+      if (activeProjectIdRef.current !== targetId) {
+        return;
+      }
       onUpdated(planned, "prompts");
     } catch (err) {
       setCtaError(err instanceof Error ? err.message : "Planning failed");
@@ -491,12 +504,16 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     setPendingCta("autopilot");
     autoSaveSeqRef.current += 1;
     try {
+      const targetId = project.id;
       await persistTextInputs(project);
-      const started = await api.startAutopilot(project.id, {
+      const started = await api.startAutopilot(targetId, {
         draft: true,
         video_style: videoStyle,
         mode,
       });
+      if (activeProjectIdRef.current !== targetId) {
+        return;
+      }
       onUpdated(started, "autopilot");
     } catch (err) {
       setCtaError(err instanceof Error ? err.message : "Could not start making the video");
@@ -683,7 +700,11 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                 <audio
                   controls
                   preload="metadata"
-                  src={projectFileUrl(project.id, "inputs/mix.wav", project.updated_at)}
+                  src={projectFileUrl(
+                    project.id,
+                    project.inputs.mix_path || "inputs/mix.wav",
+                    project.updated_at
+                  )}
                   className="w-full h-8"
                 />
                 <div className="flex flex-wrap items-center justify-center gap-2">

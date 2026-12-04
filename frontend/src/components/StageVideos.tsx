@@ -79,17 +79,23 @@ export const StageVideos: React.FC<StageVideosProps> = ({
   useEffect(() => {
     if (!generatingVideos) return;
     let canceled = false;
-    const timer = window.setInterval(async () => {
+    let timer: number | null = null;
+    const poll = async () => {
       try {
         const latest = await api.getProject(project.id);
         if (!canceled) onUpdated(latest, false);
       } catch {
         // Ignore transient poll errors while generation is running.
+      } finally {
+        if (!canceled) {
+          timer = window.setTimeout(() => void poll(), 5000);
+        }
       }
-    }, 5000);
+    };
+    timer = window.setTimeout(() => void poll(), 5000);
     return () => {
       canceled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [generatingVideos, project.id, onUpdated]);
 
