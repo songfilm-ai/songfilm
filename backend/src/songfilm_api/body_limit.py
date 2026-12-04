@@ -15,6 +15,7 @@ chunked or under-declared bodies are cut off as soon as the running total crosse
 from __future__ import annotations
 
 import json
+import re
 
 from fastapi import HTTPException
 from starlette.datastructures import Headers
@@ -25,6 +26,28 @@ from songfilm_api.config import get_settings
 # JSON / form-urlencoded bodies are parsed fully in memory. The largest schema-valid payload
 # (500 shot prompt updates at their maximum lengths in 4-byte UTF-8) stays under ~16 MiB.
 MAX_NON_MULTIPART_BODY_BYTES = 32 * 1024 * 1024
+
+# Core SongFilm routes that genuinely accept streaming ``multipart/form-data`` file uploads.
+# JSON-only routes under ``/api/projects``, ``/api/mix``, and ``/api/settings`` must stay
+# bounded by ``MAX_NON_MULTIPART_BODY_BYTES`` even if a client spoofs ``multipart/form-data``.
+_MULTIPART_UPLOAD_PATH_RE = re.compile(
+    r"^/api/(?:"
+    r"projects/[^/]+/(?:"
+    r"inputs(?:/(?:stems|tracklist|style-references))?"
+    r"|prepare"
+    r"|shots/[^/]+/(?:sfx|driving-video|sketch)"
+    r"|references/(?:upload|upload-multi|detect-members)"
+    r")"
+    r"|mix/tracks/upload"
+    r")/?$"
+)
+_CORE_API_PREFIXES = (
+    "/api/projects",
+    "/api/mix",
+    "/api/settings",
+    "/api/health",
+    "/api/environment",
+)
 
 
 class _BodyTooLarge(HTTPException):
@@ -47,7 +70,13 @@ def request_body_limit(scope: Scope) -> int:
     """Return the maximum accepted body size, in bytes, for this request."""
     content_type = Headers(scope=scope).get("content-type", "").lower()
     if content_type.startswith("multipart/form-data"):
-        return get_settings().max_request_bytes
+        path = re.sub(r"/+", "/", str(scope.get("path") or ""))
+        method = str(scope.get("method") or "").upper()
+        is_core_api = any(
+            path == prefix or path.startswith(f"{prefix}/") for prefix in _CORE_API_PREFIXES
+        )
+        if not is_core_api or (method == "POST" and _MULTIPART_UPLOAD_PATH_RE.match(path)):
+            return get_settings().max_request_bytes
     return MAX_NON_MULTIPART_BODY_BYTES
 
 

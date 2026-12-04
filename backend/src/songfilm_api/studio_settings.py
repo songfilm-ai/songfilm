@@ -358,6 +358,20 @@ def validate_llm_base_url(raw_url: str) -> str:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="llm_base_url must not contain query parameters or fragments.",
         )
+    normalized_host = _normalize_host(parsed.hostname)
+    if not normalized_host:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="llm_base_url must specify a valid host.",
+        )
+    if not _numeric_host_ips(normalized_host):
+        try:
+            normalized_host.encode("idna")
+        except UnicodeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"llm_base_url host '{parsed.hostname}' is malformed.",
+            ) from exc
     if is_metadata_host(parsed.hostname, resolve=True):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

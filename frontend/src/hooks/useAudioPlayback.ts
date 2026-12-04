@@ -40,9 +40,13 @@ export function useAudioPlayback(src: string): AudioPlayback {
   }, [src]);
 
   useEffect(() => {
+    const audio = audioRef.current;
     return () => {
-      if (activeAudio === audioRef.current) {
-        activeAudio = null;
+      if (audio) {
+        audio.pause();
+        if (activeAudio === audio) {
+          activeAudio = null;
+        }
       }
     };
   }, []);

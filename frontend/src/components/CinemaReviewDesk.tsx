@@ -123,6 +123,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
 
   useEffect(() => {
     let canceled = false;
+    let timer: number | null = null;
     const ownOps = phase === "stills" ? ["stills", "review_still", "repair_still"] : ["videos", "review_video"];
     const check = async () => {
       try {
@@ -130,13 +131,16 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
         if (!canceled) setExternalRun(Boolean(p.active && p.operation && ownOps.includes(p.operation)));
       } catch {
         // Transient; try again on the next tick.
+      } finally {
+        if (!canceled) {
+          timer = window.setTimeout(() => void check(), 5000);
+        }
       }
     };
     void check();
-    const timer = window.setInterval(() => void check(), 5000);
     return () => {
       canceled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [project.id, phase]);
 
@@ -148,18 +152,23 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
   useEffect(() => {
     if (!generationRunning) return;
     let canceled = false;
+    let timer: number | null = null;
     const refresh = async () => {
       try {
         const latest = await api.getProject(project.id);
         if (!canceled) onUpdatedRef.current(latest, false);
       } catch {
         // Keep the current view; the next tick retries.
+      } finally {
+        if (!canceled) {
+          timer = window.setTimeout(() => void refresh(), 6000);
+        }
       }
     };
-    const timer = window.setInterval(() => void refresh(), 6000);
+    timer = window.setTimeout(() => void refresh(), 6000);
     return () => {
       canceled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [generationRunning, project.id]);
 
@@ -602,9 +611,14 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
   // Keyboard shortcuts: A approve, R redo, C Co-Director, ArrowLeft/Right navigate.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (document.activeElement as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (!selectedShot) return;
+      if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"]')) return;
+      if (!selectedShot || busyShotId !== null) return;
       if (e.key === "ArrowRight") {
         e.preventDefault();
         navigateOffset(1);
@@ -1668,27 +1682,57 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                       {selectedShot.sfx_path ? (
                         <button
                           type="button"
+                          disabled={busyShotId !== null}
                           onClick={async () => {
-                            const upd = await api.clearShotSfx(project.id, selectedShot.id);
-                            onUpdated(upd, false);
+                            setBusyShotId(selectedShot.id);
+                            setError(null);
+                            try {
+                              const upd = await api.clearShotSfx(project.id, selectedShot.id);
+                              onUpdated(upd, false);
+                            } catch (err) {
+                              setError(
+                                err instanceof Error
+                                  ? err.message
+                                  : `Could not remove sound effect for ${selectedShot.id}`
+                              );
+                            } finally {
+                              setBusyShotId(null);
+                            }
                           }}
-                          className="text-[#E5534B] hover:text-[#F6A6A1] inline-flex items-center gap-1 cursor-pointer"
+                          className="text-[#E5534B] hover:text-[#F6A6A1] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                         >
                           <Trash2 className="w-3 h-3" /> Remove
                         </button>
                       ) : (
-                        <label className="text-[#60A5FA] hover:text-[#93C5FD] font-semibold cursor-pointer">
+                        <label
+                          className={`text-[#60A5FA] hover:text-[#93C5FD] font-semibold cursor-pointer ${
+                            busyShotId !== null ? "opacity-50 pointer-events-none" : ""
+                          }`}
+                        >
                           + Add a sound
                           <input
                             type="file"
                             accept="audio/*"
+                            disabled={busyShotId !== null}
                             className="hidden"
                             onChange={async (e) => {
                               const file = e.target.files?.[0];
                               e.target.value = "";
                               if (!file) return;
-                              const upd = await api.uploadShotSfx(project.id, selectedShot.id, file);
-                              onUpdated(upd, false);
+                              setBusyShotId(selectedShot.id);
+                              setError(null);
+                              try {
+                                const upd = await api.uploadShotSfx(project.id, selectedShot.id, file);
+                                onUpdated(upd, false);
+                              } catch (err) {
+                                setError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : `Could not upload sound effect for ${selectedShot.id}`
+                                );
+                              } finally {
+                                setBusyShotId(null);
+                              }
                             }}
                           />
                         </label>

@@ -67,6 +67,7 @@ from mvdirector.config import (
     MixConfig,
     ProjectConfig,
     VideoQCConfig,
+    merged_project_environ,
 )
 from mvdirector.errors import DependencyMissing, MVDError
 from mvdirector.generation import plates as mvd_plates
@@ -850,7 +851,7 @@ def _validate_comfy_url(
         addr_infos = socket.getaddrinfo(
             host, port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM
         )
-    except socket.gaierror as exc:
+    except (socket.gaierror, UnicodeError, OSError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Could not resolve comfy_url host '{host}'.",
@@ -1048,6 +1049,26 @@ class _HeaderInjectingTransport(httpx.BaseTransport):
         self._inner.close()
 
 
+_OFFICIAL_LLM_PROVIDER_ORIGINS: dict[str, tuple[str, str, int]] = {
+    "openai": ("https", "api.openai.com", 443),
+    "anthropic": ("https", "api.anthropic.com", 443),
+    "gemini": ("https", "generativelanguage.googleapis.com", 443),
+}
+
+
+def _stored_llm_urls_for_provider(
+    stored: studio_settings.StudioSettings,
+    provider: str,
+) -> tuple[str, ...]:
+    """Return configured Studio ``*_base_url`` entries paired with ``provider``."""
+    slots = (
+        (stored.llm_provider, stored.llm_base_url),
+        (stored.qc_llm_provider, stored.qc_llm_base_url),
+        (stored.audio_llm_provider, stored.audio_llm_base_url),
+    )
+    return tuple(url for prov, url in slots if prov == provider and url and url.strip())
+
+
 def _same_studio_comfy_origin(
     stored: studio_settings.StudioSettings,
     target_url: str | None,
@@ -1057,7 +1078,9 @@ def _same_studio_comfy_origin(
     """True when ``target_url`` is allowed to receive stored Studio ComfyUI credentials."""
     if is_override:
         return studio_settings.same_url_origin(target_url, stored.comfy_url)
-    return not stored.comfy_url or studio_settings.same_url_origin(target_url, stored.comfy_url)
+    if not stored.comfy_url:
+        return _is_loopback_url(target_url)
+    return studio_settings.same_url_origin(target_url, stored.comfy_url)
 
 
 def _studio_comfy_headers_for_url(
@@ -1076,19 +1099,43 @@ def _same_studio_llm_origin(
     stored: studio_settings.StudioSettings,
     base_url: str | None,
     *,
+    provider: str = "openai_compatible",
     is_override: bool = False,
 ) -> bool:
-    """True when ``base_url`` is allowed to receive the stored Studio ``MVD_LLM_KEY``."""
+    """True when ``base_url`` may receive stored Studio LLM credentials for ``provider``."""
     if not base_url or not base_url.strip():
         return True
-    stored_urls = tuple(
-        u
-        for u in (stored.llm_base_url, stored.qc_llm_base_url, stored.audio_llm_base_url)
-        if u and u.strip()
-    )
+    stored_urls = _stored_llm_urls_for_provider(stored, provider)
+    official = _OFFICIAL_LLM_PROVIDER_ORIGINS.get(provider)
+    if official is not None:
+        if studio_settings.url_origin(base_url) == official:
+            return True
+        return any(
+            studio_settings.same_url_origin(base_url, candidate) for candidate in stored_urls
+        )
     if not stored_urls:
         return not is_override
     return any(studio_settings.same_url_origin(base_url, candidate) for candidate in stored_urls)
+
+
+def _validate_project_llm_base_url(
+    provider: str,
+    raw_url: str,
+    stored: studio_settings.StudioSettings,
+) -> str:
+    """Validate a project-level LLM ``base_url`` and prevent cloud API key exfiltration."""
+    validated = studio_settings.validate_llm_base_url(raw_url)
+    if provider in _OFFICIAL_LLM_PROVIDER_ORIGINS and not _same_studio_llm_origin(
+        stored, validated, provider=provider, is_override=True
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Custom base_url for '{provider}' must match the official API endpoint or the "
+                "URL configured in Studio Settings; use 'openai_compatible' for custom endpoints."
+            ),
+        )
+    return validated
 
 
 @contextmanager
@@ -1098,6 +1145,12 @@ def _apply_studio_runtime_credentials(project: Project, *, demo_mode: bool) -> I
     orig_lipsync_blocking = project.config.qc.video.lipsync_blocking
     orig_lipsync_backend = project.config.qc.lipsync_backend
     orig_decoy_shifts = list(getattr(project.config.qc.video, _DECOY_SHIFTS_FIELD, []))
+    has_sync_delay = hasattr(project.config.video, "sync_delay_compensation")
+    orig_sync_delay = getattr(project.config.video, "sync_delay_compensation", False)
+    has_min_conf = hasattr(project.config.qc.video, "lipsync_min_confidence")
+    orig_min_conf = getattr(project.config.qc.video, "lipsync_min_confidence", 0.0)
+    has_vae_offset = hasattr(project.config.video, "audio_vae_offset_seconds")
+    orig_vae_offset = getattr(project.config.video, "audio_vae_offset_seconds", 0.0)
     _enforce_single_comfy_concurrency(project.config)
     if demo_mode:
         # Demo Mode must never invoke external LLMs (neither primary, split Vision QC, nor audio).
@@ -1155,7 +1208,9 @@ def _apply_studio_runtime_credentials(project: Project, *, demo_mode: bool) -> I
                     llm_cfg is not None
                     and llm_cfg.provider == "openai_compatible"
                     and not llm_cfg.api_key_env
-                    and _same_studio_llm_origin(stored, llm_cfg.base_url)
+                    and _same_studio_llm_origin(
+                        stored, llm_cfg.base_url, provider="openai_compatible", is_override=False
+                    )
                 ):
                     llm_cfg.api_key_env = "MVD_LLM_KEY"
         if (
@@ -1176,6 +1231,12 @@ def _apply_studio_runtime_credentials(project: Project, *, demo_mode: bool) -> I
         project.config.qc.lipsync_backend = orig_lipsync_backend
         if lipsync_decoys_supported():
             setattr(project.config.qc.video, _DECOY_SHIFTS_FIELD, orig_decoy_shifts)
+        if has_sync_delay:
+            project.config.video.sync_delay_compensation = orig_sync_delay
+        if has_min_conf:
+            project.config.qc.video.lipsync_min_confidence = orig_min_conf
+        if has_vae_offset:
+            project.config.video.audio_vae_offset_seconds = orig_vae_offset
         project.config.comfy.headers = orig_headers
         project.config.comfy.api_key_comfy_org = orig_comfy_org
         project.config.llm.api_key_env = orig_api_key_env
@@ -1234,10 +1295,14 @@ def _write_project_config(
     config: ProjectConfig,
     *,
     explicit_comfy_url: bool = False,
+    explicit_llm_base_url: bool = False,
 ) -> None:
     cfg_path = root / CONFIG_FILENAME
     preserved_base_url: str | None = None
     preserved_headers: dict[str, str] = {}
+    preserved_llm_base_url: str | None = None
+    preserved_qc_llm_base_url: str | None = None
+    preserved_audio_llm_base_url: str | None = None
     if cfg_path.is_file():
         try:
             existing_raw = safe_load_yaml(cfg_path.read_text(encoding="utf-8"))
@@ -1252,12 +1317,41 @@ def _write_project_config(
                         for k, v in raw_headers.items():
                             if isinstance(k, str) and isinstance(v, str) and "${" in v:
                                 preserved_headers[k] = v
+                if not explicit_llm_base_url:
+                    raw_llm = existing_raw.get("llm")
+                    if isinstance(raw_llm, dict):
+                        u = raw_llm.get("base_url")
+                        if isinstance(u, str) and "${" in u:
+                            preserved_llm_base_url = u
+                    raw_qc = existing_raw.get("qc")
+                    if isinstance(raw_qc, dict) and isinstance(raw_qc.get("llm"), dict):
+                        u = raw_qc["llm"].get("base_url")
+                        if isinstance(u, str) and "${" in u:
+                            preserved_qc_llm_base_url = u
+                    raw_planning = existing_raw.get("planning")
+                    if isinstance(raw_planning, dict) and isinstance(
+                        raw_planning.get("audio_llm"), dict
+                    ):
+                        u = raw_planning["audio_llm"].get("base_url")
+                        if isinstance(u, str) and "${" in u:
+                            preserved_audio_llm_base_url = u
         except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError):
             preserved_base_url = None
             preserved_headers = {}
 
     _enforce_single_comfy_concurrency(config)
     dumped = config.model_dump(mode="json")
+    try:
+        ProjectConfig.model_validate(
+            dumped,
+            context={"environ": merged_project_environ(root)},
+        )
+    except ValidationError as exc:
+        msg = "; ".join(err.get("msg", str(err)) for err in exc.errors())
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=redact_data_paths(f"Invalid project configuration: {msg}"),
+        ) from exc
     if isinstance(dumped.get("comfy"), dict):
         if preserved_base_url is not None:
             dumped["comfy"]["base_url"] = preserved_base_url
@@ -1268,6 +1362,20 @@ def _write_project_config(
                 dumped["comfy"]["headers"] = headers
             for k, v in preserved_headers.items():
                 headers[k] = v
+    if preserved_llm_base_url is not None and isinstance(dumped.get("llm"), dict):
+        dumped["llm"]["base_url"] = preserved_llm_base_url
+    if (
+        preserved_qc_llm_base_url is not None
+        and isinstance(dumped.get("qc"), dict)
+        and isinstance(dumped["qc"].get("llm"), dict)
+    ):
+        dumped["qc"]["llm"]["base_url"] = preserved_qc_llm_base_url
+    if (
+        preserved_audio_llm_base_url is not None
+        and isinstance(dumped.get("planning"), dict)
+        and isinstance(dumped["planning"].get("audio_llm"), dict)
+    ):
+        dumped["planning"]["audio_llm"]["base_url"] = preserved_audio_llm_base_url
     text = yaml.safe_dump(dumped, sort_keys=False)
     atomic_write(cfg_path, text)
 
@@ -1503,6 +1611,15 @@ def create_project(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Project title cannot be blank.",
         )
+    try:
+        from songfilm_api.schemas import _reject_title_control_chars
+
+        _reject_title_control_chars(cleaned_title)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     cleaned_exclusions = normalize_exclusions(list(exclusions))
     ctx = current_request_context()
     ext = get_extensions()
@@ -1746,6 +1863,15 @@ def rename_project(project_id: str, title: str) -> ProjectDetail:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Project title cannot be blank.",
         )
+    try:
+        from songfilm_api.schemas import _reject_title_control_chars
+
+        _reject_title_control_chars(cleaned_title)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     ctx = current_request_context()
     get_project_row(project_id)
     get_extensions().execution_hook.check_policy(
@@ -1783,9 +1909,18 @@ def delete_project(project_id: str) -> None:
             status_code=status.HTTP_409_CONFLICT,
             detail="Autopilot is still finishing its current step. Try again in a moment.",
         )
+    ext.execution_hook.check_policy(
+        "delete_project",
+        {"project_id": project_id},
+        ctx,
+    )
     ext.metadata_store.delete_project(project_id, ctx)
     ext.workspace_provider.delete_workspace(project_id, ctx)
     ext.lock_provider.release_project(project_id, ctx)
+    with _AUTOPILOT_LOCK:
+        _AUTOPILOT_PAUSE_EVENTS.pop(project_id, None)
+    with _LIVE_PROGRESS_LOCK:
+        _LIVE_PROGRESS.pop(project_id, None)
 
 
 _SAFE_BINDINGS_FILENAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,120}\.bindings\.json$")
@@ -2438,6 +2573,7 @@ def _build_optional_llm_config(
     *,
     field_label: str,
     environ: Mapping[str, str] | None = None,
+    allow_custom_provider_origin: bool = False,
 ) -> LLMConfig | None:
     """Validate and convert an API ``OptionalLlmConfig`` into an ``mvdirector.config.LLMConfig``."""
     if spec is None:
@@ -2446,17 +2582,26 @@ def _build_optional_llm_config(
     model = studio_settings.validate_llm_model_name(spec.model or "", f"{field_label}.model")
     if not model and provider == DEFAULT_LLM_PROVIDER:
         model = "gemma3:12b"
-    base_url = (
-        studio_settings.validate_llm_base_url(spec.base_url)
-        if spec.base_url and spec.base_url.strip()
-        else None
-    )
-    eff_env = studio_settings.build_llm_environ() if environ is None else environ
+    stored = studio_settings.load_studio_settings()
+    if spec.base_url and spec.base_url.strip():
+        base_url: str | None = (
+            studio_settings.validate_llm_base_url(spec.base_url)
+            if allow_custom_provider_origin
+            else _validate_project_llm_base_url(provider, spec.base_url, stored)
+        )
+    else:
+        base_url = None
+    eff_env = studio_settings.build_llm_environ(stored) if environ is None else environ
     api_key_env: str | None = None
     if (
         provider == "openai_compatible"
         and eff_env.get("MVD_LLM_KEY")
-        and _same_studio_llm_origin(studio_settings.load_studio_settings(), base_url)
+        and _same_studio_llm_origin(
+            stored,
+            base_url,
+            provider="openai_compatible",
+            is_override=not allow_custom_provider_origin,
+        )
     ):
         api_key_env = "MVD_LLM_KEY"
     payload: dict[str, Any] = {
@@ -2799,8 +2944,10 @@ def _read_optional_text(path: Path | None, *, encoding: str = "utf-8") -> str | 
     if path is None:
         return None
     try:
+        if not path.is_file():
+            return None
         return path.read_text(encoding=encoding)
-    except FileNotFoundError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -2834,9 +2981,16 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     style_file = project.path(inp.style)
 
     tracklist_rel: str | None = inp.tracklist.strip() if inp.tracklist else None
-    tracklist_file = project.path(tracklist_rel) if tracklist_rel else None
+    tracklist_file: Path | None = None
+    tracklist_path_str: str | None = None
+    if tracklist_rel:
+        with suppress(MVDError):
+            candidate_tl = project.path(tracklist_rel)
+            if candidate_tl.is_file():
+                tracklist_file = candidate_tl
+                tracklist_path_str = project.rel(candidate_tl)
     raw_tracklist = _read_optional_text(tracklist_file, encoding="utf-8-sig")
-    has_tracklist = raw_tracklist is not None
+    has_tracklist = tracklist_file is not None
     tracklist_text = raw_tracklist or ""
 
     raw_lyrics = _read_optional_text(lyrics_file) or ""
@@ -2871,17 +3025,6 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         )
         for stem in discovered_stems
     ]
-
-    tracklist_path_str: str | None = None
-    has_tracklist = False
-    if inp.tracklist:
-        try:
-            tl_file = project.path(inp.tracklist)
-            if tl_file.is_file():
-                has_tracklist = True
-                tracklist_path_str = project.rel(tl_file)
-        except MVDError:
-            has_tracklist = False
 
     polish_state = audio_polish.read_polish_status(project)
     exclusions = normalize_exclusions(inp.exclusions)
@@ -3076,7 +3219,12 @@ def _strip_audio_to_wav(
         cmd.extend(["-ac", str(channels)])
     if sample_rate is not None:
         cmd.extend(["-ar", str(sample_rate)])
-    cmd.extend(["-c:a", "pcm_s16le", str(tmp_out)])
+    # Cap decoded PCM WAV output against compressed-silence bombs (e.g. tiny FLAC -> GB WAV).
+    max_decoded_bytes = max(
+        512 * 1024 * 1024,
+        get_settings().max_mix_track_duration_sec * 44100 * 4 + 1024 * 1024,
+    )
+    cmd.extend(["-c:a", "pcm_s16le", "-fs", str(max_decoded_bytes + 65536), str(tmp_out)])
     try:
         subprocess.run(
             cmd,
@@ -3085,6 +3233,11 @@ def _strip_audio_to_wav(
             text=True,
             timeout=60,
         )
+        if tmp_out.is_file() and tmp_out.stat().st_size > max_decoded_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="Decoded audio exceeds maximum allowed duration/size limit.",
+            )
         _atomic_replace(tmp_out, target_wav)
     except FileNotFoundError as exc:
         raise HTTPException(
@@ -3474,15 +3627,6 @@ def upload_project_inputs(
         if drums_file is not None and drums_file.filename:
             staged_drums = _stage_uploaded_audio(drums_file, role="drums", inputs_dir=inputs_dir)
 
-        if _save_tracklist_input(
-            project,
-            root,
-            tracklist_file=tracklist_file,
-            tracklist_text=tracklist_text,
-            tracklist_format=tracklist_format,
-        ):
-            config_dirty = True
-
         style_refs_updated = False
         if style_reference_files:
             valid_ref_files = [
@@ -3497,6 +3641,15 @@ def upload_project_inputs(
                     max_upload_bytes=settings.max_upload_bytes,
                 )
                 style_refs_updated = True
+
+        if _save_tracklist_input(
+            project,
+            root,
+            tracklist_file=tracklist_file,
+            tracklist_text=tracklist_text,
+            tracklist_format=tracklist_format,
+        ):
+            config_dirty = True
 
         if staged_mix is not None:
             _atomic_replace(staged_mix, mix_target)
@@ -3517,7 +3670,8 @@ def upload_project_inputs(
             and (not vocals_target.is_file() or (mix_updated and vocals_matched_old_mix))
         ):
             # Fallback: copy mix to vocals when only a full track is uploaded in lip-sync mode
-            shutil.copyfile(mix_target, vocals_target)
+            if mix_target.resolve() != vocals_target.resolve():
+                shutil.copyfile(mix_target, vocals_target)
             vocals_marker.write_text("1\n", encoding="utf-8")
             if not (project.config.inputs.vocals or "").strip():
                 project.config.inputs.vocals = vocals_rel
@@ -3537,9 +3691,7 @@ def upload_project_inputs(
     if final_lyrics is not None:
         lyrics_rel = _lyrics_rel(project.config)
         lyrics_file_path = project.path(lyrics_rel)
-        prev_lyrics = (
-            lyrics_file_path.read_text(encoding="utf-8") if lyrics_file_path.is_file() else ""
-        )
+        prev_lyrics = _read_optional_text(lyrics_file_path) or ""
         new_lyrics_content = final_lyrics.strip() + "\n"
         if new_lyrics_content != prev_lyrics:
             project.write_text(lyrics_rel, new_lyrics_content)
@@ -3618,8 +3770,13 @@ def import_local_mix_into_project(
 ) -> ProjectDetail:
     """Copy/convert an already-validated local mix audio file into a project's inputs/mix.wav."""
     meta = get_project_row(project_id)
-    root = _project_root(project_id)
-    project = Project.open(root)
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {"project_id": project_id, "source": "import_local_mix"},
+        current_request_context(),
+    )
+    project = open_project(project_id)
+    root = project.root
     inputs_dir = root / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
     vocals_marker = inputs_dir / ".vocals_from_mix"
@@ -3634,11 +3791,13 @@ def import_local_mix_into_project(
 
     config_dirty = False
     if (
-        project.config.planning.video_style is VideoStyle.LIPSYNC
+        project.config.mode is ProjectMode.STANDARD
+        and project.config.planning.video_style is VideoStyle.LIPSYNC
         and mix_target.is_file()
         and (not vocals_target.is_file() or vocals_matched_old_mix)
     ):
-        shutil.copyfile(mix_target, vocals_target)
+        if mix_target.resolve() != vocals_target.resolve():
+            shutil.copyfile(mix_target, vocals_target)
         vocals_marker.write_text("1\n", encoding="utf-8")
         if not (project.config.inputs.vocals or "").strip():
             project.config.inputs.vocals = vocals_rel
@@ -3650,6 +3809,12 @@ def import_local_mix_into_project(
             wt_path.write_text("[]\n", encoding="utf-8")
         project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
         config_dirty = True
+    elif project.config.inputs.word_timestamps:
+        wt_path = project.path(project.config.inputs.word_timestamps)
+        if meta["demo_mode"]:
+            wt_path.write_text("[]\n", encoding="utf-8")
+        else:
+            wt_path.unlink(missing_ok=True)
 
     if tracklist_entries:
         tl_path = inputs_dir / "tracklist.json"
@@ -3684,6 +3849,7 @@ def import_local_mix_into_project(
             use_llm=False,
         )
 
+    project.storage.push()
     _save_project_meta(
         project_id,
         music_style=new_style,
@@ -3746,7 +3912,7 @@ def upload_stem_pack(
             detail=f"Too many stem files uploaded (maximum {mvd_stem_pack.MAX_STEM_FILES}).",
         )
 
-    _ = get_project_row(project_id)
+    meta = get_project_row(project_id)
     get_extensions().execution_hook.check_policy(
         "upload_inputs",
         {"project_id": project_id, "kind": "stem_pack", "file_count": len(valid_files)},
@@ -3887,6 +4053,15 @@ def upload_stem_pack(
             mix_from_stems_marker.write_text("1\n", encoding="utf-8")
             audio_polish.clear_polish_backup(project)
 
+        if (prepared_vocals is not None or prepared_mix is not None) and (
+            project.config.inputs.word_timestamps
+        ):
+            wt_path = project.path(project.config.inputs.word_timestamps)
+            if meta["demo_mode"]:
+                wt_path.write_text("[]\n", encoding="utf-8")
+            else:
+                wt_path.unlink(missing_ok=True)
+
         if config_changed:
             _write_project_config(root, project.config)
     finally:
@@ -3901,7 +4076,7 @@ def upload_stem_pack(
 @serialized
 def clear_stem_pack(project_id: str) -> ProjectDetail:
     """Remove all extracted stems from inputs/stems/."""
-    _ = get_project_row(project_id)
+    meta = get_project_row(project_id)
     project = open_project(project_id)
     root = project.root
     stems_dir_rel = project.config.inputs.stems_dir.strip() or "inputs/stems"
@@ -3914,13 +4089,22 @@ def clear_stem_pack(project_id: str) -> ProjectDetail:
         ".vocals_from_stems": project.path(_vocals_rel(project.config)),
         ".drums_from_stems": inputs_dir / "drums.wav",
     }
+    cleared_audio = False
     for marker_name, audio_path in derived.items():
         marker = inputs_dir / marker_name
         if marker.is_file():
             audio_path.unlink(missing_ok=True)
             marker.unlink(missing_ok=True)
+            if marker_name in (".mix_from_stems", ".vocals_from_stems"):
+                cleared_audio = True
             if marker_name == ".mix_from_stems":
                 audio_polish.clear_polish_backup(project)
+    if cleared_audio and project.config.inputs.word_timestamps:
+        wt_path = project.path(project.config.inputs.word_timestamps)
+        if meta["demo_mode"]:
+            wt_path.write_text("[]\n", encoding="utf-8")
+        else:
+            wt_path.unlink(missing_ok=True)
     if project.config.inputs.drums and not project.path(project.config.inputs.drums).is_file():
         project.config.inputs.drums = None
         _write_project_config(root, project.config)
@@ -4095,11 +4279,21 @@ def prepare_project_audio(
         )
 
     project = open_project(project_id)
+    if project.config.mode is ProjectMode.MIX:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "`mvd prepare` (vocal stem separation & lyric transcription) is for standard "
+                "song projects. Mix mode analyzes the full mix directly without vocal stems."
+            ),
+        )
     inputs_dir = project.root / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
     tmp_audio = inputs_dir / f".prepare_{uuid.uuid4().hex[:8]}{ext_suffix}"
     clean_mix_tmp = inputs_dir / f".prepare_clean_{uuid.uuid4().hex[:8]}.wav"
 
+    live_music_style: str | None = None
+    live_guidance: str | None = None
     try:
         _save_upload_stream(audio_file, tmp_audio)
         if not tmp_audio.is_file() or tmp_audio.stat().st_size == 0:
@@ -4114,6 +4308,8 @@ def prepare_project_audio(
             demo_mode=meta["demo_mode"],
             metadata={"overwrite": overwrite},
         )
+        demo_vocals_rel: str | None = None
+        demo_lyrics_rel: str | None = None
         with scoped_project(project, op) as scoped:
             if meta["demo_mode"]:
                 mix_dest = scoped.path(scoped.config.inputs.mix)
@@ -4122,11 +4318,14 @@ def prepare_project_audio(
                 vocals_dest = scoped.path(vocals_rel)
                 _convert_audio_to_wav(tmp_audio, mix_dest)
                 if overwrite or not vocals_dest.is_file():
-                    shutil.copyfile(mix_dest, vocals_dest)
+                    if mix_dest.resolve() != vocals_dest.resolve():
+                        shutil.copyfile(mix_dest, vocals_dest)
+                    (inputs_dir / ".vocals_from_mix").write_text("1\n", encoding="utf-8")
+                if scoped.config.inputs.word_timestamps:
+                    wt_path = scoped.path(scoped.config.inputs.word_timestamps)
+                    wt_path.write_text("[]\n", encoding="utf-8")
                 lyrics_path = scoped.path(lyrics_rel)
-                existing_lyrics = (
-                    lyrics_path.read_text(encoding="utf-8") if lyrics_path.is_file() else ""
-                )
+                existing_lyrics = _read_optional_text(lyrics_path) or ""
                 if (
                     overwrite
                     or not existing_lyrics.strip()
@@ -4137,26 +4336,39 @@ def prepare_project_audio(
                         "[Chorus]\nHolding the frequency until the morning light\n",
                         encoding="utf-8",
                     )
-                demo_cfg_dirty = False
                 if not (scoped.config.inputs.vocals or "").strip():
-                    scoped.config.inputs.vocals = vocals_rel
-                    demo_cfg_dirty = True
+                    demo_vocals_rel = vocals_rel
                 if not (scoped.config.inputs.lyrics or "").strip():
-                    scoped.config.inputs.lyrics = lyrics_rel
-                    demo_cfg_dirty = True
-                if demo_cfg_dirty:
-                    _write_project_config(scoped.root, scoped.config)
+                    demo_lyrics_rel = lyrics_rel
             else:
                 _convert_audio_to_wav(tmp_audio, clean_mix_tmp)
-                mvd_api.prepare(scoped, clean_mix_tmp, overwrite=overwrite)
+                prep_res = mvd_api.prepare(scoped, clean_mix_tmp, overwrite=overwrite)
+                (inputs_dir / ".vocals_from_mix").unlink(missing_ok=True)
+                raw_style = _read_optional_text(getattr(prep_res, "style_path", None)) or ""
+                inferred_music, inferred_guidance = _parse_inferred_style(raw_style)
+                if inferred_music:
+                    live_music_style = inferred_music
+                if inferred_guidance:
+                    live_guidance = inferred_guidance
             audio_polish.clear_polish_backup(scoped)
+        if demo_vocals_rel is not None or demo_lyrics_rel is not None:
+            if demo_vocals_rel is not None:
+                project.config.inputs.vocals = demo_vocals_rel
+            if demo_lyrics_rel is not None:
+                project.config.inputs.lyrics = demo_lyrics_rel
+            _write_project_config(project.root, project.config)
+        project.storage.push()
     finally:
         with suppress(OSError):
             tmp_audio.unlink()
         with suppress(OSError):
             clean_mix_tmp.unlink()
 
-    _save_project_meta(project_id)
+    _save_project_meta(
+        project_id,
+        music_style=live_music_style,
+        director_guidance=live_guidance,
+    )
     return build_project_detail(project_id)
 
 
@@ -4167,6 +4379,11 @@ def upload_tracklist(
 ) -> ProjectDetail:
     """Upload and validate a WeaveShift setlist or cue sheet, switching the project to Mix Mode."""
     _ = get_project_row(project_id)
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {"project_id": project_id, "source": "upload_tracklist"},
+        current_request_context(),
+    )
     raw_name = tracklist_file.filename or "tracklist.json"
     ext_suffix = Path(raw_name).suffix.lower()
     if ext_suffix not in mvd_tracklist.SUPPORTED_TRACKLIST_SUFFIXES:
@@ -4183,7 +4400,7 @@ def upload_tracklist(
     target_path = inputs_dir / f"tracklist{ext_suffix}"
 
     try:
-        _save_upload_stream(tracklist_file, tmp_path)
+        _save_upload_stream(tracklist_file, tmp_path, max_bytes=MAX_TRACKLIST_BYTES)
         # Validate parseability before replacing any existing tracklist.
         mvd_tracklist.load_tracklist(tmp_path)
         for existing in inputs_dir.glob("tracklist.*"):
@@ -4194,9 +4411,10 @@ def upload_tracklist(
     except MVDError as exc:
         with suppress(OSError):
             tmp_path.unlink()
+        clean_err = redact_data_paths(str(exc).replace(str(tmp_path), target_path.name))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid tracklist: {exc}",
+            detail=f"Invalid tracklist: {clean_err}",
         ) from exc
     except Exception:
         with suppress(OSError):
@@ -4206,6 +4424,7 @@ def upload_tracklist(
     cfg = project.config
     cfg.mode = ProjectMode.MIX
     cfg.inputs.tracklist = project.rel(target_path)
+    cfg.video.max_clip_seconds = max(cfg.video.max_clip_seconds, cfg.mix.clip_seconds)
     _write_project_config(project.root, cfg)
     project.storage.push()
     _save_project_meta(project_id, mode=ProjectMode.MIX)
@@ -4260,9 +4479,10 @@ def prepare_project_from_audio(
     separate_drums: bool = False,
 ) -> PrepareResultOut:
     """Run mvdirector.api.prepare to separate stems, transcribe vocals, and infer lyrics/style."""
+    ctx = current_request_context()
     meta = get_project_row(project_id)
-    root = _project_root(project_id)
-    project = Project.open(root)
+    project = open_project(project_id)
+    root = project.root
     if project.config.mode is ProjectMode.MIX:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -4288,48 +4508,56 @@ def prepare_project_from_audio(
         config_dirty = True
     if config_dirty:
         _write_project_config(root, project.config)
-        project = Project.open(root)
+        project = open_project(project_id)
 
+    op = OperationContext(
+        operation="prepare",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        metadata={"overwrite": overwrite, "separate_drums": separate_drums},
+    )
     audio_intel: AudioIntelResult | None = None
-    if meta["demo_mode"]:
-        lyrics_hint, _ = mvd_tuning.read_optional_project_inputs(project)
-        res = mvd_api.prepare(
-            project,
-            overwrite=overwrite,
-            separator=DemoStemSeparator(),
-            transcriber=DemoTranscriber(lyrics_hint=lyrics_hint),
-            llm=None,
-        )
-    else:
-        settings = get_settings()
-        stored_studio = studio_settings.load_studio_settings()
-        prep_cfg = project.config.model_copy(deep=True)
-        prep_cfg.prepare.whisper_model = stored_studio.whisper_model or settings.whisper_model
-        prep_cfg.prepare.stem_model = settings.stem_model
-        prep_cfg.prepare.stem_device = cast(
-            Literal["auto", "cpu", "cuda", "mps"], settings.stem_device
-        )
-        prep_project = Project(project.root, prep_cfg, state=project.state, storage=project.storage)
-        res = mvd_api.prepare(prep_project, overwrite=overwrite)
-        whisper_lyrics = (
-            res.lyrics_path.read_text(encoding="utf-8") if res.lyrics_path.is_file() else ""
-        )
-        vocals_rel = (project.config.inputs.vocals or "").strip()
-        vocals_path = project.path(vocals_rel) if vocals_rel else None
-        vocal_register_hint = _measure_vocal_register_hint(vocals_path)
-        audio_intel = analyze_audio_with_llm(
-            mix_path=mix_path,
-            vocals_path=vocals_path,
-            whisper_lyrics=whisper_lyrics,
-            tempo_bpm=res.tempo_bpm,
-            settings=settings,
-            vocal_register_hint=vocal_register_hint,
-        )
-        if audio_intel is not None and audio_intel.lyrics:
-            atomic_write(res.lyrics_path, audio_intel.lyrics.strip() + "\n")
+    with scoped_project(project, op) as scoped:
+        if meta["demo_mode"]:
+            lyrics_hint, _ = mvd_tuning.read_optional_project_inputs(scoped)
+            res = mvd_api.prepare(
+                scoped,
+                overwrite=overwrite,
+                separator=DemoStemSeparator(),
+                transcriber=DemoTranscriber(lyrics_hint=lyrics_hint),
+                llm=None,
+            )
+        else:
+            settings = get_settings()
+            stored_studio = studio_settings.load_studio_settings()
+            prep_cfg = scoped.config.model_copy(deep=True)
+            prep_cfg.prepare.whisper_model = stored_studio.whisper_model or settings.whisper_model
+            prep_cfg.prepare.stem_model = settings.stem_model
+            prep_cfg.prepare.stem_device = cast(
+                Literal["auto", "cpu", "cuda", "mps"], settings.stem_device
+            )
+            prep_project = Project(
+                scoped.root, prep_cfg, state=scoped.state, storage=scoped.storage
+            )
+            res = mvd_api.prepare(prep_project, overwrite=overwrite)
+            whisper_lyrics = _read_optional_text(res.lyrics_path) or ""
+            vocals_rel = (scoped.config.inputs.vocals or "").strip()
+            vocals_path = scoped.path(vocals_rel) if vocals_rel else None
+            vocal_register_hint = _measure_vocal_register_hint(vocals_path)
+            audio_intel = analyze_audio_with_llm(
+                mix_path=mix_path,
+                vocals_path=vocals_path,
+                whisper_lyrics=whisper_lyrics,
+                tempo_bpm=res.tempo_bpm,
+                settings=settings,
+                vocal_register_hint=vocal_register_hint,
+            )
+            if audio_intel is not None and audio_intel.lyrics:
+                atomic_write(res.lyrics_path, audio_intel.lyrics.strip() + "\n")
 
     (root / "inputs" / ".vocals_from_mix").unlink(missing_ok=True)
-    raw_style = res.style_path.read_text(encoding="utf-8") if res.style_path.is_file() else ""
+    raw_style = _read_optional_text(res.style_path) or ""
     inferred_music, inferred_guidance = _parse_inferred_style(raw_style)
     if audio_intel is not None:
         if audio_intel.music_style:
@@ -4346,6 +4574,7 @@ def prepare_project_from_audio(
         director_guidance=new_guidance,
         use_llm=False,
     )
+    project.storage.push()
     _save_project_meta(
         project_id,
         music_style=new_music_style,
@@ -4370,8 +4599,7 @@ def tune_project(
 ) -> TuneResultOut:
     """Profile track characteristics and preview or apply tuning via mvdirector.api.tune."""
     meta = get_project_row(project_id)
-    root = _project_root(project_id)
-    project = Project.open(root)
+    project = open_project(project_id)
 
     has_custom_style = bool(
         meta["music_style"].strip()
@@ -4388,6 +4616,8 @@ def tune_project(
         )
 
     res = mvd_api.tune(project, apply=apply, force=force)
+    if has_custom_style or res.applied_to_yaml:
+        project.storage.push()
     if res.applied_to_yaml:
         _save_project_meta(project_id)
     return TuneResultOut(
@@ -4407,6 +4637,7 @@ def _compute_optimized_pipeline(
     mode: ProjectMode,
     demo_mode: bool,
     respect_existing: bool,
+    is_override: bool = False,
 ) -> tuple[mvd_setup.SetupOptions, mvd_setup.ComfyProbe | None]:
     """Compute recommended pipeline settings via ``mvdirector.setup.optimize_setup_options``."""
     stored = studio_settings.load_studio_settings()
@@ -4415,9 +4646,8 @@ def _compute_optimized_pipeline(
     if not demo_mode and effective_url:
         try:
             validated_url = _validate_comfy_url(effective_url)
-            has_override_comfy = bool(comfy_url and comfy_url.strip())
             comfy_headers = _studio_comfy_headers_for_url(
-                stored, validated_url, is_override=has_override_comfy
+                stored, validated_url, is_override=is_override
             )
             probe = mvd_setup.probe_comfy(
                 validated_url,
@@ -4455,11 +4685,18 @@ def auto_optimize_project(
 ) -> AutoOptimizeResultOut:
     """Compute (and optionally persist) recommended pipeline settings using live GPU VRAM."""
     meta = get_project_row(project_id)
+    has_override_comfy = bool(req.comfy_url and req.comfy_url.strip())
+    if req.apply or has_override_comfy:
+        get_extensions().execution_hook.check_policy(
+            "update_mode",
+            {"project_id": project_id, "operation": "auto_optimize", "apply": req.apply},
+            current_request_context(),
+        )
     project = open_project(project_id, read_only=not req.apply)
     cfg = project.config
     demo_mode = bool(meta["demo_mode"])
     target_comfy_url = (
-        req.comfy_url.strip() if req.comfy_url and req.comfy_url.strip() else cfg.comfy.base_url
+        req.comfy_url.strip() if has_override_comfy and req.comfy_url else cfg.comfy.base_url
     )
     target_llm_enabled = cfg.llm.enabled if req.llm_enabled is None else bool(req.llm_enabled)
 
@@ -4470,6 +4707,7 @@ def auto_optimize_project(
         mode=cfg.mode,
         demo_mode=demo_mode,
         respect_existing=req.respect_existing,
+        is_override=has_override_comfy,
     )
 
     cache_enabled = (
@@ -4505,11 +4743,6 @@ def auto_optimize_project(
 
     updated_project: ProjectDetail | None = None
     if req.apply:
-        get_extensions().execution_hook.check_policy(
-            "update_mode",
-            {"project_id": project_id, "operation": "auto_optimize"},
-            current_request_context(),
-        )
         cfg.comfy.cache_enabled = cache_enabled
         cfg.comfy.dedup_uploads = dedup_uploads
         cfg.comfy.sort_batch_for_cache = sort_batch
@@ -4619,14 +4852,19 @@ def update_project_mode(
         cfg.qc.on_missing_dependency = "fail"
         if cfg.inputs.word_timestamps == "inputs/word_timestamps.json":
             wt_file = root / "inputs" / "word_timestamps.json"
-            if not wt_file.is_file() or wt_file.read_text(encoding="utf-8").strip() == "[]":
+            wt_text = _read_optional_text(wt_file)
+            if wt_text is None or wt_text.strip() == "[]":
                 cfg.inputs.word_timestamps = None
+        prev_llm_provider = cfg.llm.provider
+        prev_llm_base_url = cfg.llm.base_url
         if llm_provider is not None:
             cfg.llm.provider = llm_provider  # type: ignore[assignment]
         elif meta["demo_mode"] and stored.llm_provider:
             cfg.llm.provider = stored.llm_provider
-        if llm_model is not None and llm_model.strip():
-            cfg.llm.model = llm_model.strip()
+        if llm_model is not None:
+            cleaned_model = studio_settings.validate_llm_model_name(llm_model, "llm_model")
+            if cleaned_model:
+                cfg.llm.model = cleaned_model
         elif meta["demo_mode"] and stored.llm_model:
             cfg.llm.model = stored.llm_model
         elif cfg.llm.provider == DEFAULT_LLM_PROVIDER and not cfg.llm.model.strip():
@@ -4634,7 +4872,7 @@ def update_project_mode(
         _apply_llm_batch_size(cfg)
         if llm_base_url is not None:
             cfg.llm.base_url = (
-                studio_settings.validate_llm_base_url(llm_base_url)
+                _validate_project_llm_base_url(cfg.llm.provider, llm_base_url, stored)
                 if llm_base_url.strip()
                 else None
             )
@@ -4645,6 +4883,21 @@ def update_project_mode(
             and cfg.llm.provider == stored.llm_provider
         ):
             cfg.llm.base_url = stored.llm_base_url
+        elif (
+            cfg.llm.provider != prev_llm_provider
+            and cfg.llm.base_url
+            and not _same_studio_llm_origin(
+                stored, cfg.llm.base_url, provider=cfg.llm.provider, is_override=True
+            )
+        ):
+            cfg.llm.base_url = None
+        if (cfg.llm.provider != prev_llm_provider or cfg.llm.base_url != prev_llm_base_url) and (
+            cfg.llm.provider != "openai_compatible"
+            or not _same_studio_llm_origin(
+                stored, cfg.llm.base_url, provider="openai_compatible", is_override=True
+            )
+        ):
+            cfg.llm.api_key_env = None
         if llm_stream is not None:
             cfg.llm.stream = bool(llm_stream)
         elif meta["demo_mode"]:
@@ -4664,6 +4917,7 @@ def update_project_mode(
                 mode=cfg.mode,
                 demo_mode=False,
                 respect_existing=False,
+                is_override=bool(comfy_url is not None and comfy_url.strip()),
             )
             if optimized.comfy_dedup_uploads is not None:
                 cfg.comfy.dedup_uploads = optimized.comfy_dedup_uploads
@@ -4680,11 +4934,16 @@ def update_project_mode(
 
     # After workflows (including a newly chosen lip-sync workflow) are settled.
     _apply_workflow_size_grid(root, cfg)
-    _write_project_config(root, cfg, explicit_comfy_url=has_explicit_url)
+    _write_project_config(
+        root,
+        cfg,
+        explicit_comfy_url=has_explicit_url,
+        explicit_llm_base_url=llm_base_url is not None,
+    )
     project.storage.push()
     _save_project_meta(project_id, demo_mode=demo_mode, mode=cfg.mode)
     if visual_source_changed:
-        _sync_approvals_for_visual_source(project_id, _open_project_for_read(root))
+        _sync_approvals_for_visual_source(project_id, open_project(project_id))
     return build_project_detail(project_id)
 
 
@@ -4786,6 +5045,7 @@ def update_pipeline_settings(
     )
     project = open_project(project_id)
     cfg = project.config
+    visual_source_before = cfg.mix.visual_source
     changed = False
 
     _WORKFLOW_BINDING_FIELDS = {
@@ -4888,16 +5148,33 @@ def update_pipeline_settings(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"reference_layout='{val}' needs a newer mvdirector than the one installed.",
             )
+        if (
+            field_name == "color_grade"
+            and isinstance(val, str)
+            and val not in _supported_color_grades(cfg)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"color_grade='{val}' needs a newer mvdirector than the one installed.",
+            )
         if getattr(target_obj, attr) != val:
             setattr(target_obj, attr, val)
             changed = True
 
     if changed:
+        if cfg.mode is ProjectMode.MIX:
+            cfg.video.max_clip_seconds = max(cfg.video.max_clip_seconds, cfg.mix.clip_seconds)
         # A newly chosen lip-sync workflow may be LTX-based and need the 64-px size grid.
         _apply_workflow_size_grid(project.root, cfg)
-        _write_project_config(project.root, cfg)
+        _write_project_config(
+            project.root,
+            cfg,
+            explicit_llm_base_url=bool({"qc_llm", "audio_llm"} & provided),
+        )
         project.storage.push()
         _save_project_meta(project_id)
+        if cfg.mix.visual_source != visual_source_before:
+            _sync_approvals_for_visual_source(project_id, project)
     return build_project_detail(project_id)
 
 
@@ -4925,6 +5202,11 @@ def run_brief_draft(
         ctx=ctx,
         demo_mode=meta["demo_mode"],
     )
+    pending_exclusions: list[str] | None = None
+    pending_lyrics_rel: str | None = None
+    new_music_style: str = meta["music_style"]
+    new_guidance: str = meta["director_guidance"]
+    final_exclusions: list[str] = list(project.config.inputs.exclusions)
     with scoped_project(project, op) as scoped:
         if scoped.config.llm.enabled and not meta["demo_mode"]:
             res = mvd_api.brief(
@@ -4938,13 +5220,14 @@ def run_brief_draft(
             style_text = res.style_path.read_text(encoding="utf-8")
             _, parsed_guidance = _parse_inferred_style(style_text)
             parsed_exclusions = mvd_prompts.parse_exclusions_from_style(style_text)
+            final_exclusions = list(scoped.config.inputs.exclusions)
             if parsed_exclusions:
                 merged_exclusions = normalize_exclusions(
                     [*scoped.config.inputs.exclusions, *parsed_exclusions]
                 )
                 if merged_exclusions != scoped.config.inputs.exclusions:
-                    scoped.config.inputs.exclusions = merged_exclusions
-                    _write_project_config(scoped.root, scoped.config)
+                    final_exclusions = merged_exclusions
+                    pending_exclusions = merged_exclusions
             new_music_style = res.suno_style or vibe or meta["music_style"]
             new_guidance = parsed_guidance or style_text
             if style_refs.list_style_references(scoped):
@@ -4953,17 +5236,11 @@ def run_brief_draft(
                     demo_mode=False,
                     music_style=new_music_style,
                     director_guidance=new_guidance,
-                    exclusions=scoped.config.inputs.exclusions,
+                    exclusions=final_exclusions,
                     use_llm=False,
                     project_id=project_id,
                 )
             scoped.storage.push()
-            _save_project_meta(
-                project_id,
-                music_style=new_music_style,
-                director_guidance=new_guidance,
-                exclusions=scoped.config.inputs.exclusions,
-            )
         else:
             # Rule-based brief draft when LLM is disabled / Demo mode
             vibe_text = (vibe or meta["music_style"] or "Cinematic electronic pop").strip()
@@ -4981,8 +5258,7 @@ def run_brief_draft(
             lyrics_rel = _lyrics_rel(scoped.config)
             scoped.write_text(lyrics_rel, lyrics)
             if not (scoped.config.inputs.lyrics or "").strip():
-                scoped.config.inputs.lyrics = lyrics_rel
-                _write_project_config(scoped.root, scoped.config)
+                pending_lyrics_rel = lyrics_rel
             _sync_style_document(
                 scoped,
                 demo_mode=meta["demo_mode"],
@@ -4993,12 +5269,22 @@ def run_brief_draft(
                 project_id=project_id,
             )
             scoped.storage.push()
-            _save_project_meta(
-                project_id,
-                music_style=vibe_text,
-                director_guidance=guidance,
-                exclusions=scoped.config.inputs.exclusions,
-            )
+            new_music_style = vibe_text
+            new_guidance = guidance
+            final_exclusions = list(scoped.config.inputs.exclusions)
+    if pending_exclusions is not None or pending_lyrics_rel is not None:
+        if pending_exclusions is not None:
+            project.config.inputs.exclusions = pending_exclusions
+        if pending_lyrics_rel is not None:
+            project.config.inputs.lyrics = pending_lyrics_rel
+        _write_project_config(project.root, project.config)
+        project.storage.push()
+    _save_project_meta(
+        project_id,
+        music_style=new_music_style,
+        director_guidance=new_guidance,
+        exclusions=final_exclusions,
+    )
     return build_project_detail(project_id)
 
 
@@ -5053,6 +5339,7 @@ def _analysis_fingerprint(project: Project) -> str:
         "auto_tune": cfg.auto_tune,
         "video_style": cfg.planning.video_style.value,
         "inputs": inputs_cfg,
+        "music": cfg.music.model_dump(mode="json"),
         "prepare": cfg.prepare.model_dump(mode="json"),
         "video": video_cfg,
         "mix": cfg.mix.model_dump(mode="json"),
@@ -5423,12 +5710,24 @@ def _run_plan_stages(
                 label="Analyzing the audio: beats, sections and lyric timing",
                 completed_items=0,
             )
-            scoped, _ = mvd_api.analyze(
+            analyzed_project, _ = mvd_api.analyze(
                 scoped,
                 apply_tuning=apply_tuning,
                 mode=scoped.config.mode,
             )
-            _record_analysis_fingerprint(scoped)
+            _record_analysis_fingerprint(analyzed_project)
+            if analyzed_project is not scoped:
+                # Re-sync tuned fields onto the active scoped project without dropping runtime
+                # credentials, project_scoper overrides, or demo-mode suppression.
+                scoped.config.planning = analyzed_project.config.planning
+                scoped.config.music = analyzed_project.config.music
+                scoped.config.video = analyzed_project.config.video
+                scoped.config.mix = analyzed_project.config.mix
+                if not meta["demo_mode"]:
+                    _apply_runtime_lipsync_backend(scoped.config)
+                else:
+                    scoped.config.planning.audio_listen = "never"
+                    scoped.config.planning.audio_llm = None
 
         # 2. Build the visual bible & shot/chapter manifest via mvdirector.api.plan
         _set_live_progress_stage(
@@ -5569,20 +5868,43 @@ def update_prompts(
             old_rules = list(manifest.visual_bible.rules)
             old_negative = manifest.visual_bible.negative_prompt
             if vb.interpretation is not None:
+                existing_beats = {
+                    eb.section.casefold(): eb
+                    for eb in (
+                        manifest.visual_bible.interpretation.section_beats
+                        if manifest.visual_bible.interpretation is not None
+                        else ()
+                    )
+                }
+                next_beats: list[SectionBeat] = []
+                for b in vb.interpretation.section_beats:
+                    prev_beat = existing_beats.get(b.section.casefold())
+                    if prev_beat is not None:
+                        next_beats.append(
+                            prev_beat.model_copy(
+                                update={
+                                    "section": b.section,
+                                    "emotion": b.emotion,
+                                    "visual_beat": b.visual_beat,
+                                    "camera_energy": b.camera_energy,
+                                }
+                            )
+                        )
+                    else:
+                        next_beats.append(
+                            SectionBeat(
+                                section=b.section,
+                                emotion=b.emotion,
+                                visual_beat=b.visual_beat,
+                                camera_energy=b.camera_energy,
+                            )
+                        )
                 next_interp = SongInterpretation(
                     meaning=vb.interpretation.meaning,
                     tone=vb.interpretation.tone,
                     music_feel=vb.interpretation.music_feel,
                     visual_motifs=list(vb.interpretation.visual_motifs),
-                    section_beats=[
-                        SectionBeat(
-                            section=b.section,
-                            emotion=b.emotion,
-                            visual_beat=b.visual_beat,
-                            camera_energy=b.camera_energy,
-                        )
-                        for b in vb.interpretation.section_beats
-                    ],
+                    section_beats=next_beats,
                 )
                 if next_interp != manifest.visual_bible.interpretation:
                     manifest.visual_bible.interpretation = next_interp
@@ -5623,12 +5945,122 @@ def update_prompts(
             if vb.wardrobe is not None and vb.wardrobe != manifest.character.wardrobe:
                 manifest.character.wardrobe = vb.wardrobe
                 bible_dirty = True
-            if vb.settings is not None and vb.settings != manifest.visual_bible.settings:
-                manifest.visual_bible.settings = vb.settings
-                bible_dirty = True
-            if vb.props is not None and vb.props != manifest.visual_bible.props:
-                manifest.visual_bible.props = vb.props
-                props_changed = True
+
+            def _validate_bible_asset_rel(
+                rel: str | None,
+                *,
+                allowed_dir: Path,
+                allowed_existing: set[str],
+                field_label: str,
+            ) -> str | None:
+                if rel is None:
+                    return None
+                cleaned = rel.strip()
+                if not cleaned:
+                    return None
+                if cleaned in allowed_existing:
+                    return cleaned
+                if "\x00" in cleaned or "\\" in cleaned or cleaned.startswith("/"):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Invalid {field_label} path.",
+                    )
+                parts = [p for p in cleaned.split("/") if p]
+                if not parts or any(p.startswith(".") or p in (".", "..") for p in parts):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Invalid {field_label} path.",
+                    )
+                try:
+                    candidate = project.path(cleaned)
+                    resolved_dir = allowed_dir.resolve()
+                    resolved_candidate = candidate.resolve()
+                    if (
+                        candidate.is_symlink()
+                        or candidate.is_dir()
+                        or resolved_candidate == resolved_dir
+                        or not resolved_candidate.is_relative_to(resolved_dir)
+                    ):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Invalid {field_label} path.",
+                        )
+                except HTTPException:
+                    raise
+                except (MVDError, OSError, ValueError) as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Invalid {field_label} path.",
+                    ) from exc
+                return cleaned
+
+            if vb.settings is not None:
+                existing_set_paths: set[str] = set()
+                for s in manifest.visual_bible.settings:
+                    for val in (s.plate, s.sheet, *(s.panels or {}).values()):
+                        if isinstance(val, str) and val.strip():
+                            existing_set_paths.add(val.strip())
+                sanitized_settings = []
+                for s in vb.settings:
+                    clean_plate = _validate_bible_asset_rel(
+                        s.plate,
+                        allowed_dir=project.plates_dir,
+                        allowed_existing=existing_set_paths,
+                        field_label="set plate",
+                    )
+                    clean_sheet = _validate_bible_asset_rel(
+                        s.sheet,
+                        allowed_dir=project.plates_dir,
+                        allowed_existing=existing_set_paths,
+                        field_label="set sheet",
+                    )
+                    clean_panels = {
+                        k: v_clean
+                        for k, v in (s.panels or {}).items()
+                        if (
+                            v_clean := _validate_bible_asset_rel(
+                                v,
+                                allowed_dir=project.plates_dir,
+                                allowed_existing=existing_set_paths,
+                                field_label="set panel",
+                            )
+                        )
+                        is not None
+                    }
+                    sanitized_settings.append(
+                        s.model_copy(
+                            update={
+                                "plate": clean_plate,
+                                "sheet": clean_sheet,
+                                "panels": clean_panels,
+                            }
+                        )
+                    )
+                if sanitized_settings != manifest.visual_bible.settings:
+                    manifest.visual_bible.settings = sanitized_settings
+                    bible_dirty = True
+            if vb.props is not None:
+                existing_prop_paths = {
+                    p.plate.strip()
+                    for p in manifest.visual_bible.props
+                    if isinstance(p.plate, str) and p.plate.strip()
+                }
+                sanitized_props = [
+                    p.model_copy(
+                        update={
+                            "plate": _validate_bible_asset_rel(
+                                p.plate,
+                                allowed_dir=project.props_dir,
+                                allowed_existing=existing_prop_paths,
+                                field_label="prop plate",
+                            )
+                        }
+                    )
+                    for p in vb.props
+                ]
+                if sanitized_props != manifest.visual_bible.props:
+                    manifest.visual_bible.props = sanitized_props
+                    props_changed = True
             if vb.world_facts is not None:
                 converted_facts = [
                     WorldFact(
@@ -5768,7 +6200,11 @@ def update_prompts(
                 target.setting = item.setting
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
-            if item.wardrobe is not None and item.wardrobe != target.wardrobe:
+            if (
+                target.type is not ShotType.BROLL
+                and item.wardrobe is not None
+                and item.wardrobe != target.wardrobe
+            ):
                 target.wardrobe = item.wardrobe
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
@@ -5824,8 +6260,10 @@ def update_prompts(
                 video_dirty_shots.add(target.id)
             if item.sfx_gain_db is not None and item.sfx_gain_db != target.sfx_gain_db:
                 target.sfx_gain_db = item.sfx_gain_db
+                assembly_dirty = True
             if item.sfx_duck_db is not None and item.sfx_duck_db != target.sfx_duck_db:
                 target.sfx_duck_db = item.sfx_duck_db
+                assembly_dirty = True
             if item.lock_mouth is not None:
                 if "lock_mouth" not in type(target).model_fields:
                     raise HTTPException(
@@ -5923,16 +6361,17 @@ def update_bible(project_id: str, req: VisualBibleUpdate) -> ProjectDetail:
 
 @serialized
 def approve_still_prompts(project_id: str) -> ProjectDetail:
-    _ = get_project_row(project_id)
+    meta = get_project_row(project_id)
     project = open_project(project_id, read_only=True)
     if not project.state.has_manifest():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Generate prompts first before approving them.",
         )
+    next_stage = "stills_review" if meta["stage"] in ("inputs", "prompts_review") else meta["stage"]
     _save_project_meta(
         project_id,
-        stage="stills_review",
+        stage=next_stage,
         prompts_approved=True,
     )
     return build_project_detail(project_id)
@@ -6263,6 +6702,15 @@ def _parse_seed_angles(raw_angles: Sequence[str] | None, photo_count: int) -> li
     return normalized
 
 
+def _supported_color_grades(cfg: ProjectConfig) -> frozenset[str]:
+    """Return color grade presets accepted by the installed ``mvdirector``."""
+    field = type(cfg.video).model_fields.get("color_grade")
+    args = get_args(field.annotation) if field is not None else ()
+    if args:
+        return frozenset(str(a) for a in args)
+    return frozenset({"none", "portra_dusk", "cinestill_night", "faded_pastel", "neutral_film"})
+
+
 def _supported_reference_layouts(cfg: ProjectConfig) -> frozenset[str]:
     """Return reference sheet layouts accepted by the installed ``mvdirector``."""
     field = type(cfg.reference).model_fields.get("layout")
@@ -6456,6 +6904,7 @@ def detect_band_members(
     try:
         width, height = pil.size
         upload_id, saved_path = band_photo.save_group_upload(project, pil)
+        project.storage.push()
         face_boxes, warning = band_photo.detect_faces_in_image(pil)
     finally:
         pil.close()
@@ -6628,9 +7077,10 @@ def commit_band_members(
             finally:
                 crop.close()
                 tmp_path.unlink(missing_ok=True)
+        group_path.unlink(missing_ok=True)
+        project.storage.push()
     finally:
         group_img.close()
-        group_path.unlink(missing_ok=True)
 
     _save_project_meta(project_id)
     return build_project_detail(project_id)
@@ -7263,6 +7713,20 @@ def review_project_still(
         still_approvals[shot_id] = "rejected"
         video_approvals[shot_id] = "pending"
         video_prompts_approved = False
+        rejected_stage = (
+            "stills_review"
+            if meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
+            else meta["stage"]
+        )
+        # Persist rejection metadata before regenerating so a GPU/ComfyUI failure cannot leave
+        # SQLite showing stale "approved" flags while manifest.json is already PENDING.
+        _save_project_meta(
+            project_id,
+            stage=rejected_stage,
+            video_prompts_approved=video_prompts_approved,
+            still_approvals=still_approvals,
+            video_approvals=video_approvals,
+        )
         if regenerate_now:
             new_events: list[dict[str, Any]] = []
 
@@ -7738,11 +8202,19 @@ def approve_all_stills(
     video_prompts_approved = (
         True if (stills_only and all_approved) else bool(meta["video_prompts_approved"])
     )
-    next_stage = (
-        ("videos_review" if stills_only else "video_prompts_review")
-        if all_approved
-        else "stills_review"
-    )
+    current_stage = str(meta["stage"])
+    if all_approved:
+        next_stage = (
+            ("videos_review" if stills_only else "video_prompts_review")
+            if current_stage in ("inputs", "prompts_review", "stills_review")
+            else current_stage
+        )
+    else:
+        next_stage = (
+            "stills_review"
+            if current_stage in ("inputs", "prompts_review", "stills_review")
+            else current_stage
+        )
     _save_project_meta(
         project_id,
         stage=next_stage,
@@ -8003,6 +8475,26 @@ def review_project_video(
                 if clear_director_note or not note.strip():
                     target_shot.video.director_note = None
         video_approvals[shot_id] = "rejected"
+        still_reset = not project.config.retry.keep_still_on_video_fail
+        still_approvals = dict(meta["still_approvals"])
+        video_prompts_approved = bool(meta["video_prompts_approved"])
+        if still_reset:
+            still_approvals[shot_id] = "pending"
+            video_prompts_approved = False
+        rejected_stage = (
+            "stills_review"
+            if still_reset and not regenerate_now
+            else ("videos_review" if meta["stage"] == "assembled" else meta["stage"])
+        )
+        # Persist rejection state before regenerating so a generation failure cannot leave SQLite
+        # out of sync with the rejected manifest on disk.
+        _save_project_meta(
+            project_id,
+            stage=rejected_stage,
+            video_prompts_approved=video_prompts_approved,
+            still_approvals=still_approvals,
+            video_approvals=video_approvals,
+        )
         if regenerate_now:
             new_events: list[dict[str, Any]] = []
 
@@ -8030,6 +8522,11 @@ def review_project_video(
                 ),
                 scoped_project(project, op) as scoped,
             ):
+                if still_reset:
+                    ref_provider = _comfy_provider(
+                        project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
+                    )
+                    _ensure_reference_if_needed(scoped, ref_provider, skip_preflight=True)
                 provider = _comfy_provider(
                     project_id,
                     scoped,
@@ -8043,10 +8540,13 @@ def review_project_video(
                         opening_seconds=scoped.config.planning.opening_seconds,
                     ),
                 )
+                regen_assets = (
+                    [AssetKind.STILL, AssetKind.VIDEO] if still_reset else [AssetKind.VIDEO]
+                )
                 with _demo_qc_context(meta["demo_mode"]):
                     mvd_api.generate(
                         scoped,
-                        [AssetKind.VIDEO],
+                        regen_assets,
                         shots=[shot_id],
                         draft=draft,
                         observer=_video_redo_observer,
@@ -8057,11 +8557,29 @@ def review_project_video(
             video_approvals[shot_id] = "pending"
 
     next_stage = (
-        "videos_review" if decision != "approve" and meta["stage"] == "assembled" else meta["stage"]
+        "stills_review"
+        if decision != "approve"
+        and not project.config.retry.keep_still_on_video_fail
+        and not regenerate_now
+        else (
+            "videos_review"
+            if decision != "approve" and meta["stage"] == "assembled"
+            else meta["stage"]
+        )
     )
     _save_project_meta(
         project_id,
         stage=next_stage,
+        video_prompts_approved=(
+            False
+            if decision != "approve" and not project.config.retry.keep_still_on_video_fail
+            else None
+        ),
+        still_approvals=(
+            {**meta["still_approvals"], shot_id: "pending"}
+            if decision != "approve" and not project.config.retry.keep_still_on_video_fail
+            else None
+        ),
         video_approvals=video_approvals,
         last_events=events,
     )
@@ -8186,7 +8704,7 @@ def assemble_project_video(
 ) -> ProjectDetail:
     ctx = current_request_context()
     meta = get_project_row(project_id)
-    project = open_project(project_id, read_only=True)
+    project = open_project(project_id)
     manifest = project.load_manifest()
     validated_chapters = _require_known_chapters(manifest, chapters)
     if rebuild_cache and manifest.mode is not ProjectMode.MIX:
@@ -8359,12 +8877,14 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
                 )
             elif job.mode == "upscale":
                 _ensure_videos_ready_for_upscale(scoped.load_manifest())
+                job_lock = threading.Lock()
 
                 def _on_upscale_done(shot_id: str, completed: int, total: int) -> None:
-                    job.current_shot_id = shot_id
-                    job.completed_shots = completed
-                    job.total_shots = total
-                    _save_final_render_job(project_id, job)
+                    with job_lock:
+                        job.current_shot_id = shot_id
+                        job.completed_shots = max(job.completed_shots, completed)
+                        job.total_shots = total
+                        _save_final_render_job(project_id, job)
 
                 with _demo_qc_context(meta["demo_mode"]):
                     mvd_api.upscale(
@@ -8408,18 +8928,20 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
                         )
 
                 finished_shots: set[str] = set()
+                job_lock = threading.Lock()
 
                 def _on_generate_event(event: RunEvent) -> None:
                     _publish_run_event(project_id, asdict(event), ctx)
                     if event.asset != AssetKind.VIDEO.value or not event.shot_id:
                         return
-                    if event.kind == "attempt_started":
-                        job.current_shot_id = event.shot_id
-                        _save_final_render_job(project_id, job)
-                    elif event.kind == "asset_passed":
-                        finished_shots.add(event.shot_id)
-                        job.completed_shots = len(finished_shots)
-                        _save_final_render_job(project_id, job)
+                    with job_lock:
+                        if event.kind == "attempt_started":
+                            job.current_shot_id = event.shot_id
+                            _save_final_render_job(project_id, job)
+                        elif event.kind == "asset_passed":
+                            finished_shots.add(event.shot_id)
+                            job.completed_shots = len(finished_shots)
+                            _save_final_render_job(project_id, job)
 
                 with _demo_qc_context(meta["demo_mode"]):
                     result = mvd_api.generate(
@@ -8481,8 +9003,19 @@ def start_final_render(
             status_code=status.HTTP_409_CONFLICT,
             detail="A final render is already in progress for this project.",
         )
+    existing_ap = meta.get("autopilot")
+    if isinstance(existing_ap, dict) and existing_ap.get("status") in ("queued", "running"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot start a final render while Autopilot is running on this project.",
+        )
+    if _autopilot_worker_alive(project_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Autopilot is still finishing its current step. Try again in a moment.",
+        )
 
-    project = open_project(project_id, read_only=True)
+    project = open_project(project_id)
     if not project.state.has_manifest():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -8520,13 +9053,20 @@ def start_final_render(
         started_at=_utc_now_ms(),
     )
     _save_final_render_job(project_id, job)
-
-    ext.job_runner.submit_final_render(
-        project_id,
-        job,
-        lambda: _run_final_render_job(project_id, job),
-        ctx,
-    )
+    try:
+        ext.job_runner.submit_final_render(
+            project_id,
+            job,
+            lambda: _run_final_render_job(project_id, job),
+            ctx,
+        )
+    except Exception as exc:
+        job.status = "failed"
+        job.error = redact_data_paths(_format_job_exception(exc))
+        job.finished_at = _utc_now_ms()
+        with suppress(Exception):
+            _save_final_render_job(project_id, job)
+        raise
     return build_project_detail(project_id)
 
 
@@ -8576,18 +9116,21 @@ def _run_autopilot_job(
     def _save() -> None:
         # pause_autopilot() already recorded "paused"; progress saves from the step that is
         # still finishing must not flip the stored status back to "running".
-        if job.status == "running" and pause_event.is_set():
-            return
-        _save_autopilot_job(project_id, job)
+        with _AUTOPILOT_LOCK:
+            if job.status == "running" and pause_event.is_set():
+                return
+            _save_autopilot_job(project_id, job)
 
     def _check_paused() -> bool:
-        if not pause_event.is_set():
-            return False
-        job.status = "paused"
-        job.current_shot_id = None
-        job.finished_at = _utc_now_ms()
-        _save_autopilot_job(project_id, job)
-        return True
+        with _AUTOPILOT_LOCK:
+            if not pause_event.is_set():
+                return False
+            job.status = "paused"
+            job.current_shot_id = None
+            job.error = None
+            job.finished_at = _utc_now_ms()
+            _save_autopilot_job(project_id, job)
+            return True
 
     try:
         job.status = "running"
@@ -8677,26 +9220,54 @@ def _run_autopilot_job(
         job.current_step = "assemble"
         _save()
         detail = assemble_project_video(project_id, force=True, draft=job.draft)
+        if detail.assembled_video_path and detail.stage != "assembled":
+            _save_project_meta(project_id, stage="assembled")
 
-        job.step_index = job.total_steps
-        job.current_step = "completed"
-        job.status = "completed"
-        job.completed_shots = job.total_shots
-        job.current_shot_id = None
-        job.output_path = detail.assembled_video_path
-        job.finished_at = _utc_now_ms()
-        _save()
+        if _check_paused():
+            return
+
+        with _AUTOPILOT_LOCK:
+            if pause_event.is_set():
+                job.status = "paused"
+                job.current_shot_id = None
+                job.error = None
+                job.finished_at = _utc_now_ms()
+                _save_autopilot_job(project_id, job)
+                return
+            job.step_index = job.total_steps
+            job.current_step = "completed"
+            job.status = "completed"
+            job.completed_shots = job.total_shots
+            job.current_shot_id = None
+            job.output_path = detail.assembled_video_path
+            job.finished_at = _utc_now_ms()
+            _save_autopilot_job(project_id, job)
     except Exception as exc:
+        if _check_paused():
+            return
         logger.exception(
             "Autopilot run failed for project %s",
             _sanitize_log_value(project_id),
         )
-        job.status = "failed"
-        job.current_shot_id = None
-        job.error = redact_data_paths(_format_job_exception(exc))
-        job.finished_at = _utc_now_ms()
-        with suppress(Exception):
-            _save()
+        with _AUTOPILOT_LOCK:
+            if pause_event.is_set():
+                job.status = "paused"
+                job.current_shot_id = None
+                job.error = None
+                job.finished_at = _utc_now_ms()
+                with suppress(Exception):
+                    _save_autopilot_job(project_id, job)
+                return
+            job.status = "failed"
+            job.current_shot_id = None
+            job.error = redact_data_paths(_format_job_exception(exc))
+            job.finished_at = _utc_now_ms()
+            with suppress(Exception):
+                _save_autopilot_job(project_id, job)
+    finally:
+        with _AUTOPILOT_LOCK:
+            if _AUTOPILOT_PAUSE_EVENTS.get(project_id) is pause_event:
+                _AUTOPILOT_PAUSE_EVENTS.pop(project_id, None)
 
 
 @serialized
@@ -8783,7 +9354,20 @@ def start_autopilot(
     thread = threading.Thread(target=_worker, name=f"songfilm-autopilot-{project_id}", daemon=True)
     with _AUTOPILOT_LOCK:
         _AUTOPILOT_THREADS[project_id] = thread
-    thread.start()
+    try:
+        thread.start()
+    except Exception as exc:
+        with _AUTOPILOT_LOCK:
+            if _AUTOPILOT_THREADS.get(project_id) is thread:
+                _AUTOPILOT_THREADS.pop(project_id, None)
+            if _AUTOPILOT_PAUSE_EVENTS.get(project_id) is pause_event:
+                _AUTOPILOT_PAUSE_EVENTS.pop(project_id, None)
+        job.status = "failed"
+        job.error = redact_data_paths(_format_job_exception(exc))
+        job.finished_at = _utc_now_ms()
+        with suppress(Exception):
+            _save_autopilot_job(project_id, job)
+        raise
     return build_project_detail(project_id)
 
 
@@ -8816,25 +9400,29 @@ def interrupt_project_comfy(project_id: str) -> InterruptComfyResponse:
 
 def pause_autopilot(project_id: str) -> ProjectDetail:
     """Cooperatively pause an active Autopilot run so the user can take control."""
-    meta = get_project_row(project_id)
-    pause_event = _get_pause_event(project_id, reset=False)
-    pause_event.set()
-    existing_ap = meta.get("autopilot")
-    was_active = isinstance(existing_ap, dict) and existing_ap.get("status") in (
-        "queued",
-        "running",
-    )
-    if was_active:
-        job = AutopilotJob.model_validate(existing_ap)
-        job.status = "paused"
-        job.current_shot_id = None
-        job.finished_at = _utc_now_ms()
-        _save_autopilot_job(project_id, job)
-        if not meta["demo_mode"]:
-            try:
-                interrupt_project_comfy(project_id)
-            except Exception as exc:  # noqa: BLE001 - best-effort interrupt must not block pause
-                logger.debug("Best-effort ComfyUI interrupt during pause failed: %s", exc)
+    should_interrupt = False
+    with _AUTOPILOT_LOCK:
+        meta = get_project_row(project_id)
+        pause_event = _AUTOPILOT_PAUSE_EVENTS.get(project_id)
+        if pause_event is not None:
+            pause_event.set()
+        existing_ap = meta.get("autopilot")
+        was_active = isinstance(existing_ap, dict) and existing_ap.get("status") in (
+            "queued",
+            "running",
+        )
+        if was_active:
+            job = AutopilotJob.model_validate(existing_ap)
+            job.status = "paused"
+            job.current_shot_id = None
+            job.finished_at = _utc_now_ms()
+            _save_autopilot_job(project_id, job)
+            should_interrupt = not meta["demo_mode"]
+    if should_interrupt:
+        try:
+            interrupt_project_comfy(project_id)
+        except Exception as exc:  # noqa: BLE001 - best-effort interrupt must not block pause
+            logger.debug("Best-effort ComfyUI interrupt during pause failed: %s", exc)
     return build_project_detail(project_id)
 
 
@@ -8861,12 +9449,15 @@ def _validate_sfx_audio(audio_path: Path) -> None:
                 "ffprobe",
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file",
                 "-select_streams",
                 "a:0",
                 "-show_entries",
                 "stream=codec_type",
                 "-of",
                 "default=noprint_wrappers=1:nokey=1",
+                "--",
                 str(audio_path),
             ],
             check=True,
@@ -9839,6 +10430,7 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                 req.allowed_comfy_hosts or []
             )
 
+        old_comfy_url = stored.comfy_url
         if "comfy_url" in provided:
             if req.comfy_url is None or not req.comfy_url.strip():
                 stored.comfy_url = None
@@ -9846,6 +10438,17 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                 stored.comfy_url = _validate_comfy_url(
                     req.comfy_url, extra_allowed_hosts=stored.allowed_comfy_hosts
                 )
+            if old_comfy_url and not studio_settings.same_url_origin(
+                old_comfy_url, stored.comfy_url
+            ):
+                # Invalidate write-only ComfyUI credentials bound to the previous origin unless
+                # explicitly re-supplied in the same request.
+                if "comfy_password" not in provided:
+                    stored.comfy_password = None
+                if "comfy_token" not in provided:
+                    stored.comfy_token = None
+                if "comfy_org_api_key" not in provided:
+                    stored.comfy_org_api_key = None
 
         if "comfy_auth_type" in provided and req.comfy_auth_type is not None:
             stored.comfy_auth_type = req.comfy_auth_type
@@ -9872,6 +10475,17 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
             stored.comfy_org_api_key = studio_settings.apply_secret_update(
                 stored.comfy_org_api_key, req.comfy_org_api_key, "comfy_org_api_key"
             )
+
+        old_provider_origins: dict[str, set[tuple[str, str, int]]] = {}
+        for prev_slot_prov, prev_slot_url in (
+            (stored.llm_provider, stored.llm_base_url),
+            (stored.qc_llm_provider, stored.qc_llm_base_url),
+            (stored.audio_llm_provider, stored.audio_llm_base_url),
+        ):
+            if prev_slot_prov and prev_slot_url:
+                prev_origin = studio_settings.url_origin(prev_slot_url)
+                if prev_origin is not None:
+                    old_provider_origins.setdefault(prev_slot_prov, set()).add(prev_origin)
 
         if "llm_provider" in provided and req.llm_provider is not None:
             primary_changed = req.llm_provider != stored.llm_provider
@@ -9964,6 +10578,37 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                 elif stream_key in provided and getattr(req, stream_key) is not None:
                     setattr(stored, stream_key, bool(getattr(req, stream_key)))
 
+        # Invalidate write-only LLM keys bound to a previous origin when a slot's base_url
+        # changes to a new non-official origin unless the key is re-supplied in the same request.
+        _provider_secret_field = {
+            "anthropic": "anthropic_api_key",
+            "openai": "openai_api_key",
+            "gemini": "gemini_api_key",
+            "openai_compatible": "openai_compatible_api_key",
+        }
+        for slot_prov, slot_url in (
+            (stored.llm_provider, stored.llm_base_url),
+            (stored.qc_llm_provider, stored.qc_llm_base_url),
+            (stored.audio_llm_provider, stored.audio_llm_base_url),
+        ):
+            if not slot_prov or not slot_url:
+                continue
+            secret_field = _provider_secret_field.get(slot_prov)
+            if not secret_field or secret_field in provided:
+                continue
+            new_origin = studio_settings.url_origin(slot_url)
+            if new_origin is None:
+                continue
+            official_origin = _OFFICIAL_LLM_PROVIDER_ORIGINS.get(slot_prov)
+            if official_origin is not None and new_origin == official_origin:
+                continue
+            prior_origins = old_provider_origins.get(slot_prov, set())
+            if slot_prov == "openai_compatible":
+                if prior_origins and new_origin not in prior_origins:
+                    setattr(stored, secret_field, None)
+            elif new_origin not in prior_origins:
+                setattr(stored, secret_field, None)
+
         for key_field in (
             "anthropic_api_key",
             "openai_api_key",
@@ -10006,6 +10651,7 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                     ),
                     field_label=prefix,
                     environ=eff_env,
+                    allow_custom_provider_origin=True,
                 )
 
         studio_settings.save_studio_settings(stored)
@@ -10024,11 +10670,18 @@ def test_llm_connection(req: TestLlmRequest) -> TestLlmResponse:
     """Run a quick JSON (+ optional vision) check against the configured or draft LLM."""
     stored = studio_settings.load_studio_settings()
     provider = req.provider or stored.llm_provider
-    raw_model = req.model if req.model is not None else stored.llm_model or ""
+    same_provider = provider == stored.llm_provider
+    raw_model = (
+        req.model if req.model is not None else (stored.llm_model or "" if same_provider else "")
+    )
     model = studio_settings.validate_llm_model_name(raw_model, "model")
     if not model and provider == "ollama":
         model = "gemma3:12b"
-    raw_base_url = req.base_url if req.base_url is not None else stored.llm_base_url
+    raw_base_url = (
+        req.base_url
+        if req.base_url is not None
+        else (stored.llm_base_url if same_provider else None)
+    )
     base_url = (
         studio_settings.validate_llm_base_url(raw_base_url)
         if raw_base_url and raw_base_url.strip()
@@ -10036,14 +10689,18 @@ def test_llm_connection(req: TestLlmRequest) -> TestLlmResponse:
     )
 
     environ = studio_settings.build_llm_environ(stored)
+    if provider != "openai_compatible":
+        environ.pop("MVD_LLM_URL", None)
     api_key_env: str | None = None
+    has_override_base = bool(req.base_url and req.base_url.strip())
     if provider == "openai_compatible":
         if req.api_key and req.api_key.strip():
             environ["MVD_LLM_KEY"] = req.api_key.strip()
             api_key_env = "MVD_LLM_KEY"
         elif environ.get("MVD_LLM_KEY"):
-            has_override_base = bool(req.base_url and req.base_url.strip())
-            if not has_override_base or _same_studio_llm_origin(stored, base_url, is_override=True):
+            if not has_override_base or _same_studio_llm_origin(
+                stored, base_url, provider="openai_compatible", is_override=True
+            ):
                 api_key_env = "MVD_LLM_KEY"
             else:
                 environ.pop("MVD_LLM_KEY", None)
@@ -10051,6 +10708,17 @@ def test_llm_connection(req: TestLlmRequest) -> TestLlmResponse:
         target_env = _PROVIDER_KEY_ENV.get(provider)
         if target_env:
             environ[target_env] = req.api_key.strip()
+        if provider == "gemini":
+            environ.pop("GOOGLE_API_KEY", None)
+    elif base_url and not _same_studio_llm_origin(
+        stored, base_url, provider=provider, is_override=True
+    ):
+        # Never forward stored/host cloud API keys to an unconfigured custom base_url override.
+        target_env = _PROVIDER_KEY_ENV.get(provider)
+        if target_env:
+            environ.pop(target_env, None)
+        if provider == "gemini":
+            environ.pop("GOOGLE_API_KEY", None)
 
     stream = stored.llm_stream if req.stream is None else bool(req.stream)
 
@@ -10226,7 +10894,7 @@ def cleanup_project_assets(
             detail="retention_days must be an integer between 0 and 3650.",
         )
     _ = get_project_row(project_id)
-    project = open_project(project_id, read_only=True)
+    project = open_project(project_id, read_only=not delete)
     if not project.state.has_manifest():
         return CleanupPlanOut(deleted=delete)
     plan = mvd_api.clean(project, delete=delete, retention_days=retention_days)

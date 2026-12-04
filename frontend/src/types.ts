@@ -31,6 +31,11 @@ export type DraftGridMode = "sheet" | "stills" | "r2v" | "both";
 export type TransitionMode = "cut" | "blend" | "whip" | "flash";
 export type ColorGradePreset =
   | "none"
+  | "kodak_2383"
+  | "teal_amber"
+  | "neon_noir"
+  | "warm_35mm"
+  | "bleach_bypass"
   | "portra_dusk"
   | "cinestill_night"
   | "faded_pastel"
@@ -1069,10 +1074,11 @@ export interface BandMemberCommit {
 }
 
 export interface TuneAdjustment {
-  path: string;
+  key: string;
   current: unknown;
   recommended: unknown;
   reason: string;
+  applied?: boolean;
 }
 
 export interface TuneResult {

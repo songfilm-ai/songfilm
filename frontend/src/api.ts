@@ -1263,7 +1263,10 @@ export const api = {
 };
 
 export function mixFileUrl(fileId: string): string {
-  return `${API_BASE_URL}/api/mix/tracks/${encodeURIComponent(fileId)}/stream`;
+  return resolveApiUrl(
+    `/api/mix/tracks/${encodeURIComponent(fileId)}/stream`,
+    API_BASE_URL
+  );
 }
 
 export const mixApi = {

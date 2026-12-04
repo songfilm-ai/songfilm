@@ -51,6 +51,22 @@ test("resolveProjectFileUrl uses default route or custom signed URL builder", ()
   resetApiClientConfig();
 });
 
+test("resolveProjectFileUrl encodes special characters and strips path traversal segments", () => {
+  resetApiClientConfig();
+  assert.equal(
+    resolveProjectFileUrl("proj_1", "inputs/my song #1?v=2&x=100%.wav", "", "cb"),
+    "/api/projects/proj_1/files/inputs/my%20song%20%231%3Fv%3D2%26x%3D100%25.wav?v=cb"
+  );
+  assert.equal(
+    resolveProjectFileUrl("proj_1", "../../settings/../assets/stills/./s001.png", ""),
+    "/api/projects/proj_1/files/settings/assets/stills/s001.png"
+  );
+  assert.equal(
+    resolveProjectFileUrl("proj_1", "assets\\..\\..\\secret.txt", ""),
+    "/api/projects/proj_1/files/assets/secret.txt"
+  );
+});
+
 test("mergeRequestHeaders injects auth headers, respects caller overrides, and skips JSON Content-Type for FormData", () => {
   const jsonHeaders = mergeRequestHeaders(
     { "X-Custom": "call", "X-Tenant-Id": "override" },

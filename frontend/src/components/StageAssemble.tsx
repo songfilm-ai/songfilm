@@ -154,6 +154,13 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
     project.pipeline_settings?.assembly_intercut,
     project.pipeline_settings?.assembly_intercut_min_intensity,
     project.pipeline_settings?.assembly_intercut_anticipation_frames,
+    project.pipeline_settings?.mix_visual_source,
+    project.pipeline_settings?.mix_loop_blend,
+    project.pipeline_settings?.mix_beat_pulse,
+    project.pipeline_settings?.mix_hud_enabled,
+    project.pipeline_settings?.mix_hud_show_spectrum,
+    project.pipeline_settings?.mix_hud_watermark,
+    project.pipeline_settings?.mix_hud_position,
   ]);
 
   useEffect(() => {
@@ -210,7 +217,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
               ),
             }
           : {}),
-        ...(project.mode === "mix"
+        ...(isMixMode
           ? {
               mix_visual_source: mixVisualSource,
               mix_loop_blend: mixLoopBlend,
@@ -469,7 +476,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
               <div>
                 <h3 className="text-xs font-bold text-[#F4EFE6] flex items-center gap-1.5">
                   <Sliders className="w-4 h-4 text-[#F0A500]" />
-                  {project.mode === "mix"
+                  {isMixMode
                     ? "Look Packages, Mix HUD & Loop Finishing"
                     : "Color & finishing"}
                 </h3>
@@ -581,6 +588,11 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
                   <option value="cinestill_night">CineStill Night</option>
                   <option value="faded_pastel">Faded Pastel</option>
                   <option value="neutral_film">Neutral Film</option>
+                  <option value="kodak_2383">Kodak 2383</option>
+                  <option value="teal_amber">Teal &amp; Amber</option>
+                  <option value="neon_noir">Neon Noir</option>
+                  <option value="warm_35mm">Warm 35mm</option>
+                  <option value="bleach_bypass">Bleach Bypass</option>
                 </select>
               </label>
 
@@ -774,7 +786,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
             </div>
 
             {/* WeaveShift Long-Form Mix HUD & Loop Controls */}
-            {project.mode === "mix" && (
+            {isMixMode && (
               <div className="pt-3 border-t border-[#2E2B26] space-y-3 text-[11px]">
                 <div className="font-semibold text-[#2DD4BF] uppercase tracking-wider text-[10px]">
                   WeaveShift Mix HUD &amp; Circular Loops

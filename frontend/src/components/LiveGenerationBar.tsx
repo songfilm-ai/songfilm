@@ -96,19 +96,21 @@ export const LiveGenerationBar: React.FC<LiveGenerationBarProps> = ({
         setProgress(latest);
       } catch {
         // Ignore transient polling failures while the GPU is busy.
+      } finally {
+        if (!canceled) {
+          pollTimer = window.setTimeout(() => void poll(), 1000);
+        }
       }
     };
 
-    const initialTimer = window.setTimeout(() => void poll(), 200);
-    const pollInterval = window.setInterval(() => void poll(), 1000);
+    let pollTimer: number | null = window.setTimeout(() => void poll(), 200);
     const tickInterval = window.setInterval(() => {
       if (!canceled) setElapsed(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
     }, 1000);
 
     return () => {
       canceled = true;
-      window.clearTimeout(initialTimer);
-      window.clearInterval(pollInterval);
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
       window.clearInterval(tickInterval);
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);

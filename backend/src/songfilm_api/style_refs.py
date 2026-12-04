@@ -106,13 +106,19 @@ def resolve_style_reference(project: Project, path_or_name: str) -> Path:
             detail="Invalid style reference image identifier.",
         )
     folder = style_refs_dir(project).resolve()
-    target = (folder / filename).resolve()
+    raw_target = folder / filename
+    if raw_target.is_symlink():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Style reference image not found: {filename}",
+        )
+    target = raw_target.resolve()
     if not target.is_relative_to(folder):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid style reference image path.",
         )
-    if not target.is_file() or target.is_symlink():
+    if not target.is_file():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Style reference image not found: {filename}",

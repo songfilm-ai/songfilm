@@ -176,7 +176,9 @@ export const App: React.FC<AppProps> = ({ config }) => {
       return;
     }
     let canceled = false;
-    const interval = window.setInterval(async () => {
+    let timer: number | null = null;
+    const delayMs = autopilotActive ? 1500 : 3000;
+    const poll = async () => {
       try {
         const latest = await api.getProject(activeProjectId);
         if (canceled || activeProjectIdRef.current !== activeProjectId) return;
@@ -192,11 +194,16 @@ export const App: React.FC<AppProps> = ({ config }) => {
         }
       } catch {
         // Ignore transient polling errors while background job is running.
+      } finally {
+        if (!canceled) {
+          timer = window.setTimeout(() => void poll(), delayMs);
+        }
       }
-    }, autopilotActive ? 1500 : 3000);
+    };
+    timer = window.setTimeout(() => void poll(), delayMs);
     return () => {
       canceled = true;
-      window.clearInterval(interval);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [activeProjectId, activeRenderStatus, activeAutopilotStatus, refreshSidebar]);
 
@@ -385,6 +392,7 @@ export const App: React.FC<AppProps> = ({ config }) => {
       activeProjectIdRef.current = project.id;
       setActiveProject(project);
       setActiveStep(stageToStep(project.stage));
+      setShowAutopilotView(false);
       setFocusedShotId(null);
       setWorkspace("video");
       await refreshSidebar();
@@ -550,10 +558,14 @@ export const App: React.FC<AppProps> = ({ config }) => {
                   settingsVersion={settingsVersion}
                   onUpdated={(proj, next) => {
                     if (next === "autopilot") {
-                      setShowAutopilotView(true);
+                      if (activeProjectIdRef.current === proj.id) {
+                        setShowAutopilotView(true);
+                      }
                       void handleProjectUpdated(proj);
                     } else {
-                      setShowAutopilotView(false);
+                      if (activeProjectIdRef.current === proj.id) {
+                        setShowAutopilotView(false);
+                      }
                       void handleProjectUpdated(proj, next);
                     }
                   }}
@@ -592,7 +604,9 @@ export const App: React.FC<AppProps> = ({ config }) => {
                       project={activeProject}
                       onUpdated={(proj, advance) => {
                         if (advance === "autopilot") {
-                          setShowAutopilotView(true);
+                          if (activeProjectIdRef.current === proj.id) {
+                            setShowAutopilotView(true);
+                          }
                           void handleProjectUpdated(proj);
                         } else if (advance === "next") {
                           const nextStep: StudioStep =

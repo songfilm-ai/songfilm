@@ -62,8 +62,14 @@ def resolve_group_upload(project: Project, upload_id: str) -> Path:
             detail="Invalid group photo upload identifier.",
         )
     folder = group_uploads_dir(project).resolve()
-    target = (folder / f"{cleaned}.png").resolve()
-    if not target.is_relative_to(folder) or not target.is_file() or target.is_symlink():
+    raw_target = folder / f"{cleaned}.png"
+    if raw_target.is_symlink():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Uploaded group photo not found. Upload the photo again.",
+        )
+    target = raw_target.resolve()
+    if not target.is_relative_to(folder) or not target.is_file():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Uploaded group photo not found. Upload the photo again.",
