@@ -821,7 +821,9 @@ def test_apply_runtime_lipsync_backend_sets_syncnet_and_ltx_defaults(
 
     service._apply_runtime_lipsync_backend(cfg)
     assert cfg.video.sync_delay_compensation is True
-    assert cfg.qc.video.lipsync_min_confidence == 1.5
+    assert cfg.qc.video.lipsync_min_confidence == pytest.approx(0.2)
+    # Must stay within VideoQCConfig's [0.0, 1.0] schema bound so lag compensation stays active.
+    assert 0.0 < cfg.qc.video.lipsync_min_confidence <= 1.0
     assert cfg.video.audio_vae_offset_seconds == pytest.approx(0.046)
 
     # Custom non-zero offset and non-LTX workflow are preserved.

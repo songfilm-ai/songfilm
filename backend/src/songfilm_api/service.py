@@ -998,6 +998,7 @@ def _apply_runtime_lipsync_backend(config: ProjectConfig) -> None:
     _apply_lipsync_gating(config)
 
     # Auto-enable per-shot SyncNet lag compensation at assembly when StableSyncNet is active.
+    # StableSyncNet confidence is best_sim - median_sim in [0.0, 1.0] (VideoQCConfig le=1.0).
     if config.qc.lipsync_backend == "stable_syncnet" and hasattr(
         config.video, "sync_delay_compensation"
     ):
@@ -1006,7 +1007,7 @@ def _apply_runtime_lipsync_backend(config: ProjectConfig) -> None:
             hasattr(config.qc.video, "lipsync_min_confidence")
             and config.qc.video.lipsync_min_confidence == 0.0
         ):
-            config.qc.video.lipsync_min_confidence = 1.5
+            config.qc.video.lipsync_min_confidence = 0.2
 
     # Auto-apply the 46 ms LTX-2.3/2.5 audio-VAE front-crop offset when an LTX lip-sync
     # workflow is selected and the user has not set a custom offset.
