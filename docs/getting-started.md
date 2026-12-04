@@ -150,7 +150,7 @@ docker run --rm -p 127.0.0.1:8000:8000 -v songfilm-data:/data songfilm
 
 Open **`http://localhost:8000`**. The `127.0.0.1:` prefix keeps the unauthenticated app off your local network.
 
-- Pin a branch/tag of `mvdirector` or `weaveshift`:
+- By default, the Docker build automatically resolves and installs the latest stable `mvdirector` release tag matching `>1.0` and `<2.0`. Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
   ```bash
   docker build \
     --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@latest" \

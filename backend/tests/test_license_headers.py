@@ -32,6 +32,7 @@ def _source_files() -> list[Path]:
     for base, patterns in (
         (ROOT / "backend/src", ("*.py",)),
         (ROOT / "backend/tests", ("*.py",)),
+        (ROOT / "scripts", ("*.py",)),
         (ROOT / "frontend/src", ("*.ts", "*.tsx", "*.css")),
         (ROOT / "frontend/tests", ("*.mjs",)),
     ):
