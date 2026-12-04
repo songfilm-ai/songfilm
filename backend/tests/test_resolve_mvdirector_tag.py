@@ -2,12 +2,13 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Unit tests for scripts/resolve_mvdirector_tag.py."""
+"""Unit, security, and stress tests for scripts/resolve_mvdirector_tag.py."""
 
 from __future__ import annotations
 
 import importlib.util
 import subprocess
+import time
 from pathlib import Path
 from types import ModuleType
 
@@ -61,15 +62,22 @@ def test_select_latest_tag_accepts_v1_0_1_and_ignores_prereleases() -> None:
     assert resolver.select_latest_tag(["v1.0.0", "v1.0.1", "v1.2.0b1", "v1.2.0-rc1"]) == "v1.0.1"
 
 
-def test_select_latest_tag_rejects_leading_zero_and_malformed_tags() -> None:
-    assert resolver.select_latest_tag(["v1.02.0", "v1.1.0;rm -rf /", "v1.1.0"]) == "v1.1.0"
+def test_select_latest_tag_rejects_leading_zero_unicode_digits_and_malformed_tags() -> None:
+    tags = [
+        "v1.02.0",
+        "v1.\uff12.0",  # full-width Unicode digit '２'
+        "v1.\u0669.0",  # Arabic-Indic digit '٩'
+        "v1.1.0;rm -rf /",
+        "v1.1.0",
+    ]
+    assert resolver.select_latest_tag(tags) == "v1.1.0"
 
 
 def test_select_latest_tag_tie_breaks_deterministically() -> None:
     assert resolver.select_latest_tag(["1.2", "1.2.0", "v1.2", "v1.2.0"]) == "v1.2.0"
 
 
-def test_parse_info_refs_extracts_tags_and_ignores_peeled_refs() -> None:
+def test_parse_info_refs_extracts_tags_and_ignores_peeled_or_corrupt_refs() -> None:
     body = b"".join(
         [
             _pkt_line(b"# service=git-upload-pack\n"),
@@ -81,8 +89,10 @@ def test_parse_info_refs_extracts_tags_and_ignores_peeled_refs() -> None:
             _pkt_line(b"4" * 40 + b" refs/tags/v1.0.0^{}\n"),
             _pkt_line(b"5" * 40 + b" refs/tags/v1.1.0\n"),
             _pkt_line(b"6" * 40 + b" refs/tags/v1.1.0^{}\n"),
-            _pkt_line(b"7" * 40 + b" refs/tags/v1.2.0\n"),
-            _pkt_line(b"8" * 40 + b" refs/tags/v2.0.0\n"),
+            _pkt_line(b"7" * 64 + b" refs/tags/v1.2.0\n"),  # SHA-256 OID
+            _pkt_line(b"not-an-oid refs/tags/v1.9.0\n"),
+            _pkt_line(b"8" * 40 + b" refs/tags/v1.9.0 extra-token\n"),
+            _pkt_line(b"9" * 40 + b" refs/tags/v2.0.0\n"),
             b"0000",
         ]
     )
@@ -108,13 +118,22 @@ def test_parse_info_refs_rejects_malformed_payloads(bad_payload: bytes) -> None:
         resolver.parse_info_refs(bad_payload)
 
 
-def test_parse_ls_remote_extracts_tags() -> None:
+def test_read_info_refs_file_enforces_size_limit(tmp_path: Path) -> None:
+    oversized = tmp_path / "huge-refs"
+    oversized.write_bytes(b"0" * 1024)
+    with pytest.raises(ValueError, match="byte limit"):
+        resolver.read_info_refs_file(oversized, max_bytes=512)
+
+
+def test_parse_ls_remote_extracts_valid_tags_only() -> None:
     output = (
-        "aaa\trefs/tags/latest\n"
-        "bbb\trefs/tags/v1.0.0\n"
-        "ccc\trefs/tags/v1.1.0\n"
-        "ddd\trefs/tags/v1.1.0^{}\n"
-        "eee\trefs/tags/v1.2.0\n"
+        f"{'a' * 40}\trefs/tags/latest\n"
+        f"{'b' * 40}\trefs/tags/v1.0.0\n"
+        f"{'c' * 40}\trefs/tags/v1.1.0\n"
+        f"{'d' * 40}\trefs/tags/v1.1.0^{{}}\n"
+        f"{'e' * 64}\trefs/tags/v1.2.0\n"
+        f"badoid\trefs/tags/v1.9.0\n"
+        f"{'f' * 40}\trefs/tags/v1.8.0 trailing\n"
     )
     assert resolver.parse_ls_remote(output) == ["latest", "v1.0.0", "v1.1.0", "v1.2.0"]
 
@@ -176,7 +195,12 @@ def test_cli_override_wins_and_rejects_injection(
         capsys.readouterr().out.strip() == "git+https://github.com/songfilm-ai/mvdirector.git@main"
     )
 
-    for bad_override in ("--extra-index-url=https://evil.example", "pkg\n--index-url=bad"):
+    for bad_override in (
+        "--extra-index-url=https://evil.example",
+        "pkg\n--index-url=bad",
+        "pkg\x1b[31m",
+        "pkg\x00tail",
+    ):
         rc = resolver.main([f"--override={bad_override}"])
         assert rc == 1
         assert "Invalid MVDIRECTOR_SPEC" in capsys.readouterr().err
@@ -198,7 +222,52 @@ def test_fetch_tags_via_git_works_against_local_repo(tmp_path: Path) -> None:
     assert resolver.select_latest_tag(tags) == "v1.2.0"
 
 
-def test_validate_repo_url_rejects_disallowed_schemes_and_flags() -> None:
-    for bad in ("", "--upload-pack=evil", "/local/path", "https://example.com/repo bad"):
-        with pytest.raises(ValueError):
-            resolver.validate_repo_url(bad)
+def test_cli_surfaces_git_stderr_on_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing_repo = (tmp_path / "nonexistent-repo").as_uri()
+    rc = resolver.main(["--repo", missing_repo])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "resolve_mvdirector_tag:" in err
+    assert "does not appear to be a git repository" in err or "not found" in err.lower()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "--upload-pack=evil",
+        "/local/path",
+        "https://",
+        "https://github.com",
+        "https://github.com/songfilm-ai/mvdirector.git?foo=1",
+        "https://github.com/songfilm-ai/mvdirector.git#egg=evil",
+        "https://example.com/repo bad",
+        "https://example.com/repo\nline2",
+        "file://",
+    ],
+)
+def test_validate_repo_url_rejects_disallowed_urls(bad_url: str) -> None:
+    with pytest.raises(ValueError):
+        resolver.validate_repo_url(bad_url)
+
+
+def test_stress_large_tag_catalog_parses_quickly() -> None:
+    frames = [_pkt_line(b"# service=git-upload-pack\n"), b"0000"]
+    oid = b"a" * 40
+    for minor in range(1, 201):
+        for patch in range(100):
+            frames.append(_pkt_line(oid + f" refs/tags/v1.{minor}.{patch}\n".encode("ascii")))
+    frames.append(_pkt_line(oid + b" refs/tags/v2.0.0\n"))
+    frames.append(b"0000")
+    payload = b"".join(frames)
+
+    started = time.monotonic()
+    tags = resolver.parse_info_refs(payload)
+    winner = resolver.select_latest_tag(tags)
+    elapsed = time.monotonic() - started
+
+    assert len(tags) == 20_001
+    assert winner == "v1.200.99"
+    assert elapsed < 2.0

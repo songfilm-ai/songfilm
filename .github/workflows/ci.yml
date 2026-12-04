@@ -55,12 +55,12 @@ jobs:
       - name: Lint and check formatting
         working-directory: backend
         run: |
-          ruff check .
-          ruff format --check .
+          ruff check . ../scripts
+          ruff format --check . ../scripts
 
       - name: Type check
         working-directory: backend
-        run: mypy
+        run: mypy && mypy ../scripts
 
       - name: Run tests
         working-directory: backend

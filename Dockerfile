@@ -55,7 +55,10 @@ RUN pip install --upgrade pip \
 COPY --from=mvdirector-resolver /mvdirector.spec /tmp/mvdirector.spec
 COPY backend/pyproject.toml backend/README.md ./backend/
 COPY backend/src ./backend/src
-RUN pip install "$(cat /tmp/mvdirector.spec)" "${WEAVESHIFT_SPEC}" ./backend \
+RUN MVDIRECTOR_RESOLVED="$(cat /tmp/mvdirector.spec)" \
+    && test -n "${MVDIRECTOR_RESOLVED}" \
+    && echo "Installing mvdirector: ${MVDIRECTOR_RESOLVED}" \
+    && pip install "${MVDIRECTOR_RESOLVED}" "${WEAVESHIFT_SPEC}" ./backend \
     && rm -f /tmp/mvdirector.spec
 
 COPY --from=frontend-builder /app/frontend/dist /app/static
