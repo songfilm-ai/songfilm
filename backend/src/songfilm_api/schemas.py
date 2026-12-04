@@ -881,7 +881,18 @@ class ProjectSummary(BaseModel):
 
 
 TransitionMode = Literal["cut", "blend", "whip", "flash"]
-ColorGradePreset = Literal["none", "portra_dusk", "cinestill_night", "faded_pastel", "neutral_film"]
+ColorGradePreset = Literal[
+    "none",
+    "kodak_2383",
+    "teal_amber",
+    "neon_noir",
+    "warm_35mm",
+    "bleach_bypass",
+    "portra_dusk",
+    "cinestill_night",
+    "faded_pastel",
+    "neutral_film",
+]
 LipsyncFallbackMode = Literal["performance", "broll"]
 VocalsMode = Literal["auto", "solo", "multi"]
 AudioListenMode = Literal["auto", "always", "never"]
