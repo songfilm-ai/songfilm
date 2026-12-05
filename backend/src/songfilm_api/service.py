@@ -8401,14 +8401,30 @@ def review_project_still(
                 mvd_api.approve(project, [shot_id], still=True)
             still_approvals[shot_id] = "approved"
     else:
+        raw_interactive = getattr(project.config.retry, "interactive_redo_attempts", 2)
+        interactive_attempts = (
+            max(1, int(raw_interactive))
+            if regenerate_now
+            and isinstance(raw_interactive, int)
+            and not isinstance(raw_interactive, bool)
+            else (2 if regenerate_now else None)
+        )
+        reject_kwargs: dict[str, Any] = {"target": AssetKind.STILL}
+        supports_attempts = "attempts" in inspect.signature(mvd_api.reject).parameters
+        if supports_attempts and interactive_attempts is not None:
+            reject_kwargs["attempts"] = interactive_attempts
         mvd_api.reject(
             project,
             shot_id,
             note.strip() or "Regenerate still per reviewer request.",
-            target=AssetKind.STILL,
+            **reject_kwargs,
         )
         with project.edit_manifest() as editable:
             target_shot = editable.shot(shot_id)
+            if not supports_attempts and interactive_attempts is not None:
+                target_shot.still.attempts_allowed = (
+                    len(target_shot.still.attempts) + interactive_attempts
+                )
             target_shot.still.prompt_override = None
             if prompt_override is not None and prompt_override.strip():
                 target_shot.still_prompt = prompt_override.strip()
