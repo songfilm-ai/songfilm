@@ -115,11 +115,16 @@ interface ManifestLike {
   characters?: Record<string, CharacterLike> | null;
 }
 
+function trimChar(value: string, ch: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value[start] === ch) start += 1;
+  while (end > start && value[end - 1] === ch) end -= 1;
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+
 export function slugifyMemberId(label: string, fallback = "band_member"): string {
-  const slug = label
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
+  const slug = trimChar(label.toLowerCase().replace(/[^a-z0-9]+/g, "_"), "_");
   if (!slug) return fallback;
   return /^[a-z0-9]/.test(slug) ? slug.slice(0, 48) : `m_${slug.slice(0, 46)}`;
 }
@@ -177,7 +182,22 @@ export function toggleShotCharacter(
 }
 
 const LINEUP_HEADER_RE = /^Band Lineup\s*(?:\([^)]*\))?:\s*$/i;
-const LINEUP_BULLET_RE = /^-\s+([^:]+?)(?:\s*:\s*(.*))?$/;
+
+function parseLineupBullet(trimmed: string): BandLineupEntry | null {
+  if (!trimmed.startsWith("-")) return null;
+  const rest = trimmed.slice(1);
+  if (!rest || !/\s/.test(rest[0])) return null;
+  const body = rest.trim();
+  if (!body) return null;
+  const colonIdx = body.indexOf(":");
+  if (colonIdx === -1) {
+    return { role: body, look: "" };
+  }
+  const role = body.slice(0, colonIdx).trim();
+  if (!role) return null;
+  const look = body.slice(colonIdx + 1).trim();
+  return { role, look };
+}
 
 export function parseBandLineupFromGuidance(guidance: string): {
   lineup: BandLineupEntry[];
@@ -197,13 +217,9 @@ export function parseBandLineupFromGuidance(guidance: string): {
           i += 1;
           break;
         }
-        const match = LINEUP_BULLET_RE.exec(trimmed);
-        if (!match) break;
-        const role = match[1].trim();
-        const look = (match[2] ?? "").trim();
-        if (role) {
-          lineup.push({ role, look });
-        }
+        const parsed = parseLineupBullet(trimmed);
+        if (!parsed) break;
+        lineup.push(parsed);
         i += 1;
       }
       continue;
@@ -214,7 +230,7 @@ export function parseBandLineupFromGuidance(guidance: string): {
 
   return {
     lineup,
-    freeformGuidance: kept.join("\n").replace(/^\n+|\n+$/g, ""),
+    freeformGuidance: trimChar(kept.join("\n"), "\n"),
   };
 }
 
