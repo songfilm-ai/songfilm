@@ -2,20 +2,23 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Studio-wide connection defaults and credential store.
+"""Studio-wide connection defaults and generic BYOK credential store.
 
-Stores non-sensitive defaults (ComfyUI URL, allowed LAN/remote hosts, LLM provider/model/base URL)
-and write-only credentials (ComfyUI Basic Auth / Bearer / custom header, Comfy.org API key, and
-LLM provider API keys) in ``<SONGFILM_DATA_DIR>/studio_settings.json`` with ``0o600`` permissions
-on POSIX systems.
+Stores non-sensitive provider configuration (``provider_configs[provider_id]``),
+role selections (primary LLM, vision QC LLM, audio LLM), and write-only secrets
+(``provider_secrets[provider_id][field_key]``) in
+``<SONGFILM_DATA_DIR>/studio_settings.json`` with ``0o600`` permissions on POSIX.
 
-Secrets are never returned over HTTP (API responses expose boolean ``has_*`` flags only) and are
-never persisted into per-project ``project.yaml`` files.
+Secrets are never returned over HTTP (API responses expose boolean presence flags
+only) and are never persisted into per-project ``project.yaml`` files.
+
+All vendor-specific field definitions, environment variable mappings, and
+backwards-compatible legacy key aliases are discovered dynamically from
+:func:`songfilm_api.core.registry.get_provider_registry`.
 """
 
 from __future__ import annotations
 
-import base64
 import ipaddress
 import json
 import math
@@ -25,20 +28,20 @@ import socket
 import tempfile
 import threading
 import urllib.parse
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import HTTPException, status
 
 from songfilm_api.config import get_settings
+from songfilm_api.core.providers import MediaEngineProvider, TranscriptionProvider
+from songfilm_api.core.registry import get_provider_registry
 
-ComfyAuthType = Literal["none", "bearer", "basic", "header"]
-LlmProviderType = Literal["anthropic", "openai", "gemini", "ollama", "openai_compatible"]
+MediaAuthType = Literal["none", "bearer", "basic", "header"]
+ComfyAuthType = MediaAuthType  # Backwards-compatible type alias.
+LlmProviderType = str
 AudioListenMode = Literal["auto", "always", "never"]
-_VALID_LLM_PROVIDERS: frozenset[str] = frozenset(
-    {"anthropic", "openai", "gemini", "ollama", "openai_compatible"}
-)
 _VALID_AUDIO_LISTEN_MODES: frozenset[str] = frozenset({"auto", "always", "never"})
 
 _STUDIO_SETTINGS_FILENAME = "studio_settings.json"
@@ -47,7 +50,7 @@ _LOCK = threading.RLock()
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
 _HOST_ENTRY_RE = re.compile(r"^\.?[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
 # Cloud instance-metadata endpoints (AWS/GCP/Azure/Alibaba/OCI). These are never a legitimate
-# ComfyUI or LLM server and are blocked even for allowlisted / loopback-permitted URLs.
+# render or LLM server and are blocked even for allowlisted / loopback-permitted URLs.
 _METADATA_HOSTNAMES = frozenset(
     {
         "metadata.google.internal",
@@ -63,8 +66,37 @@ _METADATA_IPS = frozenset(
         ipaddress.ip_address("fd00:ec2::254"),
     }
 )
-# Kept for backwards compatibility with callers that import the old name.
 _BLOCKED_METADATA_HOSTS = frozenset({*_METADATA_HOSTNAMES, *(str(ip) for ip in _METADATA_IPS)})
+
+# Snapshot of original process environment values before studio settings overlay them,
+# so clearing a secret in the UI cleanly restores whatever the host shell provided.
+_ORIGINAL_ENV: dict[str, str | None] = {}
+
+
+def valid_llm_providers() -> frozenset[str]:
+    """Return the set of currently registered LLM provider IDs."""
+    return get_provider_registry().ids("llm")
+
+
+def default_llm_provider() -> str:
+    """Return the first registered LLM provider ID, or empty string if none registered."""
+    first = get_provider_registry().first("llm")
+    return first.metadata.id if first is not None else ""
+
+
+def default_media_engine_id() -> str:
+    """Return the first registered media engine provider ID, or empty string if none."""
+    first = get_provider_registry().first("media_engine")
+    return first.metadata.id if first is not None else ""
+
+
+def allowed_transcription_models() -> frozenset[str]:
+    """Return the union of allowed models from registered transcription providers."""
+    allowed: set[str] = set()
+    for adapter in get_provider_registry().list_adapters("transcription"):
+        if isinstance(adapter, TranscriptionProvider):
+            allowed.update(adapter.allowed_models())
+    return frozenset(allowed)
 
 
 def _unwrap_ip(
@@ -115,13 +147,7 @@ def _numeric_host_ips(
 
 
 def is_metadata_host(host: str, *, resolve: bool = False) -> bool:
-    """True when ``host`` names a cloud metadata endpoint in any spelling.
-
-    Catches trailing-dot FQDNs, IPv4-mapped / 6to4 IPv6 forms, and legacy numeric encodings.
-    With ``resolve=True`` a DNS name is also resolved and rejected if any address is a metadata
-    or link-local IP; resolution failures are not treated as metadata (the connection would
-    fail anyway).
-    """
+    """True when ``host`` names a cloud metadata endpoint in any spelling."""
     name = _normalize_host(host)
     if not name:
         return False
@@ -146,51 +172,128 @@ def is_metadata_host(host: str, *, resolve: bool = False) -> bool:
     return False
 
 
-_MANAGED_ENV_FIELDS: tuple[tuple[str, str], ...] = (
-    ("anthropic_api_key", "ANTHROPIC_API_KEY"),
-    ("openai_api_key", "OPENAI_API_KEY"),
-    ("gemini_api_key", "GEMINI_API_KEY"),
-    ("openai_compatible_api_key", "MVD_LLM_KEY"),
-    ("comfy_org_api_key", "COMFY_ORG_API_KEY"),
+_CORE_STUDIO_FIELDS = frozenset(
+    {
+        "provider_configs",
+        "provider_secrets",
+        "media_engine_id",
+        "llm_provider",
+        "llm_model",
+        "llm_base_url",
+        "llm_stream",
+        "llm_max_tokens",
+        "qc_llm_provider",
+        "qc_llm_model",
+        "qc_llm_base_url",
+        "qc_llm_stream",
+        "audio_listen",
+        "audio_llm_provider",
+        "audio_llm_model",
+        "audio_llm_base_url",
+        "audio_llm_stream",
+        "still_price_usd",
+        "video_price_per_second_usd",
+    }
 )
-
-# Snapshot of original process environment values before studio settings overlay them,
-# so clearing a secret in the UI cleanly restores whatever the host shell provided.
-_ORIGINAL_ENV: dict[str, str | None] = {}
 
 
 @dataclass
 class StudioSettings:
-    comfy_url: str | None = None
-    comfy_auth_type: ComfyAuthType = "none"
-    comfy_username: str | None = None
-    comfy_password: str | None = None
-    comfy_token: str | None = None
-    comfy_header_name: str | None = None
-    comfy_org_api_key: str | None = None
-    allowed_comfy_hosts: list[str] = field(default_factory=list)
+    """Provider-keyed studio configuration and write-only BYOK credentials."""
 
-    llm_provider: LlmProviderType = "ollama"
-    llm_model: str | None = "gemma3:12b"
+    provider_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    provider_secrets: dict[str, dict[str, str]] = field(default_factory=dict)
+    media_engine_id: str = field(default_factory=default_media_engine_id)
+
+    llm_provider: str = field(default_factory=default_llm_provider)
+    llm_model: str | None = None
     llm_base_url: str | None = None
     llm_stream: bool = False
     llm_max_tokens: int | None = None
-    qc_llm_provider: LlmProviderType | None = None
+    qc_llm_provider: str | None = None
     qc_llm_model: str | None = None
     qc_llm_base_url: str | None = None
     qc_llm_stream: bool = False
     audio_listen: AudioListenMode = "auto"
-    audio_llm_provider: LlmProviderType | None = None
+    audio_llm_provider: str | None = None
     audio_llm_model: str | None = None
     audio_llm_base_url: str | None = None
     audio_llm_stream: bool = False
-    anthropic_api_key: str | None = None
-    openai_api_key: str | None = None
-    gemini_api_key: str | None = None
-    openai_compatible_api_key: str | None = None
     still_price_usd: float | None = None
     video_price_per_second_usd: float | None = None
-    whisper_model: str | None = None
+
+    def get_config(self, provider_id: str, key: str, default: Any = None) -> Any:
+        return self.provider_configs.get(provider_id, {}).get(key, default)
+
+    def set_config(self, provider_id: str, key: str, value: Any) -> None:
+        bucket = self.provider_configs.setdefault(provider_id, {})
+        if value is None or value == "" or value == []:
+            bucket.pop(key, None)
+        else:
+            bucket[key] = value
+
+    def get_secret(self, provider_id: str, key: str = "api_key") -> str | None:
+        val = self.provider_secrets.get(provider_id, {}).get(key)
+        return val if isinstance(val, str) and val.strip() else None
+
+    def set_secret(self, provider_id: str, key: str, value: str | None) -> None:
+        bucket = self.provider_secrets.setdefault(provider_id, {})
+        if value is None or not str(value).strip():
+            bucket.pop(key, None)
+        else:
+            bucket[key] = str(value).strip()
+
+    def __getattr__(self, name: str) -> Any:
+        # Dynamic backwards-compatible read access for adapter-declared legacy flat keys.
+        legacy_map = get_provider_registry().legacy_field_map()
+        if name in legacy_map:
+            provider_id, field_schema = legacy_map[name]
+            if field_schema.field_type == "secret":
+                return self.get_secret(provider_id, field_schema.key)
+            default = [] if field_schema.field_type == "string_list" else field_schema.default
+            val = self.get_config(provider_id, field_schema.key, default)
+            if field_schema.field_type == "string_list" and not isinstance(val, list):
+                return []
+            return val
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _CORE_STUDIO_FIELDS or name.startswith("_"):
+            object.__setattr__(self, name, value)
+            return
+        legacy_map = get_provider_registry().legacy_field_map()
+        if name in legacy_map:
+            provider_id, field_schema = legacy_map[name]
+            if field_schema.field_type == "secret":
+                self.set_secret(provider_id, field_schema.key, value)
+            else:
+                self.set_config(provider_id, field_schema.key, value)
+            return
+        object.__setattr__(self, name, value)
+
+    def to_storage_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-safe dict (generic provider-keyed structure)."""
+        return {
+            "provider_configs": self.provider_configs,
+            "provider_secrets": self.provider_secrets,
+            "media_engine_id": self.media_engine_id,
+            "llm_provider": self.llm_provider,
+            "llm_model": self.llm_model,
+            "llm_base_url": self.llm_base_url,
+            "llm_stream": self.llm_stream,
+            "llm_max_tokens": self.llm_max_tokens,
+            "qc_llm_provider": self.qc_llm_provider,
+            "qc_llm_model": self.qc_llm_model,
+            "qc_llm_base_url": self.qc_llm_base_url,
+            "qc_llm_stream": self.qc_llm_stream,
+            "audio_listen": self.audio_listen,
+            "audio_llm_provider": self.audio_llm_provider,
+            "audio_llm_model": self.audio_llm_model,
+            "audio_llm_base_url": self.audio_llm_base_url,
+            "audio_llm_stream": self.audio_llm_stream,
+            "still_price_usd": self.still_price_usd,
+            "video_price_per_second_usd": self.video_price_per_second_usd,
+        }
 
 
 def _settings_path() -> Path:
@@ -221,25 +324,27 @@ def validate_llm_model_name(raw: str, field_name: str = "llm_model") -> str:
 
 
 MAX_PRICE_USD = 10_000.0
-ALLOWED_WHISPER_MODELS = frozenset(
-    {"large-v3-turbo", "large-v3", "medium", "small", "base", "tiny"}
-)
 
 
-def validate_optional_whisper_model(value: str | None) -> str | None:
-    """Validate an optional Whisper model alias (empty/None clears to env default)."""
+def validate_optional_transcription_model(value: str | None) -> str | None:
+    """Validate an optional transcription model against registered transcription providers."""
     if value is None:
         return None
-    cleaned = value.strip()
+    cleaned = _reject_control_chars(value, "transcription_model").strip()
     if not cleaned:
         return None
-    if cleaned not in ALLOWED_WHISPER_MODELS:
-        allowed = ", ".join(sorted(ALLOWED_WHISPER_MODELS))
+    allowed = allowed_transcription_models()
+    if allowed and cleaned not in allowed:
+        allowed_str = ", ".join(sorted(allowed))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"whisper_model must be one of: {allowed}.",
+            detail=f"transcription model must be one of: {allowed_str}.",
         )
     return cleaned
+
+
+# Backwards-compatible alias.
+validate_optional_whisper_model = validate_optional_transcription_model
 
 
 def validate_optional_price_usd(value: Any, field_name: str) -> float | None:
@@ -265,7 +370,7 @@ def validate_header_name(name: str) -> str:
     if not _HEADER_NAME_RE.match(cleaned):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="comfy_header_name must be a valid HTTP header name (letters, digits, hyphens).",
+            detail="header_name must be a valid HTTP header name (letters, digits, hyphens).",
         )
     return cleaned
 
@@ -274,7 +379,7 @@ def validate_allowed_hosts(hosts: list[str]) -> list[str]:
     if len(hosts) > 32:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="allowed_comfy_hosts supports at most 32 entries.",
+            detail="allowed_hosts supports at most 32 entries.",
         )
     cleaned: list[str] = []
     seen: set[str] = set()
@@ -285,13 +390,13 @@ def validate_allowed_hosts(hosts: list[str]) -> list[str]:
         if not _HOST_ENTRY_RE.match(item):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid host entry '{raw}' in allowed_comfy_hosts.",
+                detail=f"Invalid host entry '{raw}' in allowed_hosts.",
             )
         bare = item.lstrip(".")
         if is_metadata_host(bare):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Host '{bare}' is not permitted in allowed_comfy_hosts.",
+                detail=f"Host '{bare}' is not permitted in allowed_hosts.",
             )
         if item not in seen:
             seen.add(item)
@@ -385,18 +490,19 @@ def _from_dict(raw: dict[str, Any]) -> StudioSettings:
         val = raw.get(key)
         return val if isinstance(val, str) and val.strip() else None
 
-    auth_type = raw.get("comfy_auth_type", "none")
-    if auth_type not in ("none", "bearer", "basic", "header"):
-        auth_type = "none"
+    valid_llms = valid_llm_providers()
+    fallback_llm = default_llm_provider()
+    provider_raw = raw.get("llm_provider", fallback_llm)
+    provider = (
+        provider_raw
+        if isinstance(provider_raw, str) and (not valid_llms or provider_raw in valid_llms)
+        else fallback_llm
+    )
 
-    provider = raw.get("llm_provider", "ollama")
-    if provider not in _VALID_LLM_PROVIDERS:
-        provider = "ollama"
-
-    def _opt_provider(key: str) -> LlmProviderType | None:
+    def _opt_provider(key: str) -> str | None:
         val = raw.get(key)
-        if isinstance(val, str) and val in _VALID_LLM_PROVIDERS:
-            return val  # type: ignore[return-value]
+        if isinstance(val, str) and val.strip() and (not valid_llms or val in valid_llms):
+            return val
         return None
 
     audio_listen_raw = raw.get("audio_listen", "auto")
@@ -404,13 +510,6 @@ def _from_dict(raw: dict[str, Any]) -> StudioSettings:
         audio_listen_raw  # type: ignore[assignment]
         if isinstance(audio_listen_raw, str) and audio_listen_raw in _VALID_AUDIO_LISTEN_MODES
         else "auto"
-    )
-
-    raw_hosts = raw.get("allowed_comfy_hosts")
-    hosts = (
-        [h.strip().lower() for h in raw_hosts if isinstance(h, str) and h.strip()]
-        if isinstance(raw_hosts, list)
-        else []
     )
 
     def _opt_price(key: str) -> float | None:
@@ -426,15 +525,63 @@ def _from_dict(raw: dict[str, Any]) -> StudioSettings:
             return val
         return None
 
+    provider_configs: dict[str, dict[str, Any]] = {}
+    raw_cfgs = raw.get("provider_configs")
+    if isinstance(raw_cfgs, dict):
+        for pid, cfg in raw_cfgs.items():
+            if isinstance(pid, str) and isinstance(cfg, dict):
+                provider_configs[pid] = dict(cfg)
+
+    provider_secrets: dict[str, dict[str, str]] = {}
+    raw_secs = raw.get("provider_secrets")
+    if isinstance(raw_secs, dict):
+        for pid, secs in raw_secs.items():
+            if isinstance(pid, str) and isinstance(secs, dict):
+                cleaned_secs = {
+                    k: v.strip()
+                    for k, v in secs.items()
+                    if isinstance(k, str) and isinstance(v, str) and v.strip()
+                }
+                if cleaned_secs:
+                    provider_secrets[pid] = cleaned_secs
+
+    # Migrate any legacy flat keys into provider_configs / provider_secrets dynamically.
+    registry = get_provider_registry()
+    legacy_map = registry.legacy_field_map()
+    for legacy_key, (pid, field_schema) in legacy_map.items():
+        if legacy_key not in raw or raw[legacy_key] is None:
+            continue
+        val = raw[legacy_key]
+        if field_schema.field_type == "secret":
+            if isinstance(val, str) and val.strip():
+                provider_secrets.setdefault(pid, {})[field_schema.key] = val.strip()
+        elif field_schema.field_type == "string_list":
+            if isinstance(val, list):
+                items = [h.strip().lower() for h in val if isinstance(h, str) and h.strip()]
+                if items:
+                    provider_configs.setdefault(pid, {})[field_schema.key] = items
+        elif isinstance(val, str) and val.strip():
+            provider_configs.setdefault(pid, {})[field_schema.key] = val.strip()
+
+    # Sanitize persisted select-field values against registered adapter options.
+    for adapter in registry.list_adapters():
+        pid = adapter.metadata.id
+        cfg = provider_configs.get(pid)
+        if not cfg:
+            continue
+        for field_schema in adapter.metadata.config_fields:
+            if field_schema.field_type == "select" and field_schema.key in cfg:
+                valid_opts = {opt.value for opt in field_schema.options if opt.value}
+                raw_val = cfg[field_schema.key]
+                if not isinstance(raw_val, str) or (valid_opts and raw_val not in valid_opts):
+                    cfg.pop(field_schema.key, None)
+
+    media_engine_id = _opt_str("media_engine_id") or default_media_engine_id()
+
     return StudioSettings(
-        comfy_url=_opt_str("comfy_url"),
-        comfy_auth_type=auth_type,
-        comfy_username=_opt_str("comfy_username"),
-        comfy_password=_opt_str("comfy_password"),
-        comfy_token=_opt_str("comfy_token"),
-        comfy_header_name=_opt_str("comfy_header_name"),
-        comfy_org_api_key=_opt_str("comfy_org_api_key"),
-        allowed_comfy_hosts=hosts,
+        provider_configs=provider_configs,
+        provider_secrets=provider_secrets,
+        media_engine_id=media_engine_id,
         llm_provider=provider,
         llm_model=_opt_str("llm_model"),
         llm_base_url=_opt_str("llm_base_url"),
@@ -449,18 +596,8 @@ def _from_dict(raw: dict[str, Any]) -> StudioSettings:
         audio_llm_model=_opt_str("audio_llm_model"),
         audio_llm_base_url=_opt_str("audio_llm_base_url"),
         audio_llm_stream=bool(raw.get("audio_llm_stream", False)),
-        anthropic_api_key=_opt_str("anthropic_api_key"),
-        openai_api_key=_opt_str("openai_api_key"),
-        gemini_api_key=_opt_str("gemini_api_key"),
-        openai_compatible_api_key=_opt_str("openai_compatible_api_key"),
         still_price_usd=_opt_price("still_price_usd"),
         video_price_per_second_usd=_opt_price("video_price_per_second_usd"),
-        whisper_model=(
-            raw_wm
-            if isinstance(raw_wm := _opt_str("whisper_model"), str)
-            and raw_wm in ALLOWED_WHISPER_MODELS
-            else None
-        ),
     )
 
 
@@ -489,7 +626,7 @@ def save_studio_settings(settings: StudioSettings) -> None:
     with _LOCK:
         path = _settings_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(asdict(settings), indent=2, sort_keys=True)
+        payload = json.dumps(settings.to_storage_dict(), indent=2, sort_keys=True)
         fd, tmp_name = tempfile.mkstemp(
             prefix=".studio_settings_", suffix=".tmp", dir=str(path.parent)
         )
@@ -508,13 +645,16 @@ def save_studio_settings(settings: StudioSettings) -> None:
 
 
 def sync_process_env(settings: StudioSettings | None = None) -> None:
-    """Overlay saved studio API keys into process env so mvdirector picks them up automatically."""
+    """Overlay saved studio provider secrets into process env for downstream adapters."""
     with _LOCK:
         active = load_studio_settings() if settings is None else settings
-        for field_name, env_var in _MANAGED_ENV_FIELDS:
+        for provider_id, field_schema in get_provider_registry().managed_secret_fields():
+            env_var = field_schema.env_var
+            if not env_var:
+                continue
             if env_var not in _ORIGINAL_ENV:
                 _ORIGINAL_ENV[env_var] = os.environ.get(env_var)
-            val = getattr(active, field_name)
+            val = active.get_secret(provider_id, field_schema.key)
             if isinstance(val, str) and val.strip():
                 os.environ[env_var] = val.strip()
             else:
@@ -526,49 +666,58 @@ def sync_process_env(settings: StudioSettings | None = None) -> None:
 
 
 def build_llm_environ(settings: StudioSettings | None = None) -> dict[str, str]:
-    """Return an ``os.environ`` copy overlaid with studio-configured API keys."""
+    """Return an ``os.environ`` copy overlaid with studio-configured provider secrets."""
     active = load_studio_settings() if settings is None else settings
     env = dict(os.environ)
-    for field_name, env_var in _MANAGED_ENV_FIELDS:
-        val = getattr(active, field_name)
+    for provider_id, field_schema in get_provider_registry().managed_secret_fields():
+        env_var = field_schema.env_var
+        if not env_var:
+            continue
+        val = active.get_secret(provider_id, field_schema.key)
         if isinstance(val, str) and val.strip():
             env[env_var] = val.strip()
     return env
 
 
-def build_comfy_headers(settings: StudioSettings | None = None) -> dict[str, str]:
-    """Build ComfyUI authentication HTTP headers from the studio settings."""
+def build_media_headers(settings: StudioSettings | None = None) -> dict[str, str]:
+    """Build render-engine authentication HTTP headers via the registered MediaEngineProvider."""
     active = load_studio_settings() if settings is None else settings
-    if active.comfy_auth_type == "basic":
-        if not active.comfy_username:
-            return {}
-        raw_pair = f"{active.comfy_username}:{active.comfy_password or ''}".encode()
-        encoded = base64.b64encode(raw_pair).decode("ascii")
-        return {"Authorization": f"Basic {encoded}"}
-    if active.comfy_auth_type == "bearer":
-        if not active.comfy_token:
-            return {}
-        return {"Authorization": f"Bearer {active.comfy_token}"}
-    if active.comfy_auth_type == "header":
-        if not active.comfy_header_name or not active.comfy_token:
-            return {}
-        return {active.comfy_header_name: active.comfy_token}
+    registry = get_provider_registry()
+    adapter = registry.get("media_engine", active.media_engine_id) or registry.first("media_engine")
+    if isinstance(adapter, MediaEngineProvider):
+        pid = adapter.metadata.id
+        return adapter.build_headers(
+            active.provider_configs.get(pid, {}),
+            active.provider_secrets.get(pid, {}),
+        )
     return {}
 
 
-def effective_allowed_comfy_hosts(
+# Backwards-compatible alias.
+build_comfy_headers = build_media_headers
+
+
+def effective_allowed_media_hosts(
     extra_hosts: list[str] | None = None,
 ) -> list[str]:
-    """Combine env-configured ``SONGFILM_ALLOWED_COMFY_HOSTS`` with studio-allowed hosts."""
+    """Combine env-configured allowed hosts with studio-configured allowed hosts."""
     combined: list[str] = list(get_settings().allowed_comfy_hosts)
-    studio_hosts = (
-        load_studio_settings().allowed_comfy_hosts if extra_hosts is None else extra_hosts
-    )
+    if extra_hosts is None:
+        active = load_studio_settings()
+        media_id = active.media_engine_id or default_media_engine_id()
+        raw_hosts = active.get_config(media_id, "allowed_hosts", [])
+        studio_hosts = raw_hosts if isinstance(raw_hosts, list) else []
+    else:
+        studio_hosts = extra_hosts
     for host in studio_hosts:
-        cleaned = host.strip().lower()
+        cleaned = str(host).strip().lower()
         if cleaned and cleaned not in combined:
             combined.append(cleaned)
     return combined
+
+
+# Backwards-compatible alias.
+effective_allowed_comfy_hosts = effective_allowed_media_hosts
 
 
 def env_key_configured(env_var: str) -> bool:

@@ -4,7 +4,7 @@
 
 """Local Mac (Apple Silicon) ComfyUI adapter for LTX-2.5 GGUF Q4 + low-memory tiling.
 
-When ``SONGFILM_LOCAL_LTX_GGUF=true``, this provider intercepts LTX-2.5 workflow graphs at
+When ``SONGFILM_LOCAL_LTX_GGUF=true``, this adapter intercepts LTX-2.5 workflow graphs at
 queue time and rewrites them to:
 - Load ``Q4_K_M`` GGUF weights via ``ComfyUI-GGUF`` (``UnetLoaderGGUF`` & ``CLIPLoaderGGUF``)
   instead of full ``int8`` safetensors (~18-22 GB peak vs ~40-48 GB).
@@ -13,13 +13,14 @@ queue time and rewrites them to:
 - Flush ComfyUI model memory (``/free``) right before each LTX video job so image models
   are unloaded first.
 
-Non-LTX graphs (e.g., Qwen Image T2I/Edit) pass through untouched.
+Non-LTX graphs pass through untouched.
 """
 
 from __future__ import annotations
 
 import copy
 import logging
+import os
 import re
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -34,6 +35,42 @@ from songfilm_api.config import Settings, get_settings
 logger = logging.getLogger(__name__)
 
 _SAFE_GGUF_RE = re.compile(r"^[A-Za-z0-9._\-]{1,180}\.gguf$", re.IGNORECASE)
+DEFAULT_LOCAL_LTX_UNET_GGUF = "ltx-2.5-22b-distilled-Q4_K_M.gguf"
+DEFAULT_LOCAL_LTX_CLIP_GGUF = "gemma4-12b-with-proj-ltx-2.5-Q4_K_M.gguf"
+DEFAULT_LOCAL_LTX_MAX_EDGE = 768
+
+
+def local_ltx_gguf_enabled(settings: Settings | None = None) -> bool:
+    """True when local GGUF graph rewriting is enabled via settings or env."""
+    if settings is not None and getattr(settings, "local_ltx_gguf", False):
+        return True
+    raw = os.environ.get("SONGFILM_LOCAL_LTX_GGUF", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def resolve_local_ltx_gguf_options(settings: Settings | None = None) -> tuple[str, str, int]:
+    """Resolve ``(unet_gguf, clip_gguf, max_edge)`` from settings or environment."""
+    unet = (
+        getattr(settings, "local_ltx_unet_gguf", "")
+        or os.environ.get("SONGFILM_LOCAL_LTX_UNET_GGUF", "").strip()
+        or DEFAULT_LOCAL_LTX_UNET_GGUF
+    )
+    clip = (
+        getattr(settings, "local_ltx_clip_gguf", "")
+        or os.environ.get("SONGFILM_LOCAL_LTX_CLIP_GGUF", "").strip()
+        or DEFAULT_LOCAL_LTX_CLIP_GGUF
+    )
+    max_edge_raw = getattr(settings, "local_ltx_max_edge", None)
+    if isinstance(max_edge_raw, int) and max_edge_raw > 0:
+        max_edge = max_edge_raw
+    else:
+        env_edge = os.environ.get("SONGFILM_LOCAL_LTX_MAX_EDGE", "").strip()
+        max_edge = (
+            int(env_edge)
+            if env_edge.isdigit() and int(env_edge) > 0
+            else DEFAULT_LOCAL_LTX_MAX_EDGE
+        )
+    return unet, clip, max_edge
 
 
 def _validate_gguf_filename(name: str, label: str) -> str:
@@ -132,18 +169,19 @@ class LocalLtxGgufComfyClient(ComfyClient):
         *,
         partial_execution_targets: list[str] | None = None,
     ) -> str:
+        unet_gguf, clip_gguf, max_edge = resolve_local_ltx_gguf_options(self._settings)
         patched, rewritten = rewrite_ltx_graph_for_local_gguf(
             graph,
-            unet_gguf=self._settings.local_ltx_unet_gguf,
-            clip_gguf=self._settings.local_ltx_clip_gguf,
-            max_edge=self._settings.local_ltx_max_edge,
+            unet_gguf=unet_gguf,
+            clip_gguf=clip_gguf,
+            max_edge=max_edge,
         )
         if rewritten:
             logger.info(
                 "Rewrote LTX graph for local GGUF (%s, %s, max_edge=%d); freeing ComfyUI VRAM",
-                self._settings.local_ltx_unet_gguf,
-                self._settings.local_ltx_clip_gguf,
-                self._settings.local_ltx_max_edge,
+                unet_gguf,
+                clip_gguf,
+                max_edge,
             )
             self.free_memory(unload_models=True, free_memory=True)
         return super().queue(patched, partial_execution_targets=partial_execution_targets)

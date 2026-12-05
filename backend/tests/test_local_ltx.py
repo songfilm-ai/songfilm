@@ -12,11 +12,11 @@ from typing import Any
 import pytest
 
 from songfilm_api import service
-from songfilm_api.config import Settings, set_settings
-from songfilm_api.local_ltx import (
+from songfilm_api.adapters.media_local_gguf import (
     LocalLtxGgufComfyProvider,
     rewrite_ltx_graph_for_local_gguf,
 )
+from songfilm_api.config import Settings, set_settings
 
 
 def test_rewrite_ltx_graph_converts_loaders_and_caps_memory() -> None:

@@ -662,12 +662,59 @@ export interface ProjectSummary {
   updated_at: string;
 }
 
-export type LlmProvider =
-  | "anthropic"
-  | "openai"
-  | "gemini"
-  | "ollama"
-  | "openai_compatible";
+export type LlmProvider = string;
+
+export interface ProviderSelectOption {
+  value: string;
+  label: string;
+}
+
+export interface ConfigFieldSchema {
+  key: string;
+  label: string;
+  field_type: "text" | "secret" | "url" | "select" | "boolean" | "number" | "string_list";
+  required?: boolean;
+  placeholder?: string;
+  hint?: string;
+  default?: unknown;
+  options?: ProviderSelectOption[];
+  visible_when?: Record<string, string> | null;
+}
+
+export interface ProviderActionSchema {
+  id: string;
+  label: string;
+  description?: string;
+  input_fields?: ConfigFieldSchema[];
+}
+
+export interface ProviderMetadata {
+  id: string;
+  display_name: string;
+  capability: "llm" | "media_engine" | "transcription" | "audio_analysis" | string;
+  description?: string;
+  is_local: boolean;
+  uses_base_url: boolean;
+  requires_base_url: boolean;
+  default_base_url_placeholder?: string;
+  model_placeholder?: string;
+  supports_streaming: boolean;
+  supports_vision: boolean;
+  supports_audio: boolean;
+  config_fields: ConfigFieldSchema[];
+  actions: ProviderActionSchema[];
+}
+
+export interface ProviderActionRequest {
+  payload?: Record<string, unknown>;
+  base_url?: string | null;
+}
+
+export interface ProviderActionResponse {
+  ok: boolean;
+  detail: string;
+  data?: Record<string, unknown>;
+}
 
 export type ComfyAuthType = "none" | "bearer" | "basic" | "header";
 export type VocalsMode = "auto" | "solo" | "multi";
@@ -682,17 +729,11 @@ export type LlmErrorKind =
   | "error";
 
 export interface StudioSettings {
-  comfy_url: string | null;
-  comfy_auth_type: ComfyAuthType;
-  comfy_username: string | null;
-  comfy_header_name: string | null;
-  allowed_comfy_hosts: string[];
-  env_allowed_comfy_hosts: string[];
-
-  has_comfy_password: boolean;
-  has_comfy_token: boolean;
-  has_comfy_org_api_key: boolean;
-  env_comfy_org_api_key: boolean;
+  media_engine_id: string;
+  provider_configs: Record<string, Record<string, unknown>>;
+  has_secrets: Record<string, Record<string, boolean>>;
+  env_secrets: Record<string, Record<string, boolean>>;
+  env_allowed_hosts: string[];
 
   llm_provider: LlmProvider;
   llm_model: string | null;
@@ -711,29 +752,14 @@ export interface StudioSettings {
   audio_llm_base_url: string | null;
   audio_llm_stream: boolean;
 
-  has_anthropic_api_key: boolean;
-  env_anthropic_api_key: boolean;
-  has_openai_api_key: boolean;
-  env_openai_api_key: boolean;
-  has_gemini_api_key: boolean;
-  env_gemini_api_key: boolean;
-  has_openai_compatible_api_key: boolean;
-  env_openai_compatible_api_key: boolean;
-
   still_price_usd?: number | null;
   video_price_per_second_usd?: number | null;
-  whisper_model?: "large-v3-turbo" | "large-v3" | "medium" | "small" | "base" | "tiny" | null;
 }
 
 export interface UpdateStudioSettingsRequest {
-  comfy_url?: string | null;
-  comfy_auth_type?: ComfyAuthType;
-  comfy_username?: string | null;
-  comfy_password?: string | null;
-  comfy_token?: string | null;
-  comfy_header_name?: string | null;
-  comfy_org_api_key?: string | null;
-  allowed_comfy_hosts?: string[];
+  media_engine_id?: string;
+  provider_configs?: Record<string, Record<string, unknown>>;
+  provider_secrets?: Record<string, Record<string, string>>;
 
   llm_provider?: LlmProvider;
   llm_model?: string | null;
@@ -752,14 +778,8 @@ export interface UpdateStudioSettingsRequest {
   audio_llm_base_url?: string | null;
   audio_llm_stream?: boolean;
 
-  anthropic_api_key?: string | null;
-  openai_api_key?: string | null;
-  gemini_api_key?: string | null;
-  openai_compatible_api_key?: string | null;
-
   still_price_usd?: number | null;
   video_price_per_second_usd?: number | null;
-  whisper_model?: "large-v3-turbo" | "large-v3" | "medium" | "small" | "base" | "tiny" | "" | null;
 }
 
 export interface TestLlmRequest {

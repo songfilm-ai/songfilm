@@ -58,6 +58,9 @@ import type {
   ProjectDetail,
   ProjectMode,
   ProjectSummary,
+  ProviderActionRequest,
+  ProviderActionResponse,
+  ProviderMetadata,
   PullOllamaModelRequest,
   PullOllamaModelResponse,
   ScoringProfile,
@@ -308,6 +311,25 @@ export const api = {
     if (params?.ollama_url) query.set("ollama_url", params.ollama_url);
     const qs = query.toString();
     return request<EnvironmentReport>(`/api/environment${qs ? `?${qs}` : ""}`);
+  },
+
+  listProviders(capability?: string): Promise<ProviderMetadata[]> {
+    const qs = capability ? `?capability=${encodeURIComponent(capability)}` : "";
+    return request<ProviderMetadata[]>(`/api/settings/providers${qs}`);
+  },
+
+  runProviderAction(
+    providerId: string,
+    actionId: string,
+    data?: ProviderActionRequest
+  ): Promise<ProviderActionResponse> {
+    return request<ProviderActionResponse>(
+      `/api/settings/providers/${encodeURIComponent(providerId)}/actions/${encodeURIComponent(actionId)}`,
+      {
+        method: "POST",
+        body: JSON.stringify(data ?? {}),
+      }
+    );
   },
 
   getStudioSettings(): Promise<StudioSettings> {
