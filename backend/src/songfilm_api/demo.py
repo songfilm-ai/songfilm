@@ -52,6 +52,8 @@ from mvdirector.planning import prompts as mvd_prompts
 from mvdirector.project import Project
 from PIL import Image, ImageDraw
 
+from songfilm_api import compat_legacy as _compat_legacy
+
 SAMPLE_RATE = 22050
 DEMO_BPM = 120.0
 DEMO_DURATION = 16.0
@@ -82,12 +84,9 @@ DEMO_WORKFLOW_GRAPH: dict[str, Any] = {
 }
 
 
-LIVE_WORKFLOWS_MAP: dict[str, str] = {
-    "t2i": "qwen_t2i.bindings.json",
-    "still": "qwen_edit_still.bindings.json",
-    "lipsync": "infinitetalk_lipsync.bindings.json",
-    "i2v": "ltx_i2v.bindings.json",
-}
+#: Deprecated: the built-in Live-mode fallback map. Live projects use the operator-configured
+#: map (``SONGFILM_LIVE_WORKFLOWS`` or ``<data_dir>/workflows/live_workflows.json``) when set.
+LIVE_WORKFLOWS_MAP: dict[str, str] = dict(_compat_legacy.LEGACY_LIVE_WORKFLOWS_MAP)
 
 DEMO_WORKFLOWS_MAP: dict[str, str] = {
     "t2i": "demo_t2i.bindings.json",
@@ -100,8 +99,8 @@ DEMO_WORKFLOWS_MAP: dict[str, str] = {
 def ensure_demo_workflows(project_root: Path) -> dict[str, str]:
     """Ensure dedicated demo workflow JSON and bindings exist in ``project_root/workflows``.
 
-    Uses ``demo_*.bindings.json`` filenames so the starter ``qwen_*`` / ``ltx_*`` bindings
-    created by ``mvdirector.api.init_project`` are never overwritten.
+    Uses ``demo_*.bindings.json`` filenames so the starter bindings created by
+    ``mvdirector.api.init_project`` are never overwritten.
     """
     wf_dir = project_root / "workflows"
     wf_dir.mkdir(parents=True, exist_ok=True)

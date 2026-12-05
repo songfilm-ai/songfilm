@@ -105,11 +105,11 @@ from PIL import Image
 from pydantic import ValidationError
 
 from songfilm_api import audio_polish, band_photo, ffmpeg_check, shorts, studio_settings, style_refs
+from songfilm_api import compat_legacy as _compat_legacy
 from songfilm_api.audio_intel import AudioIntelResult, analyze_audio_with_llm
-from songfilm_api.config import get_settings, redact_data_paths
+from songfilm_api.config import get_settings, redact_data_paths, validate_live_workflows
 from songfilm_api.demo import (
     DEMO_WORKFLOWS_MAP,
-    LIVE_WORKFLOWS_MAP,
     DemoStemSeparator,
     DemoTranscriber,
     _DemoComfyServer,
@@ -129,7 +129,7 @@ from songfilm_api.extensions import (
     safe_load_yaml,
     validate_servable_relative_path,
 )
-from songfilm_api.local_ltx import LocalLtxGgufComfyProvider
+from songfilm_api.local_gguf import LocalGgufComfyProvider
 from songfilm_api.schemas import (
     MAX_DIRECTOR_GUIDANCE_CHARS,
     AssetCoverageLintOut,
@@ -479,65 +479,101 @@ def _unload_local_ollama_models(ollama_base_url: str) -> None:
         logger.debug("Skipping local Ollama unload (%s): %s", base, exc)
 
 
-#: LTX video models render at half size on a 32-px latent grid and upscale 2x, so generation
-#: sizes must be multiples of 64. Otherwise clips come back a different shape (a 640x360 draft
-#: returns 640x320) and fail the dimensions QC on every retry.
-_LTX_SIZE_MULTIPLE = 64
+def _workflow_docs(
+    root: Path, config: ProjectConfig, role: str
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """``(bindings, graph)`` JSON for the project's workflow ``role``, or ``None`` if unknown.
 
-
-def _workflow_class_types(root: Path, config: ProjectConfig, role: str) -> set[str]:
-    """ComfyUI node class types used by the project's workflow for ``role`` (empty if unknown)."""
+    Only a wired-up workflow counts: placeholder bindings whose exported graph is missing (such as
+    mvdirector's untouched starter examples) return ``None``. Paths are confined to the project
+    folder and symlinks are never followed.
+    """
     name = config.comfy.workflows.get(role)
     if not name or name.startswith("demo_"):
-        return set()
+        return None
     try:
         root_resolved = root.resolve()
         wf_dir_raw = root / config.comfy.workflows_dir
         if wf_dir_raw.is_symlink():
-            return set()
+            return None
         wf_dir = wf_dir_raw.resolve()
         if not wf_dir.is_relative_to(root_resolved):
-            return set()
+            return None
         bindings_raw = wf_dir / name
         if bindings_raw.is_symlink():
-            return set()
+            return None
         bindings_path = bindings_raw.resolve()
         if not bindings_path.is_relative_to(root_resolved) or not bindings_path.is_file():
-            return set()
+            return None
         bindings_doc = json.loads(bindings_path.read_text(encoding="utf-8"))
         if not isinstance(bindings_doc, dict):
-            return set()
+            return None
         graph_rel = bindings_doc.get("workflow")
         if not isinstance(graph_rel, str) or not graph_rel:
-            return set()
+            return None
         graph_raw = bindings_path.parent / graph_rel
         if graph_raw.is_symlink():
-            return set()
+            return None
         graph_path = graph_raw.resolve()
         if not graph_path.is_relative_to(root_resolved) or not graph_path.is_file():
-            return set()
+            return None
         graph = json.loads(graph_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, KeyError, TypeError):
-        return set()
+        return None
     if not isinstance(graph, dict):
+        return None
+    return bindings_doc, graph
+
+
+def _workflow_class_types(root: Path, config: ProjectConfig, role: str) -> set[str]:
+    """ComfyUI node class types used by the project's workflow for ``role`` (empty if unknown)."""
+    docs = _workflow_docs(root, config, role)
+    if docs is None:
         return set()
-    return {str(node.get("class_type", "")) for node in graph.values() if isinstance(node, dict)}
+    return {str(node.get("class_type", "")) for node in docs[1].values() if isinstance(node, dict)}
+
+
+def _declared_profile_value(
+    root: Path, config: ProjectConfig, role: str, section: str, key: str
+) -> Any:
+    """A value from the workflow bindings' ``profile.<section>.<key>``, or ``None``."""
+    docs = _workflow_docs(root, config, role)
+    if docs is None:
+        return None
+    profile = docs[0].get("profile")
+    block = profile.get(section) if isinstance(profile, dict) else None
+    value = block.get(key) if isinstance(block, dict) else None
+    if isinstance(value, bool):
+        return None
+    return value
 
 
 def _apply_workflow_size_grid(root: Path, config: ProjectConfig) -> None:
-    """Snap generation sizes to LTX's grid when a video workflow is LTX-based.
+    """Snap generation sizes to the grid the project's video workflows declare.
 
-    Only replaces mvdirector's default (``size_multiple: 1``), so a value someone chose is kept.
+    Reads ``profile.resolution.size_multiple`` from the ``i2v`` and ``lipsync`` bindings and uses
+    the largest. Only replaces mvdirector's default (``size_multiple: 1``), so a value someone
+    chose is kept.
     """
     if config.video.size_multiple != 1:
         return
-    uses_ltx = any(
-        class_type.upper().startswith("LTX")
+    declared = [
+        value
         for role in ("i2v", "lipsync")
-        for class_type in _workflow_class_types(root, config, role)
+        if isinstance(
+            value := _declared_profile_value(root, config, role, "resolution", "size_multiple"),
+            int,
+        )
+        and value > 1
+    ]
+    if declared:
+        config.video.size_multiple = max(declared)
+        return
+    legacy = _compat_legacy.legacy_size_multiple(
+        ct for role in ("i2v", "lipsync") for ct in _workflow_class_types(root, config, role)
     )
-    if uses_ltx:
-        config.video.size_multiple = _LTX_SIZE_MULTIPLE
+    if legacy is not None:
+        config.video.size_multiple = legacy
 
 
 def _is_unmodified_mvdirector_template(path: Path) -> bool:
@@ -575,6 +611,30 @@ def _apply_llm_batch_size(config: ProjectConfig) -> None:
         )
     elif config.llm.shots_per_request == _LOCAL_LLM_SHOTS_PER_REQUEST:
         config.llm.shots_per_request = LLMConfig.model_fields["shots_per_request"].default
+
+
+_LIVE_WORKFLOWS_FILE = "live_workflows.json"
+_MAX_LIVE_WORKFLOWS_FILE_BYTES = 64 * 1024
+
+
+def live_workflows_map() -> dict[str, str]:
+    """Live-mode ``comfy.workflows`` map: operator configuration first, then deprecated defaults.
+
+    Order: ``SONGFILM_LIVE_WORKFLOWS``; ``<data_dir>/workflows/live_workflows.json`` (shipped next
+    to the shared Studio workflows it names); the built-in fallback in ``compat_legacy``.
+    """
+    settings = get_settings()
+    if settings.live_workflows is not None:
+        return dict(settings.live_workflows)
+    path = settings.data_dir / "workflows" / _LIVE_WORKFLOWS_FILE
+    try:
+        if path.is_file() and not path.is_symlink():
+            if path.stat().st_size > _MAX_LIVE_WORKFLOWS_FILE_BYTES:
+                raise ValueError("file is too large")
+            return validate_live_workflows(json.loads(path.read_text(encoding="utf-8")), str(path))
+    except (OSError, ValueError) as exc:
+        logger.error("Ignoring invalid %s: %s", path, exc)
+    return _compat_legacy.legacy_live_workflows_map()
 
 
 def _seed_studio_workflows(project_root: Path) -> None:
@@ -988,7 +1048,9 @@ def default_lipsync_backend() -> Literal["mediapipe", "stable_syncnet"]:
     return "stable_syncnet" if syncnet_available() else "mediapipe"
 
 
-def _apply_runtime_lipsync_backend(config: ProjectConfig) -> None:
+def _apply_runtime_lipsync_backend(
+    config: ProjectConfig, *, project_root: Path | None = None
+) -> None:
     """Run a SyncNet project on MediaPipe when PyTorch is missing, instead of failing the run."""
     if config.qc.lipsync_backend == "stable_syncnet" and not syncnet_available():
         logger.warning(
@@ -1010,15 +1072,25 @@ def _apply_runtime_lipsync_backend(config: ProjectConfig) -> None:
         ):
             config.qc.video.lipsync_min_confidence = 0.2
 
-    # Auto-apply the 46 ms LTX-2.3/2.5 audio-VAE front-crop offset when an LTX lip-sync
-    # workflow is selected and the user has not set a custom offset.
-    lipsync_wf = str(config.comfy.workflows.get("lipsync") or "").lower()
+    # Apply the lip-sync workflow's declared audio-VAE front-crop offset when the user has not
+    # set a custom one.
     if (
-        "ltx" in lipsync_wf
-        and hasattr(config.video, "audio_vae_offset_seconds")
+        hasattr(config.video, "audio_vae_offset_seconds")
         and config.video.audio_vae_offset_seconds == 0.0
     ):
-        config.video.audio_vae_offset_seconds = 0.046
+        offset = (
+            _declared_profile_value(
+                project_root, config, "lipsync", "temporal", "audio_vae_offset_seconds"
+            )
+            if project_root is not None
+            else None
+        )
+        if not isinstance(offset, (int, float)):
+            offset = _compat_legacy.legacy_audio_vae_offset(
+                str(config.comfy.workflows.get("lipsync") or "")
+            )
+        if isinstance(offset, (int, float)) and -0.25 <= offset <= 0.25 and offset != 0.0:
+            config.video.audio_vae_offset_seconds = float(offset)
 
 
 def _effective_comfy_max_concurrency(project: Project) -> int:
@@ -1223,7 +1295,7 @@ def _apply_studio_runtime_credentials(project: Project, *, demo_mode: bool) -> I
             project.config.prepare.whisper_model = stored.whisper_model
         # Projects created before MediaPipe went advisory still store lipsync_blocking: true, and
         # a SyncNet project opened on a host without PyTorch runs on MediaPipe instead of failing.
-        _apply_runtime_lipsync_backend(project.config)
+        _apply_runtime_lipsync_backend(project.config, project_root=project.root)
         yield project
     finally:
         project.config.comfy.max_concurrency = orig_max_concurrency
@@ -1487,8 +1559,8 @@ def _comfy_provider(
     if _resolver_accepts_shot_class(resolve_fn):
         resolve_kwargs["shot_class"] = shot_class
     resolved = resolve_fn(project_id, project, **resolve_kwargs)
-    if resolved is None and not demo_mode and get_settings().local_ltx_gguf:
-        resolved = LocalLtxGgufComfyProvider()
+    if resolved is None and not demo_mode and get_settings().local_gguf:
+        resolved = LocalGgufComfyProvider()
     return _ProgressTrackingComfyProvider(project_id, resolved or StaticComfyProvider())
 
 
@@ -1665,7 +1737,7 @@ def create_project(
         else:
             stored = studio_settings.load_studio_settings()
             _seed_studio_workflows(root)
-            config.comfy.workflows = dict(LIVE_WORKFLOWS_MAP)
+            config.comfy.workflows = live_workflows_map()
             config.qc.face_backend = "mediapipe"
             config.qc.lipsync_backend = default_lipsync_backend()
             _apply_lipsync_gating(config)
@@ -4838,7 +4910,7 @@ def update_project_mode(
         if cfg.comfy.workflows == DEMO_WORKFLOWS_MAP or any(
             v.startswith("demo_") for v in cfg.comfy.workflows.values()
         ):
-            cfg.comfy.workflows = dict(LIVE_WORKFLOWS_MAP)
+            cfg.comfy.workflows = live_workflows_map()
         cfg.llm.enabled = True if llm_enabled is None else llm_enabled
         if cfg.comfy.poll_interval <= 0.0:
             cfg.comfy.poll_interval = LIVE_POLL_INTERVAL_SECONDS
@@ -5164,7 +5236,7 @@ def update_pipeline_settings(
     if changed:
         if cfg.mode is ProjectMode.MIX:
             cfg.video.max_clip_seconds = max(cfg.video.max_clip_seconds, cfg.mix.clip_seconds)
-        # A newly chosen lip-sync workflow may be LTX-based and need the 64-px size grid.
+        # A newly chosen lip-sync workflow may declare its own size grid.
         _apply_workflow_size_grid(project.root, cfg)
         _write_project_config(
             project.root,
@@ -5605,7 +5677,7 @@ def _ensure_isolated_vocals_for_lipsync(
     Uploading a single mix file without a vocals stem writes ``.vocals_from_mix`` so planning
     and lip-sync can still proceed when Demucs is unavailable. In Live lip-sync mode, isolate
     vocals automatically with Demucs before analysis so vocal windows, Whisper alignment,
-    LTX/InfiniteTalk conditioning, and lip-sync QC receive true vocals instead of full-mix drums.
+    lip-sync video conditioning, and lip-sync QC receive true vocals instead of full-mix drums.
     """
     if (
         demo_mode
@@ -5724,7 +5796,7 @@ def _run_plan_stages(
                 scoped.config.video = analyzed_project.config.video
                 scoped.config.mix = analyzed_project.config.mix
                 if not meta["demo_mode"]:
-                    _apply_runtime_lipsync_backend(scoped.config)
+                    _apply_runtime_lipsync_backend(scoped.config, project_root=scoped.root)
                 else:
                     scoped.config.planning.audio_listen = "never"
                     scoped.config.planning.audio_llm = None

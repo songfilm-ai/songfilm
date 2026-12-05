@@ -9,76 +9,24 @@ SongFilm is split across up to three machines, and each has different needs:
 Demo Mode uses none of the GPU or LLM hardware: any computer that runs Python 3.12 and Node.js 20 can try the whole pipeline with synthetic output.
 
 > [!NOTE]
-> The numbers below come from the workflows shipped in [`backend/data/workflows/`](../backend/data/workflows/) and from production runs on an NVIDIA RTX 6000 Ada (48 GB). `mvdirector` itself works with any ComfyUI model, so a lighter or heavier workflow set changes the GPU requirements. Paid ComfyUI API nodes (Kling, Seedance, Nano Banana, …) move the rendering to the vendor, and the GPU machine can then be a CPU-only ComfyUI.
-
----
-
-## Summary
-
-| Tier | GPU machine (ComfyUI) | Studio machine (SongFilm) | What you get |
-| --- | --- | --- | --- |
-| **Minimum** | NVIDIA 24 GB VRAM (RTX 3090 / 4090, L4, RTX A5000), 64 GB system RAM, 200 GB free SSD — **or** Apple Silicon with 36 GB unified memory using the [GGUF adapter](getting-started.md#step-43--apple-silicon--low-vram-mac-setup-optional) | 4 CPU cores, 8 GB RAM, 20 GB free disk | Draft-resolution renders. Video models are partly offloaded to system RAM or quantized to Q4, so clips are slow. FlashVSR upscaling does not run on a Mac. |
-| **Recommended** | NVIDIA 48 GB VRAM (RTX 6000 Ada, L40S, RTX A6000), 64 GB system RAM, 300 GB free NVMe SSD | 8 CPU cores, 16 GB RAM, 50 GB free SSD | Every shipped workflow at 720p with int8 / fp8 weights and no offloading. This is the setup SongFilm is tested on. |
-| **Ideal** | NVIDIA 80–96 GB VRAM (A100 / H100 80 GB, H200, RTX PRO 6000 Blackwell), 128 GB system RAM, 500 GB+ NVMe SSD | 8+ cores with a CUDA GPU or Apple Silicon (for faster stem separation), 32 GB RAM, 100 GB+ SSD | Image and video models stay loaded together, a local LLM fits on the same GPU, and there is headroom for larger upscales. |
-
-The studio machine figures assume a cloud LLM. Add the local LLM requirements below if you run Ollama.
+> SongFilm and `mvdirector` are model-agnostic: the GPU requirements depend entirely on the ComfyUI workflows you choose. Paid ComfyUI Partner/API nodes move the rendering to the vendor, and the GPU machine can then be a CPU-only ComfyUI.
 
 ---
 
 ## GPU machine (ComfyUI)
 
-### What the shipped workflows load
+Size the GPU machine for the largest workflow you run. Weight files on disk are a lower bound: peak VRAM is higher, because activations and the VAE decode add to it.
 
-Sizes are the weight files on disk. Peak VRAM is higher, because activations and the VAE decode add to it.
-
-| Workflow | Stage | Main models | Weights on disk |
-| --- | --- | --- | --- |
-| `qwen_t2i`, `qwen_edit_still` | Character sheets, set plates, props, stills | Qwen-Image 2.1 int8 (~7 GB) + Qwen 3.5 9B prompt encoder int8 (~9 GB) + Qwen3-VL 8B int8 (~9 GB) + VAE | ~26 GB per graph (~34 GB for both encoder variants) |
-| `ltx_i2v` | Video clips (non-singing) | LTX-2.5 22B distilled int8 + Gemma 4 12B text encoder int8 + Gemma 4 E2B + video/audio VAEs + 2× latent upscaler | ~40 GB |
-| `ltx_lipsync` | Singing clips | LTX-2.3 22B dev fp8 (27 GB) + distilled LoRA (2.6 GB) + Gemma 3 12B fp4 (8.8 GB) + 2× latent upscaler | ~40 GB |
-| `infinitetalk_lipsync` *(alternative)* | Singing clips | Wan 2.1 I2V 14B fp8 + UMT5-XXL fp8 + LightX2V LoRA + InfiniteTalk | ~25 GB |
-| `flashvsr_upscale` | Final upscale | FlashVSR 1.1 (CUDA only: needs the SpargeAttn kernel) | a few GB |
-
-**Why 48 GB is the recommended tier:** a 22B video transformer at int8 / fp8 is about 22–27 GB by itself, and the text encoder adds 9–13 GB. On 48 GB both fit with room for the VAE decode, so nothing is offloaded. On 24 GB, ComfyUI swaps parts of the model to system RAM on every clip, which works but is much slower and needs plenty of system RAM. The Q4 GGUF adapter (`SONGFILM_LOCAL_LTX_GGUF=true`) brings LTX's peak from about 40–48 GB down to about 18–22 GB, at some cost in quality, and caps clip resolution at `SONGFILM_LOCAL_LTX_MAX_EDGE` (768 px by default). When rendering local LTX-2.5 GGUF singing clips, keep singing shots in `close_up` or `medium_close` framing (`planning.lipsync_widest_framing`); wider `medium` shots leave too few pixels on the mouth at Q4 quantization and tend to fuse teeth during lip-sync.
-
-**Lighter optional local workflows:**
-- **Stills (`MOSS-Image Turbo`):** fits in ~8 GB VRAM, making it a practical local alternative when Qwen-Image 2.1's ~26 GB footprint is too large for an 8–16 GB GPU or smaller unified-memory machine.
-- **Upscaling (`Relay VSR 2×`):** optional local 2× video upscaler with lower VRAM and host-RAM pressure than FlashVSR; cap clip chunks with `max_chunk_seconds: 10` so long takes stay within VRAM limits.
-
-SongFilm already sends ComfyUI's `/free` between the still and video phases, so image and video models never need to be loaded at the same time. A free-VRAM guard (`min_free_vram_gb`) is suggested automatically from the probed card size.
-
-### System RAM
-
-Plan for **64 GB**. FlashVSR upscaling peaked at about 26–38 GB of host RAM per clip in testing, and ComfyUI's model offloading on 24 GB cards also uses system RAM. Cloud and serverless workers with 32 GB or less can run out of memory during upscaling.
-
-### Disk
-
-See [Install size](#install-size) for the full breakdown. In short: about 80 GB for the default image and video models, about 150 GB for every shipped workflow, and 200–300 GB free to leave room for model updates.
-
-**Use an SSD.** Loading 25–40 GB of weights from a spinning disk or a slow network volume can take longer than rendering the clip.
-
-### Measured speed
-
-FlashVSR upscaling on an RTX 6000 Ada, 105-frame clips (about 4.4 s at 24 fps):
-
-| Clip | Upscale factor | Time |
+| Tier | GPU machine | What to expect |
 | --- | --- | --- |
-| 576×320 draft | 4.0× | ~200 s warm, ~250 s cold |
-| 576×320 draft | 3.4× | ~193 s |
-| 1280×704 | 2.0× | ~294 s |
-| 1280×704 | 1.55× | ~193 s |
+| **Minimum** | 24 GB VRAM, 64 GB system RAM, 200 GB free SSD — or Apple Silicon with 36 GB+ unified memory using the [local GGUF adapter](getting-started.md#step-43--apple-silicon--low-vram-setup-optional) | Draft-resolution renders. Large video models are offloaded to system RAM or quantized, so clips are slow. |
+| **Recommended** | 48 GB VRAM, 64 GB system RAM, 300 GB free NVMe SSD | A large video model and its text encoder fit together at int8 / fp8 with room for the VAE decode, so nothing is offloaded. |
+| **Ideal** | 80–96 GB VRAM, 128 GB system RAM, 500 GB+ NVMe SSD | Image and video models stay loaded together, a local LLM fits on the same GPU, and there is headroom for larger upscales. |
 
-From these per-clip times, upscaling a whole 71-shot video one clip at a time is estimated at about **4 hours** (a full upscale run has not been measured yet). At 4.0× on a 1280×704 clip the run exceeded 21 minutes, so keep final upscales at 2× or below. The upscale factor changes the time far less than the input resolution does.
-
-### Apple Silicon
-
-Run ComfyUI and Ollama natively on macOS: Docker on a Mac cannot reach the Apple GPU.
-
-- **16 GB** unified memory runs the SongFilm studio machine comfortably and can handle lightweight local stills (such as `MOSS-Image Turbo`), but does not fit local 22B LTX video models — pair a 16 GB Mac with a cloud GPU for video clips and upscaling.
-- **36 GB** unified memory is the floor for local video, and only with the GGUF adapter. Stills with Qwen-Image fit comfortably.
-- **64 GB+** (M-series Max) is a better fit, and **128 GB+** (Max / Ultra) can keep the int8 weights without GGUF.
-- Expect renders to be several times slower than on a 48 GB NVIDIA card. A Mac is good for drafts and stills; for final renders, point SongFilm at a cloud GPU (see [Cloud / Live Mode](getting-started.md#5-running-cloud--live-mode-laptop-app--real-cloud-llm--cloud-gpu)).
-- FlashVSR upscaling needs CUDA and does not run on a Mac.
+- SongFilm sends ComfyUI's `/free` between the still and video phases, so image and video models never need to be loaded at the same time. A free-VRAM guard (`min_free_vram_gb`) is suggested automatically.
+- Describe each workflow's limits (size grid, frame rule, audio offset, VRAM class) in its bindings `profile` block; SongFilm applies the declared size grid and lip-sync audio offset automatically.
+- **Use an SSD.** Loading tens of GB of weights from a spinning disk or a slow network volume can take longer than rendering the clip.
+- **Apple Silicon:** run ComfyUI and Ollama natively on macOS (Docker on a Mac cannot reach the Apple GPU). Expect renders to be several times slower than on a 48 GB NVIDIA card; a Mac is good for drafts and stills, and a cloud GPU for final renders. Some custom nodes (for example CUDA-only upscalers) do not run on a Mac.
 
 ---
 
@@ -114,8 +62,6 @@ When Ollama and ComfyUI run on the same machine, SongFilm unloads the Ollama mod
 
 ## Install size
 
-Sizes marked *measured* come from a working install; the rest are estimates from the published weight files. Python environments are larger on Linux with CUDA PyTorch than on macOS.
-
 ### Studio machine
 
 | Item | Size | |
@@ -137,25 +83,6 @@ The Docker image bundles the Python environment, FFmpeg and CPU PyTorch; the Whi
 | --- | --- | --- |
 | `gemma3:12b` | 8.2 GB | measured |
 | `qwen2.5vl:7b` | ~6 GB | estimate |
-
-### GPU machine
-
-| Item | Size | |
-| --- | --- | --- |
-| ComfyUI + its Python environment | 2 GB on macOS (measured); ~6–8 GB on Linux with CUDA PyTorch | |
-| Custom nodes (GGUF, video helpers, FlashVSR + SpargeAttn, Wan / InfiniteTalk wrapper) | ~1–3 GB | estimate |
-| **Qwen-Image 2.1** stills and sheets (`qwen_t2i` + `qwen_edit_still`): UNet 6.8 GB, two prompt encoders 8.8 GB each, Qwen3-VL 8.7 GB, VAE 0.6 GB | **~34 GB** | measured |
-| **LTX-2.3** singing clips (`ltx_lipsync`): checkpoint 27 GB, distilled LoRA 2.6 GB, Gemma 3 text encoder 8.8 GB + LoRA 0.6 GB, upscaler 0.95 GB | **~40 GB** | measured |
-| **LTX-2.5** non-singing clips (`ltx_i2v`): 22B int8 transformer, Gemma 4 12B + E2B encoders, video/audio VAEs, upscaler | ~40 GB | estimate |
-| **Wan 2.1 + InfiniteTalk** (`infinitetalk_lipsync`, alternative to LTX-2.3 for singing) | ~25 GB | estimate |
-| **FlashVSR 1.1** upscaling (`flashvsr_upscale`) | ~3 GB | estimate |
-| LTX-2.5 Q4 GGUF weights (only for the Mac / low-VRAM adapter) | ~20 GB | estimate |
-
-| Model set | Approximate total, including ComfyUI |
-| --- | --- |
-| Stills + singing clips (Qwen + LTX-2.3) | ~80 GB (a working install here is 78 GB) |
-| Default set: Qwen + both LTX variants + FlashVSR | ~125 GB |
-| Every shipped workflow, including Wan / InfiniteTalk | ~150 GB |
 
 ### Per project
 
@@ -184,10 +111,6 @@ Things that make a project bigger:
 
 On the GPU machine, ComfyUI also keeps its own copy of every uploaded reference and every rendered output in its `input/` and `output/` folders. These are not cleaned up automatically, so clear them now and then, especially on a cloud volume you pay for by the gigabyte.
 
-### Totals
-
-Downloads can need extra room while they are in progress, and a single cloud VM that also runs Ollama and the studio adds the two smaller tables above. Plan on **200 GB free** as a minimum and **300 GB+** if you will try other models. On RunPod and similar hosts, put the models on a persistent network volume so they are not downloaded again for every pod.
-
 ---
 
 ## Example setups
@@ -195,7 +118,7 @@ Downloads can need extra room while they are in progress, and a single cloud VM 
 | Setup | Studio machine | GPU | LLM |
 | --- | --- | --- | --- |
 | **Try it out** | Any laptop | None (Demo Mode) | None (built-in) |
-| **Laptop + cloud** *(most common)* | Any laptop with 16 GB RAM | Rented 48 GB GPU (RTX 6000 Ada / L40S) on RunPod, Vast.ai or Lambda | Claude, OpenAI or Gemini |
-| **Home workstation** | Same PC | RTX 4090 24 GB + 64 GB RAM, or RTX 6000 Ada 48 GB | Ollama `gemma3:12b` or a cloud LLM |
-| **Fully offline Mac** | MacBook Pro / Mac Studio, 64 GB+ | Same Mac, GGUF adapter | Ollama `qwen2.5vl:7b` or `gemma3:12b` |
-| **Single cloud VM** | Same VM | A100 80 GB / H100 80 GB with 128 GB RAM | Ollama on the same GPU |
+| **Laptop + cloud** *(most common)* | Any laptop with 16 GB RAM | Rented 48 GB GPU on RunPod, Vast.ai or Lambda | Claude, OpenAI or Gemini |
+| **Home workstation** | Same PC | 24 GB GPU + 64 GB RAM, or a 48 GB GPU | Ollama or a cloud LLM |
+| **Fully offline Mac** | MacBook Pro / Mac Studio, 64 GB+ | Same Mac, local GGUF adapter | Ollama |
+| **Single cloud VM** | Same VM | 80 GB GPU with 128 GB RAM | Ollama on the same GPU |

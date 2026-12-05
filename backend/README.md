@@ -16,7 +16,7 @@ flowchart LR
     Routers --> Domain["Domain Modules\nassistant · audio_polish · band_photo\nshorts · studio_settings · mix_service"]
     Service & Domain --> DB[("db.py + studio_settings.py\nSQLite WAL + studio_settings.json")]
     Service & Domain --> Engines["mvdirector.api & weaveshift\n(data/projects/ · data/mixes/)"]
-    Service -. "demo_mode / local_ltx" .-> Providers["demo.py / local_ltx.py /\nRemote ComfyUI"]
+    Service -. "demo_mode / local_gguf" .-> Providers["demo.py / local_gguf.py /\nRemote ComfyUI"]
 ```
 
 ---
@@ -42,7 +42,7 @@ backend/
 │   ├── band_photo.py            # MediaPipe group-photo face detection & neighbor-aware member cropping
 │   ├── shorts.py                # Intelligent YouTube Shorts / Reels clip planner & FFmpeg 9:16 / 16:9 renderer
 │   ├── style_refs.py            # Style reference moodboard image validation, storage, and visual note synthesis
-│   ├── local_ltx.py             # Opt-in Apple Silicon / low-VRAM ComfyUI adapter for LTX-2.5 GGUF Q4 + tiling
+│   ├── local_gguf.py            # Opt-in low-memory ComfyUI adapter that swaps configured loaders for GGUF
 │   ├── demo.py                  # DemoComfyProvider (ComfyEndpointProvider) for local execution without GPU/LLM
 │   ├── mix_profiles.py          # Pydantic TOML validation & built-in loader for weaveshift scoring profiles
 │   ├── mix_schemas.py           # Strict Pydantic request/response schemas for Audio Mix Studio
@@ -58,7 +58,7 @@ backend/
     ├── test_choose_take.py      # Multi-take selection tests
     ├── test_extensions.py       # Enterprise extension seam tests
     ├── test_license_headers.py  # Enforces MPL-2.0 LICENSE file and source notices
-    ├── test_local_ltx.py        # Local LTX-2.5 GGUF graph-rewriting & opt-in provider tests
+    ├── test_local_gguf.py       # Local GGUF graph-rewriting & opt-in provider tests
     ├── test_mix_api.py          # End-to-end Audio Mix Studio, cues, video bridge & security tests
     ├── test_shorts.py           # YouTube Shorts planning & FFmpeg rendering tests
     ├── test_studio_settings.py  # Studio settings persistence, SSRF & env sync tests
@@ -69,7 +69,7 @@ backend/
 
 ## Configuration
 
-All settings come from environment variables (`SONGFILM_DATA_DIR`, `SONGFILM_CORS_ORIGINS`, `SONGFILM_MAX_UPLOAD_MB`, `SONGFILM_MAX_REQUEST_MB`, `SONGFILM_ALLOWED_COMFY_HOSTS`, `SONGFILM_STATIC_DIR`, `SONGFILM_LOCAL_LTX_GGUF`, plus `COMFY_URL` and provider API keys for Live Mode) or from **Settings → Studio & Keys** in the UI (`<SONGFILM_DATA_DIR>/studio_settings.json`). None of them are required for Demo Mode.
+All settings come from environment variables (`SONGFILM_DATA_DIR`, `SONGFILM_CORS_ORIGINS`, `SONGFILM_MAX_UPLOAD_MB`, `SONGFILM_MAX_REQUEST_MB`, `SONGFILM_ALLOWED_COMFY_HOSTS`, `SONGFILM_STATIC_DIR`, `SONGFILM_LOCAL_GGUF`, plus `COMFY_URL` and provider API keys for Live Mode) or from **Settings → Studio & Keys** in the UI (`<SONGFILM_DATA_DIR>/studio_settings.json`). None of them are required for Demo Mode.
 
 - Template: [`.env.example`](.env.example).
 - Full reference: [`docs/configuration.md`](../docs/configuration.md).

@@ -139,8 +139,8 @@ const ADVANCED_HELP: Record<string, HelpEntry> = {
   },
   nag_enabled: {
     title: "Distilled Workflow NAG",
-    what: "Enables ComfySwitchNode-gated Normalized Attention Guidance (e.g. LTX2_NAG / WanVideoNAG) on cfg=1 distilled video workflows whenever a negative prompt is present.",
-    on: "Turn ON if your distilled LTX/Wan workflow includes a NAG switch node and you want stronger negative-prompt steering.",
+    what: "Enables ComfySwitchNode-gated Normalized Attention Guidance on cfg=1 distilled video workflows whenever a negative prompt is present.",
+    on: "Turn ON if your distilled video workflow includes a NAG switch node and you want stronger negative-prompt steering.",
     off: "Leave OFF (default) for standard workflows without NAG switch nodes.",
   },
   broll_min_clip_seconds: {
@@ -1655,7 +1655,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       envSet: Boolean(studio?.env_comfy_org_api_key),
                       cleared: clearComfyOrgKey,
                       onToggleClear: () => setClearComfyOrgKey((v) => !v),
-                      hint: "Forwarded in POST /prompt extra_data.api_key_comfy_org for ComfyUI API nodes (Kling, Veo, Nano Banana, Seedance, etc.).",
+                      hint: "Forwarded in POST /prompt extra_data.api_key_comfy_org for ComfyUI Partner/API nodes.",
                     })}
                   </div>
                 </div>

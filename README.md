@@ -123,7 +123,7 @@ npm run dev
 
 Open `http://localhost:5173`, create a project, and click **Load Sample Track & Stems** to run the whole pipeline on a synthesized 120 BPM track.
 
-For a full walkthrough—including **Cloudless Full Local Mode** (local Ollama + local ComfyUI / Apple Silicon LTX GGUF) and **Cloud / Live Mode** (cloud LLMs + RunPod/Vast.ai/LAN GPUs)—see the **[Getting Started Guide](docs/getting-started.md)**. To size a GPU or pick a cloud instance, see **[Hardware Requirements](docs/hardware.md)**.
+For a full walkthrough—including **Cloudless Full Local Mode** (local Ollama + local ComfyUI / Apple Silicon GGUF) and **Cloud / Live Mode** (cloud LLMs + RunPod/Vast.ai/LAN GPUs)—see the **[Getting Started Guide](docs/getting-started.md)**. To size a GPU or pick a cloud instance, see **[Hardware Requirements](docs/hardware.md)**.
 
 ---
 

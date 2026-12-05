@@ -25,10 +25,13 @@ SongFilm has no hardcoded hosts, ports, secrets, or filesystem paths. Everything
 | `SONGFILM_AUDIO_LLM_BASE_URL` | *(unset)* | Optional OpenAI-compatible `http://` or `https://` base URL (e.g. `http://127.0.0.1:8080/v1`) accepting `input_audio` blocks for audio-grounded style/lyric refinement. Falls back silently if unsupported. |
 | `SONGFILM_AUDIO_LLM_MODEL` | *(unset)* | Model name sent to `SONGFILM_AUDIO_LLM_BASE_URL` (required when `SONGFILM_AUDIO_LLM_BASE_URL` is set). |
 | `SONGFILM_AUDIO_LLM_API_KEY` | *(unset)* | Optional bearer token for `SONGFILM_AUDIO_LLM_BASE_URL`. Use `https://` for non-loopback endpoints. |
-| `SONGFILM_LOCAL_LTX_GGUF` | `false` | Opt-in (`true`/`1`) local Apple Silicon / low-VRAM adapter (`LocalLtxGgufComfyProvider`) that rewrites LTX-2.5 ComfyUI graphs to Q4 GGUF weights, caps resolution, tightens `VAEDecodeTiled`, and calls `/free` before video jobs. Keep `false` when targeting remote/cloud GPUs. |
-| `SONGFILM_LOCAL_LTX_UNET_GGUF` | `ltx-2.5-22b-distilled-Q4_K_M.gguf` | GGUF UNet filename used when `SONGFILM_LOCAL_LTX_GGUF=true`. |
-| `SONGFILM_LOCAL_LTX_CLIP_GGUF` | `gemma4-12b-with-proj-ltx-2.5-Q4_K_M.gguf` | GGUF CLIP filename used when `SONGFILM_LOCAL_LTX_GGUF=true`. |
-| `SONGFILM_LOCAL_LTX_MAX_EDGE` | `768` | Maximum longer-edge pixel dimension for LTX video inputs when `SONGFILM_LOCAL_LTX_GGUF=true`. Must be a positive integer. |
+| `SONGFILM_LIVE_WORKFLOWS` | *(unset)* | JSON object mapping Live-mode roles (`t2i`, `still`, `lipsync`, `i2v`, plus any optional roles) to `*.bindings.json` files in the shared workflows folder. When unset, `<SONGFILM_DATA_DIR>/workflows/live_workflows.json` is used if present; otherwise a deprecated built-in map applies (with a warning). |
+| `SONGFILM_LOCAL_GGUF` | `false` | Opt-in (`true`/`1`) local low-memory adapter (`LocalGgufComfyProvider`) that swaps matching ComfyUI loaders for ComfyUI-GGUF loaders, caps resolution, tightens `VAEDecodeTiled`, and calls `/free` before each rewritten job. Requires `SONGFILM_LOCAL_GGUF_UNET` and `SONGFILM_LOCAL_GGUF_UNET_MATCH`. Keep `false` when targeting remote/cloud GPUs. |
+| `SONGFILM_LOCAL_GGUF_UNET` | *(unset)* | GGUF UNet filename loaded by `UnetLoaderGGUF` in place of matching `UNETLoader` nodes. |
+| `SONGFILM_LOCAL_GGUF_UNET_MATCH` | *(unset)* | Case-insensitive text in a `UNETLoader`'s `unet_name` that selects it for replacement; graphs without a match pass through untouched. |
+| `SONGFILM_LOCAL_GGUF_CLIP` | *(unset)* | Optional GGUF text-encoder filename for `CLIPLoaderGGUF` (keeps the original encoder `type`). Requires `SONGFILM_LOCAL_GGUF_CLIP_MATCH`. |
+| `SONGFILM_LOCAL_GGUF_CLIP_MATCH` | *(unset)* | Case-insensitive text in a `CLIPLoader`'s `clip_name` that selects it for replacement. |
+| `SONGFILM_LOCAL_GGUF_MAX_EDGE` | `768` | Maximum longer-edge pixel dimension for resize nodes in rewritten graphs. Must be a positive integer. |
 | `SONGFILM_ALLOW_DEMUCS` | `false` | Opt-in flag enabling neural vocal separation (`vocal_method="demucs"` / `"auto"`) in the WeaveShift Audio Mix Studio. Requires `demucs` and `torch` installed in the backend environment. |
 | `SONGFILM_MAX_MIX_TRACK_DURATION_SEC` | `7200` | Maximum duration (in seconds) allowed for a single uploaded Audio Mix Studio track (default 2 hours). |
 | `SONGFILM_MAX_SETLIST_TOTAL_DURATION_SEC` | `14400` | Maximum combined duration (in seconds) across all tracks in a single Audio Mix Studio setlist plan (default 4 hours). |
