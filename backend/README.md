@@ -94,7 +94,8 @@ python3 -m venv .venv
 .venv/bin/uvicorn songfilm_api.main:app --reload
 
 # Run tests, linter, formatter check, and type checker
-.venv/bin/pytest
+# (audio DSP + ComfyUI probes are stubbed; add --real-audio or SONGFILM_TEST_REAL_AUDIO=1 for the full DSP run)
+.venv/bin/pytest -n auto
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
 .venv/bin/mypy
