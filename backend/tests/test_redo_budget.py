@@ -1,0 +1,135 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Tests for bounded interactive still redo budgets and repair-first Co-Director routing."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from songfilm_api import assistant, service
+from songfilm_api.schemas import ApplySuggestedFixRequest
+
+
+def _planned_opening_shot(client: TestClient) -> tuple[str, str]:
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": "Bounded Redo Test",
+            "music_style": "Cabaret stop-motion folk",
+            "director_guidance": "Felt puppet in a candlelit Victorian study",
+            "demo_mode": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    pid = created.json()["id"]
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    plan_res = client.post(f"/api/projects/{pid}/plan", json={"force": True})
+    assert plan_res.status_code == 200, plan_res.text
+    first_shot_id = plan_res.json()["manifest"]["shots"][0]["id"]
+    assert client.post(f"/api/projects/{pid}/prompts/approve").status_code == 200
+    stills_res = client.post(
+        f"/api/projects/{pid}/stills/generate",
+        json={"shot_ids": [first_shot_id], "skip_preflight": True},
+    )
+    assert stills_res.status_code == 200, stills_res.text
+    return pid, first_shot_id
+
+
+def test_interactive_still_redo_uses_bounded_attempt_budget(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    pid, shot_id = _planned_opening_shot(client)
+    project = service.open_project(pid)
+    before_attempts = len(project.load_manifest().shot(shot_id).still.attempts)
+    expected_interactive = getattr(project.config.retry, "interactive_redo_attempts", 2)
+    assert expected_interactive == 2
+
+    observed_allowed: list[int] = []
+
+    def _fake_generate(scoped: Any, kinds: Any, **kwargs: Any) -> None:
+        manifest = scoped.load_manifest()
+        observed_allowed.append(manifest.shot(shot_id).still.attempts_allowed)
+
+    monkeypatch.setattr(service.mvd_api, "generate", _fake_generate)
+
+    service.review_project_still(
+        pid,
+        shot_id,
+        decision="reject",
+        note="Add the black domino mask cleanly.",
+        prompt_override="Updated prompt with black felt domino mask.",
+        regenerate_now=True,
+        clear_director_note=True,
+    )
+
+    assert observed_allowed == [before_attempts + expected_interactive]
+
+
+def test_apply_shot_fix_routes_repair_instruction_and_caps_full_redo(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    pid, shot_id = _planned_opening_shot(client)
+    project = service.open_project(pid)
+    before_attempts = len(project.load_manifest().shot(shot_id).still.attempts)
+
+    repair_calls: list[dict[str, Any]] = []
+
+    def _fake_repair(
+        project_id: str,
+        shot_id: str,
+        *,
+        instruction: str = "",
+        prompt_override: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        repair_calls.append(
+            {
+                "project_id": project_id,
+                "shot_id": shot_id,
+                "instruction": instruction,
+                "prompt_override": prompt_override,
+            }
+        )
+        return service.build_project_detail(project_id)
+
+    monkeypatch.setattr(service, "repair_project_still", _fake_repair)
+
+    assistant.apply_shot_fix(
+        pid,
+        ApplySuggestedFixRequest(
+            shot_id=shot_id,
+            target_asset="still",
+            regenerate_now=True,
+            still_prompt="Puppet with black felt domino mask in study.",
+            repair_instruction="Add the black felt domino mask over the button eyes.",
+            rationale="Localized mask restoration.",
+        ),
+    )
+    assert len(repair_calls) == 1
+    assert repair_calls[0]["shot_id"] == shot_id
+    assert "domino mask" in repair_calls[0]["instruction"]
+
+    # Without repair_instruction, full still redo stays capped at interactive_redo_attempts.
+    observed_allowed: list[int] = []
+
+    def _fake_generate(scoped: Any, kinds: Any, **kwargs: Any) -> None:
+        observed_allowed.append(scoped.load_manifest().shot(shot_id).still.attempts_allowed)
+
+    monkeypatch.setattr(service.mvd_api, "generate", _fake_generate)
+
+    assistant.apply_shot_fix(
+        pid,
+        ApplySuggestedFixRequest(
+            shot_id=shot_id,
+            target_asset="still",
+            regenerate_now=True,
+            still_prompt="Wide framing of the felt puppet in a plain-walled room.",
+            rationale="Full reframing needed.",
+        ),
+    )
+    expected_interactive = getattr(project.config.retry, "interactive_redo_attempts", 2)
+    assert observed_allowed == [before_attempts + expected_interactive]
