@@ -47,6 +47,8 @@ from songfilm_api.schemas import (
     AutoOptimizeResultOut,
     BriefRequest,
     BroadcastAudioReportOut,
+    CalibrateQcOut,
+    CalibrateQcRequest,
     ChatMessageOut,
     ChooseTakeRequest,
     CleanupPlanOut,
@@ -74,7 +76,10 @@ from songfilm_api.schemas import (
     PrepareProjectRequest,
     PrepareResultOut,
     ProjectDetail,
+    ProjectProfilesOut,
+    ProjectRoutingConfigOut,
     ProjectSummary,
+    QcReportOut,
     RenameProjectRequest,
     RepairStillRequest,
     ShortsPlanOut,
@@ -86,6 +91,7 @@ from songfilm_api.schemas import (
     TuneResultOut,
     UpdatePipelineSettingsRequest,
     UpdateProjectModeRequest,
+    UpdateProjectRoutingRequest,
     UpdatePromptsRequest,
     UpdateStyleReferenceRequest,
     UpdateTextInputsRequest,
@@ -223,6 +229,48 @@ def update_mode(project_id: str, req: UpdateProjectModeRequest) -> ProjectDetail
 @router.patch("/{project_id}/settings", response_model=ProjectDetail)
 def update_settings(project_id: str, req: UpdatePipelineSettingsRequest) -> ProjectDetail:
     return service.update_pipeline_settings(project_id=project_id, req=req)
+
+
+@router.get("/{project_id}/profiles", response_model=ProjectProfilesOut)
+def list_project_profiles(
+    project_id: str,
+    modality: Literal["image", "video"] | None = Query(default=None),
+    include_bundled: bool = Query(default=False),
+) -> ProjectProfilesOut:
+    return service.list_project_profiles(
+        project_id,
+        modality=modality,
+        include_bundled=include_bundled,
+    )
+
+
+@router.get("/{project_id}/routing", response_model=ProjectRoutingConfigOut)
+def get_project_routing(project_id: str) -> ProjectRoutingConfigOut:
+    return service.get_project_routing_config(project_id)
+
+
+@router.put("/{project_id}/routing", response_model=ProjectRoutingConfigOut)
+def update_project_routing(
+    project_id: str, req: UpdateProjectRoutingRequest
+) -> ProjectRoutingConfigOut:
+    return service.update_project_routing_config(project_id, req)
+
+
+@router.get("/{project_id}/qc-report", response_model=QcReportOut)
+def get_qc_report(
+    project_id: str,
+    by_profile: bool = Query(default=True),
+) -> QcReportOut:
+    return service.get_qc_report(project_id, by_profile=by_profile)
+
+
+@router.post("/{project_id}/qc/calibrate", response_model=CalibrateQcOut)
+def calibrate_qc(
+    project_id: str,
+    req: CalibrateQcRequest | None = Body(default=None),
+) -> CalibrateQcOut:
+    payload = req or CalibrateQcRequest()
+    return service.calibrate_project_qc(project_id, by_profile=payload.by_profile)
 
 
 @router.get("/{project_id}/comfy-wiring", response_model=ComfyWiringReportOut)
@@ -576,6 +624,34 @@ def clear_shot_sketch(
         project_id=project_id,
         shot_id=shot_id,
         reset_still=reset_still,
+    )
+
+
+@router.post("/{project_id}/shots/{shot_id}/recolor-mask", response_model=ProjectDetail)
+def upload_shot_recolor_mask(
+    project_id: str,
+    shot_id: str,
+    file: UploadFile = File(...),
+    recolor_hex: str | None = Form(default=None, max_length=16),
+) -> ProjectDetail:
+    return service.upload_shot_recolor_mask(
+        project_id=project_id,
+        shot_id=shot_id,
+        file=file,
+        recolor_hex=recolor_hex,
+    )
+
+
+@router.delete("/{project_id}/shots/{shot_id}/recolor-mask", response_model=ProjectDetail)
+def clear_shot_recolor_mask(
+    project_id: str,
+    shot_id: str,
+    clear_hex: bool = False,
+) -> ProjectDetail:
+    return service.clear_shot_recolor_mask(
+        project_id=project_id,
+        shot_id=shot_id,
+        clear_hex=clear_hex,
     )
 
 

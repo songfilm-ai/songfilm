@@ -44,6 +44,7 @@ from fastapi import HTTPException, Response, UploadFile, status
 from mvdirector import api as mvd_api
 from mvdirector import media as mvd_media
 from mvdirector import mix_assemble
+from mvdirector import report as mvd_report
 from mvdirector import setup as mvd_setup
 from mvdirector import tuning as mvd_tuning
 from mvdirector.audio import analysis as mvd_audio_analysis
@@ -65,11 +66,12 @@ from mvdirector.config import (
     ImageQCConfig,
     LLMConfig,
     MixConfig,
+    PolicyConfig,
     ProjectConfig,
     VideoQCConfig,
     merged_project_environ,
 )
-from mvdirector.errors import DependencyMissing, MVDError
+from mvdirector.errors import ConfigError, DependencyMissing, MVDError
 from mvdirector.generation import plates as mvd_plates
 from mvdirector.generation import reference as mvd_reference
 from mvdirector.generation.runner import RunEvent, load_templates
@@ -146,6 +148,7 @@ from songfilm_api.schemas import (
     AutopilotJob,
     BandMemberCommit,
     BroadcastAudioReportOut,
+    CalibrateQcOut,
     CleanupPlanOut,
     ComfyProbeOut,
     ComfyWiringIssueOut,
@@ -173,12 +176,15 @@ from songfilm_api.schemas import (
     PlanShortsRequest,
     PrepareResultOut,
     ProjectDetail,
+    ProjectProfilesOut,
+    ProjectRoutingConfigOut,
     ProjectSummary,
     ProviderActionRequest,
     ProviderActionResponse,
     ProviderMetadataOut,
     PullOllamaModelRequest,
     PullOllamaModelResponse,
+    QcReportOut,
     ShortClipOut,
     ShortSegmentOut,
     ShortsPlanOut,
@@ -192,11 +198,14 @@ from songfilm_api.schemas import (
     TuneResultOut,
     TurnaroundQCOut,
     UpdatePipelineSettingsRequest,
+    UpdateProjectRoutingRequest,
     UpdatePromptsRequest,
     UpdateStudioSettingsRequest,
     VisualBibleUpdate,
     WorkflowCapabilitiesOut,
+    WorkflowProfileInfoOut,
     sanitize_single_line_text,
+    validate_recolor_hex,
 )
 
 FINAL_RENDER_DIMENSIONS: dict[FinalRenderResolution, tuple[int, int]] = {
@@ -2830,6 +2839,8 @@ def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
         transition_seconds=config.video.transition_seconds,
         color_grade=config.video.color_grade,
         film_grain=config.video.film_grain,
+        step_down_fps=getattr(config.video, "step_down_fps", None),
+        paper_grain_strength=getattr(config.video, "paper_grain_strength", 0.0),
         letterbox_aspect=getattr(config.video, "letterbox_aspect", "none"),
         color_drift_correction=config.video.color_drift_correction,
         strip_metadata=config.video.strip_metadata,
@@ -2855,6 +2866,12 @@ def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
         keep_vision_passing_lipsync=getattr(config.retry, "keep_vision_passing_lipsync", None),
         cleanup_after_download=getattr(config.comfy, "cleanup_after_download", None),
         reference_notation=config.comfy.reference_notation,
+        still_prompt_cue=getattr(config.comfy, "still_prompt_cue", None),
+        motion_prompt_cue=getattr(config.comfy, "motion_prompt_cue", None),
+        skip_lipsync_when_mouth_hidden=getattr(
+            config.routing, "skip_lipsync_when_mouth_hidden", True
+        ),
+        enforce_approved_anchors=getattr(config.routing, "enforce_approved_anchors", False),
         lipsync_workflow=config.comfy.workflows.get("lipsync"),
         upscale_workflow=config.comfy.workflows.get("upscale"),
         hero_video_workflow=config.comfy.workflows.get("hero_video"),
@@ -3180,7 +3197,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         try:
             _, manifest = mvd_api.load_status(project)
             composed_prompts = _compose_prompts_for_manifest(project, manifest)
-            qc_markdown = mvd_api.qc_report(project, markdown=True)
+            qc_markdown = mvd_api.qc_report(project, markdown=True, by_profile=True)
             if manifest.mode is ProjectMode.MIX and manifest.chapters:
                 assembled_rel = meta.get("assembled_video_path") or ""
                 is_draft_cut = not assembled_rel or "_draft." in assembled_rel
@@ -5102,6 +5119,8 @@ _PIPELINE_SETTING_TARGETS: dict[str, tuple[str, str]] = {
     "transition_seconds": ("video", "transition_seconds"),
     "color_grade": ("video", "color_grade"),
     "film_grain": ("video", "film_grain"),
+    "step_down_fps": ("video", "step_down_fps"),
+    "paper_grain_strength": ("video", "paper_grain_strength"),
     "letterbox_aspect": ("video", "letterbox_aspect"),
     "color_drift_correction": ("video", "color_drift_correction"),
     "strip_metadata": ("video", "strip_metadata"),
@@ -5123,6 +5142,10 @@ _PIPELINE_SETTING_TARGETS: dict[str, tuple[str, str]] = {
     "keep_vision_passing_lipsync": ("retry", "keep_vision_passing_lipsync"),
     "cleanup_after_download": ("comfy", "cleanup_after_download"),
     "reference_notation": ("comfy", "reference_notation"),
+    "still_prompt_cue": ("comfy", "still_prompt_cue"),
+    "motion_prompt_cue": ("comfy", "motion_prompt_cue"),
+    "skip_lipsync_when_mouth_hidden": ("routing", "skip_lipsync_when_mouth_hidden"),
+    "enforce_approved_anchors": ("routing", "enforce_approved_anchors"),
     "i2v_fps": ("video", "i2v_fps"),
     "nag_enabled": ("comfy", "nag_enabled"),
     "cache_enabled": ("comfy", "cache_enabled"),
@@ -5155,6 +5178,9 @@ _NULLABLE_PIPELINE_SETTINGS = frozenset(
         "vision_character",
         "qc_llm",
         "audio_llm",
+        "step_down_fps",
+        "still_prompt_cue",
+        "motion_prompt_cue",
     }
 )
 
@@ -5441,6 +5467,8 @@ _PLANNING_ONLY_VIDEO_FIELDS = (
     "transition_seconds",
     "color_grade",
     "film_grain",
+    "step_down_fps",
+    "paper_grain_strength",
     "color_drift_correction",
     "strip_metadata",
     "sync_delay_compensation",
@@ -5996,6 +6024,30 @@ def update_prompts(
             detail="Plan the project before editing prompts or the Visual Bible.",
         )
 
+    profile_overrides = [
+        {
+            "shot_id": item.id,
+            **(
+                {"image_profile_override": item.image_profile_override}
+                if item.image_profile_override is not None
+                else {}
+            ),
+            **(
+                {"video_profile_override": item.video_profile_override}
+                if item.video_profile_override is not None
+                else {}
+            ),
+        }
+        for item in req.shots
+        if item.image_profile_override is not None or item.video_profile_override is not None
+    ]
+    if profile_overrides:
+        get_extensions().execution_hook.check_policy(
+            "update_shot_profiles",
+            {"project_id": project_id, "profile_overrides": profile_overrides},
+            current_request_context(),
+        )
+
     bible_dirty = False
     props_changed = False
     assembly_dirty = False
@@ -6425,6 +6477,69 @@ def update_prompts(
                 if item.lock_mouth != target.lock_mouth:
                     target.lock_mouth = item.lock_mouth
                     video_dirty_shots.add(target.id)
+            if "image_role" in item.model_fields_set and item.image_role != target.image_role:
+                target.image_role = item.image_role
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if "video_role" in item.model_fields_set and item.video_role != target.video_role:
+                target.video_role = item.video_role
+                video_dirty_shots.add(target.id)
+            if "palette_mode" in item.model_fields_set and item.palette_mode != target.palette_mode:
+                target.palette_mode = item.palette_mode
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if (
+                item.anchor_asset_ids is not None
+                and item.anchor_asset_ids != target.anchor_asset_ids
+            ):
+                target.anchor_asset_ids = list(item.anchor_asset_ids)
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if (
+                item.requires_audio_input is not None
+                and item.requires_audio_input != target.requires_audio_input
+            ):
+                target.requires_audio_input = item.requires_audio_input
+                video_dirty_shots.add(target.id)
+            if (
+                item.requires_multi_image_ref is not None
+                and item.requires_multi_image_ref != target.requires_multi_image_ref
+            ):
+                target.requires_multi_image_ref = item.requires_multi_image_ref
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if (
+                item.requires_first_last_frame is not None
+                and item.requires_first_last_frame != target.requires_first_last_frame
+            ):
+                target.requires_first_last_frame = item.requires_first_last_frame
+                video_dirty_shots.add(target.id)
+            if (
+                item.requires_layout_sketch is not None
+                and item.requires_layout_sketch != target.requires_layout_sketch
+            ):
+                target.requires_layout_sketch = item.requires_layout_sketch
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if (
+                "image_profile_override" in item.model_fields_set
+                and item.image_profile_override != target.image_profile_override
+            ):
+                target.image_profile_override = item.image_profile_override
+                still_dirty_shots.add(target.id)
+                video_dirty_shots.add(target.id)
+            if (
+                "video_profile_override" in item.model_fields_set
+                and item.video_profile_override != target.video_profile_override
+            ):
+                target.video_profile_override = item.video_profile_override
+                video_dirty_shots.add(target.id)
+            if (
+                "post_recolor_hex" in item.model_fields_set
+                and item.post_recolor_hex != target.post_recolor_hex
+            ):
+                target.post_recolor_hex = item.post_recolor_hex
+                assembly_dirty = True
 
         all_shot_ids = [s.id for s in manifest.shots]
         has_any_stills = any(s.still.attempts for s in manifest.shots)
@@ -10225,6 +10340,321 @@ def clear_shot_sketch(
         video_approvals=video_approvals,
     )
     return build_project_detail(project_id)
+
+
+def _validate_recolor_hex_param(value: str | None) -> str | None:
+    try:
+        return validate_recolor_hex(value)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+@serialized
+def upload_shot_recolor_mask(
+    project_id: str,
+    shot_id: str,
+    file: UploadFile,
+    *,
+    recolor_hex: str | None = None,
+) -> ProjectDetail:
+    """Attach a grayscale assembly-time masked-recolor image to a shot."""
+    _require_safe_id(shot_id, "shot id")
+    cleaned_hex = _validate_recolor_hex_param(recolor_hex)
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before attaching a shot recolor mask.",
+        )
+    manifest = project.load_manifest()
+    try:
+        manifest.shot(shot_id)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shot '{shot_id}' not found.",
+        ) from exc
+
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {"project_id": project_id, "kind": "recolor_mask", "shot_id": shot_id},
+        ctx,
+    )
+    pil = style_refs.read_and_validate_image(
+        file,
+        max_upload_bytes=get_settings().max_upload_bytes,
+        label="Shot recolor mask",
+    )
+    assets_dir = project.root / "assets"
+    masks_dir = assets_dir / "masks"
+    if assets_dir.is_symlink() or masks_dir.is_symlink():
+        pil.close()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project masks directory is symlinked.",
+        )
+    masks_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = project.root.resolve()
+    resolved_masks = masks_dir.resolve()
+    if not resolved_masks.is_relative_to(resolved_root):
+        pil.close()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project masks directory resolves outside project root.",
+        )
+    dest_path = masks_dir / f"{shot_id}_recolor_mask.png"
+    if dest_path.is_symlink():
+        pil.close()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Recolor mask destination is symlinked.",
+        )
+    tmp_path = masks_dir / f".mask_{shot_id}_{uuid.uuid4().hex[:8]}.png"
+    gray = pil.convert("L")
+    try:
+        gray.save(tmp_path, format="PNG")
+        os.replace(tmp_path, dest_path)
+    finally:
+        gray.close()
+        pil.close()
+        tmp_path.unlink(missing_ok=True)
+
+    rel_mask = f"assets/masks/{shot_id}_recolor_mask.png"
+    with project.edit_manifest() as editable:
+        shot = editable.shot(shot_id)
+        shot.post_recolor_mask = rel_mask
+        if cleaned_hex is not None:
+            shot.post_recolor_hex = cleaned_hex
+    project.storage.push()
+    next_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
+    _save_project_meta(project_id, stage=next_stage)
+    return build_project_detail(project_id)
+
+
+@serialized
+def clear_shot_recolor_mask(
+    project_id: str,
+    shot_id: str,
+    *,
+    clear_hex: bool = False,
+) -> ProjectDetail:
+    """Remove an attached per-shot masked-recolor image (and optionally its hex tint)."""
+    _require_safe_id(shot_id, "shot id")
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project has no manifest yet.",
+        )
+    masks_dir_resolved = (project.root / "assets" / "masks").resolve()
+    with project.edit_manifest() as editable:
+        try:
+            shot = editable.shot(shot_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Shot '{shot_id}' not found.",
+            ) from exc
+        old_rel = shot.post_recolor_mask
+        shot.post_recolor_mask = None
+        if clear_hex:
+            shot.post_recolor_hex = None
+
+    if old_rel:
+        old_path = project.path(old_rel)
+        if (
+            not old_path.is_symlink()
+            and old_path.is_file()
+            and old_path.resolve().is_relative_to(masks_dir_resolved)
+        ):
+            old_path.unlink(missing_ok=True)
+
+    project.storage.push()
+    next_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
+    _save_project_meta(project_id, stage=next_stage)
+    return build_project_detail(project_id)
+
+
+def list_project_profiles(
+    project_id: str,
+    *,
+    modality: Literal["image", "video"] | None = None,
+    include_bundled: bool = False,
+    policy_override: PolicyConfig | None = None,
+    extra_directory: Path | None = None,
+) -> ProjectProfilesOut:
+    """List workflow profiles available to a project with policy allow/block status."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    effective_policy = policy_override if policy_override is not None else project.config.policy
+    profiles_out: list[WorkflowProfileInfoOut] = []
+    seen_ids: set[str] = set()
+
+    def _collect(directory: Path | None, source: Literal["project", "bundled"]) -> None:
+        try:
+            items = mvd_api.list_bundled_profiles(
+                policy=effective_policy,
+                modality=modality,
+                directory=directory,
+            )
+        except ConfigError:
+            return
+        for info in items:
+            if info.profile_id in seen_ids:
+                continue
+            seen_ids.add(info.profile_id)
+            raw = info.to_dict()
+            profiles_out.append(
+                WorkflowProfileInfoOut(
+                    profile_id=raw["profile_id"],
+                    bindings_file=raw["bindings_file"],
+                    description=raw["description"],
+                    allowed=raw["allowed"],
+                    rejection_reason=raw["rejection_reason"],
+                    profile=raw["profile"],
+                    source=source,
+                )
+            )
+
+    wf_dir = project.path(project.config.comfy.workflows_dir)
+    if (
+        not wf_dir.is_symlink()
+        and wf_dir.is_dir()
+        and wf_dir.resolve().is_relative_to(project.root.resolve())
+    ):
+        _collect(wf_dir, "project")
+    if (
+        extra_directory is not None
+        and not extra_directory.is_symlink()
+        and extra_directory.is_dir()
+    ):
+        _collect(extra_directory, "project")
+    if include_bundled:
+        _collect(None, "bundled")
+
+    return ProjectProfilesOut(
+        profiles=profiles_out,
+        configured_workflows=dict(project.config.comfy.workflows),
+        configured_profiles={
+            pid: entry.model_dump(mode="json") for pid, entry in project.config.profiles.items()
+        },
+        policy=effective_policy.model_dump(mode="json"),
+    )
+
+
+def get_project_routing_config(project_id: str) -> ProjectRoutingConfigOut:
+    """Return project-level declarative profiles, routing rules, policy, and escalations."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    cfg = project.config
+    return ProjectRoutingConfigOut(
+        profiles={pid: entry.model_dump(mode="json") for pid, entry in cfg.profiles.items()},
+        routing=cfg.routing.model_dump(mode="json"),
+        policy=cfg.policy.model_dump(mode="json"),
+        profile_escalations=[
+            rule.model_dump(mode="json") for rule in cfg.retry.profile_escalations
+        ],
+    )
+
+
+@serialized
+def update_project_routing_config(
+    project_id: str,
+    req: UpdateProjectRoutingRequest,
+) -> ProjectRoutingConfigOut:
+    """Update project-level declarative profiles, routing rules, policy, and escalations."""
+    meta = get_project_row(project_id)
+    provided = req.model_fields_set
+    get_extensions().execution_hook.check_policy(
+        "update_routing",
+        {"project_id": project_id, "fields": sorted(provided)},
+        current_request_context(),
+    )
+    project = open_project(project_id)
+    if not provided:
+        return get_project_routing_config(project_id)
+
+    next_cfg = project.config.model_copy(deep=True)
+    if "profiles" in provided and req.profiles is not None:
+        if meta["demo_mode"] and req.profiles:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Switch to Live GPU mode before configuring custom workflow profiles.",
+            )
+        validated_profiles = {}
+        for pid, entry in req.profiles.items():
+            validated_wf = _validate_workflow_bindings_filename(
+                project, entry.workflow, f"profile '{pid}'"
+            )
+            validated_profiles[pid] = entry.model_copy(update={"workflow": validated_wf})
+        next_cfg.profiles = validated_profiles
+    if "routing" in provided and req.routing is not None:
+        next_cfg.routing = req.routing
+    if "policy" in provided and req.policy is not None:
+        next_cfg.policy = req.policy
+    if "profile_escalations" in provided and req.profile_escalations is not None:
+        next_cfg.retry.profile_escalations = list(req.profile_escalations)
+
+    _write_project_config(project.root, next_cfg)
+    project.storage.push()
+    _save_project_meta(project_id)
+    return ProjectRoutingConfigOut(
+        profiles={pid: entry.model_dump(mode="json") for pid, entry in next_cfg.profiles.items()},
+        routing=next_cfg.routing.model_dump(mode="json"),
+        policy=next_cfg.policy.model_dump(mode="json"),
+        profile_escalations=[
+            rule.model_dump(mode="json") for rule in next_cfg.retry.profile_escalations
+        ],
+    )
+
+
+def get_qc_report(project_id: str, *, by_profile: bool = True) -> QcReportOut:
+    """Return markdown and structured per-profile QC summary for a planned project."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before generating a QC report.",
+        )
+    manifest = project.load_manifest()
+    markdown = mvd_api.qc_report(project, markdown=True, by_profile=by_profile)
+    by_profile_dict = (
+        {pid: tally.to_dict() for pid, tally in mvd_report.summarize_by_profile(manifest).items()}
+        if by_profile
+        else {}
+    )
+    stats = mvd_report.attempt_stats(manifest)
+    return QcReportOut(
+        markdown=markdown,
+        by_profile=by_profile_dict,
+        attempt_stats=stats.to_dict() if hasattr(stats, "to_dict") else {},
+    )
+
+
+def calibrate_project_qc(project_id: str, *, by_profile: bool = False) -> CalibrateQcOut:
+    """Suggest QC threshold adjustments from reviewer approvals/rejections."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before calibrating QC thresholds.",
+        )
+    try:
+        report = mvd_api.calibrate(project, by_profile=by_profile)
+    except ConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=redact_data_paths(str(exc)),
+        ) from exc
+    return CalibrateQcOut(by_profile=by_profile, report=report)
 
 
 def _measure_audio_qc_safe(
