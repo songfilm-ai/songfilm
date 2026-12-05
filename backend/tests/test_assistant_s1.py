@@ -822,3 +822,55 @@ def test_is_project_busy_and_format_job_exception_resilience(
 
     fake_mod.sanitize_job_error = _crashing_sanitizer  # type: ignore[attr-defined]
     assert service._format_job_exception(RuntimeError("fallback msg")) == "fallback msg"
+
+
+def test_build_content_blocks_places_recent_conversation_after_static_context_and_media(
+    client: TestClient,
+) -> None:
+    """Static context and images precede chat history so multi-turn chats share a stable prefix."""
+    from songfilm_api.schemas import ChatMessageOut
+
+    pid, shot_id = _planned_project_with_stills(client)
+    project = service.open_project(pid)
+    manifest = project.load_manifest()
+    shot = manifest.shot(shot_id)
+
+    turn1 = assistant._build_content_blocks(
+        project=project,
+        manifest=manifest,
+        shot=shot,
+        history=[],
+        user_message="Audit this shot.",
+        inspect_media=True,
+    )
+    history = [
+        ChatMessageOut(
+            id="m1",
+            role="user",
+            content="Audit this shot.",
+            shot_id=shot_id,
+            created_at="2026-01-01T00:00:00Z",
+        ),
+        ChatMessageOut(
+            id="m2",
+            role="assistant",
+            content="Lighting looks clean; try tightening the framing.",
+            shot_id=shot_id,
+            created_at="2026-01-01T00:00:05Z",
+        ),
+    ]
+    turn2 = assistant._build_content_blocks(
+        project=project,
+        manifest=manifest,
+        shot=shot,
+        history=history,
+        user_message="Rewrite it as a close-up.",
+        inspect_media=True,
+    )
+
+    assert any(b.get("type") == "image" for b in turn1)
+    assert turn2[-2]["type"] == "text"
+    assert turn2[-2]["text"].startswith("RECENT CONVERSATION:\n")
+    assert turn2[-1]["text"] == "DIRECTOR QUESTION / REQUEST:\nRewrite it as a close-up."
+    # Every block before the dynamic conversation/question tail is identical across turns.
+    assert turn1[:-1] == turn2[:-2]
