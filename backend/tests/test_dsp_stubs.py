@@ -51,3 +51,24 @@ def test_detect_beats_stub_handles_degenerate_inputs() -> None:
     assert bpm == 120.0 and beats == [0.0, 0.5, 1.0, 1.5]
     assert analysis.detect_beats(np.zeros(100), sr=0) == (120.0, [])
     assert analysis.detect_beats(np.zeros(22050), sr=22050, hint_bpm=-5.0)[0] == 120.0
+
+
+def test_numba_cache_isolated_for_xdist_workers() -> None:
+    """Under pytest-xdist, each worker must use its own NUMBA_CACHE_DIR."""
+    import conftest
+
+    assert conftest._sanitize_xdist_worker_id("gw3") == "gw3"
+    assert conftest._sanitize_xdist_worker_id("../gw0/../../etc") == "gw0etc"
+    assert conftest._sanitize_xdist_worker_id("///...") == "worker"
+
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "").strip()
+    if not worker:
+        return
+
+    import numba
+
+    cache_dir = os.environ.get("NUMBA_CACHE_DIR", "")
+    assert cache_dir, "NUMBA_CACHE_DIR must be set under pytest-xdist"
+    assert Path(cache_dir).is_dir()
+    assert conftest._sanitize_xdist_worker_id(worker) in Path(cache_dir).name
+    assert getattr(numba.config, "CACHE_DIR", "") == cache_dir
