@@ -27,7 +27,7 @@ dependencies = [
     "mediapipe>=0.10,<2",
     "tomli-w>=1.0,<2",
     # Not yet on PyPI: install from source first (see backend/README.md).
-    "mvdirector>=1.1.0,<2.0",
+    "mvdirector>=1.3.0,<2.0",
     "weaveshift>=1.0.0",
 ]
 

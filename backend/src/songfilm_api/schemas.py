@@ -9,12 +9,20 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from mvdirector import models as _mvd_models
-from mvdirector.config import MixConfig
+from mvdirector.config import (
+    MixConfig,
+    PolicyConfig,
+    ProfileEntryConfig,
+    ProfileEscalationRule,
+    RoutingConfig,
+)
 from mvdirector.models import (
     Analysis,
     ContinuityMode,
     Framing,
+    ImageRole,
     Manifest,
+    PaletteMode,
     PlateAngle,
     ProjectMode,
     PropDesign,
@@ -22,10 +30,13 @@ from mvdirector.models import (
     ShotType,
     StemRole,
     TrackProfile,
+    VideoRole,
     VideoStyle,
     WardrobeState,
     accept_do_not_show_alias,
     normalize_exclusions,
+    validate_anchor_asset_id,
+    validate_prompt_cue,
     validate_safe_id,
 )
 from pydantic import (
@@ -103,6 +114,24 @@ def sanitize_single_line_text(raw: str | None, *, max_chars: int | None = None) 
     if max_chars is not None and len(collapsed) > max_chars:
         collapsed = collapsed[:max_chars].rstrip()
     return collapsed or None
+
+
+def validate_recolor_hex(value: str | None) -> str | None:
+    """Validate an optional ``#RRGGBB`` tint color; blank strings become ``None``."""
+    if value is None:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("Invalid recolor hex: must not contain control characters.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if (
+        len(cleaned) != 7
+        or not cleaned.startswith("#")
+        or any(ch not in "0123456789abcdefABCDEF" for ch in cleaned[1:])
+    ):
+        raise ValueError(f"Invalid recolor hex {value!r}: expected '#RRGGBB' (6 hex digits).")
+    return cleaned
 
 
 def validate_exclusions_list(value: Any) -> list[str]:
@@ -346,6 +375,54 @@ class ShotPromptUpdate(StrictSchema):
     sfx_gain_db: float | None = Field(default=None, ge=-40.0, le=24.0, allow_inf_nan=False)
     sfx_duck_db: float | None = Field(default=None, ge=-40.0, le=0.0, allow_inf_nan=False)
     lock_mouth: bool | None = None
+    image_role: ImageRole | None = None
+    video_role: VideoRole | None = None
+    palette_mode: PaletteMode | None = None
+    anchor_asset_ids: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    requires_audio_input: bool | None = None
+    requires_multi_image_ref: bool | None = None
+    requires_first_last_frame: bool | None = None
+    requires_layout_sketch: bool | None = None
+    image_profile_override: str | None = Field(default=None, max_length=64)
+    video_profile_override: str | None = Field(default=None, max_length=64)
+    post_recolor_hex: str | None = Field(default=None, max_length=16)
+
+    @field_validator("palette_mode", mode="before")
+    @classmethod
+    def _clean_palette_mode(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or None
+        return value
+
+    @field_validator("anchor_asset_ids")
+    @classmethod
+    def _clean_anchor_asset_ids(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            validated = validate_anchor_asset_id(raw.strip(), "anchor asset id")
+            if validated not in seen:
+                seen.add(validated)
+                cleaned.append(validated)
+        return cleaned
+
+    @field_validator("image_profile_override", "video_profile_override")
+    @classmethod
+    def _clean_profile_override(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_safe_id(cleaned, info.field_name or "profile id")
+
+    @field_validator("post_recolor_hex")
+    @classmethod
+    def _clean_post_recolor_hex(cls, value: str | None) -> str | None:
+        return validate_recolor_hex(value)
 
     @field_validator("characters")
     @classmethod
@@ -1058,6 +1135,8 @@ class PipelineSettings(BaseModel):
     transition_seconds: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     color_grade: ColorGradePreset = "none"
     film_grain: float = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
+    step_down_fps: int | None = Field(default=None, ge=1, le=60)
+    paper_grain_strength: float = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
     letterbox_aspect: LetterboxAspect = "none"
     color_drift_correction: bool = False
     strip_metadata: bool = True
@@ -1088,6 +1167,10 @@ class PipelineSettings(BaseModel):
     # ComfyUI infrastructure & distilled workflows
     cleanup_after_download: bool | None = None
     reference_notation: ReferenceNotation = "prose"
+    still_prompt_cue: str | None = Field(default=None, max_length=240)
+    motion_prompt_cue: str | None = Field(default=None, max_length=240)
+    skip_lipsync_when_mouth_hidden: bool = True
+    enforce_approved_anchors: bool = False
     lipsync_workflow: str | None = None
     upscale_workflow: str | None = None
     hero_video_workflow: str | None = None
@@ -1144,6 +1227,8 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     transition_seconds: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     color_grade: ColorGradePreset | None = None
     film_grain: float | None = Field(default=None, ge=0.0, le=25.0, allow_inf_nan=False)
+    step_down_fps: int | None = Field(default=None, ge=1, le=60)
+    paper_grain_strength: float | None = Field(default=None, ge=0.0, le=25.0, allow_inf_nan=False)
     letterbox_aspect: LetterboxAspect | None = None
     color_drift_correction: bool | None = None
     strip_metadata: bool | None = None
@@ -1175,6 +1260,10 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     keep_vision_passing_lipsync: bool | None = None
     cleanup_after_download: bool | None = None
     reference_notation: ReferenceNotation | None = None
+    still_prompt_cue: str | None = Field(default=None, max_length=240)
+    motion_prompt_cue: str | None = Field(default=None, max_length=240)
+    skip_lipsync_when_mouth_hidden: bool | None = None
+    enforce_approved_anchors: bool | None = None
     lipsync_workflow: str | None = Field(default=None, max_length=140)
     upscale_workflow: str | None = Field(default=None, max_length=140)
     hero_video_workflow: str | None = Field(default=None, max_length=140)
@@ -1213,6 +1302,8 @@ class UpdatePipelineSettingsRequest(StrictSchema):
         "desync_face_fraction_min",
         "transition_seconds",
         "film_grain",
+        "step_down_fps",
+        "paper_grain_strength",
         "assembly_workers",
         "assembly_intercut_min_intensity",
         "assembly_intercut_anticipation_frames",
@@ -1232,6 +1323,96 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     @classmethod
     def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_for_number(value, info)
+
+    @field_validator("still_prompt_cue", "motion_prompt_cue")
+    @classmethod
+    def _clean_prompt_cues(cls, value: str | None) -> str | None:
+        return validate_prompt_cue(value)
+
+
+class WorkflowProfileInfoOut(BaseModel):
+    """Summary of one workflow profile evaluated against the project's policy."""
+
+    profile_id: str
+    bindings_file: str
+    description: str = ""
+    allowed: bool = True
+    rejection_reason: str | None = None
+    profile: dict[str, Any] = Field(default_factory=dict)
+    source: Literal["project", "bundled"] = "project"
+
+
+class ProjectProfilesOut(BaseModel):
+    """Discovered workflow profiles and effective policy for a project."""
+
+    profiles: list[WorkflowProfileInfoOut] = Field(default_factory=list)
+    configured_workflows: dict[str, str] = Field(default_factory=dict)
+    configured_profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    policy: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProjectRoutingConfigOut(BaseModel):
+    """Declarative multi-model profiles, routing rules, policy, and retry escalations."""
+
+    profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    routing: dict[str, Any] = Field(default_factory=dict)
+    policy: dict[str, Any] = Field(default_factory=dict)
+    profile_escalations: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class UpdateProjectRoutingRequest(StrictSchema):
+    """Update project-level declarative profiles, routing rules, policy, and escalations."""
+
+    profiles: dict[str, ProfileEntryConfig] | None = None
+    routing: RoutingConfig | None = None
+    policy: PolicyConfig | None = None
+    profile_escalations: list[ProfileEscalationRule] | None = None
+
+    @field_validator("profiles")
+    @classmethod
+    def _validate_profile_ids(
+        cls, value: dict[str, ProfileEntryConfig] | None
+    ) -> dict[str, ProfileEntryConfig] | None:
+        if value is None:
+            return None
+        if len(value) > 64:
+            raise ValueError("At most 64 named profiles are allowed.")
+        for pid in value:
+            validate_safe_id(pid, "profile id")
+        return value
+
+    @field_validator("routing")
+    @classmethod
+    def _bound_routing_rules(cls, value: RoutingConfig | None) -> RoutingConfig | None:
+        if value is not None and len(value.rules) > 64:
+            raise ValueError("At most 64 routing rules are allowed.")
+        return value
+
+    @field_validator("profile_escalations")
+    @classmethod
+    def _bound_escalations(
+        cls, value: list[ProfileEscalationRule] | None
+    ) -> list[ProfileEscalationRule] | None:
+        if value is not None and len(value) > 64:
+            raise ValueError("At most 64 profile escalation rules are allowed.")
+        return value
+
+
+class QcReportOut(BaseModel):
+    """Structured QC summary report with per-profile breakdown."""
+
+    markdown: str
+    by_profile: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    attempt_stats: dict[str, Any] = Field(default_factory=dict)
+
+
+class CalibrateQcRequest(StrictSchema):
+    by_profile: bool = False
+
+
+class CalibrateQcOut(BaseModel):
+    by_profile: bool = False
+    report: str
 
 
 class BroadcastAudioReportOut(BaseModel):
