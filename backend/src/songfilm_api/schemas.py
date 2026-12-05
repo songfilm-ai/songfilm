@@ -43,6 +43,7 @@ from pydantic import (
     ConfigDict,
     Field,
     SerializationInfo,
+    StrictBool,
     StringConstraints,
     ValidationInfo,
     field_serializer,
@@ -373,10 +374,10 @@ class ShotPromptUpdate(StrictSchema):
     video_role: VideoRole | None = None
     palette_mode: PaletteMode | None = None
     anchor_asset_ids: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
-    requires_audio_input: bool | None = None
-    requires_multi_image_ref: bool | None = None
-    requires_first_last_frame: bool | None = None
-    requires_layout_sketch: bool | None = None
+    requires_audio_input: StrictBool | None = None
+    requires_multi_image_ref: StrictBool | None = None
+    requires_first_last_frame: StrictBool | None = None
+    requires_layout_sketch: StrictBool | None = None
     image_profile_override: str | None = Field(default=None, max_length=64)
     video_profile_override: str | None = Field(default=None, max_length=64)
     post_recolor_hex: str | None = Field(default=None, max_length=16)
@@ -385,6 +386,8 @@ class ShotPromptUpdate(StrictSchema):
     @classmethod
     def _clean_palette_mode(cls, value: Any) -> Any:
         if isinstance(value, str):
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+                raise ValueError("palette_mode must not contain control characters.")
             cleaned = value.strip().lower()
             return cleaned or None
         return value
@@ -397,6 +400,8 @@ class ShotPromptUpdate(StrictSchema):
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in value:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+                raise ValueError("Invalid anchor asset id: must not contain control characters.")
             validated = validate_anchor_asset_id(raw.strip(), "anchor asset id")
             if validated not in seen:
                 seen.add(validated)
@@ -408,6 +413,10 @@ class ShotPromptUpdate(StrictSchema):
     def _clean_profile_override(cls, value: str | None, info: ValidationInfo) -> str | None:
         if value is None:
             return None
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError(
+                f"Invalid {info.field_name or 'profile id'}: must not contain control characters."
+            )
         cleaned = value.strip()
         if not cleaned:
             return None
@@ -1203,8 +1212,8 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     reference_notation: ReferenceNotation | None = None
     still_prompt_cue: str | None = Field(default=None, max_length=240)
     motion_prompt_cue: str | None = Field(default=None, max_length=240)
-    skip_lipsync_when_mouth_hidden: bool | None = None
-    enforce_approved_anchors: bool | None = None
+    skip_lipsync_when_mouth_hidden: StrictBool | None = None
+    enforce_approved_anchors: StrictBool | None = None
     lipsync_workflow: str | None = Field(default=None, max_length=140)
     upscale_workflow: str | None = Field(default=None, max_length=140)
     hero_video_workflow: str | None = Field(default=None, max_length=140)
@@ -1267,7 +1276,9 @@ class UpdatePipelineSettingsRequest(StrictSchema):
 
     @field_validator("still_prompt_cue", "motion_prompt_cue")
     @classmethod
-    def _clean_prompt_cues(cls, value: str | None) -> str | None:
+    def _clean_prompt_cues(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None and any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError(f"{info.field_name} must not contain control characters.")
         return validate_prompt_cue(value)
 
 
@@ -1348,7 +1359,7 @@ class QcReportOut(BaseModel):
 
 
 class CalibrateQcRequest(StrictSchema):
-    by_profile: bool = False
+    by_profile: StrictBool = False
 
 
 class CalibrateQcOut(BaseModel):

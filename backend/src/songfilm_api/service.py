@@ -10408,12 +10408,13 @@ def upload_shot_recolor_mask(
             detail="Project masks directory resolves outside project root.",
         )
     dest_path = masks_dir / f"{shot_id}_recolor_mask.png"
-    if dest_path.is_symlink():
+    if dest_path.is_symlink() or not dest_path.resolve().is_relative_to(resolved_masks):
         pil.close()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Recolor mask destination is symlinked.",
+            detail="Recolor mask destination is invalid or symlinked.",
         )
+    had_existing = dest_path.is_file()
     tmp_path = masks_dir / f".mask_{shot_id}_{uuid.uuid4().hex[:8]}.png"
     gray = pil.convert("L")
     try:
@@ -10425,11 +10426,19 @@ def upload_shot_recolor_mask(
         tmp_path.unlink(missing_ok=True)
 
     rel_mask = f"assets/masks/{shot_id}_recolor_mask.png"
-    with project.edit_manifest() as editable:
-        shot = editable.shot(shot_id)
-        shot.post_recolor_mask = rel_mask
-        if cleaned_hex is not None:
-            shot.post_recolor_hex = cleaned_hex
+    try:
+        with project.edit_manifest() as editable:
+            shot = editable.shot(shot_id)
+            shot.post_recolor_mask = rel_mask
+            if cleaned_hex is not None:
+                shot.post_recolor_hex = cleaned_hex
+    except KeyError as exc:
+        if not had_existing:
+            dest_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shot '{shot_id}' not found.",
+        ) from exc
     project.storage.push()
     next_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
     _save_project_meta(project_id, stage=next_stage)
@@ -10467,13 +10476,16 @@ def clear_shot_recolor_mask(
             shot.post_recolor_hex = None
 
     if old_rel:
-        old_path = project.path(old_rel)
-        if (
-            not old_path.is_symlink()
-            and old_path.is_file()
-            and old_path.resolve().is_relative_to(masks_dir_resolved)
-        ):
-            old_path.unlink(missing_ok=True)
+        try:
+            old_path = project.path(old_rel)
+            if (
+                not old_path.is_symlink()
+                and old_path.is_file()
+                and old_path.resolve().is_relative_to(masks_dir_resolved)
+            ):
+                old_path.unlink(missing_ok=True)
+        except (MVDError, OSError, ValueError):
+            logger.warning("Skipping cleanup of invalid recolor mask path for shot %s", shot_id)
 
     project.storage.push()
     next_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
@@ -10522,6 +10534,12 @@ def list_project_profiles(
                 )
             )
 
+    if (
+        extra_directory is not None
+        and not extra_directory.is_symlink()
+        and extra_directory.is_dir()
+    ):
+        _collect(extra_directory, "project")
     wf_dir = project.path(project.config.comfy.workflows_dir)
     if (
         not wf_dir.is_symlink()
@@ -10529,12 +10547,6 @@ def list_project_profiles(
         and wf_dir.resolve().is_relative_to(project.root.resolve())
     ):
         _collect(wf_dir, "project")
-    if (
-        extra_directory is not None
-        and not extra_directory.is_symlink()
-        and extra_directory.is_dir()
-    ):
-        _collect(extra_directory, "project")
     if include_bundled:
         _collect(None, "bundled")
 
