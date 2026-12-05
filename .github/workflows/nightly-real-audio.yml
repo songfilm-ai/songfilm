@@ -50,4 +50,8 @@ jobs:
         working-directory: backend
         env:
           SONGFILM_TEST_REAL_AUDIO: "1"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          NUMBA_NUM_THREADS: "1"
         run: pytest -n auto --real-audio
