@@ -145,14 +145,11 @@ class ComfyUIMediaAdapter:
         return {}
 
     def resolve_provider(self, *, demo_mode: bool = False) -> Any:
-        from songfilm_api.adapters.media_local_gguf import (
-            LocalLtxGgufComfyProvider,
-            local_ltx_gguf_enabled,
-        )
+        from songfilm_api.adapters.media_local_gguf import LocalGgufComfyProvider
         from songfilm_api.config import get_settings
 
-        if not demo_mode and local_ltx_gguf_enabled(get_settings()):
-            return LocalLtxGgufComfyProvider()
+        if not demo_mode and get_settings().local_gguf:
+            return LocalGgufComfyProvider()
         return StaticComfyProvider()
 
     def lease_client(
@@ -164,30 +161,3 @@ class ComfyUIMediaAdapter:
         demo_mode: bool = False,
     ) -> Any:
         return self.resolve_provider(demo_mode=demo_mode).lease(project)
-
-    def preferred_size_multiple(
-        self,
-        class_types_by_role: dict[str, set[str]],
-        workflows: dict[str, str],
-    ) -> int | None:
-        return detect_ltx_size_multiple(class_types_by_role, workflows)
-
-    def default_audio_vae_offset(self, lipsync_workflow: str) -> float | None:
-        return 0.046 if "ltx" in lipsync_workflow.lower() else None
-
-
-def detect_ltx_size_multiple(
-    class_types_by_role: dict[str, set[str]], workflows: dict[str, str]
-) -> int | None:
-    """Return 64 when configured ComfyUI workflows use LTX nodes, else None."""
-    uses_ltx = any(
-        ct.upper().startswith("LTX")
-        for role in ("i2v", "lipsync")
-        for ct in class_types_by_role.get(role, set())
-    )
-    return 64 if uses_ltx else None
-
-
-def is_joint_av_lipsync_workflow(lipsync_workflow: str, class_types: set[str]) -> bool:
-    """Return True when the configured lipsync workflow is an LTX joint audio-video workflow."""
-    return "ltx" in lipsync_workflow.lower() or any("LTXV" in ct for ct in class_types)

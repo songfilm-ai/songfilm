@@ -3,7 +3,7 @@
 This guide walks you through installing, running, and creating music videos in **SongFilm** on your laptop across every supported mode:
 
 1. **Cloudless — Demo Mode** (zero GPU, zero LLM, zero API keys — instant offline sandbox).
-2. **Cloudless — Full Local Mode** (local Ollama LLM + local ComfyUI GPU on your laptop/desktop, including Apple Silicon Macs with LTX-2.5 GGUF).
+2. **Cloudless — Full Local Mode** (local Ollama LLM + local ComfyUI GPU on your laptop/desktop, including Apple Silicon Macs with quantized GGUF weights).
 3. **Cloud / Live Mode** (SongFilm running on your laptop while calling real cloud LLMs like Claude/OpenAI/Gemini and a remote/cloud GPU ComfyUI server like RunPod, Vast.ai, Lambda, or a LAN workstation).
 
 ---
@@ -13,7 +13,7 @@ This guide walks you through installing, running, and creating music videos in *
 | Mode | LLM (Planning, Vision QC, Co-Director) | Image & Video GPU (ComfyUI) | Cost / Cloud Required | Best For |
 | --- | --- | --- | --- | --- |
 | **Cloudless: Demo Mode** *(default)* | Built-in rule-based synthesizer | In-memory `DemoComfyProvider` (synthetic PNGs/MP4s) | \$0 / Offline | Testing UI, workflows, API development, CI |
-| **Cloudless: Full Local** | Local **Ollama** (`gemma3:12b` default) | Local **ComfyUI** (`http://127.0.0.1:8188`; optional `SONGFILM_LOCAL_LTX_GGUF=true` on Apple Silicon) | \$0 / Offline | Privacy-first local runs on Mac (36 GB+ unified memory) or NVIDIA workstation |
+| **Cloudless: Full Local** | Local **Ollama** (`gemma3:12b` default) | Local **ComfyUI** (`http://127.0.0.1:8188`; optional `SONGFILM_LOCAL_GGUF=true` on Apple Silicon) | \$0 / Offline | Privacy-first local runs on Mac (36 GB+ unified memory) or NVIDIA workstation |
 | **Cloud / Live Mode** | **Anthropic**, **OpenAI**, **Gemini**, or **OpenAI-Compatible** (optionally split Vision QC LLM) | Cloud GPU **ComfyUI** (RunPod, Vast.ai, Lambda, CoreWeave, LAN/Tailscale) or Comfy.org API nodes | Paid API + GPU | Production-quality renders at full speed |
 | **Hybrid Mode** | Any mix (e.g., Cloud Gemini/Claude + Local ComfyUI, or Local Ollama + RunPod ComfyUI) | Local or Remote ComfyUI | Partial | Best quality/cost balance on a laptop |
 
@@ -186,34 +186,51 @@ You can run real LLM planning, Vision QC, and real ComfyUI still/video generatio
 2. Place your exported ComfyUI API workflows (`*.api.json`) and binding maps (`*.bindings.json`) in the **shared Studio workflows folder**:
    ```text
    <SONGFILM_DATA_DIR>/workflows/        # default: songfilm/backend/data/workflows/
-   ├── qwen_t2i.api.json
-   ├── qwen_t2i.bindings.json
-   ├── qwen_edit_still.api.json
-   ├── qwen_edit_still.bindings.json
-   ├── ltx_i2v.api.json
-   ├── ltx_i2v.bindings.json
-   ├── ltx_lipsync.api.json
-   └── ltx_lipsync.bindings.json
+   ├── live_workflows.json               # which bindings file each role uses (see below)
+   ├── t2i.api.json
+   ├── t2i.bindings.json
+   ├── still.api.json
+   ├── still.bindings.json
+   ├── i2v.api.json
+   ├── i2v.bindings.json
+   ├── lipsync.api.json
+   └── lipsync.bindings.json
    ```
+   `live_workflows.json` maps each Live-mode role to a bindings file, so you can name the files
+   however you like (or set `SONGFILM_LIVE_WORKFLOWS` instead):
+   ```json
+   {"t2i": "t2i.bindings.json", "still": "still.bindings.json",
+    "lipsync": "lipsync.bindings.json", "i2v": "i2v.bindings.json"}
+   ```
+   Declare each workflow's limits in its bindings `profile` block. SongFilm applies the video
+   workflows' declared `resolution.size_multiple` and the lip-sync workflow's
+   `temporal.audio_vae_offset_seconds` to new Live projects automatically.
    SongFilm automatically seeds any `.api.json` / `.bindings.json` files from `<SONGFILM_DATA_DIR>/workflows/` into each project's `workflows/` directory when a project is created or opened (without overwriting files you customized per project).
 
-### Step 4.3 — Apple Silicon / Low-VRAM Mac Setup (Optional)
+### Step 4.3 — Apple Silicon / Low-VRAM Setup (Optional)
 
-If you are running ComfyUI locally on an Apple Silicon Mac (e.g., 36 GB unified memory) with LTX-2.5, install [`ComfyUI-GGUF`](https://github.com/city96/ComfyUI-GGUF) in ComfyUI, download the `Q4_K_M` GGUF UNet and CLIP weights, and start the SongFilm backend with:
+If your video model does not fit in memory at full precision (for example on a 36 GB Apple Silicon
+Mac), install [`ComfyUI-GGUF`](https://github.com/city96/ComfyUI-GGUF) in ComfyUI, download
+quantized GGUF weights for the model, and tell SongFilm which loaders to swap:
 
 ```bash
-export SONGFILM_LOCAL_LTX_GGUF=true
-export SONGFILM_LOCAL_LTX_MAX_EDGE=768
-# Optional overrides if your filenames differ:
-# export SONGFILM_LOCAL_LTX_UNET_GGUF="ltx-2.5-22b-distilled-Q4_K_M.gguf"
-# export SONGFILM_LOCAL_LTX_CLIP_GGUF="gemma4-12b-with-proj-ltx-2.5-Q4_K_M.gguf"
+export SONGFILM_LOCAL_GGUF=true
+export SONGFILM_LOCAL_GGUF_UNET="<your-video-model>-Q4_K_M.gguf"
+export SONGFILM_LOCAL_GGUF_UNET_MATCH="<text in the full-precision unet_name>"
+# Optional: also swap the text encoder
+# export SONGFILM_LOCAL_GGUF_CLIP="<your-text-encoder>-Q4_K_M.gguf"
+# export SONGFILM_LOCAL_GGUF_CLIP_MATCH="<text in the full-precision clip_name>"
+export SONGFILM_LOCAL_GGUF_MAX_EDGE=768
 .venv/bin/uvicorn songfilm_api.main:app --reload
 ```
 
-What `SONGFILM_LOCAL_LTX_GGUF=true` does automatically:
-- Rewrites `UNETLoader` / `CLIPLoader` nodes in LTX graphs to `UnetLoaderGGUF` / `CLIPLoaderGGUF` at queue time (leaving non-LTX image workflows untouched).
-- Caps video input resolution to `SONGFILM_LOCAL_LTX_MAX_EDGE` (default `768`) and tightens `VAEDecodeTiled` tile/temporal sizes.
-- Calls ComfyUI `/free` right before each LTX video job to unload image models first.
+What `SONGFILM_LOCAL_GGUF=true` does automatically:
+- Rewrites `UNETLoader` nodes whose model name contains `SONGFILM_LOCAL_GGUF_UNET_MATCH` (and
+  matching `CLIPLoader` nodes, when configured) to `UnetLoaderGGUF` / `CLIPLoaderGGUF` at queue
+  time. Graphs without a match, such as your image workflows, are left untouched.
+- Caps resize nodes in rewritten graphs to `SONGFILM_LOCAL_GGUF_MAX_EDGE` (default `768`) and
+  tightens `VAEDecodeTiled` tile/temporal sizes.
+- Calls ComfyUI `/free` right before each rewritten job to unload previously loaded models.
 
 > [!TIP]
 > **Automatic Local VRAM Handoff:** Whenever both Ollama and ComfyUI run on loopback (`127.0.0.1` / `localhost`), SongFilm automatically unloads active Ollama models right before leasing ComfyUI and frees ComfyUI VRAM afterward so the LLM and diffusion models do not fight for the same unified memory or GPU VRAM.
@@ -272,7 +289,7 @@ Open **Settings → Studio & Keys** in SongFilm:
 1. **ComfyUI Server URL**: Enter your remote GPU endpoint (e.g., `https://<pod-id>-8188.proxy.runpod.net` or `http://192.168.1.50:8188`).
    - **Private / LAN / Tailscale IPs**: Add the host or domain suffix (e.g. `192.168.1.50` or `.ts.net`) to **Allowed Private ComfyUI Hosts** (this protects against SSRF while letting you reach private GPUs).
    - **ComfyUI Authentication**: If your remote ComfyUI sits behind a reverse proxy or auth gateway, choose `Basic Auth`, `Bearer Token`, or `Custom Header` (`X-API-Key`, etc.).
-   - **Comfy.org API Key** *(optional)*: Set this if your ComfyUI workflows invoke paid ComfyUI Cloud / API nodes (Nano Banana, Kling, Seedance, etc.).
+   - **Comfy.org API Key** *(optional)*: Set this if your ComfyUI workflows invoke paid ComfyUI Cloud / Partner API nodes.
 2. **Primary LLM & API Keys**:
    - Choose `Anthropic (Claude)`, `OpenAI`, `Google Gemini`, or `OpenAI-Compatible`, pick a model (e.g., `claude-sonnet-4-20250514`, `gpt-4o`, `gemini-2.5-flash`), and paste your API key.
    - *(Optional, recommended for speed & cost)* Configure a **Split Vision QC LLM** (e.g., `gemini-2.5-flash` for fast, low-cost Vision QC while Claude/GPT handles creative planning) and **Audio Listen** (`auto` reuses an audio-capable Gemini model to actually listen to your MP3 before planning).
@@ -287,7 +304,7 @@ Copy [`backend/.env.example`](../backend/.env.example) to `backend/.env` and loa
 ```bash
 export COMFY_URL="https://<pod-id>-8188.proxy.runpod.net"
 export ANTHROPIC_API_KEY="sk-ant-..."     # and/or OPENAI_API_KEY, GEMINI_API_KEY
-export SONGFILM_LOCAL_LTX_GGUF=false      # keep false for remote/cloud GPUs!
+export SONGFILM_LOCAL_GGUF=false          # keep false for remote/cloud GPUs!
 # Only needed if your remote GPU is on a private IP/LAN/Tailscale:
 # export SONGFILM_ALLOWED_COMFY_HOSTS="127.0.0.1,localhost,192.168.1.50,.ts.net"
 .venv/bin/uvicorn songfilm_api.main:app --reload
