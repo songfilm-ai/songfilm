@@ -53,7 +53,7 @@ def _upload_wav(
     return res.json()
 
 
-def _wait_for_mix_job(client: TestClient, job_id: str, timeout_sec: float = 30.0) -> dict[str, Any]:
+def _wait_for_mix_job(client: TestClient, job_id: str, timeout_sec: float = 90.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         res = client.get(f"/api/mix/jobs/{job_id}")

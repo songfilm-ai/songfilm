@@ -54,7 +54,8 @@ CI runs all of these, and every one must pass:
 ```bash
 # Backend (on Windows PowerShell, use .\.venv\Scripts\...)
 cd backend
-.venv/bin/pytest
+.venv/bin/pytest -n auto   # heavy audio DSP and ComfyUI probes are stubbed by default
+.venv/bin/pytest -n auto --real-audio   # optional: full mvdirector DSP (CI runs this nightly)
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
 .venv/bin/mypy

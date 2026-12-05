@@ -64,7 +64,11 @@ jobs:
 
       - name: Run tests
         working-directory: backend
-        run: pytest
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: pytest -n auto
 
   frontend:
     runs-on: ubuntu-latest
