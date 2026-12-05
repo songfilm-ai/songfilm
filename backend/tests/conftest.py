@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import math
 import os
+import re
+import shutil
+import sys
+import tempfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -20,6 +24,45 @@ from songfilm_api.config import Settings, set_settings
 from songfilm_api.db import init_db
 from songfilm_api.extensions import set_extensions
 from songfilm_api.main import create_app
+
+_NUMBA_WORKER_CACHE_DIR: Path | None = None
+_WORKER_ID_DISALLOWED_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _sanitize_xdist_worker_id(worker: str) -> str:
+    cleaned = _WORKER_ID_DISALLOWED_RE.sub("", worker)[:32]
+    return cleaned or "worker"
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Isolate Numba's on-disk cache per pytest-xdist worker.
+
+    Numba writes ``@guvectorize`` wrapper (``guf-*``) and kernel cache files via separate
+    non-transactional renames. When xdist workers import/compile ``librosa`` concurrently into
+    the shared ``site-packages`` ``__pycache__``, interleaved writes can leave mismatched ABI
+    tags on disk and trigger a ``SIGSEGV`` in ``numba/np/ufunc/gufunc.py`` on load/call.
+    """
+    del config
+    global _NUMBA_WORKER_CACHE_DIR
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "").strip()
+    if not worker or _NUMBA_WORKER_CACHE_DIR is not None:
+        return
+    safe_worker = _sanitize_xdist_worker_id(worker)
+    cache_dir = Path(tempfile.mkdtemp(prefix=f"songfilm-numba-{safe_worker}-"))
+    _NUMBA_WORKER_CACHE_DIR = cache_dir
+    os.environ["NUMBA_CACHE_DIR"] = str(cache_dir)
+    numba_config = sys.modules.get("numba.core.config")
+    if numba_config is not None and hasattr(numba_config, "reload_config"):
+        numba_config.reload_config()
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    del config
+    global _NUMBA_WORKER_CACHE_DIR
+    cache_dir = _NUMBA_WORKER_CACHE_DIR
+    _NUMBA_WORKER_CACHE_DIR = None
+    if cache_dir is not None:
+        shutil.rmtree(cache_dir, ignore_errors=True)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
