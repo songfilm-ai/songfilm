@@ -94,6 +94,7 @@ def _stub_heavy_audio_dsp_by_default(request: pytest.FixtureRequest) -> Iterator
         yield
         return
 
+    from mvdirector import api as mvd_api
     from mvdirector.audio import (
         analysis as mvd_analysis,
     )
@@ -132,9 +133,15 @@ def _stub_heavy_audio_dsp_by_default(request: pytest.FixtureRequest) -> Iterator
     patches: list[tuple[Any, str, Any]] = []
 
     def _swap(module: Any, attr: str, replacement: Any) -> None:
-        if hasattr(module, attr):
-            patches.append((module, attr, getattr(module, attr)))
-            setattr(module, attr, replacement)
+        # Fail loudly if mvdirector renames/moves a hook: a silently skipped stub would
+        # quietly put the full DSP pipeline back into every unit test.
+        if not hasattr(module, attr):
+            raise AttributeError(
+                f"audio DSP stub target {module.__name__}.{attr} no longer exists; "
+                "update tests/conftest.py"
+            )
+        patches.append((module, attr, getattr(module, attr)))
+        setattr(module, attr, replacement)
 
     def _stub_musical_features(*_args: Any, **_kwargs: Any) -> MusicalFeatures:
         return MusicalFeatures(
@@ -172,6 +179,9 @@ def _stub_heavy_audio_dsp_by_default(request: pytest.FixtureRequest) -> Iterator
     _swap(mvd_analysis, "analyze_musical_features", _stub_musical_features)
     _swap(mvd_stem_autopsy, "analyze_stem_autopsy", _stub_stem_autopsy)
     _swap(mvd_broadcast_qa, "analyze_broadcast_audio", _stub_broadcast_qa)
+    # ``mvdirector.api`` binds this name at import (``from ... import analyze_broadcast_audio``),
+    # so ``api.audio_qc`` (Studio audio QC + polish before/after) needs its own patch.
+    _swap(mvd_api, "analyze_broadcast_audio", _stub_broadcast_qa)
     _swap(mvd_blind_gut, "analyze_blind_gut", lambda *_a, **_kw: BlindGutProfile())
     _swap(mvd_cues, "detect_audio_cues", lambda *_a, **_kw: AudioCues())
     _swap(mvd_mix_analysis, "detect_audio_cues", lambda *_a, **_kw: AudioCues())
