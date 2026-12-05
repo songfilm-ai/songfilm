@@ -506,11 +506,6 @@ def _build_content_blocks(
         context_lines.append(_summarize_asset_state("STILL STATE", shot.still))
         context_lines.append(_summarize_asset_state("VIDEO STATE", shot.video))
 
-    if history:
-        recent = history[-6:]
-        hist_text = "\n".join(f"{m.role.upper()}: {m.content}" for m in recent)
-        context_lines.append(f"\nRECENT CONVERSATION:\n{hist_text}")
-
     blocks.append(text_block("\n".join(context_lines)))
 
     if inspect_media and shot is not None and manifest is not None:
@@ -609,6 +604,13 @@ def _build_content_blocks(
                             )
                             blocks.extend(frame_blocks)
                             attached_images += len(frame_blocks)
+
+    # Place dynamic conversation history and the new turn after static project context and
+    # attached media so repeated turns on the same shot share an identical leading prefix.
+    if history:
+        recent = history[-6:]
+        hist_text = "\n".join(f"{m.role.upper()}: {m.content}" for m in recent)
+        blocks.append(text_block(f"RECENT CONVERSATION:\n{hist_text}"))
 
     blocks.append(text_block(f"DIRECTOR QUESTION / REQUEST:\n{user_message}"))
     return blocks
