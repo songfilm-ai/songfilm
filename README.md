@@ -12,7 +12,7 @@ It is a UI and local API on top of [`mvdirector`](https://github.com/songfilm-ai
 ## Features
 
 - **Five-stage music video workflow.** Inputs → prompts → stills → videos → final cut, with an approval gate at every stage.
-- **Lead singer photo upload & band/group photo splitter.** Upload a real portrait of your lead singer (with automatic EXIF orientation) or upload a band/group photo to detect faces via MediaPipe, crop individual members, and tag roles (`Lead Singer`, `Guitarist`, `Soprano`, `Alto`, `Baritone`, etc.) before locking character references. Defaults to up to **5 simultaneous band members per frame** (fast, rock-solid identity, single-row framing, full room for set plate + props) with a hard ceiling of **7 simultaneous members per frame** (`1536×864` enforced for 6–7 person wide shots); larger collectives still work cleanly by cutting between solos, duets, and 3–5 person subgroups.
+- **Lead singer photo upload & band/group photo splitter.** Upload a real portrait of your lead singer (with automatic EXIF orientation) or upload a band/group photo to detect faces via MediaPipe, crop individual members, and tag roles (`Lead Singer`, `Guitarist`, `Soprano`, `Alto`, `Baritone`, etc.) before locking character references.
 - **Standard Song & Long-Form Mix modes (`mvdirector 0.6+`).** Produce single-track narrative/lip-sync music videos (`mode: "standard"`) with acoustic musical-style analysis (`MusicalFeatures`) and director `SongInterpretation` / per-section arcs, or 30–90+ minute continuous DJ sets and album mixes (`mode: "mix"`) with per-chapter visual themes and optional per-chapter lyric excerpts, seamless loop units (`clips` or `stills` with camera drift & beat pulse), Now-Playing HUD overlays, incremental segment caching, and YouTube `.chapters.txt` sidecars.
 - **Audio Mix Studio (`weaveshift`).** Switch to the **Audio Mix** workspace to upload and order WAV/MP3 tracks, validate format parity, pick from 8 built-in scoring profiles (`edm`, `smooth`, `vocal_trance`, `vocal_trance_strict`, `lounge`, `jazz`, `heart`, `cinematic`) or validate custom TOML profiles, audition transition previews with score breakdowns, render WAV/MP3 continuous mixes, generate CSV video cue sheets, and send any rendered mix straight into a SongFilm Music Video project.
 - **Single-file audio preparation (`mvd prepare`) & Track Auto-Tuning (`mvd tune`).** Upload just a master mix to automatically separate vocal/drum stems and transcribe word-timestamped lyrics, then profile the track (languages/multilingual code-switching, duet vs. solo, rap/fast vocals, drop/chop dynamics) to auto-tune `project.yaml` parameters.
@@ -123,7 +123,7 @@ npm run dev
 
 Open `http://localhost:5173`, create a project, and click **Load Sample Track & Stems** to run the whole pipeline on a synthesized 120 BPM track.
 
-For a full walkthrough—including **Cloudless Full Local Mode** (local Ollama + local ComfyUI / Apple Silicon LTX GGUF) and **Cloud / Live Mode** (cloud LLMs + RunPod/Vast.ai/LAN GPUs)—see the **[Getting Started Guide](docs/getting-started.md)**. To size a GPU or pick a cloud instance, see **[Hardware Requirements](docs/hardware.md)**.
+For a full walkthrough—including **Cloudless Full Local Mode** (local Ollama + local ComfyUI / Apple Silicon GGUF) and **Cloud / Live Mode** (cloud LLMs + RunPod/Vast.ai/LAN GPUs)—see the **[Getting Started Guide](docs/getting-started.md)**. To size a GPU or pick a cloud instance, see **[Hardware Requirements](docs/hardware.md)**.
 
 ---
 
