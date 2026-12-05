@@ -107,6 +107,12 @@ from pydantic import ValidationError
 from songfilm_api import audio_polish, band_photo, ffmpeg_check, shorts, studio_settings, style_refs
 from songfilm_api.audio_intel import AudioIntelResult, analyze_audio_with_llm
 from songfilm_api.config import get_settings, redact_data_paths
+from songfilm_api.core.providers import (
+    LLMProvider,
+    ProviderMetadata,
+    TranscriptionProvider,
+)
+from songfilm_api.core.registry import get_provider_registry
 from songfilm_api.demo import (
     DEMO_WORKFLOWS_MAP,
     LIVE_WORKFLOWS_MAP,
@@ -129,7 +135,6 @@ from songfilm_api.extensions import (
     safe_load_yaml,
     validate_servable_relative_path,
 )
-from songfilm_api.local_ltx import LocalLtxGgufComfyProvider
 from songfilm_api.schemas import (
     MAX_DIRECTOR_GUIDANCE_CHARS,
     AssetCoverageLintOut,
@@ -168,6 +173,9 @@ from songfilm_api.schemas import (
     PrepareResultOut,
     ProjectDetail,
     ProjectSummary,
+    ProviderActionRequest,
+    ProviderActionResponse,
+    ProviderMetadataOut,
     PullOllamaModelRequest,
     PullOllamaModelResponse,
     ShortClipOut,
@@ -454,35 +462,38 @@ def _is_loopback_url(url: str | None) -> bool:
         return False
 
 
-def _unload_local_ollama_models(ollama_base_url: str) -> None:
-    """Ask a loopback Ollama server to unload resident models before ComfyUI claims memory."""
-    base = ollama_base_url.strip().rstrip("/")
-    if base.endswith("/v1"):
-        base = base[:-3]
-    if not _is_loopback_url(base):
-        return
-    try:
-        with httpx.Client(timeout=2.0) as http:
-            ps_resp = http.get(f"{base}/api/ps")
-            if ps_resp.status_code != 200:
-                return
-            models = ps_resp.json().get("models") or []
-            for entry in models:
-                name = entry.get("name") or entry.get("model")
-                if not isinstance(name, str) or not name.strip():
-                    continue
-                http.post(
-                    f"{base}/api/generate",
-                    json={"model": name, "keep_alive": 0},
-                )
-    except Exception as exc:  # noqa: BLE001 - best-effort local memory handoff
-        logger.debug("Skipping local Ollama unload (%s): %s", base, exc)
+def _llm_metadata(provider_id: str | None) -> ProviderMetadata | None:
+    if not provider_id:
+        return None
+    adapter = get_provider_registry().get("llm", provider_id)
+    return adapter.metadata if adapter is not None else None
 
 
-#: LTX video models render at half size on a 32-px latent grid and upscale 2x, so generation
-#: sizes must be multiples of 64. Otherwise clips come back a different shape (a 640x360 draft
-#: returns 640x320) and fail the dimensions QC on every retry.
-_LTX_SIZE_MULTIPLE = 64
+def _llm_secret_field(provider_id: str | None) -> tuple[str, str, tuple[str, ...]] | None:
+    """Return ``(field_key, env_var, alt_env_vars)`` for an LLM provider's primary secret."""
+    meta = _llm_metadata(provider_id)
+    if meta is None:
+        return None
+    for f in meta.config_fields:
+        if f.field_type == "secret" and f.env_var:
+            return (f.key, f.env_var, f.alt_env_vars)
+    return None
+
+
+def _media_engine_adapter(stored: studio_settings.StudioSettings | None = None) -> Any:
+    registry = get_provider_registry()
+    if stored is not None and stored.media_engine_id:
+        found = registry.get("media_engine", stored.media_engine_id)
+        if found is not None:
+            return found
+    return registry.first("media_engine")
+
+
+def _default_transcription_model() -> str:
+    adapter = get_provider_registry().first("transcription")
+    if isinstance(adapter, TranscriptionProvider):
+        return adapter.default_model()
+    return ""
 
 
 def _workflow_class_types(root: Path, config: ProjectConfig, role: str) -> set[str]:
@@ -525,19 +536,19 @@ def _workflow_class_types(root: Path, config: ProjectConfig, role: str) -> set[s
 
 
 def _apply_workflow_size_grid(root: Path, config: ProjectConfig) -> None:
-    """Snap generation sizes to LTX's grid when a video workflow is LTX-based.
-
-    Only replaces mvdirector's default (``size_multiple: 1``), so a value someone chose is kept.
-    """
+    """Snap generation sizes to the active media engine's preferred latent grid when unset."""
     if config.video.size_multiple != 1:
         return
-    uses_ltx = any(
-        class_type.upper().startswith("LTX")
-        for role in ("i2v", "lipsync")
-        for class_type in _workflow_class_types(root, config, role)
-    )
-    if uses_ltx:
-        config.video.size_multiple = _LTX_SIZE_MULTIPLE
+    media_adapter = _media_engine_adapter()
+    preferred_fn = getattr(media_adapter, "preferred_size_multiple", None)
+    if not callable(preferred_fn):
+        return
+    class_types_by_role = {
+        role: _workflow_class_types(root, config, role) for role in ("i2v", "lipsync")
+    }
+    multiple = preferred_fn(class_types_by_role, dict(config.comfy.workflows))
+    if isinstance(multiple, int) and multiple > 1:
+        config.video.size_multiple = multiple
 
 
 def _is_unmodified_mvdirector_template(path: Path) -> bool:
@@ -556,20 +567,15 @@ def _is_unmodified_mvdirector_template(path: Path) -> bool:
         return False
 
 
-#: Local Ollama models handle at most this many shots per planning request reliably.
+#: Local LLM servers handle at most this many shots per planning request reliably.
 _LOCAL_LLM_SHOTS_PER_REQUEST = 8
 
 
 def _apply_llm_batch_size(config: ProjectConfig) -> None:
-    """Size planning LLM batches for the project's provider.
-
-    Local Ollama models are capped at 8 shots per request. Hosted providers (Gemini, Anthropic,
-    OpenAI, ...) use mvdirector's default (20), which cuts a 90-shot plan from 12 sequential
-    LLM calls to 5. SongFilm never exposes this setting, so a value of exactly 8 on a hosted
-    provider is a leftover of the local cap (e.g. a project created before the Studio provider
-    was applied) and is restored.
-    """
-    if config.llm.provider == DEFAULT_LLM_PROVIDER:
+    """Size planning LLM batches based on whether the active LLM adapter is local or hosted."""
+    meta = _llm_metadata(config.llm.provider)
+    is_local = meta.is_local if meta is not None else (config.llm.provider == DEFAULT_LLM_PROVIDER)
+    if is_local:
         config.llm.shots_per_request = min(
             config.llm.shots_per_request, _LOCAL_LLM_SHOTS_PER_REQUEST
         )
@@ -612,14 +618,18 @@ class _ProgressTrackingComfyProvider:
 
     @contextmanager
     def lease(self, project: Project) -> Iterator[ComfyClient]:
-        local_ollama = (
+        llm_adapter = get_provider_registry().get("llm", project.config.llm.provider)
+        local_llm = (
             project.config.llm.enabled
-            and project.config.llm.provider == "ollama"
+            and isinstance(llm_adapter, LLMProvider)
+            and llm_adapter.metadata.is_local
             and _is_loopback_url(project.config.comfy.base_url)
-            and _is_loopback_url(project.config.llm.base_url or "http://127.0.0.1:11434")
+            and _is_loopback_url(
+                project.config.llm.base_url or llm_adapter.metadata.default_base_url_placeholder
+            )
         )
-        if local_ollama:
-            _unload_local_ollama_models(project.config.llm.base_url or "http://127.0.0.1:11434")
+        if local_llm and isinstance(llm_adapter, LLMProvider):
+            llm_adapter.prepare_for_media_run(base_url=project.config.llm.base_url)
         with self._inner.lease(project) as client:
             client.set_progress_callback(
                 lambda prog: _update_comfy_progress(self._project_id, prog)
@@ -628,7 +638,7 @@ class _ProgressTrackingComfyProvider:
                 yield client
             finally:
                 client.set_progress_callback(None)
-                if local_ollama:
+                if local_llm:
                     client.free_memory(unload_models=True, free_memory=True)
 
 
@@ -1010,15 +1020,18 @@ def _apply_runtime_lipsync_backend(config: ProjectConfig) -> None:
         ):
             config.qc.video.lipsync_min_confidence = 0.2
 
-    # Auto-apply the 46 ms LTX-2.3/2.5 audio-VAE front-crop offset when an LTX lip-sync
-    # workflow is selected and the user has not set a custom offset.
-    lipsync_wf = str(config.comfy.workflows.get("lipsync") or "").lower()
+    # Delegate any workflow-specific default audio-VAE offset to the active media engine adapter.
+    lipsync_wf = str(config.comfy.workflows.get("lipsync") or "")
+    media_adapter = _media_engine_adapter()
+    offset_fn = getattr(media_adapter, "default_audio_vae_offset", None)
     if (
-        "ltx" in lipsync_wf
+        callable(offset_fn)
         and hasattr(config.video, "audio_vae_offset_seconds")
         and config.video.audio_vae_offset_seconds == 0.0
     ):
-        config.video.audio_vae_offset_seconds = 0.046
+        suggested_offset = offset_fn(lipsync_wf)
+        if isinstance(suggested_offset, (int, float)) and suggested_offset > 0.0:
+            config.video.audio_vae_offset_seconds = float(suggested_offset)
 
 
 def _effective_comfy_max_concurrency(project: Project) -> int:
@@ -1049,11 +1062,9 @@ class _HeaderInjectingTransport(httpx.BaseTransport):
         self._inner.close()
 
 
-_OFFICIAL_LLM_PROVIDER_ORIGINS: dict[str, tuple[str, str, int]] = {
-    "openai": ("https", "api.openai.com", 443),
-    "anthropic": ("https", "api.anthropic.com", 443),
-    "gemini": ("https", "generativelanguage.googleapis.com", 443),
-}
+def _official_llm_origin(provider: str) -> tuple[str, str, int] | None:
+    meta = _llm_metadata(provider)
+    return meta.official_origin if meta is not None else None
 
 
 def _stored_llm_urls_for_provider(
@@ -1075,7 +1086,7 @@ def _same_studio_comfy_origin(
     *,
     is_override: bool = False,
 ) -> bool:
-    """True when ``target_url`` is allowed to receive stored Studio ComfyUI credentials."""
+    """True when ``target_url`` is allowed to receive stored Studio media credentials."""
     if is_override:
         return studio_settings.same_url_origin(target_url, stored.comfy_url)
     if not stored.comfy_url:
@@ -1089,24 +1100,24 @@ def _studio_comfy_headers_for_url(
     *,
     is_override: bool = False,
 ) -> dict[str, str]:
-    """Return stored Studio ComfyUI auth headers only when ``target_url`` matches its origin."""
+    """Return stored Studio media auth headers only when ``target_url`` matches its origin."""
     if not _same_studio_comfy_origin(stored, target_url, is_override=is_override):
         return {}
-    return studio_settings.build_comfy_headers(stored)
+    return studio_settings.build_media_headers(stored)
 
 
 def _same_studio_llm_origin(
     stored: studio_settings.StudioSettings,
     base_url: str | None,
     *,
-    provider: str = "openai_compatible",
+    provider: str = "",
     is_override: bool = False,
 ) -> bool:
     """True when ``base_url`` may receive stored Studio LLM credentials for ``provider``."""
     if not base_url or not base_url.strip():
         return True
     stored_urls = _stored_llm_urls_for_provider(stored, provider)
-    official = _OFFICIAL_LLM_PROVIDER_ORIGINS.get(provider)
+    official = _official_llm_origin(provider)
     if official is not None:
         if studio_settings.url_origin(base_url) == official:
             return True
@@ -1125,14 +1136,14 @@ def _validate_project_llm_base_url(
 ) -> str:
     """Validate a project-level LLM ``base_url`` and prevent cloud API key exfiltration."""
     validated = studio_settings.validate_llm_base_url(raw_url)
-    if provider in _OFFICIAL_LLM_PROVIDER_ORIGINS and not _same_studio_llm_origin(
+    if _official_llm_origin(provider) is not None and not _same_studio_llm_origin(
         stored, validated, provider=provider, is_override=True
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
                 f"Custom base_url for '{provider}' must match the official API endpoint or the "
-                "URL configured in Studio Settings; use 'openai_compatible' for custom endpoints."
+                "URL configured in Studio Settings; use a custom endpoint adapter instead."
             ),
         )
     return validated
@@ -1198,21 +1209,25 @@ def _apply_studio_runtime_credentials(project: Project, *, demo_mode: bool) -> I
             and stored.comfy_org_api_key
         ):
             project.config.comfy.api_key_comfy_org = stored.comfy_org_api_key
-        if stored.openai_compatible_api_key:
-            for llm_cfg in (
-                project.config.llm,
-                project.config.qc.llm,
-                project.config.planning.audio_llm,
+        for llm_cfg in (
+            project.config.llm,
+            project.config.qc.llm,
+            project.config.planning.audio_llm,
+        ):
+            if llm_cfg is None or llm_cfg.api_key_env:
+                continue
+            meta = _llm_metadata(llm_cfg.provider)
+            secret_info = _llm_secret_field(llm_cfg.provider)
+            if (
+                meta is not None
+                and meta.requires_base_url
+                and secret_info is not None
+                and stored.get_secret(llm_cfg.provider, secret_info[0])
+                and _same_studio_llm_origin(
+                    stored, llm_cfg.base_url, provider=llm_cfg.provider, is_override=False
+                )
             ):
-                if (
-                    llm_cfg is not None
-                    and llm_cfg.provider == "openai_compatible"
-                    and not llm_cfg.api_key_env
-                    and _same_studio_llm_origin(
-                        stored, llm_cfg.base_url, provider="openai_compatible", is_override=False
-                    )
-                ):
-                    llm_cfg.api_key_env = "MVD_LLM_KEY"
+                llm_cfg.api_key_env = secret_info[1]
         if (
             not project.config.llm.base_url
             and stored.llm_base_url
@@ -1487,8 +1502,11 @@ def _comfy_provider(
     if _resolver_accepts_shot_class(resolve_fn):
         resolve_kwargs["shot_class"] = shot_class
     resolved = resolve_fn(project_id, project, **resolve_kwargs)
-    if resolved is None and not demo_mode and get_settings().local_ltx_gguf:
-        resolved = LocalLtxGgufComfyProvider()
+    if resolved is None:
+        media_adapter = _media_engine_adapter()
+        resolve_provider_fn = getattr(media_adapter, "resolve_provider", None)
+        if callable(resolve_provider_fn):
+            resolved = resolve_provider_fn(demo_mode=demo_mode)
     return _ProgressTrackingComfyProvider(project_id, resolved or StaticComfyProvider())
 
 
@@ -1676,7 +1694,7 @@ def create_project(
                 config.comfy.base_url = _validate_comfy_url(stored.comfy_url)
                 has_studio_comfy_url = True
             if stored.llm_provider:
-                config.llm.provider = stored.llm_provider
+                config.llm.provider = stored.llm_provider  # type: ignore[assignment]
             if stored.llm_model:
                 config.llm.model = stored.llm_model
             if stored.llm_base_url:
@@ -2579,9 +2597,10 @@ def _build_optional_llm_config(
     if spec is None:
         return None
     provider = spec.provider
+    meta = _llm_metadata(provider)
     model = studio_settings.validate_llm_model_name(spec.model or "", f"{field_label}.model")
-    if not model and provider == DEFAULT_LLM_PROVIDER:
-        model = "gemma3:12b"
+    if not model and meta is not None and meta.is_local and meta.model_placeholder:
+        model = meta.model_placeholder
     stored = studio_settings.load_studio_settings()
     if spec.base_url and spec.base_url.strip():
         base_url: str | None = (
@@ -2593,23 +2612,27 @@ def _build_optional_llm_config(
         base_url = None
     eff_env = studio_settings.build_llm_environ(stored) if environ is None else environ
     api_key_env: str | None = None
+    secret_info = _llm_secret_field(provider)
     if (
-        provider == "openai_compatible"
-        and eff_env.get("MVD_LLM_KEY")
+        meta is not None
+        and meta.requires_base_url
+        and secret_info is not None
+        and eff_env.get(secret_info[1])
         and _same_studio_llm_origin(
             stored,
             base_url,
-            provider="openai_compatible",
+            provider=provider,
             is_override=not allow_custom_provider_origin,
         )
     ):
-        api_key_env = "MVD_LLM_KEY"
+        api_key_env = secret_info[1]
+    supports_stream = meta.supports_streaming if meta is not None else False
     payload: dict[str, Any] = {
         "enabled": True,
         "provider": provider,
         "base_url": base_url,
         "api_key_env": api_key_env,
-        "stream": bool(spec.stream) if provider in ("openai", "openai_compatible") else False,
+        "stream": bool(spec.stream) if supports_stream else False,
     }
     if model:
         payload["model"] = model
@@ -4532,8 +4555,13 @@ def prepare_project_from_audio(
             settings = get_settings()
             stored_studio = studio_settings.load_studio_settings()
             prep_cfg = scoped.config.model_copy(deep=True)
-            prep_cfg.prepare.whisper_model = stored_studio.whisper_model or settings.whisper_model
-            prep_cfg.prepare.stem_model = settings.stem_model
+            prep_cfg.prepare.whisper_model = (
+                stored_studio.whisper_model
+                or settings.whisper_model
+                or _default_transcription_model()
+            )
+            if settings.stem_model:
+                prep_cfg.prepare.stem_model = settings.stem_model
             prep_cfg.prepare.stem_device = cast(
                 Literal["auto", "cpu", "cuda", "mps"], settings.stem_device
             )
@@ -4860,15 +4888,17 @@ def update_project_mode(
         if llm_provider is not None:
             cfg.llm.provider = llm_provider  # type: ignore[assignment]
         elif meta["demo_mode"] and stored.llm_provider:
-            cfg.llm.provider = stored.llm_provider
+            cfg.llm.provider = stored.llm_provider  # type: ignore[assignment]
         if llm_model is not None:
             cleaned_model = studio_settings.validate_llm_model_name(llm_model, "llm_model")
             if cleaned_model:
                 cfg.llm.model = cleaned_model
         elif meta["demo_mode"] and stored.llm_model:
             cfg.llm.model = stored.llm_model
-        elif cfg.llm.provider == DEFAULT_LLM_PROVIDER and not cfg.llm.model.strip():
-            cfg.llm.model = "gemma3:12b"
+        elif not cfg.llm.model.strip():
+            active_meta = _llm_metadata(cfg.llm.provider)
+            if active_meta is not None and active_meta.is_local and active_meta.model_placeholder:
+                cfg.llm.model = active_meta.model_placeholder
         _apply_llm_batch_size(cfg)
         if llm_base_url is not None:
             cfg.llm.base_url = (
@@ -4891,10 +4921,12 @@ def update_project_mode(
             )
         ):
             cfg.llm.base_url = None
+        curr_meta = _llm_metadata(cfg.llm.provider)
         if (cfg.llm.provider != prev_llm_provider or cfg.llm.base_url != prev_llm_base_url) and (
-            cfg.llm.provider != "openai_compatible"
+            curr_meta is None
+            or not curr_meta.requires_base_url
             or not _same_studio_llm_origin(
-                stored, cfg.llm.base_url, provider="openai_compatible", is_override=True
+                stored, cfg.llm.base_url, provider=cfg.llm.provider, is_override=True
             )
         ):
             cfg.llm.api_key_env = None
@@ -5164,7 +5196,7 @@ def update_pipeline_settings(
     if changed:
         if cfg.mode is ProjectMode.MIX:
             cfg.video.max_clip_seconds = max(cfg.video.max_clip_seconds, cfg.mix.clip_seconds)
-        # A newly chosen lip-sync workflow may be LTX-based and need the 64-px size grid.
+        # A newly chosen lip-sync workflow may require a different latent size grid.
         _apply_workflow_size_grid(project.root, cfg)
         _write_project_config(
             project.root,
@@ -5605,7 +5637,7 @@ def _ensure_isolated_vocals_for_lipsync(
     Uploading a single mix file without a vocals stem writes ``.vocals_from_mix`` so planning
     and lip-sync can still proceed when Demucs is unavailable. In Live lip-sync mode, isolate
     vocals automatically with Demucs before analysis so vocal windows, Whisper alignment,
-    LTX/InfiniteTalk conditioning, and lip-sync QC receive true vocals instead of full-mix drums.
+    audio-driven video conditioning and lip-sync QC receive true vocals instead of full-mix drums.
     """
     if (
         demo_mode
@@ -10368,18 +10400,53 @@ def clear_project_shorts(project_id: str) -> ShortsStateOut:
     return _build_shorts_state(project_id, project)
 
 
+def list_providers(capability: str | None = None) -> list[ProviderMetadataOut]:
+    """Return metadata schemas for all registered BYOK provider adapters."""
+    registry = get_provider_registry()
+    valid_caps = ("llm", "media_engine", "transcription", "audio_analysis")
+    cap: Any = capability if capability in valid_caps else None
+    return [ProviderMetadataOut.model_validate(schema) for schema in registry.list_schemas(cap)]
+
+
 def _serialize_studio_settings(stored: studio_settings.StudioSettings) -> StudioSettingsOut:
+    registry = get_provider_registry()
+    has_secrets: dict[str, dict[str, bool]] = {}
+    env_secrets: dict[str, dict[str, bool]] = {}
+    legacy_extras: dict[str, Any] = {
+        "env_allowed_comfy_hosts": list(get_settings().allowed_comfy_hosts),
+    }
+
+    for adapter in registry.list_adapters():
+        pid = adapter.metadata.id
+        for field_schema in adapter.metadata.config_fields:
+            if field_schema.field_type == "secret":
+                is_saved = bool(stored.get_secret(pid, field_schema.key))
+                has_secrets.setdefault(pid, {})[field_schema.key] = is_saved
+                env_vars = (
+                    (field_schema.env_var, *field_schema.alt_env_vars)
+                    if field_schema.env_var
+                    else field_schema.alt_env_vars
+                )
+                is_env = any(studio_settings.env_key_configured(v) for v in env_vars if v)
+                if env_vars:
+                    env_secrets.setdefault(pid, {})[field_schema.key] = is_env
+                if field_schema.legacy_has_key:
+                    legacy_extras[field_schema.legacy_has_key] = is_saved
+                if field_schema.legacy_env_key:
+                    legacy_extras[field_schema.legacy_env_key] = is_env
+            elif field_schema.legacy_key:
+                default = [] if field_schema.field_type == "string_list" else field_schema.default
+                val = stored.get_config(pid, field_schema.key, default)
+                if field_schema.field_type == "string_list":
+                    val = list(val) if isinstance(val, list) else []
+                legacy_extras[field_schema.legacy_key] = val
+
     return StudioSettingsOut(
-        comfy_url=stored.comfy_url,
-        comfy_auth_type=stored.comfy_auth_type,
-        comfy_username=stored.comfy_username,
-        comfy_header_name=stored.comfy_header_name,
-        allowed_comfy_hosts=list(stored.allowed_comfy_hosts),
-        env_allowed_comfy_hosts=list(get_settings().allowed_comfy_hosts),
-        has_comfy_password=bool(stored.comfy_password),
-        has_comfy_token=bool(stored.comfy_token),
-        has_comfy_org_api_key=bool(stored.comfy_org_api_key),
-        env_comfy_org_api_key=studio_settings.env_key_configured("COMFY_ORG_API_KEY"),
+        media_engine_id=stored.media_engine_id,
+        provider_configs={pid: dict(cfg) for pid, cfg in stored.provider_configs.items()},
+        has_secrets=has_secrets,
+        env_secrets=env_secrets,
+        env_allowed_hosts=list(get_settings().allowed_comfy_hosts),
         llm_provider=stored.llm_provider,
         llm_model=stored.llm_model,
         llm_base_url=stored.llm_base_url,
@@ -10394,23 +10461,9 @@ def _serialize_studio_settings(stored: studio_settings.StudioSettings) -> Studio
         audio_llm_model=stored.audio_llm_model,
         audio_llm_base_url=stored.audio_llm_base_url,
         audio_llm_stream=bool(stored.audio_llm_stream),
-        has_anthropic_api_key=bool(stored.anthropic_api_key),
-        env_anthropic_api_key=studio_settings.env_key_configured("ANTHROPIC_API_KEY"),
-        has_openai_api_key=bool(stored.openai_api_key),
-        env_openai_api_key=studio_settings.env_key_configured("OPENAI_API_KEY"),
-        has_gemini_api_key=bool(stored.gemini_api_key),
-        env_gemini_api_key=(
-            studio_settings.env_key_configured("GEMINI_API_KEY")
-            or studio_settings.env_key_configured("GOOGLE_API_KEY")
-        ),
-        has_openai_compatible_api_key=bool(stored.openai_compatible_api_key),
-        env_openai_compatible_api_key=studio_settings.env_key_configured("MVD_LLM_KEY"),
         still_price_usd=stored.still_price_usd,
         video_price_per_second_usd=stored.video_price_per_second_usd,
-        whisper_model=cast(
-            Literal["large-v3-turbo", "large-v3", "medium", "small", "base", "tiny"] | None,
-            stored.whisper_model,
-        ),
+        **legacy_extras,
     )
 
 
@@ -10424,57 +10477,119 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
     with studio_settings.settings_lock():
         stored = studio_settings.load_studio_settings()
         provided = req.model_fields_set
+        registry = get_provider_registry()
+        legacy_map = registry.legacy_field_map()
+        extras = dict(req.model_extra or {})
 
-        if "allowed_comfy_hosts" in provided:
-            stored.allowed_comfy_hosts = studio_settings.validate_allowed_hosts(
-                req.allowed_comfy_hosts or []
-            )
-
-        old_comfy_url = stored.comfy_url
-        if "comfy_url" in provided:
-            if req.comfy_url is None or not req.comfy_url.strip():
-                stored.comfy_url = None
-            else:
-                stored.comfy_url = _validate_comfy_url(
-                    req.comfy_url, extra_allowed_hosts=stored.allowed_comfy_hosts
+        if "media_engine_id" in provided and req.media_engine_id:
+            if registry.get("media_engine", req.media_engine_id) is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Unsupported media_engine_id '{req.media_engine_id}'.",
                 )
-            if old_comfy_url and not studio_settings.same_url_origin(
-                old_comfy_url, stored.comfy_url
-            ):
-                # Invalidate write-only ComfyUI credentials bound to the previous origin unless
-                # explicitly re-supplied in the same request.
-                if "comfy_password" not in provided:
-                    stored.comfy_password = None
-                if "comfy_token" not in provided:
-                    stored.comfy_token = None
-                if "comfy_org_api_key" not in provided:
-                    stored.comfy_org_api_key = None
+            stored.media_engine_id = req.media_engine_id
 
-        if "comfy_auth_type" in provided and req.comfy_auth_type is not None:
-            stored.comfy_auth_type = req.comfy_auth_type
-        if "comfy_username" in provided:
-            stored.comfy_username = studio_settings.apply_secret_update(
-                stored.comfy_username, req.comfy_username, "comfy_username"
-            )
-        if "comfy_password" in provided:
-            stored.comfy_password = studio_settings.apply_secret_update(
-                stored.comfy_password, req.comfy_password, "comfy_password"
-            )
-        if "comfy_token" in provided:
-            stored.comfy_token = studio_settings.apply_secret_update(
-                stored.comfy_token, req.comfy_token, "comfy_token"
-            )
-        if "comfy_header_name" in provided:
-            if req.comfy_header_name is None or not req.comfy_header_name.strip():
-                stored.comfy_header_name = None
+        # Merge legacy flat keys into structured updates so one code path validates both.
+        incoming_configs: dict[str, dict[str, Any]] = {
+            pid: dict(cfg) for pid, cfg in (req.provider_configs or {}).items()
+        }
+        incoming_secrets: dict[str, dict[str, str | None]] = {
+            pid: dict(secs) for pid, secs in (req.provider_secrets or {}).items()
+        }
+        for legacy_key, raw_val in extras.items():
+            if legacy_key not in legacy_map:
+                continue
+            pid, field_schema = legacy_map[legacy_key]
+            if field_schema.field_type == "secret":
+                incoming_secrets.setdefault(pid, {})[field_schema.key] = raw_val
             else:
-                stored.comfy_header_name = studio_settings.validate_header_name(
-                    req.comfy_header_name
+                incoming_configs.setdefault(pid, {})[field_schema.key] = raw_val
+
+        # Track media-engine base_url origin changes before applying updates so origin-bound
+        # write-only credentials are invalidated if the server origin changes.
+        media_id = stored.media_engine_id or studio_settings.default_media_engine_id()
+        old_media_url = stored.get_config(media_id, "base_url") if media_id else None
+
+        # Validate & apply non-secret config updates (allowed_hosts first for URL checks).
+        for pid, cfg_patch in incoming_configs.items():
+            adapter = registry.find_by_id(pid)
+            if adapter is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Unknown provider '{pid}' in provider_configs.",
                 )
-        if "comfy_org_api_key" in provided:
-            stored.comfy_org_api_key = studio_settings.apply_secret_update(
-                stored.comfy_org_api_key, req.comfy_org_api_key, "comfy_org_api_key"
+            schema_by_key = {
+                f.key: f for f in adapter.metadata.config_fields if f.field_type != "secret"
+            }
+            # Process string_list (e.g., allowed_hosts) before URL fields.
+            ordered_keys = sorted(
+                cfg_patch.keys(),
+                key=lambda k: (
+                    0
+                    if (k in schema_by_key and schema_by_key[k].field_type == "string_list")
+                    else 1
+                ),
             )
+            for key in ordered_keys:
+                if key not in schema_by_key:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Unknown config field '{key}' for provider '{pid}'.",
+                    )
+                field_schema = schema_by_key[key]
+                val = cfg_patch[key]
+                if field_schema.field_type == "string_list":
+                    hosts = studio_settings.validate_allowed_hosts(val or [])
+                    stored.set_config(pid, key, hosts)
+                elif field_schema.field_type == "url":
+                    if val is None or not str(val).strip():
+                        stored.set_config(pid, key, None)
+                    elif adapter.metadata.capability == "media_engine":
+                        extra_hosts = stored.get_config(pid, "allowed_hosts", [])
+                        extra = extra_hosts if isinstance(extra_hosts, list) else []
+                        validated = _validate_comfy_url(
+                            str(val),
+                            extra_allowed_hosts=extra,
+                        )
+                        stored.set_config(pid, key, validated)
+                    else:
+                        stored.set_config(pid, key, studio_settings.validate_llm_base_url(str(val)))
+                elif key == "header_name":
+                    if val is None or not str(val).strip():
+                        stored.set_config(pid, key, None)
+                    else:
+                        stored.set_config(pid, key, studio_settings.validate_header_name(str(val)))
+                elif adapter.metadata.capability == "transcription" and key == "model":
+                    validated_tm = studio_settings.validate_optional_transcription_model(
+                        None if val is None else str(val)
+                    )
+                    stored.set_config(pid, key, validated_tm)
+                elif field_schema.field_type == "select":
+                    if val is None:
+                        continue
+                    cleaned_sel = str(val).strip()
+                    valid_opts = {opt.value for opt in field_schema.options}
+                    if valid_opts and cleaned_sel not in valid_opts:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Invalid value '{cleaned_sel}' for {pid}.{key}.",
+                        )
+                    stored.set_config(pid, key, cleaned_sel or None)
+                else:
+                    cleaned_txt = studio_settings.apply_secret_update(
+                        stored.get_config(pid, key),
+                        None if val is None else str(val),
+                        f"{pid}.{key}",
+                    )
+                    stored.set_config(pid, key, cleaned_txt)
+
+        if media_id:
+            new_media_url = stored.get_config(media_id, "base_url")
+            if old_media_url and not studio_settings.same_url_origin(old_media_url, new_media_url):
+                media_secret_patch = incoming_secrets.get(media_id, {})
+                for field_key in ("password", "token", "header_token", "cloud_api_key"):
+                    if field_key not in media_secret_patch:
+                        stored.set_secret(media_id, field_key, None)
 
         old_provider_origins: dict[str, set[tuple[str, str, int]]] = {}
         for prev_slot_prov, prev_slot_url in (
@@ -10513,7 +10628,8 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                     if req.llm_base_url.strip()
                     else None
                 )
-        if stored.llm_provider not in ("openai", "openai_compatible"):
+        primary_meta = _llm_metadata(stored.llm_provider)
+        if primary_meta is None or not primary_meta.supports_streaming:
             stored.llm_stream = False
         elif "llm_stream" in provided and req.llm_stream is not None:
             stored.llm_stream = bool(req.llm_stream)
@@ -10528,15 +10644,12 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
             model_key = f"{prefix}_model"
             url_key = f"{prefix}_base_url"
             stream_key = f"{prefix}_stream"
-            # Validate any supplied model/base_url upfront (even when provider is unset/cleared)
-            # so SSRF URLs and control characters are rejected rather than silently ignored.
             validated_model: str | None = None
             if model_key in provided:
                 raw_model = getattr(req, model_key)
                 if raw_model is not None and raw_model.strip():
                     validated_model = studio_settings.validate_llm_model_name(raw_model, model_key)
                 elif raw_model is not None:
-                    # Reject pure-control-char strings such as "\x00" that strip() to empty.
                     studio_settings.validate_llm_model_name(raw_model, model_key)
             validated_url: str | None = None
             if url_key in provided:
@@ -10547,7 +10660,6 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                     studio_settings._reject_control_chars(raw_url, url_key)
 
             prev_prov = getattr(stored, prov_key)
-            provider_changed = False
             if prov_key in provided:
                 raw_prov = getattr(req, prov_key)
                 if not raw_prov:
@@ -10559,7 +10671,6 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                     provider_changed = raw_prov != prev_prov
                     setattr(stored, prov_key, raw_prov)
                     if provider_changed:
-                        # Clear stale settings from the previous provider unless supplied now.
                         if model_key not in provided:
                             setattr(stored, model_key, None)
                         if url_key not in provided:
@@ -10573,19 +10684,14 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                     setattr(stored, model_key, validated_model)
                 if url_key in provided:
                     setattr(stored, url_key, validated_url)
-                if active_prov not in ("openai", "openai_compatible"):
+                aux_meta = _llm_metadata(active_prov)
+                if aux_meta is None or not aux_meta.supports_streaming:
                     setattr(stored, stream_key, False)
                 elif stream_key in provided and getattr(req, stream_key) is not None:
                     setattr(stored, stream_key, bool(getattr(req, stream_key)))
 
         # Invalidate write-only LLM keys bound to a previous origin when a slot's base_url
         # changes to a new non-official origin unless the key is re-supplied in the same request.
-        _provider_secret_field = {
-            "anthropic": "anthropic_api_key",
-            "openai": "openai_api_key",
-            "gemini": "gemini_api_key",
-            "openai_compatible": "openai_compatible_api_key",
-        }
         for slot_prov, slot_url in (
             (stored.llm_provider, stored.llm_base_url),
             (stored.qc_llm_provider, stored.qc_llm_base_url),
@@ -10593,36 +10699,47 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
         ):
             if not slot_prov or not slot_url:
                 continue
-            secret_field = _provider_secret_field.get(slot_prov)
-            if not secret_field or secret_field in provided:
+            secret_info = _llm_secret_field(slot_prov)
+            if secret_info is None:
+                continue
+            secret_key = secret_info[0]
+            if secret_key in incoming_secrets.get(slot_prov, {}):
                 continue
             new_origin = studio_settings.url_origin(slot_url)
             if new_origin is None:
                 continue
-            official_origin = _OFFICIAL_LLM_PROVIDER_ORIGINS.get(slot_prov)
+            slot_meta = _llm_metadata(slot_prov)
+            official_origin = slot_meta.official_origin if slot_meta is not None else None
             if official_origin is not None and new_origin == official_origin:
                 continue
             prior_origins = old_provider_origins.get(slot_prov, set())
-            if slot_prov == "openai_compatible":
+            if slot_meta is not None and slot_meta.requires_base_url:
                 if prior_origins and new_origin not in prior_origins:
-                    setattr(stored, secret_field, None)
+                    stored.set_secret(slot_prov, secret_key, None)
             elif new_origin not in prior_origins:
-                setattr(stored, secret_field, None)
+                stored.set_secret(slot_prov, secret_key, None)
 
-        for key_field in (
-            "anthropic_api_key",
-            "openai_api_key",
-            "gemini_api_key",
-            "openai_compatible_api_key",
-        ):
-            if key_field in provided:
-                setattr(
-                    stored,
-                    key_field,
-                    studio_settings.apply_secret_update(
-                        getattr(stored, key_field), getattr(req, key_field), key_field
-                    ),
+        # Apply write-only secret updates generically per provider_id -> field_key.
+        for pid, sec_patch in incoming_secrets.items():
+            adapter = registry.find_by_id(pid)
+            if adapter is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Unknown provider '{pid}' in provider_secrets.",
                 )
+            valid_secret_keys = {
+                f.key for f in adapter.metadata.config_fields if f.field_type == "secret"
+            }
+            for key, raw_val in sec_patch.items():
+                if key not in valid_secret_keys:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Unknown secret field '{key}' for provider '{pid}'.",
+                    )
+                updated_secret = studio_settings.apply_secret_update(
+                    stored.get_secret(pid, key), raw_val, f"{pid}.{key}"
+                )
+                stored.set_secret(pid, key, updated_secret)
 
         if "still_price_usd" in provided:
             stored.still_price_usd = studio_settings.validate_optional_price_usd(
@@ -10631,10 +10748,6 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
         if "video_price_per_second_usd" in provided:
             stored.video_price_per_second_usd = studio_settings.validate_optional_price_usd(
                 req.video_price_per_second_usd, "video_price_per_second_usd"
-            )
-        if "whisper_model" in provided:
-            stored.whisper_model = studio_settings.validate_optional_whisper_model(
-                req.whisper_model
             )
 
         # Validate configured split QC / audio LLM defaults against mvdirector's LLMConfig rules.
@@ -10658,25 +10771,24 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
         return _serialize_studio_settings(stored)
 
 
-_PROVIDER_KEY_ENV: dict[str, str] = {
-    "anthropic": "ANTHROPIC_API_KEY",
-    "openai": "OPENAI_API_KEY",
-    "gemini": "GEMINI_API_KEY",
-    "openai_compatible": "MVD_LLM_KEY",
-}
-
-
 def test_llm_connection(req: TestLlmRequest) -> TestLlmResponse:
-    """Run a quick JSON (+ optional vision) check against the configured or draft LLM."""
+    """Run a quick JSON (+ optional vision) check via the registered LLMProvider adapter."""
     stored = studio_settings.load_studio_settings()
-    provider = req.provider or stored.llm_provider
+    provider = req.provider or stored.llm_provider or studio_settings.default_llm_provider()
+    adapter = get_provider_registry().get("llm", provider)
+    if not isinstance(adapter, LLMProvider):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"LLM provider '{provider}' is not registered.",
+        )
+    meta = adapter.metadata
     same_provider = provider == stored.llm_provider
     raw_model = (
         req.model if req.model is not None else (stored.llm_model or "" if same_provider else "")
     )
     model = studio_settings.validate_llm_model_name(raw_model, "model")
-    if not model and provider == "ollama":
-        model = "gemma3:12b"
+    if not model and meta.is_local and meta.model_placeholder:
+        model = meta.model_placeholder
     raw_base_url = (
         req.base_url
         if req.base_url is not None
@@ -10689,100 +10801,108 @@ def test_llm_connection(req: TestLlmRequest) -> TestLlmResponse:
     )
 
     environ = studio_settings.build_llm_environ(stored)
-    if provider != "openai_compatible":
-        environ.pop("MVD_LLM_URL", None)
-    api_key_env: str | None = None
     has_override_base = bool(req.base_url and req.base_url.strip())
-    if provider == "openai_compatible":
-        if req.api_key and req.api_key.strip():
-            environ["MVD_LLM_KEY"] = req.api_key.strip()
-            api_key_env = "MVD_LLM_KEY"
-        elif environ.get("MVD_LLM_KEY"):
-            if not has_override_base or _same_studio_llm_origin(
-                stored, base_url, provider="openai_compatible", is_override=True
-            ):
-                api_key_env = "MVD_LLM_KEY"
-            else:
-                environ.pop("MVD_LLM_KEY", None)
-    elif req.api_key and req.api_key.strip():
-        target_env = _PROVIDER_KEY_ENV.get(provider)
-        if target_env:
-            environ[target_env] = req.api_key.strip()
-        if provider == "gemini":
-            environ.pop("GOOGLE_API_KEY", None)
-    elif base_url and not _same_studio_llm_origin(
-        stored, base_url, provider=provider, is_override=True
+    secret_info = _llm_secret_field(provider)
+    if (
+        secret_info is not None
+        and not (req.api_key and req.api_key.strip())
+        and (has_override_base or base_url)
+        and not _same_studio_llm_origin(stored, base_url, provider=provider, is_override=True)
     ):
         # Never forward stored/host cloud API keys to an unconfigured custom base_url override.
-        target_env = _PROVIDER_KEY_ENV.get(provider)
-        if target_env:
-            environ.pop(target_env, None)
-        if provider == "gemini":
-            environ.pop("GOOGLE_API_KEY", None)
+        environ.pop(secret_info[1], None)
+        for alt in secret_info[2]:
+            environ.pop(alt, None)
 
     stream = stored.llm_stream if req.stream is None else bool(req.stream)
-
-    try:
-        llm_cfg = LLMConfig(
-            enabled=True,
-            provider=provider,
-            model=model,
-            base_url=base_url,
-            api_key_env=api_key_env,
-            stream=stream,
-            timeout_seconds=30.0,
-        )
-        check = mvd_api.verify_llm_config(
-            llm_cfg,
-            check_vision=req.check_vision,
-            environ=environ,
-        )
-    except Exception as exc:
-        return TestLlmResponse(
-            ok=False,
-            provider=provider,
-            model=model,
-            json_detail=redact_data_paths(str(exc)),
-            json_error_kind="error",
-        )
-
-    vision_ok = not req.check_vision or check.vision == "ok"
-    return TestLlmResponse(
-        ok=bool(check.json_ok and vision_ok),
-        provider=provider,
+    res = adapter.verify_connection(
         model=model,
-        json_ok=check.json_ok,
-        json_detail=redact_data_paths(check.json_detail),
-        json_error_kind=check.json_error_kind,
-        json_seconds=round(check.json_seconds, 2),
-        vision=check.vision,
-        vision_detail=redact_data_paths(check.vision_detail),
-        vision_error_kind=check.vision_error_kind,
-        vision_seconds=round(check.vision_seconds, 2),
+        base_url=base_url,
+        api_key=req.api_key,
+        stream=stream,
+        check_vision=req.check_vision,
+        environ=environ,
+    )
+    return TestLlmResponse(
+        ok=res.ok,
+        provider=res.provider,
+        model=res.model,
+        json_ok=res.json_ok,
+        json_detail=res.json_detail,
+        json_error_kind=cast(Any, res.json_error_kind),
+        json_seconds=res.json_seconds,
+        vision=res.vision,
+        vision_detail=res.vision_detail,
+        vision_error_kind=cast(Any, res.vision_error_kind),
+        vision_seconds=res.vision_seconds,
     )
 
 
-def pull_ollama_model(req: PullOllamaModelRequest) -> PullOllamaModelResponse:
-    """Pull an Ollama model tag via ``mvdirector.setup.pull_ollama_model`` with SSRF validation."""
-    stored = studio_settings.load_studio_settings()
-    model = studio_settings.validate_llm_model_name(req.model, "model")
-    if not model:
+def run_provider_action(
+    provider_id: str,
+    action_id: str,
+    req: ProviderActionRequest,
+) -> ProviderActionResponse:
+    """Execute an adapter-declared action (e.g. pulling a local model) with SSRF validation."""
+    adapter = get_provider_registry().find_by_id(provider_id)
+    if not isinstance(adapter, LLMProvider):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Ollama model name cannot be blank.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Provider '{provider_id}' does not support actions.",
         )
+    if not any(a.id == action_id for a in adapter.metadata.actions):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Action '{action_id}' is not registered on provider '{provider_id}'.",
+        )
+    stored = studio_settings.load_studio_settings()
     raw_url = (
         req.base_url.strip()
         if req.base_url and req.base_url.strip()
         else (
             stored.llm_base_url
-            if stored.llm_provider == "ollama" and stored.llm_base_url
-            else mvd_setup.DEFAULT_OLLAMA_URL
+            if stored.llm_provider == provider_id and stored.llm_base_url
+            else adapter.metadata.default_base_url_placeholder
         )
     )
-    validated_url = _validate_comfy_url(raw_url)
-    ok, detail = mvd_setup.pull_ollama_model(model, base_url=validated_url)
-    return PullOllamaModelResponse(ok=ok, model=model, detail=redact_data_paths(detail))
+    validated_url = _validate_comfy_url(raw_url) if raw_url else None
+    cleaned_payload: dict[str, Any] = {}
+    for k, v in req.payload.items():
+        if isinstance(v, str):
+            cleaned_payload[k] = studio_settings.validate_llm_model_name(v, k)
+        else:
+            cleaned_payload[k] = v
+    result = adapter.run_action(action_id, cleaned_payload, base_url=validated_url)
+    return ProviderActionResponse(ok=result.ok, detail=result.detail, data=result.data)
+
+
+def pull_ollama_model(req: PullOllamaModelRequest) -> PullOllamaModelResponse:
+    """Backwards-compatible wrapper delegating model pulls to the local LLM adapter action."""
+    model = studio_settings.validate_llm_model_name(req.model, "model")
+    if not model:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Model name cannot be blank.",
+        )
+    target_provider = next(
+        (
+            a.metadata.id
+            for a in get_provider_registry().list_adapters("llm")
+            if any(act.id == "pull_model" for act in a.metadata.actions)
+        ),
+        None,
+    )
+    if target_provider is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No registered LLM provider supports model pulling.",
+        )
+    res = run_provider_action(
+        target_provider,
+        "pull_model",
+        ProviderActionRequest(payload={"model": model}, base_url=req.base_url),
+    )
+    return PullOllamaModelResponse(ok=res.ok, model=model, detail=res.detail)
 
 
 def check_project_comfy_wiring(project_id: str) -> ComfyWiringReportOut:
@@ -10827,10 +10947,11 @@ def inspect_environment(
     """Probe local tools, installed mvdirector extras, Ollama, and ComfyUI readiness."""
     stored = studio_settings.load_studio_settings()
     raw_comfy = comfy_url if comfy_url and comfy_url.strip() else stored.comfy_url
+    local_meta = _llm_metadata(stored.llm_provider)
     raw_ollama = (
         ollama_url
         if ollama_url and ollama_url.strip()
-        else (stored.llm_base_url if stored.llm_provider == "ollama" else None)
+        else (stored.llm_base_url if local_meta is not None and local_meta.is_local else None)
     )
     validated_comfy = _validate_comfy_url(raw_comfy) if raw_comfy and raw_comfy.strip() else None
     validated_ollama = (

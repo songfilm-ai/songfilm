@@ -11,6 +11,9 @@ from fastapi import APIRouter, Depends
 from songfilm_api import service
 from songfilm_api.routers.projects import _bind_request_context
 from songfilm_api.schemas import (
+    ProviderActionRequest,
+    ProviderActionResponse,
+    ProviderMetadataOut,
     PullOllamaModelRequest,
     PullOllamaModelResponse,
     StudioSettingsOut,
@@ -24,6 +27,23 @@ router = APIRouter(
     tags=["settings"],
     dependencies=[Depends(_bind_request_context)],
 )
+
+
+@router.get("/providers", response_model=list[ProviderMetadataOut])
+def list_providers(capability: str | None = None) -> list[ProviderMetadataOut]:
+    return service.list_providers(capability=capability)
+
+
+@router.post(
+    "/providers/{provider_id}/actions/{action_id}",
+    response_model=ProviderActionResponse,
+)
+def run_provider_action(
+    provider_id: str,
+    action_id: str,
+    req: ProviderActionRequest | None = None,
+) -> ProviderActionResponse:
+    return service.run_provider_action(provider_id, action_id, req or ProviderActionRequest())
 
 
 @router.get("", response_model=StudioSettingsOut)

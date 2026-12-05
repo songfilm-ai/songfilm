@@ -29,15 +29,13 @@ _REQUEST_OVERHEAD_MB = 64
 # Mirrors mvdirector's stem-pack caps (64 files, 2 GiB total) so a full pack fits in one request.
 _STEM_PACK_MAX_FILES = 64
 _STEM_PACK_MAX_TOTAL_MB = 2048
-_DEFAULT_WHISPER_MODEL = "large-v3-turbo"
-_DEFAULT_STEM_MODEL = "htdemucs"
+_DEFAULT_WHISPER_MODEL = ""
+_DEFAULT_STEM_MODEL = ""
 _DEFAULT_STEM_DEVICE = "auto"
 _DEFAULT_AUDIO_INTEL_MODE = "local"
 _VALID_AUDIO_INTEL_MODES = frozenset({"local", "off"})
 _VALID_STEM_DEVICES = frozenset({"auto", "cpu", "cuda", "mps"})
-_DEFAULT_LOCAL_LTX_UNET_GGUF = "ltx-2.5-22b-distilled-Q4_K_M.gguf"
-_DEFAULT_LOCAL_LTX_CLIP_GGUF = "gemma4-12b-with-proj-ltx-2.5-Q4_K_M.gguf"
-_DEFAULT_LOCAL_LTX_MAX_EDGE = 768
+_DEFAULT_LOCAL_GGUF_MAX_EDGE = 768
 _DEFAULT_MAX_MIX_TRACK_DURATION_SEC = 7200
 _DEFAULT_MAX_SETLIST_TOTAL_DURATION_SEC = 14400
 
@@ -146,20 +144,14 @@ class Settings:
         default_factory=lambda: _env_bool("SONGFILM_LOCAL_LTX_GGUF", False)
     )
     local_ltx_unet_gguf: str = field(
-        default_factory=lambda: (
-            os.environ.get("SONGFILM_LOCAL_LTX_UNET_GGUF", "").strip()
-            or _DEFAULT_LOCAL_LTX_UNET_GGUF
-        )
+        default_factory=lambda: os.environ.get("SONGFILM_LOCAL_LTX_UNET_GGUF", "").strip()
     )
     local_ltx_clip_gguf: str = field(
-        default_factory=lambda: (
-            os.environ.get("SONGFILM_LOCAL_LTX_CLIP_GGUF", "").strip()
-            or _DEFAULT_LOCAL_LTX_CLIP_GGUF
-        )
+        default_factory=lambda: os.environ.get("SONGFILM_LOCAL_LTX_CLIP_GGUF", "").strip()
     )
     local_ltx_max_edge: int = field(
         default_factory=lambda: _env_positive_int(
-            "SONGFILM_LOCAL_LTX_MAX_EDGE", _DEFAULT_LOCAL_LTX_MAX_EDGE
+            "SONGFILM_LOCAL_LTX_MAX_EDGE", _DEFAULT_LOCAL_GGUF_MAX_EDGE
         )
     )
     allow_demucs: bool = field(default_factory=lambda: _env_bool("SONGFILM_ALLOW_DEMUCS", False))

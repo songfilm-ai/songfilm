@@ -5,9 +5,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { CheckCircle2, HelpCircle, KeyRound, Server, Settings, Sparkles, X } from "lucide-react";
 import { api } from "../api";
+import { DynamicProviderForm } from "./DynamicProviderForm";
 import type {
   AudioListenMode,
-  ComfyAuthType,
   ComfyWiringReport,
   EngineSettingsUpdate,
   EnvironmentReport,
@@ -17,6 +17,7 @@ import type {
   OptionalLlmConfig,
   PipelineSettingsUpdate,
   ProjectDetail,
+  ProviderMetadata,
   ReferenceNotation,
   StudioSettings,
   TestLlmResponse,
@@ -35,25 +36,10 @@ interface SettingsModalProps {
 
 type SettingsTab = "general" | "advanced";
 
-const LLM_PROVIDERS: Array<{ value: LlmProvider; label: string; modelHint: string }> = [
-  { value: "ollama", label: "Ollama (local / LAN)", modelHint: "gemma3:12b" },
-  { value: "anthropic", label: "Anthropic (Claude)", modelHint: "claude-sonnet-4-20250514" },
-  { value: "openai", label: "OpenAI", modelHint: "gpt-4o" },
-  { value: "gemini", label: "Google Gemini", modelHint: "gemini-2.5-flash" },
-  { value: "openai_compatible", label: "OpenAI-Compatible", modelHint: "model-name" },
-];
-
-const COMFY_AUTH_TYPES: Array<{ value: ComfyAuthType; label: string }> = [
-  { value: "none", label: "None (open / local)" },
-  { value: "basic", label: "Login & Password (HTTP Basic Auth)" },
-  { value: "bearer", label: "Bearer Token (Authorization: Bearer)" },
-  { value: "header", label: "Custom Header (e.g. X-API-Key)" },
-];
-
 const LLM_MAX_TOKEN_PRESETS: Array<{ value: string; label: string }> = [
   { value: "8192", label: "8,192 tokens (local / fast)" },
   { value: "16384", label: "16,384 tokens (long)" },
-  { value: "32768", label: "32,768 tokens (very long — Claude & Gemini)" },
+  { value: "32768", label: "32,768 tokens (very long)" },
   { value: "65536", label: "65,536 tokens (maximum)" },
 ];
 
@@ -73,14 +59,14 @@ const ADVANCED_HELP: Record<string, HelpEntry> = {
   },
   dedup_uploads: {
     title: "Deduplicate Reference Uploads",
-    what: "Hashes cast sheets, set plates, and props before uploading to ComfyUI so identical files are sent once.",
+    what: "Hashes cast sheets, set plates, and props before uploading to the render server so identical files are sent once.",
     on: "Turn ON for remote, LAN, or cloud GPUs to eliminate repeated upload latency between shots.",
-    off: "Leave OFF when ComfyUI runs locally on the same machine (auto-configured for localhost).",
+    off: "Leave OFF when the render server runs locally on the same machine (auto-configured for localhost).",
   },
   sort_batch_for_cache: {
     title: "Optimize Batch Order",
     what: "Groups shots sharing the same workflow, setting, or reference image together during generation.",
-    on: "Turn ON to keep ComfyUI text encoders and reference caches warm for faster batch runs.",
+    on: "Turn ON to keep text encoders and reference caches warm for faster batch runs.",
     off: "Leave OFF if you prefer shots to render strictly in chronological song order.",
   },
   vision_blind_observer: {
@@ -93,7 +79,7 @@ const ADVANCED_HELP: Record<string, HelpEntry> = {
     title: "Targeted Still Repair",
     what: "When a still nearly passes QC, edits the existing image in place instead of regenerating from scratch.",
     on: "Turn ON to preserve a great composition while fixing small flaws in fewer retries.",
-    off: "Leave OFF if your ComfyUI still workflow does not accept reference-image editing.",
+    off: "Leave OFF if your still workflow does not accept reference-image editing.",
   },
   smart_cutaway_rescue: {
     title: "Smart Cutaway Rescue",
@@ -108,10 +94,10 @@ const ADVANCED_HELP: Record<string, HelpEntry> = {
     off: "Turn OFF to always apply the Lip-Sync Fallback below instead (a non-singing performance shot or b-roll).",
   },
   cleanup_after_download: {
-    title: "Clean Up ComfyUI After Download",
-    what: "Once SongFilm has saved a generated file, deletes its entry from ComfyUI's history so a long run does not fill the server's memory.",
+    title: "Clean Up Server History After Download",
+    what: "Once SongFilm has saved a generated file, deletes its entry from the render server's history so a long run does not fill server memory.",
     on: "Leave ON for long or unattended runs, especially on shared or rented GPUs.",
-    off: "Turn OFF if you browse ComfyUI's own history or queue to inspect past jobs.",
+    off: "Turn OFF if you browse the render server's own history or queue to inspect past jobs.",
   },
   audio_mirror_pad: {
     title: "Audio Mirror Tail Padding",
@@ -135,12 +121,12 @@ const ADVANCED_HELP: Record<string, HelpEntry> = {
     title: "Vision Face Identity Check",
     what: "Uses the vision LLM to compare a cropped singer face against the locked reference sheet (facial structure only) when using MediaPipe.",
     on: "Keep ON (default) to catch face drift in close-ups and clips — adds 1 vision LLM call per still/clip with a large face.",
-    off: "Turn OFF on slow local Ollama models or tight API budgets if you want faster QC without the extra vision identity call.",
+    off: "Turn OFF on slow local models or tight API budgets if you want faster QC without the extra vision identity call.",
   },
   nag_enabled: {
     title: "Distilled Workflow NAG",
-    what: "Enables ComfySwitchNode-gated Normalized Attention Guidance (e.g. LTX2_NAG / WanVideoNAG) on cfg=1 distilled video workflows whenever a negative prompt is present.",
-    on: "Turn ON if your distilled LTX/Wan workflow includes a NAG switch node and you want stronger negative-prompt steering.",
+    what: "Enables switch-gated Normalized Attention Guidance on cfg=1 distilled video workflows whenever a negative prompt is present.",
+    on: "Turn ON if your distilled video workflow includes a NAG switch node and you want stronger negative-prompt steering.",
     off: "Leave OFF (default) for standard workflows without NAG switch nodes.",
   },
   broll_min_clip_seconds: {
@@ -214,18 +200,19 @@ function buildOptionalLlmPayload(
   provider: LlmProvider | "",
   model: string,
   baseUrl: string,
-  stream: boolean
+  stream: boolean,
+  meta?: ProviderMetadata
 ): OptionalLlmConfig | null {
   if (!provider) return null;
   return {
     provider,
     model: model.trim() || null,
-    base_url: providerUsesBaseUrl(provider) ? baseUrl.trim() || null : null,
-    stream: providerSupportsStream(provider) ? stream : false,
+    base_url: meta?.uses_base_url ? baseUrl.trim() || null : null,
+    stream: meta?.supports_streaming ? stream : false,
   };
 }
 
-function isLocalComfyUrl(url: string): boolean {
+function isLocalServerUrl(url: string): boolean {
   const cleaned = url.trim().toLowerCase();
   if (!cleaned) return true;
   return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal)(:\d+)?(\/|$)/.test(
@@ -233,23 +220,7 @@ function isLocalComfyUrl(url: string): boolean {
   );
 }
 
-function modelPlaceholderFor(provider: LlmProvider): string {
-  return LLM_PROVIDERS.find((p) => p.value === provider)?.modelHint ?? "gemma3:12b";
-}
-
-function defaultModelForProvider(provider: LlmProvider): string {
-  return provider === "openai_compatible" ? "" : modelPlaceholderFor(provider);
-}
-
-function providerUsesBaseUrl(provider: LlmProvider): boolean {
-  return provider === "ollama" || provider === "openai_compatible";
-}
-
-function providerSupportsStream(provider: LlmProvider): boolean {
-  return provider === "openai" || provider === "openai_compatible";
-}
-
-function llmErrorHint(kind?: LlmErrorKind, provider?: string): string | null {
+function llmErrorHint(kind?: LlmErrorKind, hasPullAction?: boolean): string | null {
   switch (kind) {
     case "auth":
       return "Authentication failed — check or re-enter your API key in Studio & Keys.";
@@ -258,8 +229,8 @@ function llmErrorHint(kind?: LlmErrorKind, provider?: string): string | null {
     case "rate_limit":
       return "Rate limited by the provider — wait a moment and retry.";
     case "not_found":
-      return provider === "ollama"
-        ? "Model is not installed on this Ollama server yet — click Pull Model below."
+      return hasPullAction
+        ? "Model is not installed on this server yet — click Pull Model below."
         : "Model name was not found on this provider — double-check the model ID.";
     case "unreachable":
       return "LLM server is unreachable — verify the server is running and the Base URL is correct.";
@@ -278,23 +249,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [tab, setTab] = useState<SettingsTab>("general");
 
-  // Studio-wide connection & credentials state
+  // Dynamic provider schemas & generic provider-keyed connection/credential state
+  const [providers, setProviders] = useState<ProviderMetadata[]>([]);
   const [studio, setStudio] = useState<StudioSettings | null>(null);
   const [loadingStudio, setLoadingStudio] = useState(false);
-  const [studioComfyUrl, setStudioComfyUrl] = useState("");
-  const [studioAllowedHosts, setStudioAllowedHosts] = useState("");
-  const [studioAuthType, setStudioAuthType] = useState<ComfyAuthType>("none");
-  const [studioComfyUser, setStudioComfyUser] = useState("");
-  const [studioComfyPassword, setStudioComfyPassword] = useState("");
-  const [clearComfyPassword, setClearComfyPassword] = useState(false);
-  const [studioComfyToken, setStudioComfyToken] = useState("");
-  const [clearComfyToken, setClearComfyToken] = useState(false);
-  const [studioComfyHeaderName, setStudioComfyHeaderName] = useState("X-API-Key");
-  const [studioComfyOrgKey, setStudioComfyOrgKey] = useState("");
-  const [clearComfyOrgKey, setClearComfyOrgKey] = useState(false);
+  const [mediaEngineId, setMediaEngineId] = useState("");
+  const [providerConfigs, setProviderConfigs] = useState<Record<string, Record<string, unknown>>>({});
+  const [providerSecrets, setProviderSecrets] = useState<Record<string, Record<string, string>>>({});
+  const [clearedSecrets, setClearedSecrets] = useState<Record<string, Record<string, boolean>>>({});
 
-  const [studioLlmProvider, setStudioLlmProvider] = useState<LlmProvider>("ollama");
-  const [studioLlmModel, setStudioLlmModel] = useState("gemma3:12b");
+  const [studioLlmProvider, setStudioLlmProvider] = useState<LlmProvider>("");
+  const [studioLlmModel, setStudioLlmModel] = useState("");
   const [studioLlmBaseUrl, setStudioLlmBaseUrl] = useState("");
   const [studioLlmStream, setStudioLlmStream] = useState(false);
   const [studioLlmMaxTokens, setStudioLlmMaxTokens] = useState<string>("");
@@ -307,22 +272,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [studioAudioLlmModel, setStudioAudioLlmModel] = useState("");
   const [studioAudioLlmBaseUrl, setStudioAudioLlmBaseUrl] = useState("");
   const [studioAudioLlmStream, setStudioAudioLlmStream] = useState(false);
-  const [anthropicKey, setAnthropicKey] = useState("");
-  const [clearAnthropicKey, setClearAnthropicKey] = useState(false);
-  const [openaiKey, setOpenaiKey] = useState("");
-  const [clearOpenaiKey, setClearOpenaiKey] = useState(false);
-  const [geminiKey, setGeminiKey] = useState("");
-  const [clearGeminiKey, setClearGeminiKey] = useState(false);
-  const [openaiCompatKey, setOpenaiCompatKey] = useState("");
-  const [clearOpenaiCompatKey, setClearOpenaiCompatKey] = useState(false);
   const [studioStillPriceUsd, setStudioStillPriceUsd] = useState("");
   const [studioVideoPricePerSecUsd, setStudioVideoPricePerSecUsd] = useState("");
-  const [studioWhisperModel, setStudioWhisperModel] = useState("");
 
   // Per-project engine & pipeline state
   const [draftDemoMode, setDraftDemoMode] = useState(true);
   const [draftComfyUrl, setDraftComfyUrl] = useState("");
-  const [draftLlmProvider, setDraftLlmProvider] = useState<LlmProvider>("ollama");
+  const [draftLlmProvider, setDraftLlmProvider] = useState<LlmProvider>("");
   const [draftLlmBaseUrl, setDraftLlmBaseUrl] = useState("");
   const [draftLlmEnabled, setDraftLlmEnabled] = useState(true);
 
@@ -391,20 +347,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     top: number;
   } | null>(null);
 
+  const llmProviders = providers.filter((p) => p.capability === "llm");
+  const mediaEngineProviders = providers.filter((p) => p.capability === "media_engine");
+  const transcriptionProviders = providers.filter((p) => p.capability === "transcription");
+
+  const llmMetaFor = (providerId: string): ProviderMetadata | undefined =>
+    llmProviders.find((p) => p.id === providerId);
+  const providerUsesBaseUrl = (providerId: string): boolean =>
+    Boolean(llmMetaFor(providerId)?.uses_base_url);
+  const providerSupportsStream = (providerId: string): boolean =>
+    Boolean(llmMetaFor(providerId)?.supports_streaming);
+  const modelPlaceholderFor = (providerId: string): string =>
+    llmMetaFor(providerId)?.model_placeholder || "model-id";
+
+  const updateProviderConfigField = (providerId: string, key: string, value: unknown) => {
+    setProviderConfigs((prev) => ({
+      ...prev,
+      [providerId]: { ...(prev[providerId] ?? {}), [key]: value },
+    }));
+  };
+
+  const updateProviderSecretField = (providerId: string, key: string, value: string) => {
+    setProviderSecrets((prev) => ({
+      ...prev,
+      [providerId]: { ...(prev[providerId] ?? {}), [key]: value },
+    }));
+  };
+
+  const toggleClearProviderSecret = (providerId: string, key: string) => {
+    setClearedSecrets((prev) => ({
+      ...prev,
+      [providerId]: { ...(prev[providerId] ?? {}), [key]: !prev[providerId]?.[key] },
+    }));
+  };
+
   const hydrateStudioDraft = (data: StudioSettings) => {
     setStudio(data);
-    setStudioComfyUrl(data.comfy_url ?? "");
-    setStudioAllowedHosts(data.allowed_comfy_hosts.join(", "));
-    setStudioAuthType(data.comfy_auth_type ?? "none");
-    setStudioComfyUser(data.comfy_username ?? "");
-    setStudioComfyHeaderName(data.comfy_header_name ?? "X-API-Key");
-    setStudioComfyPassword("");
-    setClearComfyPassword(false);
-    setStudioComfyToken("");
-    setClearComfyToken(false);
-    setStudioComfyOrgKey("");
-    setClearComfyOrgKey(false);
-    setStudioLlmProvider(data.llm_provider ?? "ollama");
+    setMediaEngineId(data.media_engine_id || "");
+    const clonedConfigs: Record<string, Record<string, unknown>> = {};
+    for (const [pid, cfg] of Object.entries(data.provider_configs ?? {})) {
+      clonedConfigs[pid] = { ...cfg };
+    }
+    setProviderConfigs(clonedConfigs);
+    setProviderSecrets({});
+    setClearedSecrets({});
+    setStudioLlmProvider(data.llm_provider ?? "");
     setStudioLlmModel(data.llm_model ?? "");
     setStudioLlmBaseUrl(data.llm_base_url ?? "");
     setStudioLlmStream(Boolean(data.llm_stream));
@@ -418,25 +405,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setStudioAudioLlmModel(data.audio_llm_model ?? "");
     setStudioAudioLlmBaseUrl(data.audio_llm_base_url ?? "");
     setStudioAudioLlmStream(Boolean(data.audio_llm_stream));
-    setAnthropicKey("");
-    setClearAnthropicKey(false);
-    setOpenaiKey("");
-    setClearOpenaiKey(false);
-    setGeminiKey("");
-    setClearGeminiKey(false);
-    setOpenaiCompatKey("");
-    setClearOpenaiCompatKey(false);
     setStudioStillPriceUsd(data.still_price_usd != null ? String(data.still_price_usd) : "");
     setStudioVideoPricePerSecUsd(
       data.video_price_per_second_usd != null ? String(data.video_price_per_second_usd) : ""
     );
-    setStudioWhisperModel(data.whisper_model ?? "");
   };
 
   const hydrateProjectDraft = (proj: ProjectDetail) => {
     setDraftDemoMode(proj.demo_mode);
     setDraftComfyUrl(proj.comfy_url || "");
-    setDraftLlmProvider(proj.llm_provider || "ollama");
+    setDraftLlmProvider(proj.llm_provider || "");
     setDraftLlmBaseUrl(proj.llm_base_url || "");
     setDraftLlmEnabled(proj.demo_mode ? true : Boolean(proj.llm_enabled ?? true));
     const ps = proj.pipeline_settings;
@@ -500,10 +478,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
     let canceled = false;
     setLoadingStudio(true);
-    api
-      .getStudioSettings()
-      .then((data) => {
-        if (!canceled) hydrateStudioDraft(data);
+    Promise.all([api.listProviders(), api.getStudioSettings()])
+      .then(([provList, data]) => {
+        if (!canceled) {
+          setProviders(provList);
+          hydrateStudioDraft(data);
+        }
       })
       .catch((err) => {
         if (!canceled) {
@@ -550,13 +530,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   if (!open) return null;
 
   const effectiveDemoMode = allowDemoMode && draftDemoMode;
-  const activeComfyUrl = studio !== null ? studioComfyUrl : draftComfyUrl;
+  const activeMediaProvider =
+    mediaEngineProviders.find((p) => p.id === mediaEngineId) ?? mediaEngineProviders[0];
+  const activeMediaId = activeMediaProvider?.id ?? mediaEngineId;
+  const studioMediaBaseUrl = String(providerConfigs[activeMediaId]?.base_url ?? "");
+  const activeComfyUrl = studio !== null ? studioMediaBaseUrl : draftComfyUrl;
   const activeLlmProvider = studio !== null ? studioLlmProvider : draftLlmProvider;
   const activeLlmBaseUrl = studio !== null ? studioLlmBaseUrl : draftLlmBaseUrl;
   const activeLlmEnabled = effectiveDemoMode ? false : studio !== null ? true : draftLlmEnabled;
 
-  const isLocal = isLocalComfyUrl(activeComfyUrl);
-  const isCloudLlm = !effectiveDemoMode && activeLlmEnabled && activeLlmProvider !== "ollama";
+  const isLocal = isLocalServerUrl(activeComfyUrl);
+  const activeLlmMeta = llmMetaFor(activeLlmProvider);
+  const isCloudLlm = !effectiveDemoMode && activeLlmEnabled && !activeLlmMeta?.is_local;
   const detectedSetupLabel = effectiveDemoMode
     ? "Local Demo Mode"
     : !isLocal && isCloudLlm
@@ -600,17 +585,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const buildStudioUpdatePayload = (): UpdateStudioSettingsRequest => {
-    const hosts = studioAllowedHosts
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const normalizedConfigs: Record<string, Record<string, unknown>> = {};
+    for (const prov of providers) {
+      const rawCfg = providerConfigs[prov.id];
+      if (!rawCfg) continue;
+      const outCfg: Record<string, unknown> = {};
+      for (const field of prov.config_fields) {
+        if (field.field_type === "secret") continue;
+        if (!(field.key in rawCfg)) continue;
+        const val = rawCfg[field.key];
+        if (field.field_type === "string_list") {
+          const items = Array.isArray(val)
+            ? val.map((s) => String(s).trim()).filter(Boolean)
+            : String(val ?? "")
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+          outCfg[field.key] = items;
+        } else {
+          outCfg[field.key] = typeof val === "string" ? val.trim() : val;
+        }
+      }
+      if (Object.keys(outCfg).length > 0) {
+        normalizedConfigs[prov.id] = outCfg;
+      }
+    }
+
+    const normalizedSecrets: Record<string, Record<string, string>> = {};
+    for (const prov of providers) {
+      const secDraft = providerSecrets[prov.id] ?? {};
+      const clrDraft = clearedSecrets[prov.id] ?? {};
+      const outSec: Record<string, string> = {};
+      for (const field of prov.config_fields) {
+        if (field.field_type !== "secret") continue;
+        if (clrDraft[field.key]) {
+          outSec[field.key] = "";
+        } else if (secDraft[field.key]?.trim()) {
+          outSec[field.key] = secDraft[field.key].trim();
+        }
+      }
+      if (Object.keys(outSec).length > 0) {
+        normalizedSecrets[prov.id] = outSec;
+      }
+    }
+
     const payload: UpdateStudioSettingsRequest = {
-      comfy_url: studioComfyUrl.trim() || "",
-      allowed_comfy_hosts: hosts,
-      comfy_auth_type: studioAuthType,
-      comfy_username: studioComfyUser.trim() || "",
-      comfy_header_name: studioAuthType === "header" ? studioComfyHeaderName.trim() || "" : undefined,
-      llm_provider: studioLlmProvider,
+      media_engine_id: activeMediaId || undefined,
+      provider_configs: normalizedConfigs,
+      provider_secrets: normalizedSecrets,
+      llm_provider: studioLlmProvider || undefined,
       llm_model: studioLlmModel.trim() || "",
       llm_base_url: providerUsesBaseUrl(studioLlmProvider) ? studioLlmBaseUrl.trim() || "" : "",
       llm_stream: providerSupportsStream(studioLlmProvider) ? studioLlmStream : false,
@@ -641,26 +664,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           }
         : {}),
     };
-    if (clearComfyPassword) payload.comfy_password = "";
-    else if (studioComfyPassword.trim()) payload.comfy_password = studioComfyPassword.trim();
-
-    if (clearComfyToken) payload.comfy_token = "";
-    else if (studioComfyToken.trim()) payload.comfy_token = studioComfyToken.trim();
-
-    if (clearComfyOrgKey) payload.comfy_org_api_key = "";
-    else if (studioComfyOrgKey.trim()) payload.comfy_org_api_key = studioComfyOrgKey.trim();
-
-    if (clearAnthropicKey) payload.anthropic_api_key = "";
-    else if (anthropicKey.trim()) payload.anthropic_api_key = anthropicKey.trim();
-
-    if (clearOpenaiKey) payload.openai_api_key = "";
-    else if (openaiKey.trim()) payload.openai_api_key = openaiKey.trim();
-
-    if (clearGeminiKey) payload.gemini_api_key = "";
-    else if (geminiKey.trim()) payload.gemini_api_key = geminiKey.trim();
-
-    if (clearOpenaiCompatKey) payload.openai_compatible_api_key = "";
-    else if (openaiCompatKey.trim()) payload.openai_compatible_api_key = openaiCompatKey.trim();
 
     const parsedStillPrice = parseOptionalNumber(studioStillPriceUsd, "Cost per still (USD)");
     if (parsedStillPrice !== null && parsedStillPrice < 0) {
@@ -675,8 +678,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
     payload.still_price_usd = parsedStillPrice;
     payload.video_price_per_second_usd = parsedVideoPrice;
-    payload.whisper_model = (studioWhisperModel ||
-      "") as UpdateStudioSettingsRequest["whisper_model"];
 
     return payload;
   };
@@ -686,27 +687,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setError(null);
     try {
       let probeComfyUrl: string | undefined;
-      let probeOllamaUrl: string | undefined;
+      let probeLocalLlmUrl: string | undefined;
       if (tab === "general" && studio !== null) {
-        // Persist Studio connection/auth settings first so diagnostics test the exact values entered.
         const updated = await api.updateStudioSettings(buildStudioUpdatePayload());
         hydrateStudioDraft(updated);
-        probeComfyUrl = updated.comfy_url || undefined;
-        probeOllamaUrl =
-          updated.llm_provider === "ollama" && updated.llm_base_url
+        const updatedMediaId = updated.media_engine_id || activeMediaId;
+        const updatedMediaUrl = String(updated.provider_configs?.[updatedMediaId]?.base_url ?? "");
+        probeComfyUrl = updatedMediaUrl || undefined;
+        probeLocalLlmUrl =
+          llmMetaFor(updated.llm_provider)?.is_local && updated.llm_base_url
             ? updated.llm_base_url
             : undefined;
       } else {
         probeComfyUrl =
           !effectiveDemoMode && activeComfyUrl.trim() ? activeComfyUrl.trim() : undefined;
-        probeOllamaUrl =
-          !effectiveDemoMode && activeLlmProvider === "ollama" && activeLlmBaseUrl.trim()
+        probeLocalLlmUrl =
+          !effectiveDemoMode && llmMetaFor(activeLlmProvider)?.is_local && activeLlmBaseUrl.trim()
             ? activeLlmBaseUrl.trim()
             : undefined;
       }
       const report = await api.getEnvironment({
         comfy_url: probeComfyUrl,
-        ollama_url: probeOllamaUrl,
+        ollama_url: probeLocalLlmUrl,
       });
       setEnvReport(report);
     } catch (err) {
@@ -717,11 +719,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const activeDraftApiKeyForProvider = (provider: LlmProvider): string | undefined => {
-    if (provider === "anthropic" && anthropicKey.trim()) return anthropicKey.trim();
-    if (provider === "openai" && openaiKey.trim()) return openaiKey.trim();
-    if (provider === "gemini" && geminiKey.trim()) return geminiKey.trim();
-    if (provider === "openai_compatible" && openaiCompatKey.trim()) return openaiCompatKey.trim();
-    return undefined;
+    const val = providerSecrets[provider]?.api_key?.trim();
+    return val || undefined;
   };
 
   const handleCheckWiring = async () => {
@@ -732,7 +731,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const report = await api.checkComfyWiring(project.id);
       setWiringReport(report);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "ComfyUI workflow wiring check failed");
+      setError(err instanceof Error ? err.message : "Workflow wiring check failed");
     } finally {
       setCheckingWiring(false);
     }
@@ -784,26 +783,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handlePullOllamaModel = async (modelName: string) => {
+  const handleRunProviderAction = async (
+    providerId: string,
+    actionId: string,
+    modelName: string
+  ) => {
     setPullingModel(true);
     setError(null);
     setPullNotice(null);
     try {
       const baseUrl = (lastTestedLlmTarget?.baseUrl ?? studioLlmBaseUrl).trim();
-      const res = await api.pullOllamaModel({
-        model: modelName,
+      const res = await api.runProviderAction(providerId, actionId, {
+        payload: { model: modelName },
         base_url: baseUrl || undefined,
       });
       if (res.ok) {
-        const notice = res.detail || `Pulled '${res.model}'.`;
+        const notice = res.detail || `Completed '${actionId}' for '${modelName}'.`;
         setPullNotice(`${notice} Re-testing LLM...`);
         await handleTestLlm(lastTestedLlmTarget ?? undefined);
         setPullNotice(notice);
       } else {
-        setError(res.detail || `Failed to pull '${res.model}'.`);
+        setError(res.detail || `Action '${actionId}' failed for '${modelName}'.`);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Ollama model pull failed");
+      setError(err instanceof Error ? err.message : "Provider action failed");
     } finally {
       setPullingModel(false);
     }
@@ -826,7 +829,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             ? { demo_mode: true, llm_enabled: false, auto_optimize: false }
             : {
                 demo_mode: false,
-                comfy_url: studioComfyUrl.trim() || undefined,
+                comfy_url: studioMediaBaseUrl.trim() || undefined,
                 llm_provider: studioLlmProvider,
                 llm_model: studioLlmModel.trim() || undefined,
                 llm_base_url: providerUsesBaseUrl(studioLlmProvider) ? studioLlmBaseUrl.trim() : "",
@@ -922,7 +925,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     studioQcLlmProvider,
                     studioQcLlmModel,
                     studioQcLlmBaseUrl,
-                    studioQcLlmStream
+                    studioQcLlmStream,
+                    llmMetaFor(studioQcLlmProvider)
                   ),
                   audio_listen: studioAudioListen,
                   ...(studioAudioListen !== "never"
@@ -931,7 +935,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           studioAudioLlmProvider,
                           studioAudioLlmModel,
                           studioAudioLlmBaseUrl,
-                          studioAudioLlmStream
+                          studioAudioLlmStream,
+                          llmMetaFor(studioAudioLlmProvider)
                         ),
                       }
                     : {}),
@@ -992,63 +997,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       top = Math.max(12, window.innerHeight - popH - 12);
     }
     setActiveHelp({ key, left, top });
-  };
-
-  const renderSecretInput = (opts: {
-    label: string;
-    placeholder: string;
-    value: string;
-    onChange: (val: string) => void;
-    saved: boolean;
-    envSet?: boolean;
-    cleared: boolean;
-    onToggleClear: () => void;
-    hint?: string;
-  }) => {
-    const isActive = (opts.saved && !opts.cleared) || Boolean(opts.envSet);
-    return (
-      <div className="space-y-1">
-        <div className="flex items-center justify-between gap-2">
-          <label className="text-[11px] font-medium text-[#E6DFD3]">{opts.label}</label>
-          <div className="flex items-center gap-1.5">
-            {opts.cleared ? (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#E5534B]/15 text-[#F6A6A1]">
-                Will clear on save
-              </span>
-            ) : opts.saved ? (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#2DD4BF]/15 text-[#2DD4BF]">
-                Saved
-              </span>
-            ) : opts.envSet ? (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#3B82F6]/15 text-[#93C5FD]">
-                Set via env
-              </span>
-            ) : (
-              <span className="text-[10px] text-[#7D766D]">Not set</span>
-            )}
-            {opts.saved && (
-              <button
-                type="button"
-                onClick={opts.onToggleClear}
-                className="text-[10px] text-[#A8A095] hover:text-[#F6A6A1] underline cursor-pointer"
-              >
-                {opts.cleared ? "Undo" : "Clear"}
-              </button>
-            )}
-          </div>
-        </div>
-        <input
-          type="password"
-          autoComplete="new-password"
-          value={opts.value}
-          disabled={opts.cleared}
-          onChange={(e) => opts.onChange(e.target.value)}
-          placeholder={isActive ? "•••••••• (replace)" : opts.placeholder}
-          className="w-full px-3 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] font-mono placeholder-[#6E685F] focus:outline-none focus:border-[#1FB6A6] disabled:opacity-45"
-        />
-        {opts.hint && <p className="text-[10px] text-[#8E877D]">{opts.hint}</p>}
-      </div>
-    );
   };
 
   const renderToggleRow = (
@@ -1136,16 +1084,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onChange={(e) => {
               const next = e.target.value as LlmProvider | "";
               opts.onProviderChange(next);
-              opts.onModelChange(next ? defaultModelForProvider(next) : "");
+              opts.onModelChange("");
               if (!next || !providerUsesBaseUrl(next)) opts.onBaseUrlChange("");
               if (!next || !providerSupportsStream(next)) opts.onStreamChange(false);
             }}
             className="w-full px-2.5 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] focus:outline-none focus:border-[#1FB6A6]"
           >
             <option value="">{opts.inheritLabel}</option>
-            {LLM_PROVIDERS.map((p) => (
-              <option key={p.value} value={p.value}>
-                {p.label}
+            {llmProviders.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.display_name}
               </option>
             ))}
           </select>
@@ -1168,7 +1116,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <label className="block text-[11px] font-medium text-[#E6DFD3] mb-1">
             Base URL{" "}
             <span className="text-[#8E877D]">
-              {opts.provider === "openai_compatible" ? "(required)" : "(optional)"}
+              {llmMetaFor(opts.provider)?.requires_base_url ? "(required)" : "(optional)"}
             </span>
           </label>
           <input
@@ -1176,7 +1124,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             value={opts.baseUrl}
             onChange={(e) => opts.onBaseUrlChange(e.target.value)}
             placeholder={
-              opts.provider === "ollama" ? "http://127.0.0.1:11434" : "http://127.0.0.1:1234/v1"
+              llmMetaFor(opts.provider)?.default_base_url_placeholder || "http://127.0.0.1:1234/v1"
             }
             className="w-full px-3 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] font-mono placeholder-[#6E685F] focus:outline-none focus:border-[#1FB6A6]"
           />
@@ -1215,7 +1163,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={handleCheckEnvironment}
             className="text-xs font-semibold text-[#2DD4BF] hover:text-[#6CE5D7] cursor-pointer disabled:opacity-50"
           >
-            {checkingEnv ? "Checking..." : "Test ComfyUI & Env"}
+            {checkingEnv ? "Checking..." : "Test Render Engine & Env"}
           </button>
           {project && (
             <button
@@ -1246,13 +1194,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </span>
             </div>
             <div className="p-2 rounded-lg bg-[#1D1B18] border border-[#2E2B26] flex items-center justify-between">
-              <span className="text-[#A8A095]">Ollama</span>
+              <span className="text-[#A8A095]">Local LLM</span>
               <span className={envReport.ollama.reachable ? "text-[#2DD4BF]" : "text-[#7D766D]"}>
                 {envReport.ollama.reachable ? `${envReport.ollama.models.length} mdl` : "Offline"}
               </span>
             </div>
             <div className="p-2 rounded-lg bg-[#1D1B18] border border-[#2E2B26] flex items-center justify-between">
-              <span className="text-[#A8A095]">ComfyUI</span>
+              <span className="text-[#A8A095]">Render Engine</span>
               <span className={envReport.comfy.reachable ? "text-[#2DD4BF]" : "text-[#E5534B]"}>
                 {envReport.comfy.reachable
                   ? envReport.comfy.vram_free_gb != null
@@ -1269,7 +1217,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
           {!envReport.comfy.reachable && envReport.comfy.error && (
             <div className="text-[11px] text-[#F6A6A1] bg-[#E5534B]/10 border border-[#E5534B]/30 rounded-lg px-2.5 py-1.5">
-              ComfyUI: {envReport.comfy.error}
+              Render Engine: {envReport.comfy.error}
             </div>
           )}
           {envReport.available_encoders && envReport.available_encoders.length > 0 && (
@@ -1288,7 +1236,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
       ) : (
         <p className="text-[11px] text-[#A8A095]">
-          Probes FFmpeg, Ollama, authenticated ComfyUI VRAM, and verifies LLM JSON + vision support.
+          Probes FFmpeg, local LLM server, authenticated render engine VRAM, and verifies LLM JSON + vision support.
         </p>
       )}
 
@@ -1302,7 +1250,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         >
           <div className="flex items-center justify-between gap-2 font-semibold">
             <span>
-              Workflow Wiring ({wiringReport.reachable ? "ComfyUI Online" : "ComfyUI Offline"}
+              Workflow Wiring ({wiringReport.reachable ? "Engine Online" : "Engine Offline"}
               {wiringReport.node_count != null ? ` · ${wiringReport.node_count} nodes` : ""})
             </span>
             <span>{wiringReport.ok ? "All Ready" : "Needs Attention"}</span>
@@ -1327,7 +1275,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
           {wiringReport.comfy_error && (
-            <div className="text-[#F6A6A1]">ComfyUI: {wiringReport.comfy_error}</div>
+            <div className="text-[#F6A6A1]">Render Engine: {wiringReport.comfy_error}</div>
           )}
           {wiringReport.issues.map((issue, idx) => (
             <div key={`${issue.label}-${idx}`} className="text-[#F6A6A1]">
@@ -1337,54 +1285,67 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
       )}
 
-      {llmTestResult && (
-        <div
-          className={`p-2.5 rounded-lg border text-[11px] space-y-1 ${
-            llmTestResult.ok
-              ? "bg-[#2DD4BF]/10 border-[#2DD4BF]/35 text-[#CCFBF1]"
-              : "bg-[#E5534B]/10 border-[#E5534B]/35 text-[#F6A6A1]"
-          }`}
-        >
-          <div className="flex items-center justify-between font-semibold">
-            <span className="flex items-center gap-1.5">
-              {llmTestResult.ok && <CheckCircle2 className="w-3.5 h-3.5 text-[#2DD4BF]" />}
-              LLM ({llmTestResult.provider} / {llmTestResult.model || "default"})
-            </span>
-            <span>
-              JSON: {llmTestResult.json_ok ? `OK (${llmTestResult.json_seconds}s)` : "Failed"} ·
-              Vision: {llmTestResult.vision}
-            </span>
-          </div>
-          {llmTestResult.json_detail && <div>JSON: {llmTestResult.json_detail}</div>}
-          {llmErrorHint(llmTestResult.json_error_kind, llmTestResult.provider) && (
-            <div className="text-[#FDE68A]">
-              {llmErrorHint(llmTestResult.json_error_kind, llmTestResult.provider)}
+      {llmTestResult && (() => {
+        const testedMeta = llmMetaFor(llmTestResult.provider);
+        const pullAction = testedMeta?.actions?.find((a) => a.id === "pull_model");
+        const hasPullAction = Boolean(pullAction);
+        return (
+          <div
+            className={`p-2.5 rounded-lg border text-[11px] space-y-1 ${
+              llmTestResult.ok
+                ? "bg-[#2DD4BF]/10 border-[#2DD4BF]/35 text-[#CCFBF1]"
+                : "bg-[#E5534B]/10 border-[#E5534B]/35 text-[#F6A6A1]"
+            }`}
+          >
+            <div className="flex items-center justify-between font-semibold">
+              <span className="flex items-center gap-1.5">
+                {llmTestResult.ok && <CheckCircle2 className="w-3.5 h-3.5 text-[#2DD4BF]" />}
+                LLM ({testedMeta?.display_name ?? llmTestResult.provider} / {llmTestResult.model || "default"})
+              </span>
+              <span>
+                JSON: {llmTestResult.json_ok ? `OK (${llmTestResult.json_seconds}s)` : "Failed"} ·
+                Vision: {llmTestResult.vision}
+              </span>
             </div>
-          )}
-          {llmTestResult.vision_detail && <div>Vision: {llmTestResult.vision_detail}</div>}
-          {llmErrorHint(llmTestResult.vision_error_kind, llmTestResult.provider) && (
-            <div className="text-[#FDE68A]">
-              {llmErrorHint(llmTestResult.vision_error_kind, llmTestResult.provider)}
-            </div>
-          )}
-          {!llmTestResult.ok &&
-            llmTestResult.provider === "ollama" &&
-            llmTestResult.json_error_kind === "not_found" &&
-            llmTestResult.model && (
-              <div className="pt-1">
-                <button
-                  type="button"
-                  disabled={pullingModel}
-                  onClick={() => void handlePullOllamaModel(llmTestResult.model)}
-                  className="px-2.5 py-1 rounded-lg bg-[#26231F] hover:bg-[#332F29] border border-[#60A5FA]/50 text-[#BFDBFE] font-semibold text-[11px] cursor-pointer disabled:opacity-50"
-                >
-                  {pullingModel ? `Pulling ${llmTestResult.model}...` : `Pull ${llmTestResult.model}`}
-                </button>
+            {llmTestResult.json_detail && <div>JSON: {llmTestResult.json_detail}</div>}
+            {llmErrorHint(llmTestResult.json_error_kind, hasPullAction) && (
+              <div className="text-[#FDE68A]">
+                {llmErrorHint(llmTestResult.json_error_kind, hasPullAction)}
               </div>
             )}
-          {pullNotice && <div className="text-[#2DD4BF]">{pullNotice}</div>}
-        </div>
-      )}
+            {llmTestResult.vision_detail && <div>Vision: {llmTestResult.vision_detail}</div>}
+            {llmErrorHint(llmTestResult.vision_error_kind, hasPullAction) && (
+              <div className="text-[#FDE68A]">
+                {llmErrorHint(llmTestResult.vision_error_kind, hasPullAction)}
+              </div>
+            )}
+            {!llmTestResult.ok &&
+              pullAction &&
+              llmTestResult.json_error_kind === "not_found" &&
+              llmTestResult.model && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    disabled={pullingModel}
+                    onClick={() =>
+                      void handleRunProviderAction(
+                        llmTestResult.provider,
+                        pullAction.id,
+                        llmTestResult.model
+                      )
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-[#26231F] hover:bg-[#332F29] border border-[#60A5FA]/50 text-[#BFDBFE] font-semibold text-[11px] cursor-pointer disabled:opacity-50"
+                  >
+                    {pullingModel
+                      ? `${pullAction.label} (${llmTestResult.model})...`
+                      : `${pullAction.label}: ${llmTestResult.model}`}
+                  </button>
+                </div>
+              )}
+            {pullNotice && <div className="text-[#2DD4BF]">{pullNotice}</div>}
+          </div>
+        );
+      })()}
     </div>
   );
 
@@ -1417,7 +1378,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </div>
             <p className="text-[11px] text-[#A8A095] mt-0.5">
-              Configure ComfyUI servers, authentication, LLM providers, API keys, and pipeline
+              Configure render servers, authentication, LLM providers, API keys, and pipeline
               tuning.
             </p>
           </div>
@@ -1504,9 +1465,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         aria-pressed={!draftDemoMode}
                         onClick={() => {
                           if (draftDemoMode) {
-                            const nextComfy = studioComfyUrl.trim() || studio?.comfy_url || "";
-                            if (nextComfy) {
-                              setDraftDedupUploads(!isLocalComfyUrl(nextComfy));
+                            const savedMediaUrl = String(
+                              studio?.provider_configs?.[activeMediaId]?.base_url ?? ""
+                            );
+                            const nextUrl = studioMediaBaseUrl.trim() || savedMediaUrl.trim();
+                            if (nextUrl) {
+                              setDraftDedupUploads(!isLocalServerUrl(nextUrl));
                             }
                           }
                           setDraftDemoMode(false);
@@ -1519,148 +1483,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       >
                         <div className="font-semibold">Live GPU Mode</div>
                         <div className="text-[11px] text-[#A8A095] mt-0.5">
-                          Uses ComfyUI &amp; LLM settings below
+                          Uses Render Engine &amp; LLM settings below
                         </div>
                       </button>
                     </div>
                   </div>
                 )}
 
-                {/* ComfyUI Server & Auth */}
-                <div className="p-4 rounded-xl bg-[#161412] border border-[#2E2B26] space-y-3">
-                  <div className="flex items-center gap-2 text-[#F0A500] font-semibold">
-                    <Server className="w-3.5 h-3.5" />
-                    <span>ComfyUI Server &amp; Authentication</span>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#E6DFD3] mb-1">
-                      Default ComfyUI Server URL
-                    </label>
-                    <input
-                      type="url"
-                      value={studioComfyUrl}
-                      onChange={(e) => setStudioComfyUrl(e.target.value)}
-                      placeholder="http://127.0.0.1:8188 (or LAN / cloud HTTPS URL)"
-                      className="w-full px-3 py-2 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] font-mono placeholder-[#6E685F] focus:outline-none focus:border-[#1FB6A6]"
+                {/* Schema-driven Media Engine Server & Auth */}
+                {activeMediaProvider && (
+                  <div className="p-4 rounded-xl bg-[#161412] border border-[#2E2B26] space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-[#F0A500] font-semibold">
+                        <Server className="w-3.5 h-3.5" />
+                        <span>{activeMediaProvider.display_name} &amp; Authentication</span>
+                      </div>
+                      {mediaEngineProviders.length > 1 && (
+                        <select
+                          aria-label="Media Engine Provider"
+                          value={activeMediaId}
+                          onChange={(e) => setMediaEngineId(e.target.value)}
+                          className="px-2 py-1 bg-[#12110F] border border-[#3A3630] rounded-lg text-[11px] text-[#F4EFE6]"
+                        >
+                          {mediaEngineProviders.map((mp) => (
+                            <option key={mp.id} value={mp.id}>
+                              {mp.display_name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                    <DynamicProviderForm
+                      provider={activeMediaProvider}
+                      config={providerConfigs[activeMediaProvider.id] ?? {}}
+                      secrets={providerSecrets[activeMediaProvider.id] ?? {}}
+                      clearedSecrets={clearedSecrets[activeMediaProvider.id] ?? {}}
+                      hasSecrets={studio?.has_secrets?.[activeMediaProvider.id] ?? {}}
+                      envSecrets={studio?.env_secrets?.[activeMediaProvider.id] ?? {}}
+                      onConfigChange={(key, val) =>
+                        updateProviderConfigField(activeMediaProvider.id, key, val)
+                      }
+                      onSecretChange={(key, val) =>
+                        updateProviderSecretField(activeMediaProvider.id, key, val)
+                      }
+                      onToggleClearSecret={(key) =>
+                        toggleClearProviderSecret(activeMediaProvider.id, key)
+                      }
                     />
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#E6DFD3] mb-1">
-                      Allowed LAN / Remote Hosts (comma-separated)
-                    </label>
-                    <input
-                      type="text"
-                      value={studioAllowedHosts}
-                      onChange={(e) => setStudioAllowedHosts(e.target.value)}
-                      placeholder="192.168.1.50, .ts.net, host.docker.internal"
-                      className="w-full px-3 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] font-mono placeholder-[#6E685F] focus:outline-none focus:border-[#1FB6A6]"
-                    />
-                    <p className="text-[10px] text-[#8E877D] mt-1">
-                      Add private LAN or Tailscale IPs/domains here so you don&apos;t need{" "}
-                      <code>SONGFILM_ALLOWED_COMFY_HOSTS</code>. Always allowed:{" "}
-                      {(studio?.env_allowed_comfy_hosts ?? ["127.0.0.1", "localhost"]).join(", ")}.
+                    <p className="text-[10px] text-[#8E877D]">
+                      Always allowed hosts:{" "}
+                      {(studio?.env_allowed_hosts ?? ["127.0.0.1", "localhost"]).join(", ")}.
                     </p>
                   </div>
+                )}
 
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#E6DFD3] mb-1">
-                      Server Authentication
-                    </label>
-                    <select
-                      value={studioAuthType}
-                      onChange={(e) => setStudioAuthType(e.target.value as ComfyAuthType)}
-                      className="w-full px-2.5 py-2 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] focus:outline-none focus:border-[#1FB6A6]"
-                    >
-                      {COMFY_AUTH_TYPES.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {studioAuthType === "basic" && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="block text-[11px] font-medium text-[#E6DFD3] mb-1">
-                          Username
-                        </label>
-                        <input
-                          type="text"
-                          autoComplete="username"
-                          value={studioComfyUser}
-                          onChange={(e) => setStudioComfyUser(e.target.value)}
-                          placeholder="comfy"
-                          className="w-full px-3 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] font-mono placeholder-[#6E685F] focus:outline-none focus:border-[#1FB6A6]"
-                        />
-                      </div>
-                      {renderSecretInput({
-                        label: "Password",
-                        placeholder: "Server password",
-                        value: studioComfyPassword,
-                        onChange: setStudioComfyPassword,
-                        saved: Boolean(studio?.has_comfy_password),
-                        cleared: clearComfyPassword,
-                        onToggleClear: () => setClearComfyPassword((v) => !v),
-                      })}
-                    </div>
-                  )}
-
-                  {studioAuthType === "bearer" &&
-                    renderSecretInput({
-                      label: "Bearer Token",
-                      placeholder: "eyJ... or proxy token",
-                      value: studioComfyToken,
-                      onChange: setStudioComfyToken,
-                      saved: Boolean(studio?.has_comfy_token),
-                      cleared: clearComfyToken,
-                      onToggleClear: () => setClearComfyToken((v) => !v),
-                    })}
-
-                  {studioAuthType === "header" && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="block text-[11px] font-medium text-[#E6DFD3] mb-1">
-                          Header Name
-                        </label>
-                        <input
-                          type="text"
-                          value={studioComfyHeaderName}
-                          onChange={(e) => setStudioComfyHeaderName(e.target.value)}
-                          placeholder="X-API-Key"
-                          className="w-full px-3 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] font-mono placeholder-[#6E685F] focus:outline-none focus:border-[#1FB6A6]"
-                        />
-                      </div>
-                      {renderSecretInput({
-                        label: "Header Value / Key",
-                        placeholder: "API key value",
-                        value: studioComfyToken,
-                        onChange: setStudioComfyToken,
-                        saved: Boolean(studio?.has_comfy_token),
-                        cleared: clearComfyToken,
-                        onToggleClear: () => setClearComfyToken((v) => !v),
-                      })}
-                    </div>
-                  )}
-
-                  <div className="pt-1 border-t border-[#2E2B26]">
-                    {renderSecretInput({
-                      label: "Comfy.org API Key (Optional — Paid Cloud API Nodes)",
-                      placeholder: "comfyui-...",
-                      value: studioComfyOrgKey,
-                      onChange: setStudioComfyOrgKey,
-                      saved: Boolean(studio?.has_comfy_org_api_key),
-                      envSet: Boolean(studio?.env_comfy_org_api_key),
-                      cleared: clearComfyOrgKey,
-                      onToggleClear: () => setClearComfyOrgKey((v) => !v),
-                      hint: "Forwarded in POST /prompt extra_data.api_key_comfy_org for ComfyUI API nodes (Kling, Veo, Nano Banana, Seedance, etc.).",
-                    })}
-                  </div>
-                </div>
-
-                {/* LLM Defaults & API Keys */}
+                {/* Schema-driven LLM Defaults & BYOK Provider Keys */}
                 <div className="p-4 rounded-xl bg-[#161412] border border-[#2E2B26] space-y-3">
                   <div className="flex items-center gap-2 text-[#2DD4BF] font-semibold">
                     <KeyRound className="w-3.5 h-3.5" />
@@ -1677,13 +1554,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onChange={(e) => {
                           const next = e.target.value as LlmProvider;
                           setStudioLlmProvider(next);
-                          setStudioLlmModel(defaultModelForProvider(next));
+                          setStudioLlmModel("");
                         }}
                         className="w-full px-2.5 py-2 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] focus:outline-none focus:border-[#1FB6A6]"
                       >
-                        {LLM_PROVIDERS.map((p) => (
-                          <option key={p.value} value={p.value}>
-                            {p.label}
+                        {llmProviders.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.display_name}
                           </option>
                         ))}
                       </select>
@@ -1707,9 +1584,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <label className="block text-[11px] font-medium text-[#E6DFD3] mb-1">
                         LLM Server Base URL{" "}
                         <span className="text-[#8E877D]">
-                          {studioLlmProvider === "openai_compatible"
+                          {llmMetaFor(studioLlmProvider)?.requires_base_url
                             ? "(required)"
-                            : "(optional — defaults to http://127.0.0.1:11434)"}
+                            : `(optional — defaults to ${llmMetaFor(studioLlmProvider)?.default_base_url_placeholder || "local server"})`}
                         </span>
                       </label>
                       <input
@@ -1717,9 +1594,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         value={studioLlmBaseUrl}
                         onChange={(e) => setStudioLlmBaseUrl(e.target.value)}
                         placeholder={
-                          studioLlmProvider === "ollama"
-                            ? "http://127.0.0.1:11434"
-                            : "http://127.0.0.1:1234/v1"
+                          llmMetaFor(studioLlmProvider)?.default_base_url_placeholder ||
+                          "http://127.0.0.1:1234/v1"
                         }
                         className="w-full px-3 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-xl text-xs text-[#F4EFE6] font-mono placeholder-[#6E685F] focus:outline-none focus:border-[#1FB6A6]"
                       />
@@ -1765,7 +1641,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span>
                         <strong>Stream Responses (SSE)</strong>{" "}
                         <span className="text-[#8E877D]">
-                          — prevents Cloudflare / proxy 100s timeouts on long planning replies
+                          — prevents proxy 100s timeouts on long planning replies
                         </span>
                       </span>
                     </label>
@@ -1806,16 +1682,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </select>
                       </div>
                       <p className="text-[10px] text-[#8E877D]">
-                        When enabled, runs 1 native MP3 listening call (using Audio LLM or Gemini
-                        Vision QC LLM) so text-only planners hear groove, timbre &amp; delivery.
+                        When enabled, runs 1 native audio listening call (using an audio-capable
+                        provider) so text-only planners hear groove, timbre &amp; delivery.
                       </p>
                     </div>
                     {studioAudioListen !== "never" &&
                       renderAuxLlmFields({
                         title: "Audio Listening LLM Override (Optional)",
                         subtitle:
-                          "Audio-capable model (e.g. Gemini) for the listening pass. Defaults to Vision QC LLM when Gemini.",
-                        inheritLabel: "Auto (use Gemini QC LLM if set)",
+                          "Audio-capable model for the listening pass. Defaults to an audio-capable QC LLM if configured.",
+                        inheritLabel: "Auto (use audio-capable QC LLM if set)",
                         provider: studioAudioLlmProvider,
                         onProviderChange: setStudioAudioLlmProvider,
                         model: studioAudioLlmModel,
@@ -1829,60 +1705,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
 
                   {(() => {
-                    const activeCloudProviders = Array.from(
+                    const activeProviderIds = Array.from(
                       new Set(
                         [studioLlmProvider, studioQcLlmProvider, studioAudioLlmProvider].filter(
-                          (p): p is LlmProvider => Boolean(p) && p !== "ollama"
+                          (p): p is LlmProvider => Boolean(p)
                         )
                       )
                     );
-                    if (activeCloudProviders.length === 0) return null;
+                    const activeWithFields = activeProviderIds
+                      .map((id) => llmMetaFor(id))
+                      .filter(
+                        (meta): meta is ProviderMetadata =>
+                          Boolean(meta && meta.config_fields.length > 0)
+                      );
+                    if (activeWithFields.length === 0) return null;
                     return (
                       <div className="pt-2 border-t border-[#2E2B26] space-y-2.5">
-                        {activeCloudProviders.includes("anthropic") &&
-                          renderSecretInput({
-                            label: "Anthropic API Key",
-                            placeholder: "sk-ant-...",
-                            value: anthropicKey,
-                            onChange: setAnthropicKey,
-                            saved: Boolean(studio?.has_anthropic_api_key),
-                            envSet: Boolean(studio?.env_anthropic_api_key),
-                            cleared: clearAnthropicKey,
-                            onToggleClear: () => setClearAnthropicKey((v) => !v),
-                          })}
-                        {activeCloudProviders.includes("openai") &&
-                          renderSecretInput({
-                            label: "OpenAI API Key",
-                            placeholder: "sk-...",
-                            value: openaiKey,
-                            onChange: setOpenaiKey,
-                            saved: Boolean(studio?.has_openai_api_key),
-                            envSet: Boolean(studio?.env_openai_api_key),
-                            cleared: clearOpenaiKey,
-                            onToggleClear: () => setClearOpenaiKey((v) => !v),
-                          })}
-                        {activeCloudProviders.includes("gemini") &&
-                          renderSecretInput({
-                            label: "Google Gemini API Key",
-                            placeholder: "AIza...",
-                            value: geminiKey,
-                            onChange: setGeminiKey,
-                            saved: Boolean(studio?.has_gemini_api_key),
-                            envSet: Boolean(studio?.env_gemini_api_key),
-                            cleared: clearGeminiKey,
-                            onToggleClear: () => setClearGeminiKey((v) => !v),
-                          })}
-                        {activeCloudProviders.includes("openai_compatible") &&
-                          renderSecretInput({
-                            label: "OpenAI-Compatible API Key",
-                            placeholder: "Optional server / OpenRouter key",
-                            value: openaiCompatKey,
-                            onChange: setOpenaiCompatKey,
-                            saved: Boolean(studio?.has_openai_compatible_api_key),
-                            envSet: Boolean(studio?.env_openai_compatible_api_key),
-                            cleared: clearOpenaiCompatKey,
-                            onToggleClear: () => setClearOpenaiCompatKey((v) => !v),
-                          })}
+                        {activeWithFields.map((provMeta) => (
+                          <DynamicProviderForm
+                            key={provMeta.id}
+                            provider={provMeta}
+                            config={providerConfigs[provMeta.id] ?? {}}
+                            secrets={providerSecrets[provMeta.id] ?? {}}
+                            clearedSecrets={clearedSecrets[provMeta.id] ?? {}}
+                            hasSecrets={studio?.has_secrets?.[provMeta.id] ?? {}}
+                            envSecrets={studio?.env_secrets?.[provMeta.id] ?? {}}
+                            onConfigChange={(key, val) =>
+                              updateProviderConfigField(provMeta.id, key, val)
+                            }
+                            onSecretChange={(key, val) =>
+                              updateProviderSecretField(provMeta.id, key, val)
+                            }
+                            onToggleClearSecret={(key) =>
+                              toggleClearProviderSecret(provMeta.id, key)
+                            }
+                          />
+                        ))}
                       </div>
                     );
                   })()}
@@ -1894,30 +1752,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-[#161412] border border-[#2E2B26] space-y-2.5">
-                  <div className="text-[10px] uppercase tracking-wider text-[#2DD4BF] font-semibold">
-                    Audio Transcription (Whisper Model)
-                  </div>
-                  <p className="text-[11px] text-[#A8A095]">
-                    Defaults to <code>large-v3-turbo</code> (~1.6 GB) for best multilingual
-                    accuracy. Pick <code>small</code> or <code>medium</code> for faster CPU-only
-                    runs.
-                  </p>
-                  <select
-                    aria-label="Whisper transcription model"
-                    value={studioWhisperModel}
-                    onChange={(e) => setStudioWhisperModel(e.target.value)}
-                    className="w-full px-2.5 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-lg text-xs text-[#F4EFE6]"
+                {/* Schema-driven Audio Transcription Providers */}
+                {transcriptionProviders.map((tp) => (
+                  <div
+                    key={tp.id}
+                    className="p-3.5 rounded-xl bg-[#161412] border border-[#2E2B26] space-y-2.5"
                   >
-                    <option value="">Default (large-v3-turbo)</option>
-                    <option value="large-v3-turbo">large-v3-turbo (~1.6 GB · best accuracy)</option>
-                    <option value="large-v3">large-v3 (~3.0 GB)</option>
-                    <option value="medium">medium (~1.5 GB)</option>
-                    <option value="small">small (~500 MB · faster on CPU)</option>
-                    <option value="base">base (~150 MB · lightest)</option>
-                    <option value="tiny">tiny (~75 MB · fastest)</option>
-                  </select>
-                </div>
+                    <div className="text-[10px] uppercase tracking-wider text-[#2DD4BF] font-semibold">
+                      {tp.display_name}
+                    </div>
+                    <DynamicProviderForm
+                      provider={tp}
+                      config={providerConfigs[tp.id] ?? {}}
+                      secrets={providerSecrets[tp.id] ?? {}}
+                      clearedSecrets={clearedSecrets[tp.id] ?? {}}
+                      hasSecrets={studio?.has_secrets?.[tp.id] ?? {}}
+                      envSecrets={studio?.env_secrets?.[tp.id] ?? {}}
+                      onConfigChange={(key, val) => updateProviderConfigField(tp.id, key, val)}
+                      onSecretChange={(key, val) => updateProviderSecretField(tp.id, key, val)}
+                      onToggleClearSecret={(key) => toggleClearProviderSecret(tp.id, key)}
+                    />
+                  </div>
+                ))}
 
                 <div className="p-3.5 rounded-xl bg-[#161412] border border-[#2E2B26] space-y-2.5">
                   <div className="text-[10px] uppercase tracking-wider text-[#2DD4BF] font-semibold">
@@ -2022,8 +1878,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {draftCleanupAfterDownload !== null &&
                   renderToggleRow(
                     "cleanup_after_download",
-                    "Clean Up ComfyUI After Download",
-                    "Remove finished jobs from ComfyUI's history once saved",
+                    "Clean Up Server History After Download",
+                    "Remove finished jobs from the render server's history once saved",
                     draftCleanupAfterDownload,
                     setDraftCleanupAfterDownload
                   )}
