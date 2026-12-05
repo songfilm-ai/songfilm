@@ -59,7 +59,7 @@ from mvdirector.audio.tracklist import (
 )
 from mvdirector.comfy.client import ComfyClient, ComfyProgress
 from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
-from mvdirector.comfy.workflow import WorkflowTemplate
+from mvdirector.comfy.workflow import WorkflowBindings, WorkflowTemplate
 from mvdirector.config import (
     CONFIG_FILENAME,
     DEFAULT_LLM_PROVIDER,
@@ -2166,6 +2166,7 @@ def _inspect_workflow_capabilities(project: Project) -> WorkflowCapabilitiesOut:
                 not entry.is_symlink()
                 and entry.is_file()
                 and not entry.name.startswith("demo_")
+                and ".." not in entry.name
                 and _SAFE_BINDINGS_FILENAME_RE.match(entry.name)
             ):
                 available.append(entry.name)
@@ -10901,14 +10902,40 @@ def clear_shot_recolor_mask(
 
 def _read_regular_bindings_bytes(path: Path) -> bytes:
     """Read a bindings file without following symlinks, capped at ``_MAX_BINDINGS_BYTES``."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(fd, "rb") as fh:
-        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        fh = os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
             raise ValueError("not a regular file")
+        if st.st_size > _MAX_BINDINGS_BYTES:
+            raise ValueError(f"larger than {_MAX_BINDINGS_BYTES} bytes")
         data = fh.read(_MAX_BINDINGS_BYTES + 1)
     if len(data) > _MAX_BINDINGS_BYTES:
         raise ValueError(f"larger than {_MAX_BINDINGS_BYTES} bytes")
     return data
+
+
+def _sanitize_profile_warning(text: str) -> str:
+    """Collapse newlines/control characters, redact data paths, and cap warning length."""
+    cleaned = "".join(" " if (ord(ch) < 0x20 or ord(ch) == 0x7F) else ch for ch in text)
+    collapsed = " ".join(cleaned.split())
+    return redact_data_paths(collapsed)[:300]
+
+
+def _validate_bindings_payload(filename: str, data: bytes) -> None:
+    """Validate raw ``*.bindings.json`` bytes so invalid files always surface a warning."""
+    text = data.decode("utf-8")
+    bindings = WorkflowBindings.model_validate_json(text)
+    stem = filename.removesuffix(".bindings.json")
+    meta = WorkflowTemplate(stem, bindings, graph={}).effective_profile(profile_id=stem)
+    if not (meta.id or stem):
+        raise ValueError("empty profile id")
 
 
 def list_project_profiles(
@@ -10938,7 +10965,7 @@ def list_project_profiles(
                 directory=directory,
             )
         except ConfigError as exc:
-            warnings.append(redact_data_paths(str(exc))[:300])
+            warnings.append(_sanitize_profile_warning(str(exc)))
             return
         for info in items:
             if info.profile_id in seen_ids:
@@ -10958,28 +10985,56 @@ def list_project_profiles(
             )
 
     wf_dir = project.path(project.config.comfy.workflows_dir)
-    if (
-        not wf_dir.is_symlink()
-        and wf_dir.is_dir()
-        and wf_dir.resolve().is_relative_to(project.root.resolve())
-    ):
-        entries = sorted(
-            entry
-            for entry in wf_dir.iterdir()
-            if entry.name.endswith(".bindings.json")
-            and not entry.is_symlink()
-            and entry.is_file()
-            and _SAFE_BINDINGS_FILENAME_RE.match(entry.name)
+    try:
+        can_scan_wf_dir = (
+            not wf_dir.is_symlink()
+            and wf_dir.is_dir()
+            and wf_dir.resolve().is_relative_to(project.root.resolve())
         )
+    except OSError as exc:
+        reason = exc.strerror or "unreadable"
+        warnings.append(_sanitize_profile_warning(f"Skipped workflows folder: {reason}"))
+        can_scan_wf_dir = False
+
+    if can_scan_wf_dir:
+        try:
+            raw_entries = list(wf_dir.iterdir())
+        except OSError as exc:
+            reason = exc.strerror or "unreadable"
+            warnings.append(_sanitize_profile_warning(f"Skipped workflows folder: {reason}"))
+            raw_entries = []
+        entries: list[Path] = []
+        for entry in sorted(raw_entries, key=lambda p: p.name):
+            if (
+                not entry.name.endswith(".bindings.json")
+                or ".." in entry.name
+                or not _SAFE_BINDINGS_FILENAME_RE.match(entry.name)
+            ):
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+            except OSError as exc:
+                reason = exc.strerror or "unreadable"
+                warnings.append(
+                    _sanitize_profile_warning(f"Skipped bindings file {entry.name}: {reason}")
+                )
+                continue
+            entries.append(entry)
         with tempfile.TemporaryDirectory(prefix="sf_profiles_") as staging_raw:
             staging = Path(staging_raw)
             for entry in entries:
                 try:
                     data = _read_regular_bindings_bytes(entry)
-                except (OSError, ValueError) as exc:
+                    _validate_bindings_payload(entry.name, data)
+                except (OSError, UnicodeDecodeError, ConfigError, ValueError) as exc:
                     # strerror omits the absolute path that str(OSError) would embed.
-                    reason = (exc.strerror or "unreadable") if isinstance(exc, OSError) else exc
-                    warnings.append(f"Skipped bindings file {entry.name}: {reason}"[:300])
+                    reason = (
+                        (exc.strerror or "unreadable") if isinstance(exc, OSError) else str(exc)
+                    )
+                    warnings.append(
+                        _sanitize_profile_warning(f"Skipped bindings file {entry.name}: {reason}")
+                    )
                     continue
                 staged = staging / entry.name
                 staged.write_bytes(data)

@@ -378,7 +378,15 @@ def test_profiles_listing_isolates_bad_files_and_ignores_symlinks(
     _write_profile_workflow(wf_dir, "good_video", modality="video")
 
     # Sorts before the good file so an abort-on-first-error scan would drop everything.
-    (wf_dir / "aaa_broken.bindings.json").write_text("{not json", encoding="utf-8")
+    (wf_dir / "aaa_broken.bindings.json").write_text("{not json\r\n\x1b[31m", encoding="utf-8")
+    (wf_dir / "bad_utf8.bindings.json").write_bytes(b"\xff\xfe\xfd")
+    (wf_dir / "bad_schema.bindings.json").write_text(
+        '{"profile": "not-an-object"}', encoding="utf-8"
+    )
+    # Filenames containing ".." must be ignored even when their JSON is valid.
+    (wf_dir / "..bindings.json").write_text(
+        (wf_dir / "good_video.bindings.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
 
     # A valid-looking bindings file outside the project, reached through a symlink.
     outside_dir = tmp_path / "outside"
@@ -395,10 +403,41 @@ def test_profiles_listing_isolates_bad_files_and_ignores_symlinks(
     assert "good_video" in ids
     assert "leaked_secret" not in ids
     assert all(p["bindings_file"] != "zz_link.bindings.json" for p in data["profiles"])
+    assert all(p["bindings_file"] != "..bindings.json" for p in data["profiles"])
     warnings = " ".join(data["warnings"])
     assert "aaa_broken.bindings.json" in warnings
+    assert "bad_utf8.bindings.json" in warnings
+    assert "bad_schema.bindings.json" in warnings
     assert "huge.bindings.json" in warnings
+    assert all(all(0x20 <= ord(ch) != 0x7F for ch in w) for w in data["warnings"])
     assert str(tmp_path) not in warnings
+
+
+def test_profiles_listing_handles_unreadable_workflows_dir(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    """An unreadable workflows folder must degrade to a sanitized warning instead of HTTP 500."""
+    proj = _create_planned_project(client, demo_mode=True)
+    pid = proj["id"]
+    project = service.open_project(pid)
+    wf_dir = project.path(project.config.comfy.workflows_dir)
+    wf_dir.mkdir(parents=True, exist_ok=True)
+
+    real_iterdir = Path.iterdir
+
+    def _failing_iterdir(self: Path) -> Any:
+        if self == wf_dir:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _failing_iterdir)
+    res = client.get(f"/api/projects/{pid}/profiles")
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["profiles"] == []
+    warnings = " ".join(data["warnings"])
+    assert "Permission denied" in warnings
+    assert str(wf_dir) not in warnings
 
 
 def test_profiles_listing_unreadable_file_warning_omits_path(
