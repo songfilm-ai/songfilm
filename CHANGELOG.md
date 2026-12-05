@@ -22,6 +22,21 @@ fallbacks in `songfilm_api/compat_legacy.py`, except for the local Mac adapter (
 - **Generic local GGUF adapter (`SONGFILM_LOCAL_GGUF`):** swaps `UNETLoader` / `CLIPLoader` nodes
   whose model names match `SONGFILM_LOCAL_GGUF_UNET_MATCH` / `SONGFILM_LOCAL_GGUF_CLIP_MATCH` for
   the configured GGUF files, with the same resolution, tiling, and memory-flush behavior as before.
+- **mvdirector 1.3 workflow profiles and routing (requires `mvdirector>=1.3.0`):**
+  `GET /api/projects/{id}/profiles` lists project (and optionally bundled) workflow profiles with
+  their policy allow/block status; unreadable bindings files are skipped and reported in
+  `warnings`, and symlinked bindings files are ignored. `GET`/`PUT /api/projects/{id}/routing`
+  read and update declarative profiles, routing rules, licensing/hardware policy, and retry
+  profile escalations.
+- **Per-profile QC:** `GET /api/projects/{id}/qc-report` returns the QC markdown with a per-profile
+  breakdown and attempt statistics; `POST /api/projects/{id}/qc/calibrate` suggests QC thresholds
+  from reviewer approvals, optionally per profile.
+- **Shot fields and masked recolor:** shot prompt updates accept image/video roles, palette mode,
+  anchor asset ids, capability requirements, image/video profile overrides, and a `#RRGGBB`
+  recolor tint; `POST`/`DELETE /api/projects/{id}/shots/{shot_id}/recolor-mask` attach or clear a
+  grayscale recolor mask.
+- **Pipeline settings:** `step_down_fps`, `paper_grain_strength`, `still_prompt_cue`,
+  `motion_prompt_cue`, `skip_lipsync_when_mouth_hidden`, and `enforce_approved_anchors`.
 
 ### Deprecated
 
