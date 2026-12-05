@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
@@ -22,6 +23,7 @@ from mvdirector.errors import ComfyResourceError, LLMQuotaError, MVDError, Proje
 
 from songfilm_api import __version__, service, studio_settings
 from songfilm_api.body_limit import RequestBodyLimitMiddleware
+from songfilm_api.compat_legacy import warn_removed_local_adapter_env
 from songfilm_api.config import Settings, get_settings, redact_data_paths, set_settings
 from songfilm_api.extensions import SongFilmExtensions, get_extensions, set_extensions
 from songfilm_api.ffmpeg_check import check_ffmpeg_compatibility
@@ -82,6 +84,7 @@ def create_app(
         set_extensions(extensions)
 
     active_settings = get_settings()
+    warn_removed_local_adapter_env(os.environ)
     app = FastAPI(
         title=title or "SongFilm Music Video Studio API",
         version=__version__,

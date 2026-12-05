@@ -4,6 +4,39 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). From `1.0.0` on, breaking changes to the public REST API, SQLite schema, or on-disk project layout require a new major version.
 
+## [Unreleased]
+
+Model-agnostic Live mode. SongFilm no longer names or detects specific image or video models:
+Live workflows, size grids, and lip-sync audio offsets come from operator configuration and each
+workflow's bindings `profile` block. Existing deployments keep working through deprecated
+fallbacks in `songfilm_api/compat_legacy.py`, except for the local Mac adapter (see Removed).
+
+### Added
+
+- **Configurable Live workflow map:** `SONGFILM_LIVE_WORKFLOWS` (JSON) or
+  `<SONGFILM_DATA_DIR>/workflows/live_workflows.json` maps `t2i`, `still`, `lipsync`, `i2v` (and
+  optional roles) to bindings files.
+- **Declared size grids and audio offsets:** new Live projects take `video.size_multiple` from the
+  video workflows' `profile.resolution.size_multiple` and `video.audio_vae_offset_seconds` from the
+  lip-sync workflow's `profile.temporal.audio_vae_offset_seconds`.
+- **Generic local GGUF adapter (`SONGFILM_LOCAL_GGUF`):** swaps `UNETLoader` / `CLIPLoader` nodes
+  whose model names match `SONGFILM_LOCAL_GGUF_UNET_MATCH` / `SONGFILM_LOCAL_GGUF_CLIP_MATCH` for
+  the configured GGUF files, with the same resolution, tiling, and memory-flush behavior as before.
+
+### Deprecated
+
+- The built-in Live workflow map, size grids inferred from video workflow node classes, and the
+  lip-sync audio offset inferred from workflow file names. Each still applies, with a warning,
+  when nothing is configured or declared.
+
+### Removed
+
+- **`SONGFILM_LOCAL_LTX_GGUF`, `SONGFILM_LOCAL_LTX_UNET_GGUF`, `SONGFILM_LOCAL_LTX_CLIP_GGUF`,
+  `SONGFILM_LOCAL_LTX_MAX_EDGE`** and their model-specific defaults. They are reported at startup
+  if still set; configure `SONGFILM_LOCAL_GGUF*` instead (see `docs/configuration.md`).
+- Model-specific workflow measurements and recipes from `docs/hardware.md`; hardware guidance is
+  now workflow-agnostic.
+
 ## [1.0.0] - 2026-12-01
 
 First stable `1.0.0` release of SongFilm Studio, pinning the engine dependency to **`mvdirector>=1.1.0,<2.0`**.

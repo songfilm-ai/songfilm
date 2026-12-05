@@ -204,7 +204,10 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     api
       .getStudioSettings()
       .then((studio) => {
-        if (!canceled) setGeneratorConnected(Boolean(studio.comfy_url?.trim()));
+        const mediaUrl = String(
+          studio.provider_configs?.[studio.media_engine_id]?.base_url ?? ""
+        ).trim();
+        if (!canceled) setGeneratorConnected(Boolean(mediaUrl));
       })
       .catch(() => {
         if (!canceled) setGeneratorConnected(false);
@@ -224,7 +227,10 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     if (forceDemoMode === undefined && demoMode) {
       try {
         const studio = await api.getStudioSettings();
-        if (studio.comfy_url?.trim()) {
+        const mediaUrl = String(
+          studio.provider_configs?.[studio.media_engine_id]?.base_url ?? ""
+        ).trim();
+        if (mediaUrl) {
           demoMode = false;
         }
       } catch {

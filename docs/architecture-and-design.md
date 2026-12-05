@@ -30,7 +30,7 @@ flowchart TB
         SettingsRouter["routers/settings.py (/api/settings/*)"]
         MixRouter["routers/mix.py (/api/mix/*)"]
         Service["service.py (Stage Gates, Orchestration, Live Progress,\nAutopilot & Offline Final Render)"]
-        Support["Domain Modules\nassistant.py · audio_polish.py · audio_intel.py · band_photo.py\nshorts.py · style_refs.py · studio_settings.py · local_ltx.py · demo.py"]
+        Support["Domain Modules\nassistant.py · audio_polish.py · audio_intel.py · band_photo.py\nshorts.py · style_refs.py · studio_settings.py · adapters/media_local_gguf.py · demo.py"]
         MixSvc["mix_service.py + mix_profiles.py\n(Async WeaveShift Jobs & Mix-to-Video Bridge)"]
         Ext["extensions.py (10 Pluggable OSS / Enterprise Protocols)"]
     end
@@ -45,7 +45,7 @@ flowchart TB
     subgraph Engines["Python Engines + External Providers"]
         MVD["mvdirector (>=1.1.0,<2.0)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
         WS["weaveshift (>=1.0.0)\n(track analysis, transition scoring, render, cue sheets)"]
-        Providers["Execution Backends\nDemoComfyProvider | Local Ollama + ComfyUI (or LTX GGUF)\n| Cloud LLMs + Remote GPU ComfyUI"]
+        Providers["Execution Backends\nDemoComfyProvider | Local Ollama + ComfyUI (or local GGUF)\n| Cloud LLMs + Remote GPU ComfyUI"]
     end
 
     App --> Header & VideoViews & MixUI & Modals
@@ -234,7 +234,7 @@ How SongFilm wires `mvdirector` to the active backend depending on `demo_mode`, 
 1. **Provider Resolution (`_comfy_provider()` in `service.py`)**:
    - First asks `extensions.comfy_provider_resolver.resolve(...)`.
    - In **Demo Mode** (`demo_mode=True`), `DefaultComfyProviderResolver` returns `DemoComfyProvider` (from [`demo.py`](../backend/src/songfilm_api/demo.py)), which synthesizes geometric storyboard PNGs (with micro-checker + film grain so Laplacian sharpness exceeds `ImageQC`'s `150.0` threshold) and FFmpeg `testsrc2` MP4s.
-   - In **Live Mode** (`demo_mode=False`), if `SONGFILM_LOCAL_LTX_GGUF=true`, SongFilm selects `LocalLtxGgufComfyProvider` ([`local_ltx.py`](../backend/src/songfilm_api/local_ltx.py)), which intercepts LTX-2.5 graphs at queue time, rewrites `UNETLoader`/`CLIPLoader` to `UnetLoaderGGUF`/`CLIPLoaderGGUF`, caps edge resolution to `SONGFILM_LOCAL_LTX_MAX_EDGE`, tightens `VAEDecodeTiled`, and calls `/free` before video jobs.
+   - In **Live Mode** (`demo_mode=False`), if `SONGFILM_LOCAL_GGUF=true`, SongFilm selects `LocalGgufComfyProvider` ([`adapters/media_local_gguf.py`](../backend/src/songfilm_api/adapters/media_local_gguf.py)), which rewrites `UNETLoader`/`CLIPLoader` nodes matching the configured model names to `UnetLoaderGGUF`/`CLIPLoaderGGUF` at queue time, caps edge resolution to `SONGFILM_LOCAL_GGUF_MAX_EDGE`, tightens `VAEDecodeTiled`, and calls `/free` before each rewritten job.
    - Otherwise, `mvdirector`'s `StaticComfyProvider` connects over HTTP(S) to the project's `comfy.base_url` (local, LAN, or cloud GPU).
    - Every provider is wrapped in `_ProgressTrackingComfyProvider`, which forwards ComfyUI step progress to `GET /api/projects/{id}/progress` and—when both Ollama and ComfyUI run on loopback—automatically unloads Ollama models before leasing ComfyUI and calls ComfyUI `/free` on release so local VRAM/unified memory is shared cleanly.
 2. **Studio Settings & Credential Injection ([`studio_settings.py`](../backend/src/songfilm_api/studio_settings.py))**:

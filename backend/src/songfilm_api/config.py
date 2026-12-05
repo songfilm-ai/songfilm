@@ -11,8 +11,10 @@ service can run unchanged on a laptop, in CI, or behind a reverse proxy. See
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -29,15 +31,16 @@ _REQUEST_OVERHEAD_MB = 64
 # Mirrors mvdirector's stem-pack caps (64 files, 2 GiB total) so a full pack fits in one request.
 _STEM_PACK_MAX_FILES = 64
 _STEM_PACK_MAX_TOTAL_MB = 2048
-_DEFAULT_WHISPER_MODEL = "large-v3-turbo"
-_DEFAULT_STEM_MODEL = "htdemucs"
+_DEFAULT_WHISPER_MODEL = ""
+_DEFAULT_STEM_MODEL = ""
 _DEFAULT_STEM_DEVICE = "auto"
 _DEFAULT_AUDIO_INTEL_MODE = "local"
 _VALID_AUDIO_INTEL_MODES = frozenset({"local", "off"})
 _VALID_STEM_DEVICES = frozenset({"auto", "cpu", "cuda", "mps"})
-_DEFAULT_LOCAL_LTX_UNET_GGUF = "ltx-2.5-22b-distilled-Q4_K_M.gguf"
-_DEFAULT_LOCAL_LTX_CLIP_GGUF = "gemma4-12b-with-proj-ltx-2.5-Q4_K_M.gguf"
-_DEFAULT_LOCAL_LTX_MAX_EDGE = 768
+_DEFAULT_LOCAL_GGUF_MAX_EDGE = 768
+_LIVE_WORKFLOW_ROLES = ("t2i", "still", "lipsync", "i2v")
+_SAFE_BINDINGS_FILENAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,120}\.bindings\.json$")
+_SAFE_GGUF_RE = re.compile(r"^[A-Za-z0-9._\-]{1,180}\.gguf$", re.IGNORECASE)
 _DEFAULT_MAX_MIX_TRACK_DURATION_SEC = 7200
 _DEFAULT_MAX_SETLIST_TOTAL_DURATION_SEC = 14400
 
@@ -73,6 +76,44 @@ def _env_positive_int(name: str, default: int) -> int:
     if value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {raw!r}.")
     return value
+
+
+def validate_gguf_filename(name: str, label: str) -> str:
+    """Validate a single-segment ``.gguf`` filename without path traversal."""
+    cleaned = name.strip()
+    if not _SAFE_GGUF_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid {label} GGUF filename: {name!r}")
+    return cleaned
+
+
+def validate_live_workflows(value: object, source: str) -> dict[str, str]:
+    """Validate a live-mode role -> bindings filename map (all four core roles required)."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{source} must be a JSON object mapping roles to bindings files.")
+    cleaned: dict[str, str] = {}
+    for role, filename in value.items():
+        if not isinstance(role, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,40}", role):
+            raise ValueError(f"{source}: invalid workflow role {role!r}.")
+        if not isinstance(filename, str) or not _SAFE_BINDINGS_FILENAME_RE.match(filename):
+            raise ValueError(f"{source}: {role!r} must name a '<name>.bindings.json' file.")
+        if ".." in filename:
+            raise ValueError(f"{source}: {role!r} must not contain '..'.")
+        cleaned[role] = filename
+    missing = [role for role in _LIVE_WORKFLOW_ROLES if role not in cleaned]
+    if missing:
+        raise ValueError(f"{source} is missing required roles: {', '.join(missing)}.")
+    return cleaned
+
+
+def _env_live_workflows(name: str) -> dict[str, str] | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a JSON object: {exc}") from exc
+    return validate_live_workflows(parsed, name)
 
 
 @dataclass
@@ -142,25 +183,28 @@ class Settings:
         default_factory=lambda: os.environ.get("SONGFILM_AUDIO_LLM_API_KEY", "").strip(),
         repr=False,
     )
-    local_ltx_gguf: bool = field(
-        default_factory=lambda: _env_bool("SONGFILM_LOCAL_LTX_GGUF", False)
+    local_gguf: bool = field(default_factory=lambda: _env_bool("SONGFILM_LOCAL_GGUF", False))
+    local_gguf_unet: str = field(
+        default_factory=lambda: os.environ.get("SONGFILM_LOCAL_GGUF_UNET", "").strip()
     )
-    local_ltx_unet_gguf: str = field(
-        default_factory=lambda: (
-            os.environ.get("SONGFILM_LOCAL_LTX_UNET_GGUF", "").strip()
-            or _DEFAULT_LOCAL_LTX_UNET_GGUF
-        )
+    local_gguf_unet_match: str = field(
+        default_factory=lambda: os.environ.get("SONGFILM_LOCAL_GGUF_UNET_MATCH", "").strip()
     )
-    local_ltx_clip_gguf: str = field(
-        default_factory=lambda: (
-            os.environ.get("SONGFILM_LOCAL_LTX_CLIP_GGUF", "").strip()
-            or _DEFAULT_LOCAL_LTX_CLIP_GGUF
-        )
+    local_gguf_clip: str = field(
+        default_factory=lambda: os.environ.get("SONGFILM_LOCAL_GGUF_CLIP", "").strip()
     )
-    local_ltx_max_edge: int = field(
+    local_gguf_clip_match: str = field(
+        default_factory=lambda: os.environ.get("SONGFILM_LOCAL_GGUF_CLIP_MATCH", "").strip()
+    )
+    local_gguf_max_edge: int = field(
         default_factory=lambda: _env_positive_int(
-            "SONGFILM_LOCAL_LTX_MAX_EDGE", _DEFAULT_LOCAL_LTX_MAX_EDGE
+            "SONGFILM_LOCAL_GGUF_MAX_EDGE", _DEFAULT_LOCAL_GGUF_MAX_EDGE
         )
+    )
+    # Live-mode role -> bindings filename map (JSON object in SONGFILM_LIVE_WORKFLOWS). When unset,
+    # <data_dir>/workflows/live_workflows.json is used, then the deprecated built-in defaults.
+    live_workflows: dict[str, str] | None = field(
+        default_factory=lambda: _env_live_workflows("SONGFILM_LIVE_WORKFLOWS")
     )
     allow_demucs: bool = field(default_factory=lambda: _env_bool("SONGFILM_ALLOW_DEMUCS", False))
     max_mix_track_duration_sec: int = field(
@@ -176,6 +220,24 @@ class Settings:
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir).resolve()
+        if self.live_workflows is not None:
+            self.live_workflows = validate_live_workflows(
+                self.live_workflows, "SONGFILM_LIVE_WORKFLOWS"
+            )
+        if self.local_gguf:
+            if not self.local_gguf_unet or not self.local_gguf_unet_match:
+                raise ValueError(
+                    "SONGFILM_LOCAL_GGUF=true requires SONGFILM_LOCAL_GGUF_UNET (the .gguf file) "
+                    "and SONGFILM_LOCAL_GGUF_UNET_MATCH (text in the UNETLoader model name to "
+                    "replace)."
+                )
+            self.local_gguf_unet = validate_gguf_filename(self.local_gguf_unet, "UNet")
+            if self.local_gguf_clip:
+                if not self.local_gguf_clip_match:
+                    raise ValueError(
+                        "SONGFILM_LOCAL_GGUF_CLIP requires SONGFILM_LOCAL_GGUF_CLIP_MATCH."
+                    )
+                self.local_gguf_clip = validate_gguf_filename(self.local_gguf_clip, "CLIP")
         if self.static_dir is not None:
             self.static_dir = Path(self.static_dir).resolve()
         self.audio_intel_mode = self.audio_intel_mode.strip().lower() or _DEFAULT_AUDIO_INTEL_MODE
@@ -193,13 +255,33 @@ class Settings:
         self.audio_llm_base_url = self.audio_llm_base_url.strip()
         if self.audio_llm_base_url:
             parsed = urlparse(self.audio_llm_base_url)
-            if (
-                parsed.scheme not in ("http", "https")
-                or not parsed.netloc
-                or any(ch.isspace() or ord(ch) < 32 for ch in self.audio_llm_base_url)
-            ):
+            try:
+                parsed_port = parsed.port
+            except ValueError as exc:
                 raise ValueError(
                     "SONGFILM_AUDIO_LLM_BASE_URL must be a valid http:// or https:// URL."
+                ) from exc
+            if (
+                parsed.scheme not in ("http", "https")
+                or not parsed.hostname
+                or parsed_port == 0
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.query
+                or parsed.fragment
+                or any(
+                    ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in self.audio_llm_base_url
+                )
+            ):
+                raise ValueError(
+                    "SONGFILM_AUDIO_LLM_BASE_URL must be a valid http:// or https:// URL "
+                    "without embedded credentials, query parameters, or fragments."
+                )
+            from songfilm_api.studio_settings import is_metadata_host
+
+            if is_metadata_host(parsed.hostname):
+                raise ValueError(
+                    f"SONGFILM_AUDIO_LLM_BASE_URL host '{parsed.hostname}' is not permitted."
                 )
             if (
                 self.audio_llm_api_key

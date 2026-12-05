@@ -196,9 +196,13 @@ class UpdateProjectModeRequest(StrictSchema):
     mode: ProjectMode | None = None
     auto_tune: bool | None = None
     comfy_url: str | None = Field(default=None, max_length=500)
-    llm_provider: Literal["anthropic", "openai", "gemini", "ollama", "openai_compatible"] | None = (
-        None
-    )
+    llm_provider: str | None = Field(default=None, max_length=64)
+
+    @field_validator("llm_provider", mode="after")
+    @classmethod
+    def _validate_llm_provider(cls, value: str | None) -> str | None:
+        return _validate_registered_llm_provider(value, allow_empty=False)
+
     llm_model: str | None = Field(default=None, max_length=200)
     llm_base_url: str | None = Field(default=None, max_length=500)
     llm_enabled: bool | None = None
@@ -965,7 +969,27 @@ MixVisualSource = Literal["clips", "stills"]
 MixLoopBlend = Literal["xfade", "smoothstep"]
 MixHudPosition = Literal["bottom_left", "bottom_right", "top_left", "top_right"]
 ComfyAuthType = Literal["none", "bearer", "basic", "header"]
-LlmProviderName = Literal["anthropic", "openai", "gemini", "ollama", "openai_compatible"]
+LlmProviderName = str
+
+
+def _validate_registered_llm_provider(
+    value: str | None, *, allow_empty: bool = False
+) -> str | None:
+    if value is None:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("LLM provider ID must not contain control characters.")
+    cleaned = value.strip()
+    if allow_empty and cleaned == "":
+        return ""
+    if not cleaned:
+        raise ValueError("LLM provider ID must not be blank.")
+    from songfilm_api.core.registry import get_provider_registry
+
+    allowed = get_provider_registry().ids("llm")
+    if allowed and cleaned not in allowed:
+        raise ValueError(f"Unsupported LLM provider '{cleaned}'.")
+    return cleaned
 
 
 class OptionalLlmConfig(StrictSchema):
@@ -975,6 +999,13 @@ class OptionalLlmConfig(StrictSchema):
     model: str | None = Field(default=None, max_length=200)
     base_url: str | None = Field(default=None, max_length=500)
     stream: bool = False
+
+    @field_validator("provider", mode="after")
+    @classmethod
+    def _validate_provider_id(cls, value: str) -> str:
+        validated = _validate_registered_llm_provider(value)
+        assert validated is not None
+        return validated
 
     @field_validator("model", "base_url", mode="before")
     @classmethod
@@ -1292,20 +1323,78 @@ class PullOllamaModelResponse(BaseModel):
     detail: str
 
 
+class ProviderSelectOptionOut(BaseModel):
+    value: str
+    label: str
+
+
+class ConfigFieldSchemaOut(BaseModel):
+    key: str
+    label: str
+    field_type: str
+    required: bool = False
+    placeholder: str = ""
+    hint: str = ""
+    default: Any = None
+    options: list[ProviderSelectOptionOut] = Field(default_factory=list)
+    visible_when: dict[str, str | list[str]] | None = None
+
+
+class ProviderActionSchemaOut(BaseModel):
+    id: str
+    label: str
+    description: str = ""
+    input_fields: list[ConfigFieldSchemaOut] = Field(default_factory=list)
+
+
+class ProviderMetadataOut(BaseModel):
+    id: str
+    display_name: str
+    capability: str
+    description: str = ""
+    is_local: bool = False
+    uses_base_url: bool = False
+    requires_base_url: bool = False
+    default_base_url_placeholder: str = ""
+    model_placeholder: str = ""
+    supports_streaming: bool = False
+    supports_vision: bool = False
+    supports_audio: bool = False
+    config_fields: list[ConfigFieldSchemaOut] = Field(default_factory=list)
+    actions: list[ProviderActionSchemaOut] = Field(default_factory=list)
+
+
+class ProviderActionRequest(StrictSchema):
+    payload: dict[str, Any] = Field(default_factory=dict)
+    base_url: str | None = Field(default=None, max_length=500)
+
+    @field_validator("payload", mode="after")
+    @classmethod
+    def _bound_payload(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if len(value) > 32:
+            raise ValueError("Action payload may contain at most 32 fields.")
+        for key in value:
+            if not isinstance(key, str) or not key or len(key) > 64:
+                raise ValueError("Action payload keys must be 1-64 character strings.")
+        return value
+
+
+class ProviderActionResponse(BaseModel):
+    ok: bool
+    detail: str = ""
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
 class StudioSettingsOut(BaseModel):
-    comfy_url: str | None = None
-    comfy_auth_type: ComfyAuthType = "none"
-    comfy_username: str | None = None
-    comfy_header_name: str | None = None
-    allowed_comfy_hosts: list[str] = Field(default_factory=list)
-    env_allowed_comfy_hosts: list[str] = Field(default_factory=list)
+    model_config = ConfigDict(extra="allow")
 
-    has_comfy_password: bool = False
-    has_comfy_token: bool = False
-    has_comfy_org_api_key: bool = False
-    env_comfy_org_api_key: bool = False
+    media_engine_id: str = ""
+    provider_configs: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    has_secrets: dict[str, dict[str, bool]] = Field(default_factory=dict)
+    env_secrets: dict[str, dict[str, bool]] = Field(default_factory=dict)
+    env_allowed_hosts: list[str] = Field(default_factory=list)
 
-    llm_provider: LlmProviderName = "ollama"
+    llm_provider: LlmProviderName = ""
     llm_model: str | None = None
     llm_base_url: str | None = None
     llm_stream: bool = False
@@ -1322,30 +1411,19 @@ class StudioSettingsOut(BaseModel):
     audio_llm_base_url: str | None = None
     audio_llm_stream: bool = False
 
-    has_anthropic_api_key: bool = False
-    env_anthropic_api_key: bool = False
-    has_openai_api_key: bool = False
-    env_openai_api_key: bool = False
-    has_gemini_api_key: bool = False
-    env_gemini_api_key: bool = False
-    has_openai_compatible_api_key: bool = False
-    env_openai_compatible_api_key: bool = False
     still_price_usd: float | None = None
     video_price_per_second_usd: float | None = None
-    whisper_model: (
-        Literal["large-v3-turbo", "large-v3", "medium", "small", "base", "tiny"] | None
-    ) = None
 
 
-class UpdateStudioSettingsRequest(StrictSchema):
-    comfy_url: str | None = Field(default=None, max_length=500)
-    comfy_auth_type: ComfyAuthType | None = None
-    comfy_username: str | None = Field(default=None, max_length=200)
-    comfy_password: str | None = Field(default=None, max_length=500)
-    comfy_token: str | None = Field(default=None, max_length=2000)
-    comfy_header_name: str | None = Field(default=None, max_length=128)
-    comfy_org_api_key: str | None = Field(default=None, max_length=2000)
-    allowed_comfy_hosts: list[str] | None = Field(default=None, max_length=32)
+class UpdateStudioSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    def __init__(self, **data: Any) -> None:
+        super().__init__(**data)
+
+    media_engine_id: str | None = Field(default=None, max_length=64)
+    provider_configs: dict[str, dict[str, Any]] | None = None
+    provider_secrets: dict[str, dict[str, str]] | None = None
 
     llm_provider: LlmProviderName | None = None
     llm_model: str | None = Field(default=None, max_length=200)
@@ -1364,23 +1442,101 @@ class UpdateStudioSettingsRequest(StrictSchema):
     audio_llm_base_url: str | None = Field(default=None, max_length=500)
     audio_llm_stream: bool | None = None
 
-    anthropic_api_key: str | None = Field(default=None, max_length=2000)
-    openai_api_key: str | None = Field(default=None, max_length=2000)
-    gemini_api_key: str | None = Field(default=None, max_length=2000)
-    openai_compatible_api_key: str | None = Field(default=None, max_length=2000)
-
     still_price_usd: float | None = Field(default=None, ge=0.0, le=10_000.0, allow_inf_nan=False)
     video_price_per_second_usd: float | None = Field(
         default=None, ge=0.0, le=10_000.0, allow_inf_nan=False
     )
-    whisper_model: (
-        Literal["large-v3-turbo", "large-v3", "medium", "small", "base", "tiny", ""] | None
-    ) = None
+
+    @field_validator("llm_provider", mode="after")
+    @classmethod
+    def _validate_primary_llm(cls, value: str | None) -> str | None:
+        return _validate_registered_llm_provider(value, allow_empty=False)
+
+    @field_validator("qc_llm_provider", "audio_llm_provider", mode="after")
+    @classmethod
+    def _validate_aux_llm(cls, value: str | None) -> str | None:
+        return _validate_registered_llm_provider(value, allow_empty=True)
 
     @field_validator("still_price_usd", "video_price_per_second_usd", mode="before")
     @classmethod
     def _no_bool_prices(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_for_number(value, info)
+
+    @model_validator(mode="after")
+    def _reject_unknown_extra_fields(self) -> UpdateStudioSettingsRequest:
+        from songfilm_api.core.registry import get_provider_registry
+
+        if self.provider_secrets is not None:
+            if len(self.provider_secrets) > 32:
+                raise ValueError("provider_secrets may contain at most 32 providers.")
+            for pid, sec_map in self.provider_secrets.items():
+                if not pid or len(pid) > 64:
+                    raise ValueError("provider_secrets provider IDs must be 1-64 characters.")
+                if len(sec_map) > 32:
+                    raise ValueError(f"provider_secrets[{pid!r}] has too many entries.")
+                for k, v in sec_map.items():
+                    if not k or len(k) > 64:
+                        raise ValueError("provider_secrets field keys must be 1-64 characters.")
+                    if not isinstance(v, str) or len(v) > 2000:
+                        raise ValueError(
+                            f"provider_secrets[{pid!r}][{k!r}] must be a string "
+                            "of at most 2000 characters."
+                        )
+
+        if self.provider_configs is not None:
+            if len(self.provider_configs) > 32:
+                raise ValueError("provider_configs may contain at most 32 providers.")
+            for pid, cfg_map in self.provider_configs.items():
+                if not pid or len(pid) > 64:
+                    raise ValueError("provider_configs provider IDs must be 1-64 characters.")
+                if len(cfg_map) > 32:
+                    raise ValueError(f"provider_configs[{pid!r}] has too many entries.")
+                for k, v in cfg_map.items():
+                    if not k or len(k) > 64:
+                        raise ValueError("provider_configs field keys must be 1-64 characters.")
+                    if isinstance(v, str) and len(v) > 500:
+                        raise ValueError(
+                            f"provider_configs[{pid!r}][{k!r}] must be at most 500 characters."
+                        )
+                    elif isinstance(v, list) and (
+                        len(v) > 32
+                        or not all(isinstance(item, str) and len(item) <= 500 for item in v)
+                    ):
+                        raise ValueError(
+                            f"provider_configs[{pid!r}][{k!r}] must be a list "
+                            "of at most 32 strings."
+                        )
+
+        extras = self.model_extra or {}
+        if not extras:
+            return self
+        legacy_map = get_provider_registry().legacy_field_map()
+        unknown = [k for k in extras if k not in legacy_map]
+        if unknown:
+            raise ValueError(f"Unknown settings field(s): {', '.join(sorted(unknown))}.")
+        for key, val in extras.items():
+            if val is None:
+                continue
+            _pid, field_schema = legacy_map[key]
+            if field_schema.field_type == "string_list":
+                if (
+                    not isinstance(val, list)
+                    or len(val) > 32
+                    or not all(isinstance(item, str) and len(item) <= 500 for item in val)
+                ):
+                    raise ValueError(f"{key} must be a list of at most 32 strings.")
+            elif field_schema.field_type == "secret":
+                if not isinstance(val, str) or len(val) > 2000:
+                    raise ValueError(f"{key} must be a string of at most 2000 characters.")
+            elif field_schema.field_type == "select":
+                if not isinstance(val, str):
+                    raise ValueError(f"{key} must be a string.")
+                valid_opts = {opt.value for opt in field_schema.options}
+                if valid_opts and val not in valid_opts:
+                    raise ValueError(f"{key} must be one of: {', '.join(sorted(valid_opts))}.")
+            elif not isinstance(val, str) or len(val) > 500:
+                raise ValueError(f"{key} must be a string of at most 500 characters.")
+        return self
 
 
 class CostEstimateOut(BaseModel):
@@ -1414,6 +1570,20 @@ class TestLlmRequest(StrictSchema):
     api_key: str | None = Field(default=None, max_length=2000)
     stream: bool | None = None
     check_vision: bool = True
+
+    @field_validator("provider", mode="after")
+    @classmethod
+    def _validate_provider(cls, value: str | None) -> str | None:
+        return _validate_registered_llm_provider(value, allow_empty=False)
+
+    @field_validator("api_key", mode="after")
+    @classmethod
+    def _validate_api_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in value):
+            raise ValueError("api_key must not contain control characters.")
+        return value
 
 
 class TestLlmResponse(BaseModel):
@@ -1495,8 +1665,8 @@ class ProjectDetail(BaseModel):
     pipeline_settings: PipelineSettings = Field(default_factory=PipelineSettings)
     workflow_capabilities: WorkflowCapabilitiesOut = Field(default_factory=WorkflowCapabilitiesOut)
     comfy_url: str = ""
-    llm_provider: str = "ollama"
-    llm_model: str = "gemma3:12b"
+    llm_provider: str = ""
+    llm_model: str = ""
     llm_base_url: str | None = None
     llm_enabled: bool = False
     llm_stream: bool = False
