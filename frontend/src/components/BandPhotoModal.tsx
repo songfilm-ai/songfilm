@@ -5,22 +5,8 @@
 import React, { useState } from "react";
 import { Check, Plus, Star, Trash2, Users, X } from "lucide-react";
 import { api, projectFileUrl } from "../api";
+import { BAND_ROLE_PRESETS, slugifyMemberId, uniqueMemberId } from "../lib/bandRoster";
 import type { CropBox, DetectBandMembersResponse, ProjectDetail } from "../types";
-
-const ROLE_PRESETS = [
-  "Lead Singer",
-  "Backup Singer",
-  "Guitarist",
-  "Bassist",
-  "Drummer",
-  "Keyboardist",
-  "Soprano",
-  "Alto",
-  "Tenor",
-  "Baritone",
-  "Rapper",
-  "DJ",
-];
 
 interface DraftMember {
   key: string;
@@ -29,22 +15,6 @@ interface DraftMember {
   crop_box: CropBox;
   is_primary: boolean;
   idEdited: boolean;
-}
-
-function slugifyRole(label: string, fallback: string): string {
-  const slug = label
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  if (!slug) return fallback;
-  return /^[a-z0-9]/.test(slug) ? slug.slice(0, 48) : `m_${slug.slice(0, 46)}`;
-}
-
-function uniqueId(base: string, existing: Set<string>): string {
-  if (!existing.has(base)) return base;
-  let n = 2;
-  while (existing.has(`${base}_${n}`)) n += 1;
-  return `${base}_${n}`;
 }
 
 interface BandPhotoModalProps {
@@ -65,7 +35,7 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
   const [members, setMembers] = useState<DraftMember[]>(() => {
     const used = new Set<string>();
     return detection.members.map((m, i) => {
-      const id = uniqueId(m.suggested_id, used);
+      const id = uniqueMemberId(m.suggested_id, used);
       used.add(id);
       return {
         key: `m-${m.index}-${i}`,
@@ -94,7 +64,7 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
         if (m.key !== key) return m;
         const nextId = m.idEdited
           ? m.id
-          : uniqueId(slugifyRole(nextName, m.id), otherIds);
+          : uniqueMemberId(slugifyMemberId(nextName, m.id), otherIds);
         return { ...m, name: nextName, id: nextId };
       });
     });
@@ -130,7 +100,7 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
     const y1 = Math.round((imgH - boxH) / 2);
     const used = new Set(members.map((m) => m.id));
     const nextIdx = members.length + 1;
-    const id = uniqueId(`member_${nextIdx}`, used);
+    const id = uniqueMemberId(`member_${nextIdx}`, used);
     const key = `manual-${Date.now()}-${nextIdx}`;
     setMembers((prev) => [
       ...prev,
@@ -380,7 +350,7 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
                           className="w-full px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6]"
                         />
                         <datalist id={`role-presets-${m.key}`}>
-                          {ROLE_PRESETS.map((preset) => (
+                          {BAND_ROLE_PRESETS.map((preset) => (
                             <option key={preset} value={preset} />
                           ))}
                         </datalist>

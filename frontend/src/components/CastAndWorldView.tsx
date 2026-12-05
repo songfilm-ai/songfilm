@@ -161,6 +161,15 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
     };
   }, []);
 
+  useEffect(() => {
+    const chars = manifest?.characters;
+    if (!selectedCharacter) return;
+    if (!chars || !(selectedCharacter in chars)) {
+      setSelectedCharacter("");
+      setSelectedWardrobe("");
+    }
+  }, [project.id, manifest?.characters, selectedCharacter]);
+
   if (!manifest) return null;
 
   const characterEntries = Object.entries(manifest.characters || {});
@@ -373,7 +382,7 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
   };
 
   const handleAddBandMember = async () => {
-    if (savingMember) return;
+    if (savingMember || busy) return;
     const trimmedRole = newMemberRole.trim();
     if (!trimmedRole) {
       setError("Enter a role or name for the band member (e.g. Guitarist, Drummer).");
@@ -404,8 +413,16 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
     }
   };
 
-  const handleDeleteBandMember = async (memberId: string) => {
-    if (savingMember || characterEntries.length <= 1) return;
+  const handleDeleteBandMember = async (memberId: string, memberName: string) => {
+    if (savingMember || busy || characterEntries.length <= 1) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(
+        `Remove "${memberName}" from the project roster? Their locked references and shot assignments will be removed.`
+      )
+    ) {
+      return;
+    }
     setError(null);
     setSavingMember(true);
     try {
@@ -978,8 +995,8 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
                     {characterEntries.length > 1 && (
                       <button
                         type="button"
-                        disabled={savingMember}
-                        onClick={() => void handleDeleteBandMember(member.id)}
+                        disabled={savingMember || Boolean(busy)}
+                        onClick={() => void handleDeleteBandMember(member.id, member.name)}
                         title={`Remove ${member.name} from roster`}
                         className="text-[#A8A095] hover:text-[#F6A6A1] cursor-pointer disabled:opacity-40"
                       >

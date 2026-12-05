@@ -131,9 +131,10 @@ export function slugifyMemberId(label: string, fallback = "band_member"): string
 
 export function uniqueMemberId(base: string, existing: ReadonlySet<string>): string {
   const normalized = slugifyMemberId(base, "member");
-  if (!existing.has(normalized)) return normalized;
+  const lowerExisting = new Set(Array.from(existing, (id) => id.toLowerCase()));
+  if (!lowerExisting.has(normalized.toLowerCase())) return normalized;
   let n = 2;
-  while (existing.has(`${normalized}_${n}`)) n += 1;
+  while (lowerExisting.has(`${normalized}_${n}`.toLowerCase())) n += 1;
   return `${normalized}_${n}`;
 }
 
@@ -181,7 +182,14 @@ export function toggleShotCharacter(
   return [...current, cleanId];
 }
 
-const LINEUP_HEADER_RE = /^Band Lineup\s*(?:\([^)]*\))?:\s*$/i;
+function isLineupHeader(trimmed: string): boolean {
+  if (!trimmed.endsWith(":")) return false;
+  const lower = trimmed.toLowerCase();
+  if (!lower.startsWith("band lineup")) return false;
+  const middle = trimmed.slice("band lineup".length, -1).trim();
+  if (!middle) return true;
+  return middle.startsWith("(") && middle.endsWith(")");
+}
 
 function parseLineupBullet(trimmed: string): BandLineupEntry | null {
   if (!trimmed.startsWith("-")) return null;
@@ -209,7 +217,7 @@ export function parseBandLineupFromGuidance(guidance: string): {
 
   let i = 0;
   while (i < lines.length) {
-    if (LINEUP_HEADER_RE.test(lines[i].trim())) {
+    if (isLineupHeader(lines[i].trim())) {
       i += 1;
       while (i < lines.length) {
         const trimmed = lines[i].trim();
@@ -241,7 +249,7 @@ export function mergeBandLineupIntoGuidance(
   const { freeformGuidance: base } = parseBandLineupFromGuidance(freeformGuidance);
   const cleaned = lineup
     .map((entry) => ({
-      role: entry.role.replace(/[\r\n]+/g, " ").trim(),
+      role: entry.role.replace(/[\r\n]+/g, " ").replace(/:/g, " - ").trim(),
       look: entry.look.replace(/[\r\n]+/g, " ").trim(),
     }))
     .filter((entry) => entry.role.length > 0)
@@ -256,7 +264,7 @@ export function mergeBandLineupIntoGuidance(
       ? `${cleaned.length} members; up to ${RECOMMENDED_MAX_FRAME_MEMBERS} per frame`
       : cleaned.length <= MAX_FRAME_MEMBERS
         ? `${cleaned.length} members; use wide framing for 6-7 together, or cut in 3-5 person subgroups`
-        : `${cleaned.length}-member collective; cut between solos, duets, and 3-5 person subgroups (hard ceiling ${MAX_FRAME_MEMBERS} per wide frame)`;
+        : `${cleaned.length}-member collective; cut between solos, duets, and 3-5 person subgroups; hard ceiling ${MAX_FRAME_MEMBERS} per wide frame`;
 
   const bulletLines = cleaned.map((entry) =>
     entry.look ? `- ${entry.role}: ${entry.look}` : `- ${entry.role}`

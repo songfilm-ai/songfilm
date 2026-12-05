@@ -168,3 +168,133 @@ def test_visual_bible_updates_multi_member_roster_and_syncs_legacy_primary(
     assert m["characters"]["lead_vocal"]["name"] == "Lead Vocal Updated"
     assert m["characters"]["lead_vocal"]["invariants"] == "Silver hoops."
     assert proj.load_manifest().character.name == "Lead Vocal Updated"
+
+
+def test_legacy_solo_ref_preserved_when_new_member_promoted_to_primary(
+    client: TestClient,
+) -> None:
+    pid = _seed_planned_demo_project(client)
+    proj = service.open_project(pid)
+
+    with proj.edit_manifest() as manifest:
+        manifest.characters = {}
+        manifest.character.name = "Maya Lead"
+        manifest.character.appearance = "Lead vocalist."
+        manifest.character.references = {
+            "base": ReferenceSet(sheet="assets/reference/maya_only.png", panels={})
+        }
+
+    # Add guitarist as primary alongside maya_lead -> maya_lead MUST keep her locked ref!
+    res = client.put(
+        f"/api/projects/{pid}/prompts",
+        json={
+            "visual_bible": {
+                "characters": [
+                    {
+                        "id": "maya_lead",
+                        "name": "Maya Lead",
+                        "appearance": "Lead vocalist.",
+                        "is_primary": False,
+                    },
+                    {
+                        "id": "guitarist",
+                        "name": "Guitarist",
+                        "appearance": "Leather jacket.",
+                        "is_primary": True,
+                    },
+                ]
+            }
+        },
+    )
+    assert res.status_code == 200, res.text
+    chars = res.json()["manifest"]["characters"]
+    assert list(chars.keys()) == ["guitarist", "maya_lead"]
+    assert chars["maya_lead"]["references"]["base"]["sheet"] == "assets/reference/maya_only.png"
+    assert chars["guitarist"]["references"] == {}
+
+
+def test_uppercase_character_ids_preserved_and_shot_pruning_invalidates_approvals(
+    client: TestClient,
+) -> None:
+    pid = _seed_planned_demo_project(client)
+    proj = service.open_project(pid)
+
+    with proj.edit_manifest() as manifest:
+        manifest.characters = {
+            "LeadSinger": manifest.character.model_copy(
+                update={
+                    "name": "Lead Singer",
+                    "references": {
+                        "base": ReferenceSet(sheet="assets/reference/lead_upper.png", panels={})
+                    },
+                }
+            ),
+            "BassPlayer": manifest.character.model_copy(
+                update={"name": "Bass Player", "references": {}}
+            ),
+        }
+        singer_shot = next(s for s in manifest.shots if s.type is ShotType.LIPSYNC)
+        singer_shot.character = "BassPlayer"
+        singer_shot.characters = ["BassPlayer", "LeadSinger"]
+        singer_shot.singers = ["BassPlayer", "LeadSinger"]
+        singer_shot.character_wardrobes = {"BassPlayer": "base", "LeadSinger": "base"}
+        singer_shot_id = singer_shot.id
+
+        broll_shot = next(s for s in manifest.shots if s.type is ShotType.BROLL)
+        broll_shot.character = "BassPlayer"
+        broll_shot.characters = ["BassPlayer"]
+        broll_shot_id = broll_shot.id
+
+    # Mark approvals approved before delete to verify invalidation.
+    service._save_project_meta(
+        pid,
+        still_approvals={singer_shot_id: "approved", broll_shot_id: "approved"},
+        video_approvals={singer_shot_id: "approved", broll_shot_id: "approved"},
+    )
+
+    # Unbind BassPlayer from singer_shot via update_prompts -> singers/wardrobes pruned too.
+    res_edit = client.put(
+        f"/api/projects/{pid}/prompts",
+        json={"shots": [{"id": singer_shot_id, "characters": ["LeadSinger"]}]},
+    )
+    assert res_edit.status_code == 200, res_edit.text
+    edited_shot = next(s for s in res_edit.json()["manifest"]["shots"] if s["id"] == singer_shot_id)
+    assert edited_shot["characters"] == ["LeadSinger"]
+    assert edited_shot["singers"] == ["LeadSinger"]
+    assert edited_shot["character_wardrobes"] == {"LeadSinger": "base"}
+
+    # Re-approve broll_shot and delete BassPlayer (exact uppercase key).
+    service._save_project_meta(
+        pid,
+        still_approvals={broll_shot_id: "approved"},
+        video_approvals={broll_shot_id: "approved"},
+    )
+    res_del = client.delete(f"/api/projects/{pid}/characters/BassPlayer")
+    assert res_del.status_code == 200, res_del.text
+    after = res_del.json()
+    assert list(after["manifest"]["characters"].keys()) == ["LeadSinger"]
+    assert (
+        after["manifest"]["characters"]["LeadSinger"]["references"]["base"]["sheet"]
+        == "assets/reference/lead_upper.png"
+    )
+    pruned_broll = next(s for s in after["manifest"]["shots"] if s["id"] == broll_shot_id)
+    assert pruned_broll["characters"] == []
+    assert pruned_broll["character"] is None
+    assert after["still_approvals"][broll_shot_id] == "pending"
+    assert after["video_approvals"][broll_shot_id] == "pending"
+
+
+def test_mix_mode_rejects_character_roster_endpoints(client: TestClient) -> None:
+    created = client.post(
+        "/api/projects",
+        json={"title": "Mix Mode Project", "mode": "mix", "demo_mode": True},
+    )
+    assert created.status_code == 201, created.text
+    pid = created.json()["id"]
+    res_add = client.post(
+        f"/api/projects/{pid}/characters",
+        json={"id": "dj", "name": "DJ", "appearance": "", "invariants": ""},
+    )
+    assert res_add.status_code == 400
+    res_del = client.delete(f"/api/projects/{pid}/characters/dj")
+    assert res_del.status_code == 400

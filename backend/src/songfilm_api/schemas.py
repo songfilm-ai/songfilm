@@ -444,7 +444,7 @@ class CharacterEntryUpdate(StrictSchema):
     @field_validator("id")
     @classmethod
     def _clean_id(cls, value: str) -> str:
-        cleaned = value.strip().lower()
+        cleaned = value.strip()
         if not cleaned:
             raise ValueError("Character ID must not be blank.")
         validate_safe_id(cleaned, "character id")
@@ -514,9 +514,10 @@ class VisualBibleUpdate(StrictSchema):
             raise ValueError("visual_bible.characters must include at least one character.")
         seen: set[str] = set()
         for entry in value:
-            if entry.id in seen:
+            key = entry.id.lower()
+            if key in seen:
                 raise ValueError(f"Duplicate character id '{entry.id}' in visual_bible.characters.")
-            seen.add(entry.id)
+            seen.add(key)
         return value
 
     @field_validator("props")

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Plus, Trash2, Users } from "lucide-react";
 import {
   BAND_LINEUP_PRESETS,
@@ -18,53 +18,80 @@ import {
 interface BandLineupBuilderProps {
   guidance: string;
   onChangeGuidance: (nextGuidance: string) => void;
+  onBlurLineup?: (nextGuidance: string) => void;
   disabled?: boolean;
-  onMemberCountChange?: (count: number) => void;
 }
 
 export const BandLineupBuilder: React.FC<BandLineupBuilderProps> = ({
   guidance,
   onChangeGuidance,
+  onBlurLineup,
   disabled = false,
-  onMemberCountChange,
 }) => {
-  const { lineup, freeformGuidance } = useMemo(
+  const { lineup: parsedLineup, freeformGuidance } = useMemo(
     () => parseBandLineupFromGuidance(guidance),
     [guidance]
   );
-  const [expanded, setExpanded] = useState(lineup.length > 0);
+  const lastEmittedGuidanceRef = useRef<string | null>(null);
+  const [draftLineup, setDraftLineup] = useState<BandLineupEntry[]>(() => parsedLineup);
+  const [expanded, setExpanded] = useState(parsedLineup.length > 0);
 
-  const commitLineup = (nextLineup: BandLineupEntry[]) => {
-    onChangeGuidance(mergeBandLineupIntoGuidance(freeformGuidance, nextLineup));
-    onMemberCountChange?.(nextLineup.length);
+  useEffect(() => {
+    // Sync from external guidance changes (e.g., switching projects or manual textarea edits),
+    // but keep local draft intact across our own keystroke emissions so spaces/empty roles work.
+    if (lastEmittedGuidanceRef.current === guidance) {
+      return;
+    }
+    setDraftLineup(parsedLineup);
+    if (parsedLineup.length > 0) {
+      setExpanded(true);
+    }
+  }, [guidance, parsedLineup]);
+
+  const commitLineup = (nextLineup: BandLineupEntry[], triggerBlurSave = false) => {
+    setDraftLineup(nextLineup);
+    const nextGuidance = mergeBandLineupIntoGuidance(freeformGuidance, nextLineup);
+    lastEmittedGuidanceRef.current = nextGuidance;
+    onChangeGuidance(nextGuidance);
+    if (triggerBlurSave) {
+      onBlurLineup?.(nextGuidance);
+    }
   };
 
   const applyPreset = (members: readonly BandLineupEntry[]) => {
     const cloned = members.map((m) => ({ ...m }));
-    setExpanded(cloned.length > 1);
-    commitLineup(cloned);
+    setExpanded(cloned.length > 0);
+    commitLineup(cloned, true);
   };
 
   const addMember = () => {
-    if (lineup.length >= MAX_ROSTER_MEMBERS) return;
-    const nextIdx = lineup.length + 1;
+    if (draftLineup.length >= MAX_ROSTER_MEMBERS) return;
+    const nextIdx = draftLineup.length + 1;
     const defaultRole =
       BAND_ROLE_PRESETS.find(
-        (preset) => !lineup.some((m) => m.role.toLowerCase() === preset.toLowerCase())
+        (preset) => !draftLineup.some((m) => m.role.toLowerCase() === preset.toLowerCase())
       ) ?? `Band Member ${nextIdx}`;
     setExpanded(true);
-    commitLineup([...lineup, { role: defaultRole, look: "" }]);
+    commitLineup([...draftLineup, { role: defaultRole, look: "" }], true);
   };
 
   const updateMember = (idx: number, field: keyof BandLineupEntry, value: string) => {
-    const next = lineup.map((entry, i) => (i === idx ? { ...entry, [field]: value } : entry));
-    commitLineup(next);
+    const next = draftLineup.map((entry, i) => (i === idx ? { ...entry, [field]: value } : entry));
+    commitLineup(next, false);
   };
 
   const removeMember = (idx: number) => {
-    const next = lineup.filter((_, i) => i !== idx);
-    commitLineup(next);
+    const next = draftLineup.filter((_, i) => i !== idx);
+    commitLineup(next, true);
   };
+
+  const handleInputBlur = () => {
+    const nextGuidance = mergeBandLineupIntoGuidance(freeformGuidance, draftLineup);
+    lastEmittedGuidanceRef.current = nextGuidance;
+    onBlurLineup?.(nextGuidance);
+  };
+
+  const lineup = draftLineup;
 
   return (
     <div className="rounded-xl bg-[#12110F] border border-[#2E2B26] overflow-hidden">
@@ -147,6 +174,7 @@ export const BandLineupBuilder: React.FC<BandLineupBuilderProps> = ({
                   disabled={disabled}
                   value={member.role}
                   onChange={(e) => updateMember(idx, "role", e.target.value)}
+                  onBlur={handleInputBlur}
                   placeholder="Role (e.g. Lead Singer, Guitarist)"
                   className="w-40 sm:w-44 px-2.5 py-1.5 rounded-lg bg-[#1A1815] border border-[#3A3630] text-xs text-[#F4EFE6] disabled:opacity-50"
                 />
@@ -160,6 +188,7 @@ export const BandLineupBuilder: React.FC<BandLineupBuilderProps> = ({
                   disabled={disabled}
                   value={member.look}
                   onChange={(e) => updateMember(idx, "look", e.target.value)}
+                  onBlur={handleInputBlur}
                   placeholder="Optional look / instrument (e.g. leather jacket, sunburst Strat)"
                   className="flex-1 min-w-[160px] px-2.5 py-1.5 rounded-lg bg-[#1A1815] border border-[#3A3630] text-xs text-[#E6DFD3] disabled:opacity-50"
                 />
@@ -191,7 +220,7 @@ export const BandLineupBuilder: React.FC<BandLineupBuilderProps> = ({
               {lineup.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => commitLineup([])}
+                  onClick={() => commitLineup([], true)}
                   className="text-[11px] text-[#A8A095] hover:text-[#F4EFE6] cursor-pointer"
                 >
                   Clear lineup

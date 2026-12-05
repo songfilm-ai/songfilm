@@ -256,21 +256,35 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
 
   const handleRemoveRosterMember = (memberId: string) => {
     if (roster.length <= 1) return;
-    setRoster((prev) => {
-      const remaining = prev.filter((m) => m.id !== memberId);
-      if (remaining.length > 0 && !remaining.some((m) => m.is_primary)) {
-        remaining[0] = { ...remaining[0], is_primary: true };
-      }
-      if (selectedRosterId === memberId) {
-        setSelectedRosterId(remaining[0]?.id ?? "");
-      }
-      return remaining;
-    });
+    const remaining = roster.filter((m) => m.id !== memberId);
+    if (remaining.length > 0 && !remaining.some((m) => m.is_primary)) {
+      remaining[0] = { ...remaining[0], is_primary: true };
+    }
+    const nextPrimaryId =
+      (remaining.find((m) => m.is_primary) ?? remaining[0])?.id ?? "";
+    setRoster(remaining);
+    if (selectedRosterId === memberId) {
+      setSelectedRosterId(remaining[0]?.id ?? "");
+    }
     setShots((prev) =>
-      prev.map((s) => ({
-        ...s,
-        characters: (s.characters ?? []).filter((cid) => cid !== memberId),
-      }))
+      prev.map((s) => {
+        const nextChars = (s.characters ?? []).filter((cid) => cid !== memberId);
+        const showsSinger = s.type !== "broll";
+        const repairedChars =
+          nextChars.length === 0 && showsSinger && nextPrimaryId
+            ? [nextPrimaryId]
+            : nextChars;
+        const hadSingers = (s.singers ?? []).length > 0;
+        let nextSingers = (s.singers ?? []).filter((cid) => cid !== memberId);
+        if (hadSingers && nextSingers.length === 0 && showsSinger && repairedChars[0]) {
+          nextSingers = [repairedChars[0]];
+        }
+        return {
+          ...s,
+          characters: repairedChars,
+          singers: nextSingers,
+        };
+      })
     );
   };
 
@@ -284,7 +298,7 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
     try {
       const cleanedRoster = roster
         .map((m, idx) => ({
-          id: m.id.trim().toLowerCase(),
+          id: m.id.trim(),
           name: m.name.trim() || m.id.trim(),
           appearance: m.appearance,
           invariants: m.invariants,
@@ -335,6 +349,14 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
           motion_prompt: s.motion_prompt,
         })),
       });
+      if (updated.manifest) {
+        replaceDraft(
+          draftFromManifest(
+            updated.manifest,
+            updated.exclusions ?? updated.inputs.exclusions ?? []
+          )
+        );
+      }
       setNotice("Shot plan saved.");
       onUpdated(updated);
       return updated;

@@ -10,6 +10,7 @@ import {
   parseBandLineupFromGuidance,
   slugifyMemberId,
   toggleShotCharacter,
+  uniqueMemberId,
 } from "../.test-dist/bandRoster.js";
 
 test("slugifyMemberId normalizes labels and runs in linear time on repeated underscores", () => {
@@ -66,4 +67,26 @@ test("toggleShotCharacter enforces MAX_FRAME_MEMBERS cap", () => {
   const afterRemove = toggleShotCharacter(cast, "member_1");
   assert.equal(afterRemove.length, MAX_FRAME_MEMBERS - 1);
   assert.ok(!afterRemove.includes("member_1"));
+});
+
+test("8-member collective lineup round-trips cleanly without breaking on header parentheses", () => {
+  const members = Array.from({ length: 8 }, (_, idx) => ({
+    role: `Member ${idx + 1}`,
+    look: `outfit ${idx + 1}`,
+  }));
+  const merged = mergeBandLineupIntoGuidance("Warehouse live session", members);
+  const parsed = parseBandLineupFromGuidance(merged);
+  assert.equal(parsed.freeformGuidance, "Warehouse live session");
+  assert.deepEqual(parsed.lineup, members);
+});
+
+test("colons in role serialize safely and uniqueMemberId is case-insensitive", () => {
+  const merged = mergeBandLineupIntoGuidance("", [
+    { role: "Vocals: Lead", look: "silver coat" },
+    { role: "Guitarist", look: "red Strat" },
+  ]);
+  const parsed = parseBandLineupFromGuidance(merged);
+  assert.equal(parsed.lineup.length, 2);
+  assert.equal(parsed.lineup[0].look, "silver coat");
+  assert.equal(uniqueMemberId("Guitarist", new Set(["Guitarist"])), "guitarist_2");
 });

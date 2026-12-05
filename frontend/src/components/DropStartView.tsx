@@ -413,28 +413,33 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
 
   const persistTextInputs = async (
     target: ProjectDetail,
-    exclusionsOverride?: string[]
+    exclusionsOverride?: string[],
+    vibeOverride?: string
   ): Promise<ProjectDetail> => {
     return api.updateTextInputs(target.id, {
       lyrics,
       music_style: musicStyle.trim(),
-      director_guidance: vibe.trim(),
+      director_guidance: (vibeOverride ?? vibe).trim(),
       exclusions: exclusionsOverride ?? exclusions,
     });
   };
 
-  const handleAutoSaveTextInputs = async (exclusionsOverride?: string[]) => {
+  const handleAutoSaveTextInputs = async (
+    exclusionsOverride?: string[],
+    vibeOverride?: string
+  ) => {
     if (!project || busyLabel) return;
     const saved = hydrateStyleFields(project);
     const savedLyrics = project.inputs.lyrics_text ?? "";
     const savedExclusions = project.inputs.exclusions ?? project.exclusions ?? [];
     const nextExclusions = exclusionsOverride ?? exclusions;
+    const nextVibe = vibeOverride ?? vibe;
     const exclusionsSame =
       nextExclusions.length === savedExclusions.length &&
       nextExclusions.every((item, idx) => item === savedExclusions[idx]);
     if (
       musicStyle.trim() === saved.musicStyle &&
-      vibe.trim() === saved.vibe &&
+      nextVibe.trim() === saved.vibe &&
       lyrics === savedLyrics &&
       exclusionsSame
     ) {
@@ -443,7 +448,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     const targetId = project.id;
     const seq = ++autoSaveSeqRef.current;
     try {
-      const updated = await persistTextInputs(project, nextExclusions);
+      const updated = await persistTextInputs(project, nextExclusions, nextVibe);
       if (activeProjectIdRef.current === targetId && autoSaveSeqRef.current === seq) {
         onUpdated(updated);
       }
@@ -855,6 +860,9 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
               guidance={vibe}
               onChangeGuidance={(next) => {
                 setVibe(next);
+              }}
+              onBlurLineup={(next) => {
+                void handleAutoSaveTextInputs(undefined, next);
               }}
               disabled={busy}
             />
