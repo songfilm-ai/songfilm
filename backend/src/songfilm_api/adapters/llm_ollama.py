@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from mvdirector import setup as mvd_setup
@@ -61,6 +62,11 @@ def unload_local_ollama_models(ollama_base_url: str) -> None:
     """Ask a local Ollama server to evict loaded models so GPU/unified RAM is free."""
     base = ollama_base_url.strip().rstrip("/")
     if not base:
+        return
+    if base.endswith("/v1"):
+        base = base[:-3]
+    parsed = urlparse(base)
+    if (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
         return
     try:
         with httpx.Client(timeout=5.0) as client:

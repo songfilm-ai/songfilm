@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
-FieldType = Literal["text", "secret", "url", "select", "boolean", "number", "string_list"]
+FieldType = Literal["text", "secret", "url", "select", "string_list"]
 ProviderCapability = Literal["llm", "media_engine", "transcription", "audio_analysis"]
 
 
@@ -39,7 +39,7 @@ class ConfigFieldSchema:
     options: tuple[SelectOption, ...] = ()
     env_var: str | None = None
     alt_env_vars: tuple[str, ...] = ()
-    visible_when: dict[str, str] | None = None
+    visible_when: dict[str, str | tuple[str, ...]] | None = None
     # Optional backwards-compatible flat key names for legacy API/JSON payloads.
     legacy_key: str | None = None
     legacy_has_key: str | None = None
@@ -55,7 +55,11 @@ class ConfigFieldSchema:
             "hint": self.hint,
             "default": self.default,
             "options": [opt.to_dict() for opt in self.options],
-            "visible_when": dict(self.visible_when) if self.visible_when else None,
+            "visible_when": (
+                {k: list(v) if isinstance(v, tuple) else v for k, v in self.visible_when.items()}
+                if self.visible_when
+                else None
+            ),
         }
 
 

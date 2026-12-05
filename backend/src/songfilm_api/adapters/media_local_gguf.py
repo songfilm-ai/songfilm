@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import copy
 import logging
-import re
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any
@@ -31,18 +30,9 @@ from mvdirector.comfy.client import ComfyClient
 from mvdirector.config import ComfyConfig
 from mvdirector.project import Project
 
-from songfilm_api.config import Settings, get_settings
+from songfilm_api.config import Settings, get_settings, validate_gguf_filename
 
 logger = logging.getLogger(__name__)
-
-_SAFE_GGUF_RE = re.compile(r"^[A-Za-z0-9._\-]{1,180}\.gguf$", re.IGNORECASE)
-
-
-def validate_gguf_filename(name: str, label: str) -> str:
-    cleaned = name.strip()
-    if not _SAFE_GGUF_RE.match(cleaned) or ".." in cleaned:
-        raise ValueError(f"Invalid {label} GGUF filename: {name!r}")
-    return cleaned
 
 
 def rewrite_graph_for_local_gguf(

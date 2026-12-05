@@ -202,7 +202,7 @@ class StudioSettings:
     """Provider-keyed studio configuration and write-only BYOK credentials."""
 
     provider_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
-    provider_secrets: dict[str, dict[str, str]] = field(default_factory=dict)
+    provider_secrets: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
     media_engine_id: str = field(default_factory=default_media_engine_id)
 
     llm_provider: str = field(default_factory=default_llm_provider)
@@ -242,6 +242,27 @@ class StudioSettings:
             bucket.pop(key, None)
         else:
             bucket[key] = str(value).strip()
+
+    def active_media_engine_id(self) -> str:
+        return self.media_engine_id or default_media_engine_id()
+
+    def active_media_base_url(self) -> str | None:
+        pid = self.active_media_engine_id()
+        if not pid:
+            return None
+        val = self.get_config(pid, "base_url")
+        return val if isinstance(val, str) and val.strip() else None
+
+    def active_media_secret(self, key: str) -> str | None:
+        pid = self.active_media_engine_id()
+        return self.get_secret(pid, key) if pid else None
+
+    def active_transcription_model(self) -> str | None:
+        adapter = get_provider_registry().first("transcription")
+        if adapter is None:
+            return None
+        val = self.get_config(adapter.metadata.id, "model")
+        return val if isinstance(val, str) and val.strip() else None
 
     def __getattr__(self, name: str) -> Any:
         # Dynamic backwards-compatible read access for adapter-declared legacy flat keys.

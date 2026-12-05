@@ -14,7 +14,9 @@ in-process locks, and daemon threads. A separate private/enterprise package can 
 from __future__ import annotations
 
 import contextvars
+import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -49,6 +51,7 @@ from songfilm_api.schemas import ChatMessageOut, FinalRenderJob, SuggestedShotFi
 
 ALLOWED_SERVE_PREFIXES: tuple[str, ...] = ("inputs/", "assets/", "output/")
 _ENV_VAR_PLACEHOLDER_RE = re.compile(r"\$\{[^}]+\}")
+logger = logging.getLogger(__name__)
 
 _mvd_safe_load_yaml: Callable[[str], Any] | None = getattr(
     _mvdirector_config, "safe_load_yaml", None
@@ -98,6 +101,23 @@ OperationKind = Literal[
     "final_render",
     "autopilot",
     "assistant_chat",
+]
+PipelineStage = Literal[
+    "prepare",
+    "brief",
+    "analyze",
+    "plan",
+    "tune",
+    "reference",
+    "plates",
+    "props",
+    "turnaround",
+    "draft_grid",
+    "stills",
+    "repair_still",
+    "videos",
+    "assemble",
+    "upscale",
 ]
 
 # Strictly allowlisted SQLite column names for update_project().
@@ -332,6 +352,25 @@ class ExecutionHook(Protocol):
     def on_stage_transition(
         self, project_id: str, old_stage: str, new_stage: str, ctx: RequestContext
     ) -> None: ...
+
+
+@runtime_checkable
+class PipelineStageHook(Protocol):
+    """Optional hook to augment ``mvdirector.api`` keyword arguments per pipeline stage.
+
+    Called immediately before ``songfilm_api.service`` invokes an ``mvdirector.api`` stage
+    function so downstream/enterprise wrappers can pass new or proprietary ``mvdirector``
+    parameters directly without modifying open-source schemas or service functions.
+    Return a mapping of extra or override keyword arguments (or ``None``).
+    """
+
+    def prepare_stage_kwargs(
+        self,
+        stage: PipelineStage,
+        project: Project,
+        op: OperationContext,
+        kwargs: Mapping[str, Any],
+    ) -> Mapping[str, Any] | None: ...
 
 
 # --- Default Open-Source Implementations --------------------------------------
@@ -962,6 +1001,79 @@ class SongFilmExtensions:
     job_runner: JobRunner = field(default_factory=ThreadJobRunner)
     event_publisher: EventPublisher = field(default_factory=NoOpEventPublisher)
     execution_hook: ExecutionHook = field(default_factory=NoOpExecutionHook)
+    pipeline_stage_hook: PipelineStageHook | None = None
+
+
+_PROTECTED_STAGE_KWARGS: frozenset[str] = frozenset({"project", "self", "cls"})
+
+
+def resolve_stage_kwargs(
+    stage: PipelineStage,
+    project: Project,
+    op: OperationContext,
+    base_kwargs: Mapping[str, Any],
+    *,
+    target: Callable[..., Any] | None = None,
+    positional_count: int = 1,
+) -> dict[str, Any]:
+    """Merge optional :class:`PipelineStageHook` kwargs onto ``base_kwargs`` safely.
+
+    Positional bindings (the first ``positional_count`` parameters of ``target``, plus
+    ``project``/``self``/``cls``) and private keys (starting with ``_``) are never overridden.
+    When ``target`` is provided and does not accept ``**kwargs``, keys absent from its
+    signature are skipped so hooks stay resilient across ``mvdirector`` versions.
+    """
+    merged = dict(base_kwargs)
+    hook = get_extensions().pipeline_stage_hook
+    if hook is None:
+        return merged
+    extra = hook.prepare_stage_kwargs(stage, project, op, MappingProxyType(dict(merged)))
+    if not extra:
+        return merged
+
+    positional_bound: set[str] = set(_PROTECTED_STAGE_KWARGS)
+    accepted_names: set[str] | None = None
+    if target is not None:
+        try:
+            sig = inspect.signature(target)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None:
+            params = list(sig.parameters.values())
+            for param in params[: max(0, positional_count)]:
+                if param.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                ):
+                    positional_bound.add(param.name)
+            has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+            if not has_var_kw:
+                accepted_names = {
+                    param.name
+                    for param in params
+                    if param.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
+                    and param.name not in positional_bound
+                }
+
+    for key, value in extra.items():
+        if not isinstance(key, str) or not key.isidentifier() or key.startswith("_"):
+            continue
+        if key in positional_bound:
+            continue
+        if accepted_names is not None and key not in accepted_names:
+            logger.debug(
+                "Skipping unsupported stage kwarg %r for stage %r (not accepted by %r).",
+                key,
+                stage,
+                getattr(target, "__name__", target),
+            )
+            continue
+        merged[key] = value
+    return merged
 
 
 _extensions: SongFilmExtensions | None = None

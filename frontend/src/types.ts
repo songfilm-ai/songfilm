@@ -672,13 +672,13 @@ export interface ProviderSelectOption {
 export interface ConfigFieldSchema {
   key: string;
   label: string;
-  field_type: "text" | "secret" | "url" | "select" | "boolean" | "number" | "string_list";
+  field_type: "text" | "secret" | "url" | "select" | "string_list";
   required?: boolean;
   placeholder?: string;
   hint?: string;
   default?: unknown;
   options?: ProviderSelectOption[];
-  visible_when?: Record<string, string> | null;
+  visible_when?: Record<string, string | string[]> | null;
 }
 
 export interface ProviderActionSchema {

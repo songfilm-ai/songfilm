@@ -94,7 +94,7 @@ from songfilm_api.schemas import (
 )
 
 
-def _parse_form_exclusions(
+def parse_form_exclusions(
     exclusions: list[str] | None,
     do_not_show: list[str] | None = None,
 ) -> list[str] | None:
@@ -136,7 +136,10 @@ def _parse_form_exclusions(
         ) from exc
 
 
-async def _bind_request_context(request: Request) -> AsyncIterator[RequestContext]:
+_parse_form_exclusions = parse_form_exclusions
+
+
+async def bind_request_context(request: Request) -> AsyncIterator[RequestContext]:
     """Authenticate the request via ``AuthProvider`` and bind its :class:`RequestContext`."""
     resolved = get_extensions().auth_provider.authenticate(request)
     ctx = await resolved if inspect.isawaitable(resolved) else resolved
@@ -147,10 +150,13 @@ async def _bind_request_context(request: Request) -> AsyncIterator[RequestContex
         yield ctx
 
 
+_bind_request_context = bind_request_context
+
+
 router = APIRouter(
     prefix="/api/projects",
     tags=["projects"],
-    dependencies=[Depends(_bind_request_context)],
+    dependencies=[Depends(bind_request_context)],
 )
 
 

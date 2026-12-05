@@ -5,7 +5,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { CheckCircle2, HelpCircle, KeyRound, Server, Settings, Sparkles, X } from "lucide-react";
 import { api } from "../api";
-import { DynamicProviderForm } from "./DynamicProviderForm";
+import { DynamicProviderForm, isProviderFieldVisible } from "./DynamicProviderForm";
 import type {
   AudioListenMode,
   ComfyWiringReport,
@@ -592,8 +592,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const outCfg: Record<string, unknown> = {};
       for (const field of prov.config_fields) {
         if (field.field_type === "secret") continue;
-        if (!(field.key in rawCfg)) continue;
-        const val = rawCfg[field.key];
+        let val: unknown;
+        if (field.key in rawCfg) {
+          val = rawCfg[field.key];
+        } else if (
+          field.default !== undefined &&
+          field.default !== null &&
+          isProviderFieldVisible(field, rawCfg, prov.config_fields)
+        ) {
+          val = field.default;
+        } else {
+          continue;
+        }
         if (field.field_type === "string_list") {
           const items = Array.isArray(val)
             ? val.map((s) => String(s).trim()).filter(Boolean)
@@ -719,7 +729,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const activeDraftApiKeyForProvider = (provider: LlmProvider): string | undefined => {
-    const val = providerSecrets[provider]?.api_key?.trim();
+    const secretField = llmMetaFor(provider)?.config_fields.find((f) => f.field_type === "secret");
+    const key = secretField?.key ?? "api_key";
+    if (clearedSecrets[provider]?.[key]) return undefined;
+    const val = providerSecrets[provider]?.[key]?.trim();
     return val || undefined;
   };
 

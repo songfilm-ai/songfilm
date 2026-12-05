@@ -18,7 +18,7 @@ interface DynamicProviderFormProps {
   onToggleClearSecret: (key: string) => void;
 }
 
-function isFieldVisible(
+export function isProviderFieldVisible(
   field: ConfigFieldSchema,
   config: Record<string, unknown>,
   allFields: ConfigFieldSchema[]
@@ -27,8 +27,9 @@ function isFieldVisible(
   return Object.entries(field.visible_when).every(([depKey, expected]) => {
     const raw = config[depKey];
     const fallback = allFields.find((f) => f.key === depKey)?.default;
-    const effective = raw !== undefined && raw !== null && raw !== "" ? String(raw) : String(fallback ?? "");
-    return effective === expected;
+    const effective =
+      raw !== undefined && raw !== null && raw !== "" ? String(raw) : String(fallback ?? "");
+    return Array.isArray(expected) ? expected.includes(effective) : effective === expected;
   });
 }
 
@@ -46,7 +47,7 @@ export const DynamicProviderForm: React.FC<DynamicProviderFormProps> = ({
 }) => {
   const fields = provider.config_fields.filter((f) => {
     if (fieldFilter && !fieldFilter(f)) return false;
-    return isFieldVisible(f, config, provider.config_fields);
+    return isProviderFieldVisible(f, config, provider.config_fields);
   });
 
   if (fields.length === 0) return null;
