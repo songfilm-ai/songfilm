@@ -1368,6 +1368,16 @@ class ProviderActionRequest(StrictSchema):
     payload: dict[str, Any] = Field(default_factory=dict)
     base_url: str | None = Field(default=None, max_length=500)
 
+    @field_validator("payload", mode="after")
+    @classmethod
+    def _bound_payload(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if len(value) > 32:
+            raise ValueError("Action payload may contain at most 32 fields.")
+        for key in value:
+            if not isinstance(key, str) or not key or len(key) > 64:
+                raise ValueError("Action payload keys must be 1-64 character strings.")
+        return value
+
 
 class ProviderActionResponse(BaseModel):
     ok: bool
@@ -1460,9 +1470,13 @@ class UpdateStudioSettingsRequest(BaseModel):
             if len(self.provider_secrets) > 32:
                 raise ValueError("provider_secrets may contain at most 32 providers.")
             for pid, sec_map in self.provider_secrets.items():
+                if not pid or len(pid) > 64:
+                    raise ValueError("provider_secrets provider IDs must be 1-64 characters.")
                 if len(sec_map) > 32:
                     raise ValueError(f"provider_secrets[{pid!r}] has too many entries.")
                 for k, v in sec_map.items():
+                    if not k or len(k) > 64:
+                        raise ValueError("provider_secrets field keys must be 1-64 characters.")
                     if not isinstance(v, str) or len(v) > 2000:
                         raise ValueError(
                             f"provider_secrets[{pid!r}][{k!r}] must be a string "
@@ -1473,9 +1487,13 @@ class UpdateStudioSettingsRequest(BaseModel):
             if len(self.provider_configs) > 32:
                 raise ValueError("provider_configs may contain at most 32 providers.")
             for pid, cfg_map in self.provider_configs.items():
+                if not pid or len(pid) > 64:
+                    raise ValueError("provider_configs provider IDs must be 1-64 characters.")
                 if len(cfg_map) > 32:
                     raise ValueError(f"provider_configs[{pid!r}] has too many entries.")
                 for k, v in cfg_map.items():
+                    if not k or len(k) > 64:
+                        raise ValueError("provider_configs field keys must be 1-64 characters.")
                     if isinstance(v, str) and len(v) > 500:
                         raise ValueError(
                             f"provider_configs[{pid!r}][{k!r}] must be at most 500 characters."
@@ -1557,6 +1575,15 @@ class TestLlmRequest(StrictSchema):
     @classmethod
     def _validate_provider(cls, value: str | None) -> str | None:
         return _validate_registered_llm_provider(value, allow_empty=False)
+
+    @field_validator("api_key", mode="after")
+    @classmethod
+    def _validate_api_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in value):
+            raise ValueError("api_key must not contain control characters.")
+        return value
 
 
 class TestLlmResponse(BaseModel):

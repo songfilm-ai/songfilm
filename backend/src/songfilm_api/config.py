@@ -255,13 +255,33 @@ class Settings:
         self.audio_llm_base_url = self.audio_llm_base_url.strip()
         if self.audio_llm_base_url:
             parsed = urlparse(self.audio_llm_base_url)
-            if (
-                parsed.scheme not in ("http", "https")
-                or not parsed.netloc
-                or any(ch.isspace() or ord(ch) < 32 for ch in self.audio_llm_base_url)
-            ):
+            try:
+                parsed_port = parsed.port
+            except ValueError as exc:
                 raise ValueError(
                     "SONGFILM_AUDIO_LLM_BASE_URL must be a valid http:// or https:// URL."
+                ) from exc
+            if (
+                parsed.scheme not in ("http", "https")
+                or not parsed.hostname
+                or parsed_port == 0
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.query
+                or parsed.fragment
+                or any(
+                    ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in self.audio_llm_base_url
+                )
+            ):
+                raise ValueError(
+                    "SONGFILM_AUDIO_LLM_BASE_URL must be a valid http:// or https:// URL "
+                    "without embedded credentials, query parameters, or fragments."
+                )
+            from songfilm_api.studio_settings import is_metadata_host
+
+            if is_metadata_host(parsed.hostname):
+                raise ValueError(
+                    f"SONGFILM_AUDIO_LLM_BASE_URL host '{parsed.hostname}' is not permitted."
                 )
             if (
                 self.audio_llm_api_key

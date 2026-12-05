@@ -1028,7 +1028,7 @@ def resolve_stage_kwargs(
     if hook is None:
         return merged
     extra = hook.prepare_stage_kwargs(stage, project, op, MappingProxyType(dict(merged)))
-    if not extra:
+    if not extra or not isinstance(extra, Mapping):
         return merged
 
     positional_bound: set[str] = set(_PROTECTED_STAGE_KWARGS)

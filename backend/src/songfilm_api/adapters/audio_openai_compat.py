@@ -150,13 +150,36 @@ class OpenAICompatibleAudioAdapter:
         if not base_url.strip() or not model.strip() or not mix_path.is_file():
             return None
 
+        from fastapi import HTTPException
+
+        from songfilm_api import studio_settings
+
+        try:
+            validated_base_url = studio_settings.validate_llm_base_url(base_url)
+            cleaned_model = studio_settings.validate_llm_model_name(model, "audio_llm_model")
+            cleaned_api_key = (
+                studio_settings._reject_control_chars(api_key, "audio_llm_api_key").strip()
+                if api_key
+                else ""
+            )
+        except HTTPException as exc:
+            logger.warning(
+                "Audio-native analysis skipped (invalid endpoint config): %s", exc.detail
+            )
+            return None
+        if not cleaned_model:
+            return None
+
         encode = audio_encoder or encode_audio_mp3_base64
         client_factory = http_client_factory or (lambda: httpx.Client(timeout=180.0))
 
         try:
             mix_b64 = encode(mix_path)
         except Exception as exc:
-            logger.warning("Audio-native analysis skipped (encode failed): %s", exc)
+            logger.warning(
+                "Audio-native analysis skipped (encode failed): %s",
+                redact_data_paths(str(exc)),
+            )
             return None
 
         content: list[dict[str, Any]] = [
@@ -173,7 +196,10 @@ class OpenAICompatibleAudioAdapter:
                     {"type": "input_audio", "input_audio": {"data": vocals_b64, "format": "mp3"}}
                 )
             except Exception as exc:
-                logger.debug("Skipping vocal stem attach for audio-native analysis: %s", exc)
+                logger.debug(
+                    "Skipping vocal stem attach for audio-native analysis: %s",
+                    redact_data_paths(str(exc)),
+                )
 
         hint_parts = [_AUDIO_ANALYSIS_PROMPT]
         if tempo_bpm:
@@ -188,11 +214,11 @@ class OpenAICompatibleAudioAdapter:
         content.append({"type": "text", "text": "\n".join(hint_parts)})
 
         headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+        if cleaned_api_key:
+            headers["Authorization"] = f"Bearer {cleaned_api_key}"
 
         payload = {
-            "model": model.strip(),
+            "model": cleaned_model,
             "temperature": 0.2,
             "max_tokens": 2048,
             "messages": [{"role": "user", "content": content}],
@@ -202,7 +228,9 @@ class OpenAICompatibleAudioAdapter:
         try:
             with client_factory() as client:
                 resp = client.post(
-                    f"{base_url.rstrip('/')}/chat/completions", headers=headers, json=payload
+                    f"{validated_base_url.rstrip('/')}/chat/completions",
+                    headers=headers,
+                    json=payload,
                 )
                 resp.raise_for_status()
                 body = resp.json()
@@ -212,8 +240,8 @@ class OpenAICompatibleAudioAdapter:
             logger.warning(
                 "Audio-native analysis via %s (%s) unavailable; keeping prepare output: %s",
                 backend_name,
-                model,
-                exc,
+                cleaned_model,
+                redact_data_paths(str(exc)),
             )
             return None
 
