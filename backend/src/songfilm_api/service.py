@@ -8401,10 +8401,13 @@ def review_project_still(
                 mvd_api.approve(project, [shot_id], still=True)
             still_approvals[shot_id] = "approved"
     else:
+        raw_interactive = getattr(project.config.retry, "interactive_redo_attempts", 2)
         interactive_attempts = (
-            getattr(project.config.retry, "interactive_redo_attempts", 2)
+            max(1, int(raw_interactive))
             if regenerate_now
-            else None
+            and isinstance(raw_interactive, int)
+            and not isinstance(raw_interactive, bool)
+            else (2 if regenerate_now else None)
         )
         reject_kwargs: dict[str, Any] = {"target": AssetKind.STILL}
         supports_attempts = "attempts" in inspect.signature(mvd_api.reject).parameters

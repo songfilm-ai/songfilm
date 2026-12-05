@@ -133,3 +133,56 @@ def test_apply_shot_fix_routes_repair_instruction_and_caps_full_redo(
     )
     expected_interactive = getattr(project.config.retry, "interactive_redo_attempts", 2)
     assert observed_allowed == [before_attempts + expected_interactive]
+
+
+def test_legacy_mvdirector_fallback_and_deferred_reject_budget(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    pid, shot_id = _planned_opening_shot(client)
+    project = service.open_project(pid)
+    before_attempts = len(project.load_manifest().shot(shot_id).still.attempts)
+    orig_reject = service.mvd_api.reject
+    observed_allowed: list[int] = []
+
+    def _legacy_reject(
+        project_dir: Any,
+        sid: str,
+        note: str,
+        target: Any = service.AssetKind.VIDEO,
+        *,
+        remember: bool = False,
+    ) -> None:
+        orig_reject(project_dir, sid, note, target, remember=remember)
+
+    def _fake_generate(scoped: Any, kinds: Any, **kwargs: Any) -> None:
+        observed_allowed.append(scoped.load_manifest().shot(shot_id).still.attempts_allowed)
+
+    monkeypatch.setattr(service.mvd_api, "reject", _legacy_reject)
+    monkeypatch.setattr(service.mvd_api, "generate", _fake_generate)
+
+    service.review_project_still(
+        pid,
+        shot_id,
+        decision="reject",
+        note="Fix mask on legacy mvdirector",
+        prompt_override="Updated prompt with mask.",
+        regenerate_now=True,
+        clear_director_note=True,
+    )
+    expected_interactive = getattr(project.config.retry, "interactive_redo_attempts", 2)
+    assert observed_allowed == [before_attempts + expected_interactive]
+
+    # Deferred rejection (regenerate_now=False) preserves full autonomous batch budget.
+    monkeypatch.setattr(service.mvd_api, "reject", orig_reject)
+    before_deferred = len(project.load_manifest().shot(shot_id).still.attempts)
+    service.review_project_still(
+        pid,
+        shot_id,
+        decision="reject",
+        note="Batch regenerate later",
+        regenerate_now=False,
+    )
+    refreshed_shot = project.load_manifest().shot(shot_id)
+    assert refreshed_shot.still.attempts_allowed == (
+        before_deferred + project.config.attempt_budget(refreshed_shot.start)
+    )
