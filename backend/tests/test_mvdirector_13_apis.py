@@ -446,3 +446,88 @@ def test_qc_report_and_calibrate_by_profile(client: TestClient) -> None:
     cal_data = cal.json()
     assert cal_data["by_profile"] is True
     assert "still_alpha" in cal_data["report"]
+
+
+def test_qa_audit_strict_bools_control_chars_and_bounds(client: TestClient) -> None:
+    proj = _create_planned_project(client, demo_mode=True)
+    pid = proj["id"]
+    shot_id = proj["manifest"]["shots"][0]["id"]
+
+    # StrictBool rejects string/int coercion on shot flags, settings toggles, and calibrate.
+    assert (
+        client.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": shot_id, "requires_audio_input": "true"}]},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.patch(
+            f"/api/projects/{pid}/settings",
+            json={"skip_lipsync_when_mouth_hidden": "false"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(f"/api/projects/{pid}/qc/calibrate", json={"by_profile": "true"}).status_code
+        == 422
+    )
+
+    # Control characters (newline, NUL) rejected BEFORE stripping across all new string inputs.
+    for payload in (
+        {"shots": [{"id": shot_id, "anchor_asset_ids": ["valid_id\n"]}]},
+        {"shots": [{"id": shot_id, "video_profile_override": "fast_vid\n"}]},
+        {"shots": [{"id": shot_id, "palette_mode": "warm\n"}]},
+    ):
+        assert client.put(f"/api/projects/{pid}/prompts", json=payload).status_code == 422
+
+    assert (
+        client.patch(
+            f"/api/projects/{pid}/settings",
+            json={"still_prompt_cue": "hello\x00world"},
+        ).status_code
+        == 422
+    )
+
+    # Bound checks: >64 routing rules rejected, invalid mask uploads rejected cleanly.
+    assert (
+        client.put(
+            f"/api/projects/{pid}/routing",
+            json={"routing": {"rules": [{"profile": "i2v"}] * 65}},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/api/projects/{pid}/shots/{shot_id}/recolor-mask",
+            files={"file": ("mask.svg", b"<svg onload=alert(1)/>", "image/svg+xml")},
+        ).status_code
+        == 400
+    )
+
+
+def test_qa_audit_concurrent_recolor_mask_and_prompt_stress(client: TestClient) -> None:
+    import concurrent.futures
+
+    proj = _create_planned_project(client, demo_mode=True)
+    pid = proj["id"]
+    shot_id = proj["manifest"]["shots"][0]["id"]
+    png = _png_bytes((120, 120, 120))
+
+    def _op(i: int) -> int:
+        if i % 3 == 0:
+            return client.post(
+                f"/api/projects/{pid}/shots/{shot_id}/recolor-mask",
+                files={"file": ("m.png", png, "image/png")},
+                data={"recolor_hex": f"#{i:02x}1122"},
+            ).status_code
+        if i % 3 == 1:
+            return client.put(
+                f"/api/projects/{pid}/prompts",
+                json={"shots": [{"id": shot_id, "palette_mode": "warm"}]},
+            ).status_code
+        return client.get(f"/api/projects/{pid}/qc-report").status_code
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        statuses = list(pool.map(_op, range(24)))
+    assert statuses == [200] * 24
