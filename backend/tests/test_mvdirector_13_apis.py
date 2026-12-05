@@ -367,6 +367,67 @@ def test_profiles_discovery_and_routing_config(client: TestClient) -> None:
     assert bad_rule.status_code == 400
 
 
+def test_profiles_listing_isolates_bad_files_and_ignores_symlinks(
+    client: TestClient, tmp_path: Path
+) -> None:
+    """One malformed bindings file must not hide the rest, and symlinks are never followed."""
+    proj = _create_planned_project(client, demo_mode=True)
+    pid = proj["id"]
+    project = service.open_project(pid)
+    wf_dir = project.path(project.config.comfy.workflows_dir)
+    _write_profile_workflow(wf_dir, "good_video", modality="video")
+
+    # Sorts before the good file so an abort-on-first-error scan would drop everything.
+    (wf_dir / "aaa_broken.bindings.json").write_text("{not json", encoding="utf-8")
+
+    # A valid-looking bindings file outside the project, reached through a symlink.
+    outside_dir = tmp_path / "outside"
+    _write_profile_workflow(outside_dir, "leaked_secret")
+    (wf_dir / "zz_link.bindings.json").symlink_to(outside_dir / "leaked_secret.bindings.json")
+
+    # Oversized bindings files are skipped with a warning instead of being read whole.
+    (wf_dir / "huge.bindings.json").write_bytes(b" " * (300 * 1024))
+
+    res = client.get(f"/api/projects/{pid}/profiles", params={"modality": "video"})
+    assert res.status_code == 200, res.text
+    data = res.json()
+    ids = {p["profile_id"] for p in data["profiles"]}
+    assert "good_video" in ids
+    assert "leaked_secret" not in ids
+    assert all(p["bindings_file"] != "zz_link.bindings.json" for p in data["profiles"])
+    warnings = " ".join(data["warnings"])
+    assert "aaa_broken.bindings.json" in warnings
+    assert "huge.bindings.json" in warnings
+    assert str(tmp_path) not in warnings
+
+
+def test_profiles_listing_unreadable_file_warning_omits_path(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    proj = _create_planned_project(client, demo_mode=True)
+    pid = proj["id"]
+    project = service.open_project(pid)
+    wf_dir = project.path(project.config.comfy.workflows_dir)
+    _write_profile_workflow(wf_dir, "good_video", modality="video")
+    (wf_dir / "racy.bindings.json").write_text("{}", encoding="utf-8")
+
+    real_open = service.os.open
+
+    def _fake_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if str(path).endswith("racy.bindings.json"):
+            raise OSError(62, "Too many levels of symbolic links", str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(service.os, "open", _fake_open)
+    res = client.get(f"/api/projects/{pid}/profiles", params={"modality": "video"})
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert "good_video" in {p["profile_id"] for p in data["profiles"]}
+    warning = next(w for w in data["warnings"] if "racy.bindings.json" in w)
+    assert "Too many levels of symbolic links" in warning
+    assert str(wf_dir) not in warning
+
+
 def test_qc_report_and_calibrate_by_profile(client: TestClient) -> None:
     proj = _create_planned_project(client, demo_mode=True)
     pid = proj["id"]

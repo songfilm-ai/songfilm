@@ -1360,6 +1360,7 @@ class ProjectProfilesOut(BaseModel):
     configured_workflows: dict[str, str] = Field(default_factory=dict)
     configured_profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
     policy: dict[str, Any] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ProjectRoutingConfigOut(BaseModel):

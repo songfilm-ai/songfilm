@@ -22,6 +22,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -66,7 +67,6 @@ from mvdirector.config import (
     ImageQCConfig,
     LLMConfig,
     MixConfig,
-    PolicyConfig,
     ProjectConfig,
     VideoQCConfig,
     merged_project_environ,
@@ -10899,19 +10899,35 @@ def clear_shot_recolor_mask(
     return build_project_detail(project_id)
 
 
+def _read_regular_bindings_bytes(path: Path) -> bytes:
+    """Read a bindings file without following symlinks, capped at ``_MAX_BINDINGS_BYTES``."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        data = fh.read(_MAX_BINDINGS_BYTES + 1)
+    if len(data) > _MAX_BINDINGS_BYTES:
+        raise ValueError(f"larger than {_MAX_BINDINGS_BYTES} bytes")
+    return data
+
+
 def list_project_profiles(
     project_id: str,
     *,
     modality: Literal["image", "video"] | None = None,
     include_bundled: bool = False,
-    policy_override: PolicyConfig | None = None,
-    extra_directory: Path | None = None,
 ) -> ProjectProfilesOut:
-    """List workflow profiles available to a project with policy allow/block status."""
+    """List workflow profiles available to a project with policy allow/block status.
+
+    Project bindings are read one file at a time from regular, non-symlinked files inside the
+    project's workflows folder, so a single malformed file is reported in ``warnings`` instead
+    of hiding every other profile, and symlinks never pull in files from outside the project.
+    """
     _ = get_project_row(project_id)
     project = open_project(project_id, read_only=True)
-    effective_policy = policy_override if policy_override is not None else project.config.policy
+    effective_policy = project.config.policy
     profiles_out: list[WorkflowProfileInfoOut] = []
+    warnings: list[str] = []
     seen_ids: set[str] = set()
 
     def _collect(directory: Path | None, source: Literal["project", "bundled"]) -> None:
@@ -10921,7 +10937,8 @@ def list_project_profiles(
                 modality=modality,
                 directory=directory,
             )
-        except ConfigError:
+        except ConfigError as exc:
+            warnings.append(redact_data_paths(str(exc))[:300])
             return
         for info in items:
             if info.profile_id in seen_ids:
@@ -10940,19 +10957,36 @@ def list_project_profiles(
                 )
             )
 
-    if (
-        extra_directory is not None
-        and not extra_directory.is_symlink()
-        and extra_directory.is_dir()
-    ):
-        _collect(extra_directory, "project")
     wf_dir = project.path(project.config.comfy.workflows_dir)
     if (
         not wf_dir.is_symlink()
         and wf_dir.is_dir()
         and wf_dir.resolve().is_relative_to(project.root.resolve())
     ):
-        _collect(wf_dir, "project")
+        entries = sorted(
+            entry
+            for entry in wf_dir.iterdir()
+            if entry.name.endswith(".bindings.json")
+            and not entry.is_symlink()
+            and entry.is_file()
+            and _SAFE_BINDINGS_FILENAME_RE.match(entry.name)
+        )
+        with tempfile.TemporaryDirectory(prefix="sf_profiles_") as staging_raw:
+            staging = Path(staging_raw)
+            for entry in entries:
+                try:
+                    data = _read_regular_bindings_bytes(entry)
+                except (OSError, ValueError) as exc:
+                    # strerror omits the absolute path that str(OSError) would embed.
+                    reason = (exc.strerror or "unreadable") if isinstance(exc, OSError) else exc
+                    warnings.append(f"Skipped bindings file {entry.name}: {reason}"[:300])
+                    continue
+                staged = staging / entry.name
+                staged.write_bytes(data)
+                try:
+                    _collect(staging, "project")
+                finally:
+                    staged.unlink(missing_ok=True)
     if include_bundled:
         _collect(None, "bundled")
 
@@ -10963,6 +10997,7 @@ def list_project_profiles(
             pid: entry.model_dump(mode="json") for pid, entry in project.config.profiles.items()
         },
         policy=effective_policy.model_dump(mode="json"),
+        warnings=warnings,
     )
 
 
