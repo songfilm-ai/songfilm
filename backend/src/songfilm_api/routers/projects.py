@@ -47,6 +47,7 @@ from songfilm_api.schemas import (
     AutoOptimizeResultOut,
     BriefRequest,
     BroadcastAudioReportOut,
+    CharacterEntryUpdate,
     ChatMessageOut,
     ChooseTakeRequest,
     CleanupPlanOut,
@@ -665,6 +666,22 @@ def commit_band_members(
         upload_id=req.upload_id,
         members=req.members,
     )
+
+
+@router.post("/{project_id}/characters", response_model=ProjectDetail)
+def upsert_character(
+    project_id: str,
+    req: CharacterEntryUpdate,
+) -> ProjectDetail:
+    return service.upsert_character(project_id=project_id, req=req)
+
+
+@router.delete("/{project_id}/characters/{character_id}", response_model=ProjectDetail)
+def delete_character(
+    project_id: str,
+    character_id: str,
+) -> ProjectDetail:
+    return service.delete_character(project_id=project_id, character_id=character_id)
 
 
 @router.post(

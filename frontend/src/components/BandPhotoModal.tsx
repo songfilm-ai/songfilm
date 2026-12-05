@@ -5,22 +5,8 @@
 import React, { useState } from "react";
 import { Check, Plus, Star, Trash2, Users, X } from "lucide-react";
 import { api, projectFileUrl } from "../api";
+import { BAND_ROLE_PRESETS, slugifyMemberId, uniqueMemberId } from "../lib/bandRoster";
 import type { CropBox, DetectBandMembersResponse, ProjectDetail } from "../types";
-
-const ROLE_PRESETS = [
-  "Lead Singer",
-  "Backup Singer",
-  "Guitarist",
-  "Bassist",
-  "Drummer",
-  "Keyboardist",
-  "Soprano",
-  "Alto",
-  "Tenor",
-  "Baritone",
-  "Rapper",
-  "DJ",
-];
 
 interface DraftMember {
   key: string;
@@ -29,22 +15,6 @@ interface DraftMember {
   crop_box: CropBox;
   is_primary: boolean;
   idEdited: boolean;
-}
-
-function slugifyRole(label: string, fallback: string): string {
-  const slug = label
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  if (!slug) return fallback;
-  return /^[a-z0-9]/.test(slug) ? slug.slice(0, 48) : `m_${slug.slice(0, 46)}`;
-}
-
-function uniqueId(base: string, existing: Set<string>): string {
-  if (!existing.has(base)) return base;
-  let n = 2;
-  while (existing.has(`${base}_${n}`)) n += 1;
-  return `${base}_${n}`;
 }
 
 interface BandPhotoModalProps {
@@ -65,7 +35,7 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
   const [members, setMembers] = useState<DraftMember[]>(() => {
     const used = new Set<string>();
     return detection.members.map((m, i) => {
-      const id = uniqueId(m.suggested_id, used);
+      const id = uniqueMemberId(m.suggested_id, used);
       used.add(id);
       return {
         key: `m-${m.index}-${i}`,
@@ -94,7 +64,7 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
         if (m.key !== key) return m;
         const nextId = m.idEdited
           ? m.id
-          : uniqueId(slugifyRole(nextName, m.id), otherIds);
+          : uniqueMemberId(slugifyMemberId(nextName, m.id), otherIds);
         return { ...m, name: nextName, id: nextId };
       });
     });
@@ -130,7 +100,7 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
     const y1 = Math.round((imgH - boxH) / 2);
     const used = new Set(members.map((m) => m.id));
     const nextIdx = members.length + 1;
-    const id = uniqueId(`member_${nextIdx}`, used);
+    const id = uniqueMemberId(`member_${nextIdx}`, used);
     const key = `manual-${Date.now()}-${nextIdx}`;
     setMembers((prev) => [
       ...prev,
@@ -215,7 +185,9 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
               </h3>
               <p className="text-[11px] text-[#A8A095]">
                 Assign each detected person their role (Lead Singer, Guitarist, Soprano, Alto,
-                etc.) to crop and lock individual references.
+                etc.) to crop and lock individual references. Default up to 5 members per frame
+                (hard ceiling 7 in 1536×864 wide shots; larger collectives cut cleanly in
+                subgroups).
               </p>
             </div>
           </div>
@@ -236,6 +208,22 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
             {detection.warning && (
               <div className="p-2.5 rounded-xl bg-[#F0A500]/12 border border-[#F0A500]/35 text-[#F6D28B] text-xs">
                 {detection.warning}
+              </div>
+            )}
+            {members.length >= 6 && members.length <= 7 && (
+              <div className="p-2.5 rounded-xl bg-[#F0A500]/10 border border-[#F0A500]/30 text-[#F6D28B] text-[11px]">
+                <strong>{members.length}-member lineup:</strong> Wide group shots automatically
+                render at <strong>1536×864</strong> for crisp facial identity (hard ceiling: 7
+                simultaneous members per frame; up to 5 recommended for fastest single-row framing
+                with full set plate + prop room).
+              </div>
+            )}
+            {members.length > 7 && (
+              <div className="p-2.5 rounded-xl bg-[#2DD4BF]/10 border border-[#2DD4BF]/30 text-[#99F6E4] text-[11px]">
+                <strong>{members.length}-member collective:</strong> You can lock your entire
+                roster here. Simultaneous on-camera members are capped at <strong>7 per frame</strong>{" "}
+                (5 recommended; 1536×864 enforced for 6–7 person wide shots), and the shot plan
+                cuts cleanly between solos, duets, and 3–5 person subgroups.
               </div>
             )}
             <div className="relative rounded-xl overflow-hidden bg-[#12110F] border border-[#2E2B26]">
@@ -362,7 +350,7 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
                           className="w-full px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6]"
                         />
                         <datalist id={`role-presets-${m.key}`}>
-                          {ROLE_PRESETS.map((preset) => (
+                          {BAND_ROLE_PRESETS.map((preset) => (
                             <option key={preset} value={preset} />
                           ))}
                         </datalist>

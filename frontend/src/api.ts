@@ -16,6 +16,7 @@ import {
   type ApiClientConfig,
   type ApiErrorContext,
 } from "./lib/apiConfig";
+import type { CharacterEntryPayload } from "./lib/bandRoster";
 import type {
   ApplySuggestedFixRequest,
   AssistantChatResponse,
@@ -597,6 +598,7 @@ export const api = {
         character_appearance?: string;
         character_invariants?: string;
         wardrobe?: WardrobeState[];
+        characters?: CharacterEntryPayload[];
         settings?: SetDesign[];
         props?: PropDesign[];
         world_facts?: WorldFact[];
@@ -867,6 +869,20 @@ export const api = {
         method: "POST",
         body: JSON.stringify(data),
       }
+    );
+  },
+
+  upsertCharacter(projectId: string, data: CharacterEntryPayload): Promise<ProjectDetail> {
+    return request<ProjectDetail>(`/api/projects/${encodeURIComponent(projectId)}/characters`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+  },
+
+  deleteCharacter(projectId: string, characterId: string): Promise<ProjectDetail> {
+    return request<ProjectDetail>(
+      `/api/projects/${encodeURIComponent(projectId)}/characters/${encodeURIComponent(characterId)}`,
+      { method: "DELETE" }
     );
   },
 

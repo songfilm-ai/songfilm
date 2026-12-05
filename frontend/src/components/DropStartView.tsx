@@ -27,6 +27,7 @@ import { stageLabel } from "../lib/stepGuide";
 import { MAX_MUSIC_STYLE_CHARS, MAX_VIBE_CHARS, splitStyleFields } from "../lib/styleFields";
 import type { ProjectDetail, ProjectMode, ProjectSummary, VideoStyle } from "../types";
 import { AudioPolishPanel } from "./AudioPolishPanel";
+import { BandLineupBuilder } from "./BandLineupBuilder";
 import { ExclusionsInput } from "./ExclusionsInput";
 import { HelpTooltip, PHRASE_SLICING_HELP, VOCAL_ONSET_HELP } from "./HelpTooltip";
 import { MoodboardList } from "./MoodboardList";
@@ -412,28 +413,33 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
 
   const persistTextInputs = async (
     target: ProjectDetail,
-    exclusionsOverride?: string[]
+    exclusionsOverride?: string[],
+    vibeOverride?: string
   ): Promise<ProjectDetail> => {
     return api.updateTextInputs(target.id, {
       lyrics,
       music_style: musicStyle.trim(),
-      director_guidance: vibe.trim(),
+      director_guidance: (vibeOverride ?? vibe).trim(),
       exclusions: exclusionsOverride ?? exclusions,
     });
   };
 
-  const handleAutoSaveTextInputs = async (exclusionsOverride?: string[]) => {
+  const handleAutoSaveTextInputs = async (
+    exclusionsOverride?: string[],
+    vibeOverride?: string
+  ) => {
     if (!project || busyLabel) return;
     const saved = hydrateStyleFields(project);
     const savedLyrics = project.inputs.lyrics_text ?? "";
     const savedExclusions = project.inputs.exclusions ?? project.exclusions ?? [];
     const nextExclusions = exclusionsOverride ?? exclusions;
+    const nextVibe = vibeOverride ?? vibe;
     const exclusionsSame =
       nextExclusions.length === savedExclusions.length &&
       nextExclusions.every((item, idx) => item === savedExclusions[idx]);
     if (
       musicStyle.trim() === saved.musicStyle &&
-      vibe.trim() === saved.vibe &&
+      nextVibe.trim() === saved.vibe &&
       lyrics === savedLyrics &&
       exclusionsSame
     ) {
@@ -442,7 +448,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     const targetId = project.id;
     const seq = ++autoSaveSeqRef.current;
     try {
-      const updated = await persistTextInputs(project, nextExclusions);
+      const updated = await persistTextInputs(project, nextExclusions, nextVibe);
       if (activeProjectIdRef.current === targetId && autoSaveSeqRef.current === seq) {
         onUpdated(updated);
       }
@@ -843,11 +849,24 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
               placeholder="e.g. A rainy neon city at night, filmed like an old home movie"
               className="w-full px-3.5 py-2.5 rounded-xl bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6] placeholder-[#7D766D] leading-relaxed resize-y focus:outline-none focus:border-[#F26430]"
             />
-            <p className="text-[10px] text-[#7D766D]">
+                <p className="text-[10px] text-[#7D766D]">
               Leave it blank and the AI picks a look that fits how your {isMix ? "mix" : "song"} sounds.
             </p>
             {dictation.error && <p className="text-[11px] text-[#F0A500]">{dictation.error}</p>}
           </div>
+
+          {!isMix && videoStyle !== "visual" && (
+            <BandLineupBuilder
+              guidance={vibe}
+              onChangeGuidance={(next) => {
+                setVibe(next);
+              }}
+              onBlurLineup={(next) => {
+                void handleAutoSaveTextInputs(undefined, next);
+              }}
+              disabled={busy}
+            />
+          )}
 
           {/* Everything else stays out of the way until asked for */}
           <div className="rounded-xl border border-[#2E2B26] bg-[#12110F]">

@@ -513,6 +513,34 @@ def test_commit_band_members_preserves_group_photo_on_invalid_crop(client: TestC
     assert group_path.is_file()
 
 
+def test_shot_prompt_update_enforces_7_simultaneous_member_ceiling() -> None:
+    """Simultaneous characters per shot cap at 7 while collective band commits still allow 8+."""
+    from pydantic import ValidationError
+
+    from songfilm_api.schemas import CommitBandMembersRequest, ShotPromptUpdate
+
+    ok = ShotPromptUpdate(id="s001", characters=[f"member_{i}" for i in range(1, 8)])
+    assert len(ok.characters or []) == 7
+
+    with pytest.raises(ValidationError, match="At most 7 band/cast members"):
+        ShotPromptUpdate(id="s001", characters=[f"member_{i}" for i in range(1, 9)])
+
+    # Larger collectives (e.g. 9 members) remain allowed in the project roster.
+    collective = CommitBandMembersRequest(
+        upload_id="a1b2c3d4e5f60718",
+        members=[
+            BandMemberCommit(
+                id=f"member_{i}",
+                name=f"Member {i}",
+                crop_box=CropBoxSchema(x1=0, y1=0, x2=32, y2=32),
+                is_primary=(i == 1),
+            )
+            for i in range(1, 10)
+        ],
+    )
+    assert len(collective.members) == 9
+
+
 def test_pause_autopilot_marks_paused_even_when_worker_raises_on_interrupt(
     client: TestClient,
 ) -> None:
