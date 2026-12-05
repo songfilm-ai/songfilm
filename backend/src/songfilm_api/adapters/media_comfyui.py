@@ -68,15 +68,6 @@ COMFYUI_METADATA = ProviderMetadata(
             legacy_has_key="has_comfy_password",
         ),
         ConfigFieldSchema(
-            key="token",
-            label="Bearer Token",
-            field_type="secret",
-            placeholder="eyJ... or proxy token",
-            visible_when={"auth_type": "bearer"},
-            legacy_key="comfy_token",
-            legacy_has_key="has_comfy_token",
-        ),
-        ConfigFieldSchema(
             key="header_name",
             label="Header Name",
             field_type="text",
@@ -86,11 +77,13 @@ COMFYUI_METADATA = ProviderMetadata(
             legacy_key="comfy_header_name",
         ),
         ConfigFieldSchema(
-            key="header_token",
-            label="Header Value / Key",
+            key="token",
+            label="Bearer Token / Header Value",
             field_type="secret",
-            placeholder="API key value",
-            visible_when={"auth_type": "header"},
+            placeholder="eyJ..., proxy token, or API key value",
+            visible_when={"auth_type": ("bearer", "header")},
+            legacy_key="comfy_token",
+            legacy_has_key="has_comfy_token",
         ),
         ConfigFieldSchema(
             key="cloud_api_key",
@@ -137,9 +130,9 @@ class ComfyUIMediaAdapter:
                 return {}
             return {"Authorization": f"Bearer {token}"}
         if auth_type == "header":
-            header_name = str(config.get("header_name") or "").strip()
-            token = str(secrets.get("header_token") or secrets.get("token") or "").strip()
-            if not header_name or not token:
+            header_name = str(config.get("header_name") or "").strip() or "X-API-Key"
+            token = str(secrets.get("token") or "").strip()
+            if not token:
                 return {}
             return {header_name: token}
         return {}

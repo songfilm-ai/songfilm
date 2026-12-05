@@ -62,6 +62,14 @@ class MockLLMProvider:
                     id="pull_model",
                     label="Pull Model",
                     description="Mock pull action.",
+                    input_fields=(
+                        ConfigFieldSchema(
+                            key="model",
+                            label="Model",
+                            field_type="text",
+                            required=True,
+                        ),
+                    ),
                 ),
             ),
         )
@@ -286,3 +294,81 @@ def test_core_flows_work_with_isolated_mock_providers(client: TestClient, tmp_pa
     finally:
         set_provider_registry(prev_registry)
         studio_settings.sync_process_env(studio_settings.StudioSettings())
+
+
+def test_origin_change_invalidates_secrets_even_with_null_legacy_secret(client: TestClient) -> None:
+    r1 = client.patch(
+        "/api/settings",
+        json={
+            "comfy_url": "http://127.0.0.1:8188",
+            "comfy_auth_type": "bearer",
+            "comfy_token": "tok-origin-1",
+        },
+    )
+    assert r1.status_code == 200, r1.text
+    assert r1.json()["has_secrets"]["comfyui"]["token"] is True
+
+    # Sending explicit null for comfy_token with a new origin must NOT bypass invalidation.
+    r2 = client.patch(
+        "/api/settings",
+        json={
+            "comfy_url": "http://127.0.0.1:8189",
+            "comfy_token": None,
+        },
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["has_secrets"]["comfyui"]["token"] is False
+    assert r2.json()["has_comfy_token"] is False
+
+
+def test_provider_configs_and_actions_reject_malformed_inputs(client: TestClient) -> None:
+    # String instead of list for allowed_hosts must be rejected (400/422), not iterated per char.
+    bad_hosts_str = client.patch(
+        "/api/settings",
+        json={"provider_configs": {"comfyui": {"allowed_hosts": "localhost"}}},
+    )
+    assert bad_hosts_str.status_code in (400, 422)
+
+    bad_hosts_int = client.patch(
+        "/api/settings",
+        json={"provider_configs": {"comfyui": {"allowed_hosts": [123]}}},
+    )
+    assert bad_hosts_int.status_code in (400, 422)
+
+    # Control-char-only URL must fail validation instead of silently clearing.
+    bad_ctrl_url = client.patch(
+        "/api/settings",
+        json={"provider_configs": {"comfyui": {"base_url": "\n"}}},
+    )
+    assert bad_ctrl_url.status_code == 400
+
+    # Invalid capability query parameter returns 400.
+    bad_cap = client.get("/api/settings/providers?capability=not_a_capability")
+    assert bad_cap.status_code == 400
+
+    # Unknown action payload keys and non-string values are rejected.
+    bad_action_key = client.post(
+        "/api/settings/providers/ollama/actions/pull_model",
+        json={"payload": {"model": "llama3", "extra": "nope"}},
+    )
+    assert bad_action_key.status_code == 400
+
+    bad_action_type = client.post(
+        "/api/settings/providers/ollama/actions/pull_model",
+        json={"payload": {"model": ["not-a-string"]}},
+    )
+    assert bad_action_type.status_code == 400
+
+
+def test_comfy_header_auth_default_name_and_secret_repr_redaction() -> None:
+    from songfilm_api.adapters.media_comfyui import ComfyUIMediaAdapter
+
+    adapter = ComfyUIMediaAdapter()
+    headers = adapter.build_headers({"auth_type": "header"}, {"token": "hdr-secret-99"})
+    assert headers == {"X-API-Key": "hdr-secret-99"}
+    assert adapter.build_headers({"auth_type": "header"}, {}) == {}
+
+    stored = studio_settings.StudioSettings(
+        provider_secrets={"openai": {"api_key": "super-secret-value-xyz"}}
+    )
+    assert "super-secret-value-xyz" not in repr(stored)

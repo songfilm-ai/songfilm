@@ -201,14 +201,7 @@ class UpdateProjectModeRequest(StrictSchema):
     @field_validator("llm_provider", mode="after")
     @classmethod
     def _validate_llm_provider(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        from songfilm_api.core.registry import get_provider_registry
-
-        allowed = get_provider_registry().ids("llm")
-        if allowed and value not in allowed:
-            raise ValueError(f"Unsupported llm_provider '{value}'.")
-        return value
+        return _validate_registered_llm_provider(value, allow_empty=False)
 
     llm_model: str | None = Field(default=None, max_length=200)
     llm_base_url: str | None = Field(default=None, max_length=500)
@@ -984,14 +977,19 @@ def _validate_registered_llm_provider(
 ) -> str | None:
     if value is None:
         return None
-    if allow_empty and value == "":
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("LLM provider ID must not contain control characters.")
+    cleaned = value.strip()
+    if allow_empty and cleaned == "":
         return ""
+    if not cleaned:
+        raise ValueError("LLM provider ID must not be blank.")
     from songfilm_api.core.registry import get_provider_registry
 
     allowed = get_provider_registry().ids("llm")
-    if allowed and value not in allowed:
-        raise ValueError(f"Unsupported LLM provider '{value}'.")
-    return value
+    if allowed and cleaned not in allowed:
+        raise ValueError(f"Unsupported LLM provider '{cleaned}'.")
+    return cleaned
 
 
 class OptionalLlmConfig(StrictSchema):
@@ -1339,7 +1337,7 @@ class ConfigFieldSchemaOut(BaseModel):
     hint: str = ""
     default: Any = None
     options: list[ProviderSelectOptionOut] = Field(default_factory=list)
-    visible_when: dict[str, str] | None = None
+    visible_when: dict[str, str | list[str]] | None = None
 
 
 class ProviderActionSchemaOut(BaseModel):
@@ -1456,11 +1454,44 @@ class UpdateStudioSettingsRequest(BaseModel):
 
     @model_validator(mode="after")
     def _reject_unknown_extra_fields(self) -> UpdateStudioSettingsRequest:
+        from songfilm_api.core.registry import get_provider_registry
+
+        if self.provider_secrets is not None:
+            if len(self.provider_secrets) > 32:
+                raise ValueError("provider_secrets may contain at most 32 providers.")
+            for pid, sec_map in self.provider_secrets.items():
+                if len(sec_map) > 32:
+                    raise ValueError(f"provider_secrets[{pid!r}] has too many entries.")
+                for k, v in sec_map.items():
+                    if not isinstance(v, str) or len(v) > 2000:
+                        raise ValueError(
+                            f"provider_secrets[{pid!r}][{k!r}] must be a string "
+                            "of at most 2000 characters."
+                        )
+
+        if self.provider_configs is not None:
+            if len(self.provider_configs) > 32:
+                raise ValueError("provider_configs may contain at most 32 providers.")
+            for pid, cfg_map in self.provider_configs.items():
+                if len(cfg_map) > 32:
+                    raise ValueError(f"provider_configs[{pid!r}] has too many entries.")
+                for k, v in cfg_map.items():
+                    if isinstance(v, str) and len(v) > 500:
+                        raise ValueError(
+                            f"provider_configs[{pid!r}][{k!r}] must be at most 500 characters."
+                        )
+                    elif isinstance(v, list) and (
+                        len(v) > 32
+                        or not all(isinstance(item, str) and len(item) <= 500 for item in v)
+                    ):
+                        raise ValueError(
+                            f"provider_configs[{pid!r}][{k!r}] must be a list "
+                            "of at most 32 strings."
+                        )
+
         extras = self.model_extra or {}
         if not extras:
             return self
-        from songfilm_api.core.registry import get_provider_registry
-
         legacy_map = get_provider_registry().legacy_field_map()
         unknown = [k for k in extras if k not in legacy_map]
         if unknown:
@@ -1470,7 +1501,11 @@ class UpdateStudioSettingsRequest(BaseModel):
                 continue
             _pid, field_schema = legacy_map[key]
             if field_schema.field_type == "string_list":
-                if not isinstance(val, list) or len(val) > 32:
+                if (
+                    not isinstance(val, list)
+                    or len(val) > 32
+                    or not all(isinstance(item, str) and len(item) <= 500 for item in val)
+                ):
                     raise ValueError(f"{key} must be a list of at most 32 strings.")
             elif field_schema.field_type == "secret":
                 if not isinstance(val, str) or len(val) > 2000:
@@ -1481,8 +1516,8 @@ class UpdateStudioSettingsRequest(BaseModel):
                 valid_opts = {opt.value for opt in field_schema.options}
                 if valid_opts and val not in valid_opts:
                     raise ValueError(f"{key} must be one of: {', '.join(sorted(valid_opts))}.")
-            elif isinstance(val, str) and len(val) > 500:
-                raise ValueError(f"{key} must be at most 500 characters.")
+            elif not isinstance(val, str) or len(val) > 500:
+                raise ValueError(f"{key} must be a string of at most 500 characters.")
         return self
 
 

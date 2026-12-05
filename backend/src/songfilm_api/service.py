@@ -132,6 +132,7 @@ from songfilm_api.extensions import (
     get_extensions,
     open_local_project,
     resolve_local_project_file,
+    resolve_stage_kwargs,
     safe_load_yaml,
     validate_servable_relative_path,
 )
@@ -570,29 +571,23 @@ def _declared_profile_value(
 def _apply_workflow_size_grid(root: Path, config: ProjectConfig) -> None:
     """Snap generation sizes to the grid the project's video workflows declare.
 
-    Reads ``profile.resolution.size_multiple`` from the ``i2v`` and ``lipsync`` bindings and uses
-    the largest. Only replaces mvdirector's default (``size_multiple: 1``), so a value someone
-    chose is kept.
+    Reads ``profile.resolution.size_multiple`` from the ``i2v`` and ``lipsync`` bindings (falling
+    back to legacy node-class inference per role when undeclared) and uses the largest. Only
+    replaces mvdirector's default (``size_multiple: 1``), so a value someone chose is kept.
     """
     if config.video.size_multiple != 1:
         return
-    declared = [
-        value
-        for role in ("i2v", "lipsync")
-        if isinstance(
-            value := _declared_profile_value(root, config, role, "resolution", "size_multiple"),
-            int,
-        )
-        and value > 1
-    ]
-    if declared:
-        config.video.size_multiple = max(declared)
-        return
-    legacy = _compat_legacy.legacy_size_multiple(
-        ct for role in ("i2v", "lipsync") for ct in _workflow_class_types(root, config, role)
-    )
-    if legacy is not None:
-        config.video.size_multiple = legacy
+    multiples: list[int] = []
+    for role in ("i2v", "lipsync"):
+        declared = _declared_profile_value(root, config, role, "resolution", "size_multiple")
+        if isinstance(declared, int) and declared > 1:
+            multiples.append(declared)
+            continue
+        legacy = _compat_legacy.legacy_size_multiple(_workflow_class_types(root, config, role))
+        if legacy is not None and legacy > 1:
+            multiples.append(legacy)
+    if multiples:
+        config.video.size_multiple = max(multiples)
 
 
 _LIVE_WORKFLOWS_FILE = "live_workflows.json"
@@ -608,12 +603,18 @@ def live_workflows_map() -> dict[str, str]:
     settings = get_settings()
     if settings.live_workflows is not None:
         return dict(settings.live_workflows)
-    path = settings.data_dir / "workflows" / _LIVE_WORKFLOWS_FILE
+    workflows_dir = settings.data_dir / "workflows"
+    path = workflows_dir / _LIVE_WORKFLOWS_FILE
     try:
-        if path.is_file() and not path.is_symlink():
-            if path.stat().st_size > _MAX_LIVE_WORKFLOWS_FILE_BYTES:
+        if not workflows_dir.is_symlink() and path.is_file() and not path.is_symlink():
+            resolved = path.resolve()
+            if not resolved.is_relative_to(settings.data_dir.resolve()):
+                raise ValueError("live_workflows.json resolves outside data_dir")
+            if resolved.stat().st_size > _MAX_LIVE_WORKFLOWS_FILE_BYTES:
                 raise ValueError("file is too large")
-            return validate_live_workflows(json.loads(path.read_text(encoding="utf-8")), str(path))
+            return validate_live_workflows(
+                json.loads(resolved.read_text(encoding="utf-8")), str(path)
+            )
     except (OSError, ValueError) as exc:
         logger.error("Ignoring invalid %s: %s", path, exc)
     return _compat_legacy.legacy_live_workflows_map()
@@ -1164,11 +1165,12 @@ def _same_studio_comfy_origin(
     is_override: bool = False,
 ) -> bool:
     """True when ``target_url`` is allowed to receive stored Studio media credentials."""
+    media_url = stored.active_media_base_url()
     if is_override:
-        return studio_settings.same_url_origin(target_url, stored.comfy_url)
-    if not stored.comfy_url:
+        return studio_settings.same_url_origin(target_url, media_url)
+    if not media_url:
         return _is_loopback_url(target_url)
-    return studio_settings.same_url_origin(target_url, stored.comfy_url)
+    return studio_settings.same_url_origin(target_url, media_url)
 
 
 def _studio_comfy_headers_for_url(
@@ -1280,12 +1282,9 @@ def _apply_studio_runtime_credentials(project: Project, *, demo_mode: bool) -> I
                 existing.lower() == key.lower() for existing in project.config.comfy.headers
             ):
                 project.config.comfy.headers[key] = value
-        if (
-            same_comfy_origin
-            and not project.config.comfy.api_key_comfy_org
-            and stored.comfy_org_api_key
-        ):
-            project.config.comfy.api_key_comfy_org = stored.comfy_org_api_key
+        cloud_api_key = stored.active_media_secret("cloud_api_key")
+        if same_comfy_origin and not project.config.comfy.api_key_comfy_org and cloud_api_key:
+            project.config.comfy.api_key_comfy_org = cloud_api_key
         for llm_cfg in (
             project.config.llm,
             project.config.qc.llm,
@@ -1311,8 +1310,9 @@ def _apply_studio_runtime_credentials(project: Project, *, demo_mode: bool) -> I
             and project.config.llm.provider == stored.llm_provider
         ):
             project.config.llm.base_url = stored.llm_base_url
-        if stored.whisper_model:
-            project.config.prepare.whisper_model = stored.whisper_model
+        transcription_model = stored.active_transcription_model()
+        if transcription_model:
+            project.config.prepare.whisper_model = transcription_model
         # Projects created before MediaPipe went advisory still store lipsync_blocking: true, and
         # a SyncNet project opened on a host without PyTorch runs on MediaPipe instead of failing.
         _apply_runtime_lipsync_backend(project.config, project_root=project.root)
@@ -1587,6 +1587,9 @@ def _comfy_provider(
     return _ProgressTrackingComfyProvider(project_id, resolved or StaticComfyProvider())
 
 
+resolve_comfy_provider = _comfy_provider
+
+
 def get_project_row(project_id: str) -> dict[str, Any]:
     safe_proj = _require_safe_id(project_id, "project id")
     row = get_extensions().metadata_store.get_project(safe_proj, current_request_context())
@@ -1767,8 +1770,9 @@ def create_project(
             config.qc.on_missing_dependency = "fail"
             config.llm.enabled = True
             config.comfy.poll_interval = LIVE_POLL_INTERVAL_SECONDS
-            if stored.comfy_url:
-                config.comfy.base_url = _validate_comfy_url(stored.comfy_url)
+            media_base_url = stored.active_media_base_url()
+            if media_base_url:
+                config.comfy.base_url = _validate_comfy_url(media_base_url)
                 has_studio_comfy_url = True
             if stored.llm_provider:
                 config.llm.provider = stored.llm_provider  # type: ignore[assignment]
@@ -4442,7 +4446,15 @@ def prepare_project_audio(
                     demo_lyrics_rel = lyrics_rel
             else:
                 _convert_audio_to_wav(tmp_audio, clean_mix_tmp)
-                prep_res = mvd_api.prepare(scoped, clean_mix_tmp, overwrite=overwrite)
+                prep_kwargs = resolve_stage_kwargs(
+                    "prepare",
+                    scoped,
+                    op,
+                    {"overwrite": overwrite},
+                    target=mvd_api.prepare,
+                    positional_count=2,
+                )
+                prep_res = mvd_api.prepare(scoped, clean_mix_tmp, **prep_kwargs)
                 (inputs_dir / ".vocals_from_mix").unlink(missing_ok=True)
                 raw_style = _read_optional_text(getattr(prep_res, "style_path", None)) or ""
                 inferred_music, inferred_guidance = _parse_inferred_style(raw_style)
@@ -4621,19 +4633,25 @@ def prepare_project_from_audio(
     with scoped_project(project, op) as scoped:
         if meta["demo_mode"]:
             lyrics_hint, _ = mvd_tuning.read_optional_project_inputs(scoped)
-            res = mvd_api.prepare(
+            demo_prep_kwargs = resolve_stage_kwargs(
+                "prepare",
                 scoped,
-                overwrite=overwrite,
-                separator=DemoStemSeparator(),
-                transcriber=DemoTranscriber(lyrics_hint=lyrics_hint),
-                llm=None,
+                op,
+                {
+                    "overwrite": overwrite,
+                    "separator": DemoStemSeparator(),
+                    "transcriber": DemoTranscriber(lyrics_hint=lyrics_hint),
+                    "llm": None,
+                },
+                target=mvd_api.prepare,
             )
+            res = mvd_api.prepare(scoped, **demo_prep_kwargs)
         else:
             settings = get_settings()
             stored_studio = studio_settings.load_studio_settings()
             prep_cfg = scoped.config.model_copy(deep=True)
             prep_cfg.prepare.whisper_model = (
-                stored_studio.whisper_model
+                stored_studio.active_transcription_model()
                 or settings.whisper_model
                 or _default_transcription_model()
             )
@@ -4645,7 +4663,14 @@ def prepare_project_from_audio(
             prep_project = Project(
                 scoped.root, prep_cfg, state=scoped.state, storage=scoped.storage
             )
-            res = mvd_api.prepare(prep_project, overwrite=overwrite)
+            live_prep_kwargs = resolve_stage_kwargs(
+                "prepare",
+                prep_project,
+                op,
+                {"overwrite": overwrite},
+                target=mvd_api.prepare,
+            )
+            res = mvd_api.prepare(prep_project, **live_prep_kwargs)
             whisper_lyrics = _read_optional_text(res.lyrics_path) or ""
             vocals_rel = (scoped.config.inputs.vocals or "").strip()
             vocals_path = scoped.path(vocals_rel) if vocals_rel else None
@@ -4915,8 +4940,8 @@ def update_project_mode(
     has_explicit_url = bool(comfy_url is not None and comfy_url.strip())
     if has_explicit_url and comfy_url is not None:
         cfg.comfy.base_url = _validate_comfy_url(comfy_url)
-    elif not demo_mode and stored.comfy_url and meta["demo_mode"]:
-        cfg.comfy.base_url = _validate_comfy_url(stored.comfy_url)
+    elif not demo_mode and stored.active_media_base_url() and meta["demo_mode"]:
+        cfg.comfy.base_url = _validate_comfy_url(stored.active_media_base_url() or "")
         has_explicit_url = True
 
     if mode is not None:
@@ -5318,14 +5343,20 @@ def run_brief_draft(
     final_exclusions: list[str] = list(project.config.inputs.exclusions)
     with scoped_project(project, op) as scoped:
         if scoped.config.llm.enabled and not meta["demo_mode"]:
-            res = mvd_api.brief(
+            brief_kwargs = resolve_stage_kwargs(
+                "brief",
                 scoped,
-                idea=idea,
-                duration=duration,
-                vibe=vibe,
-                exclusions=scoped.config.inputs.exclusions or None,
-                overwrite=True,
+                op,
+                {
+                    "idea": idea,
+                    "duration": duration,
+                    "vibe": vibe,
+                    "exclusions": scoped.config.inputs.exclusions or None,
+                    "overwrite": True,
+                },
+                target=mvd_api.brief,
             )
+            res = mvd_api.brief(scoped, **brief_kwargs)
             style_text = res.style_path.read_text(encoding="utf-8")
             _, parsed_guidance = _parse_inferred_style(style_text)
             parsed_exclusions = mvd_prompts.parse_exclusions_from_style(style_text)
@@ -5819,11 +5850,17 @@ def _run_plan_stages(
                 label="Analyzing the audio: beats, sections and lyric timing",
                 completed_items=0,
             )
-            analyzed_project, _ = mvd_api.analyze(
+            analyze_kwargs = resolve_stage_kwargs(
+                "analyze",
                 scoped,
-                apply_tuning=apply_tuning,
-                mode=scoped.config.mode,
+                op,
+                {
+                    "apply_tuning": apply_tuning,
+                    "mode": scoped.config.mode,
+                },
+                target=mvd_api.analyze,
             )
+            analyzed_project, _ = mvd_api.analyze(scoped, **analyze_kwargs)
             _record_analysis_fingerprint(analyzed_project)
             if analyzed_project is not scoped:
                 # Re-sync tuned fields onto the active scoped project without dropping runtime
@@ -5848,13 +5885,21 @@ def _run_plan_stages(
             ),
             completed_items=1,
         )
-        scoped, manifest = mvd_api.plan(
+        plan_kwargs = resolve_stage_kwargs(
+            "plan",
             scoped,
-            overwrite=True,
-            mode=scoped.config.mode,
-            video_style=effective_style if scoped.config.mode is ProjectMode.STANDARD else None,
-            exclusions=scoped.config.inputs.exclusions or None,
+            op,
+            {
+                "overwrite": True,
+                "mode": scoped.config.mode,
+                "video_style": (
+                    effective_style if scoped.config.mode is ProjectMode.STANDARD else None
+                ),
+                "exclusions": scoped.config.inputs.exclusions or None,
+            },
+            target=mvd_api.plan,
         )
+        scoped, manifest = mvd_api.plan(scoped, **plan_kwargs)
         _issue_plan_token(scoped)
         _clear_still_choices(scoped)
         scoped.storage.push()
@@ -6562,13 +6607,19 @@ def generate_reference_sheets(
         provider = _comfy_provider(
             project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
         )
-        mvd_api.generate_reference_candidates(
+        ref_kwargs = resolve_stage_kwargs(
+            "reference",
             scoped,
-            state=state,
-            character=character,
-            count=count,
-            comfy_provider=provider,
+            op,
+            {
+                "state": state,
+                "character": character,
+                "count": count,
+                "comfy_provider": provider,
+            },
+            target=mvd_api.generate_reference_candidates,
         )
+        mvd_api.generate_reference_candidates(scoped, **ref_kwargs)
     _save_project_meta(project_id)
     return build_project_detail(project_id)
 
@@ -7648,13 +7699,19 @@ def generate_set_plates(
         provider = _comfy_provider(
             project_id, scoped, demo_mode=meta["demo_mode"], workload="plates"
         )
-        mvd_api.generate_plates(
+        plates_kwargs = resolve_stage_kwargs(
+            "plates",
             scoped,
-            set_name=set_name,
-            style_ref=resolved_style_ref,
-            count=count,
-            comfy_provider=provider,
+            op,
+            {
+                "set_name": set_name,
+                "style_ref": resolved_style_ref,
+                "count": count,
+                "comfy_provider": provider,
+            },
+            target=mvd_api.generate_plates,
         )
+        mvd_api.generate_plates(scoped, **plates_kwargs)
     _save_project_meta(project_id)
     return build_project_detail(project_id)
 
@@ -7721,12 +7778,18 @@ def generate_prop_sheets(
         provider = _comfy_provider(
             project_id, scoped, demo_mode=meta["demo_mode"], workload="plates"
         )
-        mvd_api.generate_props(
+        props_kwargs = resolve_stage_kwargs(
+            "props",
             scoped,
-            prop=clean_prop,
-            count=count,
-            comfy_provider=provider,
+            op,
+            {
+                "prop": clean_prop,
+                "count": count,
+                "comfy_provider": provider,
+            },
+            target=mvd_api.generate_props,
         )
+        mvd_api.generate_props(scoped, **props_kwargs)
     _save_project_meta(project_id)
     return build_project_detail(project_id)
 
@@ -7981,14 +8044,20 @@ def generate_set_plate_turnaround(
             workload="plates",
         )
         with _demo_qc_context(meta["demo_mode"]):
-            mvd_api.generate_plate_turnaround(
+            turnaround_kwargs = resolve_stage_kwargs(
+                "turnaround",
                 scoped,
-                scene.name,
-                count=count,
-                lock=lock,
-                inset=inset,
-                comfy_provider=provider,
+                op,
+                {
+                    "count": count,
+                    "lock": lock,
+                    "inset": inset,
+                    "comfy_provider": provider,
+                },
+                target=mvd_api.generate_plate_turnaround,
+                positional_count=2,
             )
+            mvd_api.generate_plate_turnaround(scoped, scene.name, **turnaround_kwargs)
         scoped.storage.push()
     _save_project_meta(project_id)
     return build_project_detail(project_id)
@@ -8131,17 +8200,23 @@ def generate_project_stills(
             shot_ids=shot_ids,
         )
         with _demo_qc_context(meta["demo_mode"]):
-            result = mvd_api.generate(
+            stills_kwargs = resolve_stage_kwargs(
+                "stills",
                 scoped,
-                [AssetKind.STILL],
-                shots=shot_ids,
-                chapters=validated_chapters or ([chapter_id] if chapter_id else None),
-                skip_preflight=skip_preflight,
-                draft=draft,
-                observer=_observer,
-                comfy_provider=provider,
-                max_concurrency=_effective_comfy_max_concurrency(scoped),
+                op,
+                {
+                    "shots": shot_ids,
+                    "chapters": validated_chapters or ([chapter_id] if chapter_id else None),
+                    "skip_preflight": skip_preflight,
+                    "draft": draft,
+                    "observer": _observer,
+                    "comfy_provider": provider,
+                    "max_concurrency": _effective_comfy_max_concurrency(scoped),
+                },
+                target=mvd_api.generate,
+                positional_count=2,
             )
+            result = mvd_api.generate(scoped, [AssetKind.STILL], **stills_kwargs)
 
     still_approvals = dict(meta["still_approvals"])
     video_approvals = dict(meta["video_approvals"])
@@ -8278,15 +8353,21 @@ def review_project_still(
                     shot_ids=[shot_id],
                 )
                 with _demo_qc_context(meta["demo_mode"]):
-                    mvd_api.generate(
+                    redo_still_kwargs = resolve_stage_kwargs(
+                        "stills",
                         scoped,
-                        [AssetKind.STILL],
-                        shots=[shot_id],
-                        skip_preflight=True,
-                        observer=_still_redo_observer,
-                        comfy_provider=provider,
-                        max_concurrency=ENFORCED_COMFY_MAX_CONCURRENCY,
+                        op,
+                        {
+                            "shots": [shot_id],
+                            "skip_preflight": True,
+                            "observer": _still_redo_observer,
+                            "comfy_provider": provider,
+                            "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
+                        },
+                        target=mvd_api.generate,
+                        positional_count=2,
                     )
+                    mvd_api.generate(scoped, [AssetKind.STILL], **redo_still_kwargs)
             events = new_events[-100:]
             still_approvals[shot_id] = "pending"
 
@@ -8505,17 +8586,23 @@ def repair_project_still(
             shot_ids=[shot_id],
         )
         with _demo_qc_context(meta["demo_mode"]):
-            result = mvd_api.repair_still(
+            repair_kwargs = resolve_stage_kwargs(
+                "repair_still",
                 scoped,
-                shot_id,
-                instruction=instruction.strip(),
-                prompt_override=cleaned_override,
-                attempts=attempts,
-                draft=draft,
-                observer=_repair_observer,
-                comfy_provider=provider,
-                max_concurrency=ENFORCED_COMFY_MAX_CONCURRENCY,
+                op,
+                {
+                    "instruction": instruction.strip(),
+                    "prompt_override": cleaned_override,
+                    "attempts": attempts,
+                    "draft": draft,
+                    "observer": _repair_observer,
+                    "comfy_provider": provider,
+                    "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
+                },
+                target=mvd_api.repair_still,
+                positional_count=2,
             )
+            result = mvd_api.repair_still(scoped, shot_id, **repair_kwargs)
 
     repaired_shot = result.manifest.shot(shot_id)
     repaired = len(repaired_shot.still.attempts) > before_attempts
@@ -8610,18 +8697,24 @@ def generate_project_draft_grid(
             shot_class="draft" if req.draft else None,
         )
         with _demo_qc_context(meta["demo_mode"]):
-            mvd_api.generate_draft_grid(
+            grid_kwargs = resolve_stage_kwargs(
+                "draft_grid",
                 scoped,
-                section=req.section,
-                shots=req.shots,
-                layout=req.layout,
-                mode=req.mode,
-                draft=req.draft,
-                overwrite=req.overwrite,
-                apply_to_shots=req.apply_to_shots,
-                run_qc=req.run_qc,
-                comfy_provider=provider,
+                op,
+                {
+                    "section": req.section,
+                    "shots": req.shots,
+                    "layout": req.layout,
+                    "mode": req.mode,
+                    "draft": req.draft,
+                    "overwrite": req.overwrite,
+                    "apply_to_shots": req.apply_to_shots,
+                    "run_qc": req.run_qc,
+                    "comfy_provider": provider,
+                },
+                target=mvd_api.generate_draft_grid,
             )
+            mvd_api.generate_draft_grid(scoped, **grid_kwargs)
         scoped.storage.push()
 
     updated_manifest = project.load_manifest()
@@ -8908,16 +9001,22 @@ def generate_project_videos(
             shot_class=shot_class,
         )
         with _demo_qc_context(meta["demo_mode"]):
-            result = mvd_api.generate(
+            videos_kwargs = resolve_stage_kwargs(
+                "videos",
                 scoped,
-                [AssetKind.VIDEO],
-                shots=effective_shot_ids,
-                chapters=None if (canary and effective_shot_ids) else chapter_scope,
-                draft=draft,
-                observer=_observer,
-                comfy_provider=provider,
-                max_concurrency=_effective_comfy_max_concurrency(scoped),
+                op,
+                {
+                    "shots": effective_shot_ids,
+                    "chapters": None if (canary and effective_shot_ids) else chapter_scope,
+                    "draft": draft,
+                    "observer": _observer,
+                    "comfy_provider": provider,
+                    "max_concurrency": _effective_comfy_max_concurrency(scoped),
+                },
+                target=mvd_api.generate,
+                positional_count=2,
             )
+            result = mvd_api.generate(scoped, [AssetKind.VIDEO], **videos_kwargs)
 
     video_approvals = dict(meta["video_approvals"])
     for shot in result.manifest.shots:
@@ -9057,15 +9156,21 @@ def review_project_video(
                     [AssetKind.STILL, AssetKind.VIDEO] if still_reset else [AssetKind.VIDEO]
                 )
                 with _demo_qc_context(meta["demo_mode"]):
-                    mvd_api.generate(
+                    redo_video_kwargs = resolve_stage_kwargs(
+                        "videos",
                         scoped,
-                        regen_assets,
-                        shots=[shot_id],
-                        draft=draft,
-                        observer=_video_redo_observer,
-                        comfy_provider=provider,
-                        max_concurrency=ENFORCED_COMFY_MAX_CONCURRENCY,
+                        op,
+                        {
+                            "shots": [shot_id],
+                            "draft": draft,
+                            "observer": _video_redo_observer,
+                            "comfy_provider": provider,
+                            "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
+                        },
+                        target=mvd_api.generate,
+                        positional_count=2,
                     )
+                    mvd_api.generate(scoped, regen_assets, **redo_video_kwargs)
             events = new_events[-100:]
             video_approvals[shot_id] = "pending"
 
@@ -9237,14 +9342,20 @@ def assemble_project_video(
         draft=draft,
         metadata={"force": force},
     )
-    with get_extensions().execution_hook.operation_scope(op):
-        output_path = mvd_api.assemble(
-            project,
-            force=force,
-            draft=draft,
-            chapters=validated_chapters,
-            rebuild_cache=rebuild_cache,
+    with scoped_project(project, op) as scoped:
+        assemble_kwargs = resolve_stage_kwargs(
+            "assemble",
+            scoped,
+            op,
+            {
+                "force": force,
+                "draft": draft,
+                "chapters": validated_chapters,
+                "rebuild_cache": rebuild_cache,
+            },
+            target=mvd_api.assemble,
         )
+        output_path = mvd_api.assemble(scoped, **assemble_kwargs)
     rel_output = project.rel(output_path)
 
     _save_project_meta(
@@ -9379,15 +9490,21 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
             stills_only = uses_stills_only(manifest, scoped.config)
 
             if stills_only:
-                assembled = mvd_api.assemble(
+                assemble_kwargs = resolve_stage_kwargs(
+                    "assemble",
                     scoped,
-                    output=output_target,
-                    force=False,
-                    draft=False,
-                    width=job.width,
-                    height=job.height,
-                    rebuild_cache=True,
+                    op,
+                    {
+                        "output": output_target,
+                        "force": False,
+                        "draft": False,
+                        "width": job.width,
+                        "height": job.height,
+                        "rebuild_cache": True,
+                    },
+                    target=mvd_api.assemble,
                 )
+                assembled = mvd_api.assemble(scoped, **assemble_kwargs)
             elif job.mode == "upscale":
                 _ensure_videos_ready_for_upscale(scoped.load_manifest())
                 job_lock = threading.Lock()
@@ -9400,23 +9517,35 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
                         _save_final_render_job(project_id, job)
 
                 with _demo_qc_context(meta["demo_mode"]):
-                    mvd_api.upscale(
+                    upscale_kwargs = resolve_stage_kwargs(
+                        "upscale",
                         scoped,
-                        overwrite=_upscale_overwrite(job),
-                        width=job.width,
-                        height=job.height,
-                        on_shot_done=_on_upscale_done,
-                        comfy_provider=provider,
-                        **_upscale_concurrency_kwargs(scoped),
+                        op,
+                        {
+                            "overwrite": _upscale_overwrite(job),
+                            "width": job.width,
+                            "height": job.height,
+                            "on_shot_done": _on_upscale_done,
+                            "comfy_provider": provider,
+                            **_upscale_concurrency_kwargs(scoped),
+                        },
+                        target=mvd_api.upscale,
                     )
-                assembled = mvd_api.assemble(
+                    mvd_api.upscale(scoped, **upscale_kwargs)
+                assemble_kwargs = resolve_stage_kwargs(
+                    "assemble",
                     scoped,
-                    output=output_target,
-                    force=False,
-                    draft=False,
-                    width=job.width,
-                    height=job.height,
+                    op,
+                    {
+                        "output": output_target,
+                        "force": False,
+                        "draft": False,
+                        "width": job.width,
+                        "height": job.height,
+                    },
+                    target=mvd_api.assemble,
                 )
+                assembled = mvd_api.assemble(scoped, **assemble_kwargs)
             else:
                 target_config = scoped.config.model_copy(deep=True)
                 target_config.video.width = job.width
@@ -9457,27 +9586,43 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
                             _save_final_render_job(project_id, job)
 
                 with _demo_qc_context(meta["demo_mode"]):
+                    fullres_video_kwargs = resolve_stage_kwargs(
+                        "videos",
+                        fullres_project,
+                        op,
+                        {
+                            "draft": False,
+                            "observer": _on_generate_event,
+                            "comfy_provider": provider,
+                            "max_concurrency": _effective_comfy_max_concurrency(fullres_project),
+                        },
+                        target=mvd_api.generate,
+                        positional_count=2,
+                    )
                     result = mvd_api.generate(
                         fullres_project,
                         [AssetKind.VIDEO],
-                        draft=False,
-                        observer=_on_generate_event,
-                        comfy_provider=provider,
-                        max_concurrency=_effective_comfy_max_concurrency(fullres_project),
+                        **fullres_video_kwargs,
                     )
 
                 ready_ids = [s.id for s in result.manifest.shots if s.video.selected is not None]
                 if ready_ids:
                     mvd_api.approve(fullres_project, ready_ids)
 
-                assembled = mvd_api.assemble(
+                fullres_assemble_kwargs = resolve_stage_kwargs(
+                    "assemble",
                     fullres_project,
-                    output=output_target,
-                    force=False,
-                    draft=False,
-                    width=job.width,
-                    height=job.height,
+                    op,
+                    {
+                        "output": output_target,
+                        "force": False,
+                        "draft": False,
+                        "width": job.width,
+                        "height": job.height,
+                    },
+                    target=mvd_api.assemble,
                 )
+                assembled = mvd_api.assemble(fullres_project, **fullres_assemble_kwargs)
 
         job.status = "completed"
         job.completed_shots = job.total_shots
@@ -10885,7 +11030,14 @@ def list_providers(capability: str | None = None) -> list[ProviderMetadataOut]:
     """Return metadata schemas for all registered BYOK provider adapters."""
     registry = get_provider_registry()
     valid_caps = ("llm", "media_engine", "transcription", "audio_analysis")
-    cap: Any = capability if capability in valid_caps else None
+    if capability is not None and capability not in valid_caps:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Unsupported capability '{capability}'. Must be one of: {', '.join(valid_caps)}."
+            ),
+        )
+    cap: Any = capability
     return [ProviderMetadataOut.model_validate(schema) for schema in registry.list_schemas(cap)]
 
 
@@ -10982,14 +11134,23 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                 continue
             pid, field_schema = legacy_map[legacy_key]
             if field_schema.field_type == "secret":
-                incoming_secrets.setdefault(pid, {})[field_schema.key] = raw_val
+                if raw_val is not None:
+                    incoming_secrets.setdefault(pid, {})[field_schema.key] = raw_val
             else:
                 incoming_configs.setdefault(pid, {})[field_schema.key] = raw_val
 
-        # Track media-engine base_url origin changes before applying updates so origin-bound
-        # write-only credentials are invalidated if the server origin changes.
-        media_id = stored.media_engine_id or studio_settings.default_media_engine_id()
-        old_media_url = stored.get_config(media_id, "base_url") if media_id else None
+        # Snapshot prior URL values for every provider being updated so origin-bound
+        # write-only credentials are invalidated if any provider's URL origin changes.
+        old_provider_urls: dict[tuple[str, str], str] = {}
+        for pid in incoming_configs:
+            adapter = registry.find_by_id(pid)
+            if adapter is None:
+                continue
+            for field_schema in adapter.metadata.config_fields:
+                if field_schema.field_type == "url":
+                    prev_url = stored.get_config(pid, field_schema.key)
+                    if isinstance(prev_url, str) and prev_url.strip():
+                        old_provider_urls[(pid, field_schema.key)] = prev_url
 
         # Validate & apply non-secret config updates (allowed_hosts first for URL checks).
         for pid, cfg_patch in incoming_configs.items():
@@ -11020,35 +11181,70 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                 field_schema = schema_by_key[key]
                 val = cfg_patch[key]
                 if field_schema.field_type == "string_list":
-                    hosts = studio_settings.validate_allowed_hosts(val or [])
+                    if val is None:
+                        hosts = []
+                    elif not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"{pid}.{key} must be a list of strings.",
+                        )
+                    else:
+                        hosts = studio_settings.validate_allowed_hosts(val)
                     stored.set_config(pid, key, hosts)
                 elif field_schema.field_type == "url":
-                    if val is None or not str(val).strip():
+                    if val is None:
                         stored.set_config(pid, key, None)
-                    elif adapter.metadata.capability == "media_engine":
-                        extra_hosts = stored.get_config(pid, "allowed_hosts", [])
-                        extra = extra_hosts if isinstance(extra_hosts, list) else []
-                        validated = _validate_comfy_url(
-                            str(val),
-                            extra_allowed_hosts=extra,
+                    elif not isinstance(val, str):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"{pid}.{key} must be a string.",
                         )
-                        stored.set_config(pid, key, validated)
                     else:
-                        stored.set_config(pid, key, studio_settings.validate_llm_base_url(str(val)))
+                        studio_settings._reject_control_chars(val, f"{pid}.{key}")
+                        if not val.strip():
+                            stored.set_config(pid, key, None)
+                        elif adapter.metadata.capability == "media_engine":
+                            extra_hosts = stored.get_config(pid, "allowed_hosts", [])
+                            extra = extra_hosts if isinstance(extra_hosts, list) else []
+                            validated = _validate_comfy_url(
+                                val,
+                                extra_allowed_hosts=extra,
+                            )
+                            stored.set_config(pid, key, validated)
+                        else:
+                            stored.set_config(pid, key, studio_settings.validate_llm_base_url(val))
                 elif key == "header_name":
-                    if val is None or not str(val).strip():
+                    if val is None:
                         stored.set_config(pid, key, None)
+                    elif not isinstance(val, str):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"{pid}.{key} must be a string.",
+                        )
                     else:
-                        stored.set_config(pid, key, studio_settings.validate_header_name(str(val)))
+                        studio_settings._reject_control_chars(val, f"{pid}.{key}")
+                        if not val.strip():
+                            stored.set_config(pid, key, None)
+                        else:
+                            stored.set_config(pid, key, studio_settings.validate_header_name(val))
                 elif adapter.metadata.capability == "transcription" and key == "model":
-                    validated_tm = studio_settings.validate_optional_transcription_model(
-                        None if val is None else str(val)
-                    )
+                    if val is not None and not isinstance(val, str):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"{pid}.{key} must be a string.",
+                        )
+                    validated_tm = studio_settings.validate_optional_transcription_model(val)
                     stored.set_config(pid, key, validated_tm)
                 elif field_schema.field_type == "select":
                     if val is None:
                         continue
-                    cleaned_sel = str(val).strip()
+                    if not isinstance(val, str):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"{pid}.{key} must be a string.",
+                        )
+                    studio_settings._reject_control_chars(val, f"{pid}.{key}")
+                    cleaned_sel = val.strip()
                     valid_opts = {opt.value for opt in field_schema.options}
                     if valid_opts and cleaned_sel not in valid_opts:
                         raise HTTPException(
@@ -11057,20 +11253,32 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                         )
                     stored.set_config(pid, key, cleaned_sel or None)
                 else:
+                    if val is not None and not isinstance(val, str):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"{pid}.{key} must be a string.",
+                        )
                     cleaned_txt = studio_settings.apply_secret_update(
                         stored.get_config(pid, key),
-                        None if val is None else str(val),
+                        val,
                         f"{pid}.{key}",
                     )
                     stored.set_config(pid, key, cleaned_txt)
 
-        if media_id:
-            new_media_url = stored.get_config(media_id, "base_url")
-            if old_media_url and not studio_settings.same_url_origin(old_media_url, new_media_url):
-                media_secret_patch = incoming_secrets.get(media_id, {})
-                for field_key in ("password", "token", "header_token", "cloud_api_key"):
-                    if field_key not in media_secret_patch:
-                        stored.set_secret(media_id, field_key, None)
+        # Invalidate write-only secrets on any provider whose configured URL origin changed.
+        for (pid, url_key), old_url in old_provider_urls.items():
+            new_url = stored.get_config(pid, url_key)
+            if not studio_settings.same_url_origin(old_url, new_url):
+                adapter = registry.find_by_id(pid)
+                if adapter is None:
+                    continue
+                sec_patch = incoming_secrets.get(pid, {})
+                for field_schema in adapter.metadata.config_fields:
+                    if (
+                        field_schema.field_type == "secret"
+                        and sec_patch.get(field_schema.key) is None
+                    ):
+                        stored.set_secret(pid, field_schema.key, None)
 
         old_provider_origins: dict[str, set[tuple[str, str, int]]] = {}
         for prev_slot_prov, prev_slot_url in (
@@ -11184,7 +11392,7 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
             if secret_info is None:
                 continue
             secret_key = secret_info[0]
-            if secret_key in incoming_secrets.get(slot_prov, {}):
+            if incoming_secrets.get(slot_prov, {}).get(secret_key) is not None:
                 continue
             new_origin = studio_settings.url_origin(slot_url)
             if new_origin is None:
@@ -11295,7 +11503,11 @@ def test_llm_connection(req: TestLlmRequest) -> TestLlmResponse:
         for alt in secret_info[2]:
             environ.pop(alt, None)
 
-    stream = stored.llm_stream if req.stream is None else bool(req.stream)
+    stream = (
+        (stored.llm_stream if same_provider and meta.supports_streaming else False)
+        if req.stream is None
+        else bool(req.stream)
+    )
     res = adapter.verify_connection(
         model=model,
         base_url=base_url,
@@ -11331,7 +11543,8 @@ def run_provider_action(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Provider '{provider_id}' does not support actions.",
         )
-    if not any(a.id == action_id for a in adapter.metadata.actions):
+    action_schema = next((a for a in adapter.metadata.actions if a.id == action_id), None)
+    if action_schema is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Action '{action_id}' is not registered on provider '{provider_id}'.",
@@ -11347,12 +11560,41 @@ def run_provider_action(
         )
     )
     validated_url = _validate_comfy_url(raw_url) if raw_url else None
+    input_schema_by_key = {f.key: f for f in action_schema.input_fields}
+    unknown_keys = [k for k in req.payload if k not in input_schema_by_key]
+    if unknown_keys:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown action payload field(s): {', '.join(sorted(unknown_keys))}.",
+        )
     cleaned_payload: dict[str, Any] = {}
-    for k, v in req.payload.items():
-        if isinstance(v, str):
-            cleaned_payload[k] = studio_settings.validate_llm_model_name(v, k)
-        else:
-            cleaned_payload[k] = v
+    for field_key, field_schema in input_schema_by_key.items():
+        if field_key not in req.payload or req.payload[field_key] is None:
+            if field_schema.required:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Missing required action payload field '{field_key}'.",
+                )
+            continue
+        raw_val = req.payload[field_key]
+        if not isinstance(raw_val, str):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Action payload field '{field_key}' must be a string.",
+            )
+        max_len = 200 if field_key == "model" else 500
+        if len(raw_val) > max_len:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Action payload field '{field_key}' must be at most {max_len} characters.",
+            )
+        cleaned_val = studio_settings.validate_llm_model_name(raw_val, field_key)
+        if field_schema.required and not cleaned_val:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Action payload field '{field_key}' cannot be blank.",
+            )
+        cleaned_payload[field_key] = cleaned_val
     result = adapter.run_action(action_id, cleaned_payload, base_url=validated_url)
     return ProviderActionResponse(ok=result.ok, detail=result.detail, data=result.data)
 
@@ -11427,7 +11669,7 @@ def inspect_environment(
 ) -> EnvironmentReportOut:
     """Probe local tools, installed mvdirector extras, Ollama, and ComfyUI readiness."""
     stored = studio_settings.load_studio_settings()
-    raw_comfy = comfy_url if comfy_url and comfy_url.strip() else stored.comfy_url
+    raw_comfy = comfy_url if comfy_url and comfy_url.strip() else stored.active_media_base_url()
     local_meta = _llm_metadata(stored.llm_provider)
     raw_ollama = (
         ollama_url

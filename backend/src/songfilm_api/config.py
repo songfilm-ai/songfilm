@@ -40,6 +40,7 @@ _VALID_STEM_DEVICES = frozenset({"auto", "cpu", "cuda", "mps"})
 _DEFAULT_LOCAL_GGUF_MAX_EDGE = 768
 _LIVE_WORKFLOW_ROLES = ("t2i", "still", "lipsync", "i2v")
 _SAFE_BINDINGS_FILENAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,120}\.bindings\.json$")
+_SAFE_GGUF_RE = re.compile(r"^[A-Za-z0-9._\-]{1,180}\.gguf$", re.IGNORECASE)
 _DEFAULT_MAX_MIX_TRACK_DURATION_SEC = 7200
 _DEFAULT_MAX_SETLIST_TOTAL_DURATION_SEC = 14400
 
@@ -75,6 +76,14 @@ def _env_positive_int(name: str, default: int) -> int:
     if value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {raw!r}.")
     return value
+
+
+def validate_gguf_filename(name: str, label: str) -> str:
+    """Validate a single-segment ``.gguf`` filename without path traversal."""
+    cleaned = name.strip()
+    if not _SAFE_GGUF_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid {label} GGUF filename: {name!r}")
+    return cleaned
 
 
 def validate_live_workflows(value: object, source: str) -> dict[str, str]:
@@ -216,8 +225,6 @@ class Settings:
                 self.live_workflows, "SONGFILM_LIVE_WORKFLOWS"
             )
         if self.local_gguf:
-            from songfilm_api.adapters.media_local_gguf import validate_gguf_filename
-
             if not self.local_gguf_unet or not self.local_gguf_unet_match:
                 raise ValueError(
                     "SONGFILM_LOCAL_GGUF=true requires SONGFILM_LOCAL_GGUF_UNET (the .gguf file) "

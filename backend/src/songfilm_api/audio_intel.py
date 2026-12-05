@@ -41,6 +41,17 @@ def resolve_audio_intel_target(
             settings.audio_llm_api_key,
         )
 
+    from songfilm_api import studio_settings
+
+    stored = studio_settings.load_studio_settings()
+    for adapter in get_provider_registry().list_adapters("audio_analysis"):
+        pid = adapter.metadata.id
+        base_url = str(stored.get_config(pid, "base_url") or "").strip().rstrip("/")
+        model = str(stored.get_config(pid, "model") or "").strip()
+        if base_url and model:
+            api_key = stored.get_secret(pid, "api_key") or settings.audio_llm_api_key
+            return (f"adapter:{pid}", base_url, model, api_key)
+
     return None
 
 
