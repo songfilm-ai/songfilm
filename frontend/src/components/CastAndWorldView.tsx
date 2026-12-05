@@ -21,6 +21,12 @@ import {
 } from "lucide-react";
 import { api, projectFileUrl } from "../api";
 import {
+  BAND_ROLE_PRESETS,
+  MAX_ROSTER_MEMBERS,
+  extractManifestRoster,
+  uniqueMemberId,
+} from "../lib/bandRoster";
+import {
   MAX_SEED_PHOTOS,
   SEED_ANGLE_LABELS,
   SEED_ANGLE_OPTIONS,
@@ -131,6 +137,10 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [bandDetection, setBandDetection] = useState<DetectBandMembersResponse | null>(null);
+  const [showAddMember, setShowAddMember] = useState(false);
+  const [newMemberRole, setNewMemberRole] = useState("");
+  const [newMemberAppearance, setNewMemberAppearance] = useState("");
+  const [savingMember, setSavingMember] = useState(false);
   const [stagedPhotos, setStagedPhotos] = useState<StagedSeedPhoto[]>([]);
   const [seedMode, setSeedMode] = useState<ReferenceSeedMode>("direct");
   const [seedIncludeBack, setSeedIncludeBack] = useState(true);
@@ -154,6 +164,10 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
   if (!manifest) return null;
 
   const characterEntries = Object.entries(manifest.characters || {});
+  const rosterOptions = extractManifestRoster(manifest).map((m) => ({
+    id: m.id,
+    name: m.name || m.id,
+  }));
   const primaryCharacter = getPrimaryCharacter(manifest);
   const activeCharacter =
     (selectedCharacter && manifest.characters?.[selectedCharacter]) || primaryCharacter;
@@ -355,6 +369,56 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
       setError(err instanceof Error ? err.message : "Failed to lock prop sheet");
     } finally {
       setBusy(null);
+    }
+  };
+
+  const handleAddBandMember = async () => {
+    if (savingMember) return;
+    const trimmedRole = newMemberRole.trim();
+    if (!trimmedRole) {
+      setError("Enter a role or name for the band member (e.g. Guitarist, Drummer).");
+      return;
+    }
+    const existingIds = new Set(rosterOptions.map((m) => m.id));
+    const memberId = uniqueMemberId(trimmedRole, existingIds);
+    setError(null);
+    setSavingMember(true);
+    try {
+      const updated = await api.upsertCharacter(project.id, {
+        id: memberId,
+        name: trimmedRole,
+        appearance: newMemberAppearance.trim(),
+        invariants: "",
+        is_primary: rosterOptions.length === 0,
+      });
+      onUpdated(updated);
+      setSelectedCharacter(memberId);
+      setSelectedWardrobe("");
+      setNewMemberRole("");
+      setNewMemberAppearance("");
+      setShowAddMember(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to add band member");
+    } finally {
+      setSavingMember(false);
+    }
+  };
+
+  const handleDeleteBandMember = async (memberId: string) => {
+    if (savingMember || characterEntries.length <= 1) return;
+    setError(null);
+    setSavingMember(true);
+    try {
+      const updated = await api.deleteCharacter(project.id, memberId);
+      onUpdated(updated);
+      if (selectedCharacter === memberId) {
+        setSelectedCharacter("");
+        setSelectedWardrobe("");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove band member");
+    } finally {
+      setSavingMember(false);
     }
   };
 
@@ -869,6 +933,107 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
               {busy === "refs" ? "Generating..." : "Make 3 options"}
             </button>
           </div>
+        </div>
+
+        {/* Cast / Band Roster Quick Strip */}
+        <div className="p-2.5 rounded-xl bg-[#191714] border border-[#2E2B26] space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold text-[#A8A095] mr-1">
+                Cast Roster ({Math.max(1, rosterOptions.length)}):
+              </span>
+              {rosterOptions.map((member, idx) => {
+                const charObj =
+                  manifest.characters?.[member.id] ?? (idx === 0 ? primaryCharacter : undefined);
+                const hasLockedRef = Object.keys(charObj?.references || {}).length > 0;
+                const isSelected =
+                  selectedCharacter === member.id || (!selectedCharacter && idx === 0);
+                return (
+                  <span
+                    key={member.id}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border transition ${
+                      isSelected
+                        ? "bg-[#F26430]/18 text-[#FFB394] border-[#F26430]/50"
+                        : "bg-[#12110F] text-[#E6DFD3] border-[#2E2B26]"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedCharacter(
+                          idx === 0 && characterEntries.length === 0 ? "" : member.id
+                        );
+                        setSelectedWardrobe("");
+                      }}
+                      className="inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          hasLockedRef ? "bg-[#2DD4BF]" : "bg-[#7D766D]"
+                        }`}
+                        title={hasLockedRef ? "Reference locked" : "No reference locked yet"}
+                      />
+                      <span>{member.name}</span>
+                    </button>
+                    {characterEntries.length > 1 && (
+                      <button
+                        type="button"
+                        disabled={savingMember}
+                        onClick={() => void handleDeleteBandMember(member.id)}
+                        title={`Remove ${member.name} from roster`}
+                        className="text-[#A8A095] hover:text-[#F6A6A1] cursor-pointer disabled:opacity-40"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
+            </div>
+            {rosterOptions.length < MAX_ROSTER_MEMBERS && (
+              <button
+                type="button"
+                onClick={() => setShowAddMember((v) => !v)}
+                className="px-2 py-1 rounded-lg bg-[#26231F] hover:bg-[#332F29] border border-[#3A3630] text-[#E6DFD3] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3 h-3 text-[#2DD4BF]" />
+                {showAddMember ? "Close" : "Add Band Member"}
+              </button>
+            )}
+          </div>
+
+          {showAddMember && (
+            <div className="pt-2 border-t border-[#2E2B26] flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                list="oss-cast-role-presets"
+                value={newMemberRole}
+                onChange={(e) => setNewMemberRole(e.target.value)}
+                placeholder="Role (e.g. Guitarist, Drummer)"
+                className="w-44 px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#3A3630] text-xs text-[#F4EFE6]"
+              />
+              <datalist id="oss-cast-role-presets">
+                {BAND_ROLE_PRESETS.map((preset) => (
+                  <option key={preset} value={preset} />
+                ))}
+              </datalist>
+              <input
+                type="text"
+                value={newMemberAppearance}
+                onChange={(e) => setNewMemberAppearance(e.target.value)}
+                placeholder="Optional appearance / instrument note..."
+                className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#3A3630] text-xs text-[#E6DFD3]"
+              />
+              <button
+                type="button"
+                disabled={savingMember || !newMemberRole.trim()}
+                onClick={() => void handleAddBandMember()}
+                className="px-3 py-1.5 rounded-lg bg-[#F26430] hover:bg-[#FF7847] text-[#141311] text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                {savingMember ? "Adding..." : "Add & Select"}
+              </button>
+            </div>
+          )}
         </div>
 
         {stagedPhotos.length > 0 && (

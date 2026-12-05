@@ -220,6 +220,9 @@ export function filterStoryElements(
   return scored.slice(0, limit).map((item) => item.el);
 }
 
+export const RECOMMENDED_MAX_FRAME_MEMBERS = 5;
+export const MAX_FRAME_MEMBERS = 7;
+
 export function mergeShotBindings(
   current: ShotBindingState,
   element: Pick<StoryElement, "kind" | "id">
@@ -232,7 +235,7 @@ export function mergeShotBindings(
     const exists = nextCharacters.some(
       (existing) => existing.toLowerCase() === element.id.toLowerCase()
     );
-    if (!exists) {
+    if (!exists && nextCharacters.length < MAX_FRAME_MEMBERS) {
       nextCharacters.push(element.id);
     }
   } else if (element.kind === "prop" && element.id.trim()) {

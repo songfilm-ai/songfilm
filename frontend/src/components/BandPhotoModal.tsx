@@ -215,7 +215,9 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
               </h3>
               <p className="text-[11px] text-[#A8A095]">
                 Assign each detected person their role (Lead Singer, Guitarist, Soprano, Alto,
-                etc.) to crop and lock individual references.
+                etc.) to crop and lock individual references. Default up to 5 members per frame
+                (hard ceiling 7 in 1536×864 wide shots; larger collectives cut cleanly in
+                subgroups).
               </p>
             </div>
           </div>
@@ -236,6 +238,22 @@ export const BandPhotoModal: React.FC<BandPhotoModalProps> = ({
             {detection.warning && (
               <div className="p-2.5 rounded-xl bg-[#F0A500]/12 border border-[#F0A500]/35 text-[#F6D28B] text-xs">
                 {detection.warning}
+              </div>
+            )}
+            {members.length >= 6 && members.length <= 7 && (
+              <div className="p-2.5 rounded-xl bg-[#F0A500]/10 border border-[#F0A500]/30 text-[#F6D28B] text-[11px]">
+                <strong>{members.length}-member lineup:</strong> Wide group shots automatically
+                render at <strong>1536×864</strong> for crisp facial identity (hard ceiling: 7
+                simultaneous members per frame; up to 5 recommended for fastest single-row framing
+                with full set plate + prop room).
+              </div>
+            )}
+            {members.length > 7 && (
+              <div className="p-2.5 rounded-xl bg-[#2DD4BF]/10 border border-[#2DD4BF]/30 text-[#99F6E4] text-[11px]">
+                <strong>{members.length}-member collective:</strong> You can lock your entire
+                roster here. Simultaneous on-camera members are capped at <strong>7 per frame</strong>{" "}
+                (5 recommended; 1536×864 enforced for 6–7 person wide shots), and the shot plan
+                cuts cleanly between solos, duets, and 3–5 person subgroups.
               </div>
             )}
             <div className="relative rounded-xl overflow-hidden bg-[#12110F] border border-[#2E2B26]">

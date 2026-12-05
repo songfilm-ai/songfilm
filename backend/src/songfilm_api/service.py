@@ -132,6 +132,7 @@ from songfilm_api.extensions import (
 from songfilm_api.local_ltx import LocalLtxGgufComfyProvider
 from songfilm_api.schemas import (
     MAX_DIRECTOR_GUIDANCE_CHARS,
+    MAX_ROSTER_MEMBERS,
     AssetCoverageLintOut,
     AudioListenMode,
     AudioPolishResultOut,
@@ -140,6 +141,7 @@ from songfilm_api.schemas import (
     AutopilotJob,
     BandMemberCommit,
     BroadcastAudioReportOut,
+    CharacterEntryUpdate,
     CleanupPlanOut,
     ComfyProbeOut,
     ComfyWiringIssueOut,
@@ -5927,24 +5929,37 @@ def update_prompts(
             ):
                 manifest.visual_bible.negative_prompt = vb.negative_prompt
                 bible_dirty = True
-            if vb.character_name is not None and vb.character_name != manifest.character.name:
-                manifest.character.name = vb.character_name
-                bible_dirty = True
             if (
-                vb.character_appearance is not None
-                and vb.character_appearance != manifest.character.appearance
+                vb.characters is not None
+                and project.config.planning.video_style is not VideoStyle.VISUAL
             ):
-                manifest.character.appearance = vb.character_appearance
-                bible_dirty = True
-            if (
-                vb.character_invariants is not None
-                and vb.character_invariants != manifest.character.invariants
-            ):
-                manifest.character.invariants = vb.character_invariants
-                bible_dirty = True
-            if vb.wardrobe is not None and vb.wardrobe != manifest.character.wardrobe:
-                manifest.character.wardrobe = vb.wardrobe
-                bible_dirty = True
+                if _apply_character_roster_update(manifest, vb.characters):
+                    bible_dirty = True
+            else:
+                primary_char_changed = False
+                if vb.character_name is not None and vb.character_name != manifest.character.name:
+                    manifest.character.name = vb.character_name
+                    primary_char_changed = True
+                if (
+                    vb.character_appearance is not None
+                    and vb.character_appearance != manifest.character.appearance
+                ):
+                    manifest.character.appearance = vb.character_appearance
+                    primary_char_changed = True
+                if (
+                    vb.character_invariants is not None
+                    and vb.character_invariants != manifest.character.invariants
+                ):
+                    manifest.character.invariants = vb.character_invariants
+                    primary_char_changed = True
+                if vb.wardrobe is not None and vb.wardrobe != manifest.character.wardrobe:
+                    manifest.character.wardrobe = vb.wardrobe
+                    primary_char_changed = True
+                if primary_char_changed:
+                    bible_dirty = True
+                    primary_id = manifest.primary_character_id()
+                    if primary_id and primary_id in manifest.characters:
+                        manifest.characters[primary_id] = manifest.character.model_copy(deep=True)
 
             def _validate_bible_asset_rel(
                 rel: str | None,
@@ -7082,6 +7097,233 @@ def commit_band_members(
     finally:
         group_img.close()
 
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+def _slugify_character_id(label: str, fallback: str = "lead_singer") -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", (label or "").lower()).strip("_")
+    if not slug:
+        return fallback
+    if not slug[0].isalnum():
+        slug = f"m_{slug}"
+    return slug[:48]
+
+
+def _apply_character_roster_update(
+    manifest: Manifest,
+    entries: list[CharacterEntryUpdate],
+) -> bool:
+    """Replace ``manifest.characters`` from validated entries while preserving locked refs.
+
+    Orders the ``is_primary`` entry first so ``manifest.primary_character_id()`` resolves to it,
+    syncs ``manifest.character``, and prunes removed character IDs from shot bindings.
+    Returns ``True`` if the roster changed.
+    """
+    if not entries:
+        return False
+    primary_idx = next((i for i, item in enumerate(entries) if item.is_primary), 0)
+    ordered = [entries[primary_idx], *(item for i, item in enumerate(entries) if i != primary_idx)]
+    legacy_primary = manifest.character if not manifest.characters else None
+
+    updated_chars: dict[str, Character] = {}
+    for idx, entry in enumerate(ordered):
+        existing = manifest.characters.get(entry.id)
+        if existing is None and idx == 0 and legacy_primary is not None:
+            existing = legacy_primary
+        if existing is not None:
+            char = existing.model_copy(
+                update={
+                    "name": entry.name,
+                    "appearance": entry.appearance,
+                    "invariants": entry.invariants,
+                    "wardrobe": (
+                        list(entry.wardrobe) if entry.wardrobe is not None else existing.wardrobe
+                    ),
+                }
+            )
+        else:
+            char = Character(
+                name=entry.name,
+                appearance=entry.appearance or f"{entry.name} band/cast member.",
+                invariants=entry.invariants,
+                wardrobe=list(entry.wardrobe) if entry.wardrobe is not None else [],
+            )
+        updated_chars[entry.id] = char
+
+    next_primary_id = next(iter(updated_chars))
+    next_primary = updated_chars[next_primary_id]
+    changed = updated_chars != manifest.characters or next_primary != manifest.character
+    removed_ids = set(manifest.characters) - set(updated_chars)
+    manifest.characters = updated_chars
+    manifest.character = next_primary
+
+    if removed_ids:
+        changed = True
+        for shot in manifest.shots:
+            if not shot.type.shows_singer:
+                continue
+            if shot.characters:
+                shot.characters = [cid for cid in shot.characters if cid not in removed_ids]
+            had_singers = bool(shot.singers)
+            if shot.singers:
+                shot.singers = [cid for cid in shot.singers if cid not in removed_ids]
+            if shot.character_wardrobes:
+                shot.character_wardrobes = {
+                    cid: w for cid, w in shot.character_wardrobes.items() if cid not in removed_ids
+                }
+            if shot.character in removed_ids:
+                shot.character = shot.characters[0] if shot.characters else next_primary_id
+            if not shot.characters and shot.character:
+                shot.characters = [shot.character]
+            if had_singers and not shot.singers and shot.character:
+                shot.singers = [shot.character]
+    return changed
+
+
+@serialized
+def upsert_character(
+    project_id: str,
+    req: CharacterEntryUpdate,
+) -> ProjectDetail:
+    """Create or update a single band/cast member in ``manifest.characters``."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cast/band members are not used in visual (characterless) video style.",
+        )
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before adding or editing band members.",
+        )
+
+    with project.edit_manifest() as manifest:
+        existing_entries: list[CharacterEntryUpdate] = []
+        if manifest.characters:
+            for idx, (cid, char) in enumerate(manifest.characters.items()):
+                existing_entries.append(
+                    CharacterEntryUpdate(
+                        id=cid,
+                        name=char.name or cid.replace("_", " ").title(),
+                        appearance=char.appearance,
+                        invariants=char.invariants,
+                        wardrobe=list(char.wardrobe),
+                        is_primary=(idx == 0 and not req.is_primary),
+                    )
+                )
+        elif (
+            manifest.character.name
+            or manifest.character.appearance
+            or manifest.character.references
+        ):
+            # Seed the existing solo character first so adding a 2nd member preserves their ref.
+            legacy_id = _slugify_character_id(manifest.character.name, fallback="lead_singer")
+            if legacy_id != req.id:
+                existing_entries.append(
+                    CharacterEntryUpdate(
+                        id=legacy_id,
+                        name=manifest.character.name or "Lead Singer",
+                        appearance=manifest.character.appearance,
+                        invariants=manifest.character.invariants,
+                        wardrobe=list(manifest.character.wardrobe),
+                        is_primary=not req.is_primary,
+                    )
+                )
+
+        replaced = False
+        next_entries: list[CharacterEntryUpdate] = []
+        for entry in existing_entries:
+            if entry.id == req.id:
+                next_entries.append(
+                    req.model_copy(
+                        update={
+                            "wardrobe": req.wardrobe
+                            if req.wardrobe is not None
+                            else entry.wardrobe,
+                            "is_primary": req.is_primary or entry.is_primary,
+                        }
+                    )
+                )
+                replaced = True
+            else:
+                next_entries.append(
+                    entry.model_copy(
+                        update={"is_primary": False if req.is_primary else entry.is_primary}
+                    )
+                )
+        if not replaced:
+            if len(next_entries) >= MAX_ROSTER_MEMBERS:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"At most {MAX_ROSTER_MEMBERS} band/cast members can be added "
+                        "to a project roster."
+                    ),
+                )
+            next_entries.append(req)
+
+        # Ensure legacy primary refs transfer cleanly if we just materialized a legacy solo char.
+        if not manifest.characters and existing_entries and existing_entries[0].id != req.id:
+            manifest.characters = {existing_entries[0].id: manifest.character.model_copy(deep=True)}
+
+        _apply_character_roster_update(manifest, next_entries)
+
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+@serialized
+def delete_character(
+    project_id: str,
+    character_id: str,
+) -> ProjectDetail:
+    """Remove a band/cast member from ``manifest.characters`` and prune shot bindings."""
+    _ = get_project_row(project_id)
+    clean_id = character_id.strip().lower()
+    _require_safe_id(clean_id, "character id")
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cast/band members are not used in visual (characterless) video style.",
+        )
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before editing band members.",
+        )
+
+    with project.edit_manifest() as manifest:
+        if clean_id not in manifest.characters:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Character '{clean_id}' not found in this project.",
+            )
+        if len(manifest.characters) <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot remove the last performer from the project.",
+            )
+        remaining = [
+            CharacterEntryUpdate(
+                id=cid,
+                name=char.name or cid.replace("_", " ").title(),
+                appearance=char.appearance,
+                invariants=char.invariants,
+                wardrobe=list(char.wardrobe),
+                is_primary=False,
+            )
+            for cid, char in manifest.characters.items()
+            if cid != clean_id
+        ]
+        remaining[0] = remaining[0].model_copy(update={"is_primary": True})
+        _apply_character_roster_update(manifest, remaining)
+
+    project.storage.push()
     _save_project_meta(project_id)
     return build_project_detail(project_id)
 

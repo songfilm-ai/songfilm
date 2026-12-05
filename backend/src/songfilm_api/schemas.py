@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
+from mvdirector import models as _mvd_models
 from mvdirector.config import MixConfig
 from mvdirector.models import (
     Analysis,
@@ -43,6 +44,11 @@ from pydantic import (
 MAX_PROMPT_CHARS = 10_000
 MAX_DIRECTOR_GUIDANCE_CHARS = 50_000
 MAX_TRACKLIST_CHARS = 100_000
+DEFAULT_MAX_SIMULTANEOUS_MEMBERS: int = int(
+    getattr(_mvd_models, "DEFAULT_MAX_SIMULTANEOUS_MEMBERS", 5)
+)
+MAX_SIMULTANEOUS_MEMBERS: int = int(getattr(_mvd_models, "MAX_SIMULTANEOUS_MEMBERS", 7))
+MAX_ROSTER_MEMBERS = 16
 MAX_LIST_ITEMS = 50
 
 ProjectStage = Literal[
@@ -354,6 +360,13 @@ class ShotPromptUpdate(StrictSchema):
             if item not in seen:
                 seen.add(item)
                 cleaned.append(item)
+        if len(cleaned) > MAX_SIMULTANEOUS_MEMBERS:
+            raise ValueError(
+                f"At most {MAX_SIMULTANEOUS_MEMBERS} band/cast members can appear simultaneously "
+                f"in one frame (up to {DEFAULT_MAX_SIMULTANEOUS_MEMBERS} recommended for fast, "
+                "rock-solid identity and room for set plate + props). For larger collectives, "
+                "cut between solos, duets, and 3–5 person subgroups."
+            )
         return cleaned
 
     @field_validator("props")
@@ -420,6 +433,32 @@ class SongInterpretationIn(StrictSchema):
     section_beats: list[SectionBeatIn] = Field(default_factory=list, max_length=MAX_LIST_ITEMS)
 
 
+class CharacterEntryUpdate(StrictSchema):
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    appearance: str = Field(default="", max_length=MAX_PROMPT_CHARS)
+    invariants: str = Field(default="", max_length=MAX_PROMPT_CHARS)
+    wardrobe: list[WardrobeState] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    is_primary: bool = False
+
+    @field_validator("id")
+    @classmethod
+    def _clean_id(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not cleaned:
+            raise ValueError("Character ID must not be blank.")
+        validate_safe_id(cleaned, "character id")
+        return cleaned
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, value: str) -> str:
+        cleaned = _reject_title_control_chars(value).strip()
+        if not cleaned:
+            raise ValueError("Character name must not be blank.")
+        return cleaned
+
+
 class VisualBibleUpdate(StrictSchema):
     interpretation: SongInterpretationIn | None = None
     concept: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
@@ -431,6 +470,9 @@ class VisualBibleUpdate(StrictSchema):
     character_appearance: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
     character_invariants: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
     wardrobe: list[WardrobeState] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    characters: list[CharacterEntryUpdate] | None = Field(
+        default=None, max_length=MAX_ROSTER_MEMBERS
+    )
     settings: list[SetDesign] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     props: list[PropDesign] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     world_facts: list[WorldFactInput] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
@@ -460,6 +502,22 @@ class VisualBibleUpdate(StrictSchema):
             if sanitized:
                 cleaned.append(sanitized)
         return cleaned
+
+    @field_validator("characters")
+    @classmethod
+    def _unique_character_ids(
+        cls, value: list[CharacterEntryUpdate] | None
+    ) -> list[CharacterEntryUpdate] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("visual_bible.characters must include at least one character.")
+        seen: set[str] = set()
+        for entry in value:
+            if entry.id in seen:
+                raise ValueError(f"Duplicate character id '{entry.id}' in visual_bible.characters.")
+            seen.add(entry.id)
+        return value
 
     @field_validator("props")
     @classmethod
@@ -540,7 +598,7 @@ class BandMemberCommit(StrictSchema):
 
 class CommitBandMembersRequest(StrictSchema):
     upload_id: str = Field(min_length=16, max_length=16)
-    members: list[BandMemberCommit] = Field(min_length=1, max_length=16)
+    members: list[BandMemberCommit] = Field(min_length=1, max_length=MAX_ROSTER_MEMBERS)
 
 
 class LockPlateRequest(StrictSchema):

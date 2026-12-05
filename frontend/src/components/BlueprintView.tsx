@@ -12,16 +12,26 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Star,
   Trash2,
+  Users,
   X,
   Zap,
 } from "lucide-react";
 import { api } from "../api";
+import {
+  BAND_ROLE_PRESETS,
+  MAX_FRAME_MEMBERS,
+  MAX_ROSTER_MEMBERS,
+  RECOMMENDED_MAX_FRAME_MEMBERS,
+  extractManifestRoster,
+  uniqueMemberId,
+  type EditableBandMember,
+} from "../lib/bandRoster";
 import { PLATE_ANGLE_LABELS, PLATE_ANGLE_ORDER } from "../lib/continuityAssets";
 import { mergeById, mergeField } from "../lib/mergeDraft";
 import { extractStoryElements } from "../lib/storyMentions";
 import {
-  getPrimaryCharacter,
   type ContinuityMode,
   type Framing,
   type Manifest,
@@ -30,12 +40,12 @@ import {
   type SetDesign,
   type Shot,
   type ShotType,
-  type WardrobeState,
   type WorldFact,
 } from "../types";
 import { ExclusionsInput } from "./ExclusionsInput";
 import { MentionTextarea } from "./MentionTextarea";
 import { PlanningProgress } from "./PlanningProgress";
+import { ShotCastPicker } from "./ShotCastPicker";
 import { CostComparisonCard } from "./CostComparisonCard";
 import { isOpeningShot } from "../lib/reviewQueue";
 import { applyOutfitFrom, outfitUsage, showsCharacter } from "../lib/wardrobePlan";
@@ -54,10 +64,7 @@ interface BlueprintDraft {
   lighting: string;
   negativePrompt: string;
   exclusions: string[];
-  charName: string;
-  charAppearance: string;
-  charInvariants: string;
-  wardrobe: WardrobeState[];
+  characters: EditableBandMember[];
   settings: SetDesign[];
   worldFacts: WorldFact[];
   shots: Shot[];
@@ -80,7 +87,6 @@ function draftFromManifest(
   manifest: Manifest | null | undefined,
   fallbackExclusions: string[] = []
 ): BlueprintDraft {
-  const char = getPrimaryCharacter(manifest);
   return {
     concept: manifest?.visual_bible.concept || "",
     style: manifest?.visual_bible.style || "",
@@ -88,10 +94,7 @@ function draftFromManifest(
     lighting: manifest?.visual_bible.lighting || "",
     negativePrompt: manifest?.visual_bible.negative_prompt || "",
     exclusions: manifest?.visual_bible.exclusions ?? fallbackExclusions,
-    charName: char?.name || "",
-    charAppearance: char?.appearance || "",
-    charInvariants: char?.invariants || "",
-    wardrobe: char?.wardrobe || [],
+    characters: extractManifestRoster(manifest),
     settings: manifest?.visual_bible.settings || [],
     worldFacts: manifest?.visual_bible.world_facts || [],
     shots: manifest?.shots || [],
@@ -119,10 +122,10 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
   const [lighting, setLighting] = useState(initial.lighting);
   const [negativePrompt, setNegativePrompt] = useState(initial.negativePrompt);
   const [exclusions, setExclusions] = useState<string[]>(initial.exclusions);
-  const [charName, setCharName] = useState(initial.charName);
-  const [charAppearance, setCharAppearance] = useState(initial.charAppearance);
-  const [charInvariants, setCharInvariants] = useState(initial.charInvariants);
-  const [wardrobe, setWardrobe] = useState<WardrobeState[]>(initial.wardrobe);
+  const [roster, setRoster] = useState<EditableBandMember[]>(initial.characters);
+  const [selectedRosterId, setSelectedRosterId] = useState<string>(
+    initial.characters[0]?.id ?? ""
+  );
   const [settings, setSettings] = useState<SetDesign[]>(initial.settings);
   const [worldFacts, setWorldFacts] = useState<WorldFact[]>(initial.worldFacts);
   const [shots, setShots] = useState<Shot[]>(initial.shots);
@@ -152,10 +155,10 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
     setLighting(next.lighting);
     setNegativePrompt(next.negativePrompt);
     setExclusions(next.exclusions);
-    setCharName(next.charName);
-    setCharAppearance(next.charAppearance);
-    setCharInvariants(next.charInvariants);
-    setWardrobe(next.wardrobe);
+    setRoster(next.characters);
+    setSelectedRosterId((cur) =>
+      next.characters.some((c) => c.id === cur) ? cur : (next.characters[0]?.id ?? "")
+    );
     setSettings(next.settings);
     setWorldFacts(next.worldFacts);
     setShots(next.shots);
@@ -184,10 +187,7 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
     setLighting((l) => mergeField(l, prev.lighting, next.lighting));
     setNegativePrompt((l) => mergeField(l, prev.negativePrompt, next.negativePrompt));
     setExclusions((l) => mergeField(l, prev.exclusions, next.exclusions));
-    setCharName((l) => mergeField(l, prev.charName, next.charName));
-    setCharAppearance((l) => mergeField(l, prev.charAppearance, next.charAppearance));
-    setCharInvariants((l) => mergeField(l, prev.charInvariants, next.charInvariants));
-    setWardrobe((l) => mergeField(l, prev.wardrobe, next.wardrobe));
+    setRoster((l) => mergeField(l, prev.characters, next.characters));
     setSettings((l) => mergeField(l, prev.settings, next.settings));
     setWorldFacts((l) => mergeField(l, prev.worldFacts, next.worldFacts));
     setShots((l) => mergeById(l, prev.shots, next.shots, EDITABLE_SHOT_FIELDS));
@@ -209,6 +209,71 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
     setShots((prev) => prev.map((s) => (s.id === shotId ? { ...s, [field]: value } : s)));
   };
 
+  const primaryRosterMember = roster.find((m) => m.is_primary) ?? roster[0];
+  const activeRosterMember =
+    roster.find((m) => m.id === selectedRosterId) ?? primaryRosterMember;
+  const charName = primaryRosterMember?.name ?? "";
+  const wardrobe = primaryRosterMember?.wardrobe ?? [];
+  const rosterOptions = roster.map((m) => ({ id: m.id, name: m.name || m.id }));
+
+  const updateRosterMember = (memberId: string, patch: Partial<EditableBandMember>) => {
+    setRoster((prev) => prev.map((m) => (m.id === memberId ? { ...m, ...patch } : m)));
+  };
+
+  const handleAddRosterMember = () => {
+    if (roster.length >= MAX_ROSTER_MEMBERS) return;
+    const existingIds = new Set(roster.map((m) => m.id));
+    const nextIdx = roster.length + 1;
+    const defaultRole =
+      BAND_ROLE_PRESETS.find(
+        (preset) => !roster.some((m) => m.name.toLowerCase() === preset.toLowerCase())
+      ) ?? `Band Member ${nextIdx}`;
+    const nextId = uniqueMemberId(defaultRole, existingIds);
+    setRoster((prev) => [
+      ...prev,
+      {
+        id: nextId,
+        name: defaultRole,
+        appearance: "",
+        invariants: "",
+        wardrobe: [],
+        is_primary: prev.length === 0,
+      },
+    ]);
+    setSelectedRosterId(nextId);
+  };
+
+  const handleSetPrimaryRosterMember = (memberId: string) => {
+    setRoster((prev) => {
+      const target = prev.find((m) => m.id === memberId);
+      if (!target) return prev;
+      return [
+        { ...target, is_primary: true },
+        ...prev.filter((m) => m.id !== memberId).map((m) => ({ ...m, is_primary: false })),
+      ];
+    });
+  };
+
+  const handleRemoveRosterMember = (memberId: string) => {
+    if (roster.length <= 1) return;
+    setRoster((prev) => {
+      const remaining = prev.filter((m) => m.id !== memberId);
+      if (remaining.length > 0 && !remaining.some((m) => m.is_primary)) {
+        remaining[0] = { ...remaining[0], is_primary: true };
+      }
+      if (selectedRosterId === memberId) {
+        setSelectedRosterId(remaining[0]?.id ?? "");
+      }
+      return remaining;
+    });
+    setShots((prev) =>
+      prev.map((s) => ({
+        ...s,
+        characters: (s.characters ?? []).filter((cid) => cid !== memberId),
+      }))
+    );
+  };
+
   const handleSave = async (): Promise<ProjectDetail | null> => {
     // A save sent during a re-plan queues behind it on the server and then writes this
     // pre-re-plan draft over the fresh plan (bible, outfits, and every shot it shares).
@@ -217,6 +282,17 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
     setNotice(null);
     setSaving(true);
     try {
+      const cleanedRoster = roster
+        .map((m, idx) => ({
+          id: m.id.trim().toLowerCase(),
+          name: m.name.trim() || m.id.trim(),
+          appearance: m.appearance,
+          invariants: m.invariants,
+          wardrobe: m.wardrobe,
+          is_primary: m.is_primary || (idx === 0 && !roster.some((r) => r.is_primary)),
+        }))
+        .filter((m) => m.id.length > 0);
+      const primaryOut = cleanedRoster.find((m) => m.is_primary) ?? cleanedRoster[0];
       const updated = await api.updatePrompts(project.id, {
         visual_bible: {
           concept,
@@ -225,13 +301,14 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
           lighting,
           negative_prompt: negativePrompt,
           exclusions,
-          ...(isVisualStyle || isMix
+          ...(isVisualStyle || isMix || !primaryOut
             ? {}
             : {
-                character_name: charName,
-                character_appearance: charAppearance,
-                character_invariants: charInvariants,
-                wardrobe,
+                character_name: primaryOut.name,
+                character_appearance: primaryOut.appearance,
+                character_invariants: primaryOut.invariants,
+                wardrobe: primaryOut.wardrobe,
+                characters: cleanedRoster,
               }),
           settings,
           world_facts: worldFacts
@@ -572,17 +649,102 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
             />
           </div>
           {!isVisualStyle && !isMix && (
-            <div>
-              <label className="block text-[11px] text-[#A8A095] mb-1">
-                Details that never change (e.g. a tattoo or a necklace)
-              </label>
-              <textarea
-                rows={2}
-                value={charInvariants}
-                onChange={(e) => setCharInvariants(e.target.value)}
-                placeholder="Hair, signature jewelry, permanent traits..."
-                className="w-full px-3 py-2 rounded-xl bg-[#12110F] border border-[#2E2B26] text-[#F4EFE6] placeholder-[#6E685F] focus:outline-none focus:border-[#F0A500] resize-y leading-relaxed"
-              />
+            <div className="p-3 rounded-xl bg-[#161412] border border-[#2E2B26] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#F4EFE6]">
+                  <Users className="w-3.5 h-3.5 text-[#2DD4BF]" />
+                  Cast / Band Roster ({roster.length})
+                </span>
+                <button
+                  type="button"
+                  disabled={roster.length >= MAX_ROSTER_MEMBERS}
+                  onClick={handleAddRosterMember}
+                  className="px-2 py-0.5 rounded-lg bg-[#26231F] hover:bg-[#332F29] border border-[#3A3630] text-[10px] font-semibold text-[#E6DFD3] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <Plus className="w-3 h-3 text-[#2DD4BF]" /> Add Member
+                </button>
+              </div>
+              <p className="text-[10px] text-[#A8A095]">
+                Default ≤{RECOMMENDED_MAX_FRAME_MEMBERS} per frame (hard ceiling{" "}
+                {MAX_FRAME_MEMBERS} in 1536×864 wide shots; larger collectives cut in subgroups).
+              </p>
+              <div className="flex flex-wrap gap-1">
+                {roster.map((member, idx) => (
+                  <button
+                    key={member.id}
+                    type="button"
+                    onClick={() => setSelectedRosterId(member.id)}
+                    className={`px-2 py-0.5 rounded-lg text-[10px] font-semibold inline-flex items-center gap-1 border cursor-pointer ${
+                      activeRosterMember?.id === member.id
+                        ? "bg-[#F26430]/20 text-[#FF936A] border-[#F26430]/50"
+                        : "bg-[#12110F] text-[#E6DFD3] border-[#2E2B26]"
+                    }`}
+                  >
+                    <span>
+                      #{idx + 1} {member.name || member.id}
+                    </span>
+                    {member.is_primary && <Star className="w-2.5 h-2.5 text-[#2DD4BF]" />}
+                  </button>
+                ))}
+              </div>
+              {activeRosterMember && (
+                <div className="space-y-2 pt-1.5 border-t border-[#2E2B26]">
+                  <div className="flex items-center justify-between gap-2">
+                    <input
+                      type="text"
+                      list={`oss-bible-role-${activeRosterMember.id}`}
+                      value={activeRosterMember.name}
+                      onChange={(e) =>
+                        updateRosterMember(activeRosterMember.id, { name: e.target.value })
+                      }
+                      placeholder="Role / Name"
+                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6]"
+                    />
+                    <datalist id={`oss-bible-role-${activeRosterMember.id}`}>
+                      {BAND_ROLE_PRESETS.map((preset) => (
+                        <option key={preset} value={preset} />
+                      ))}
+                    </datalist>
+                    {!activeRosterMember.is_primary && (
+                      <button
+                        type="button"
+                        onClick={() => handleSetPrimaryRosterMember(activeRosterMember.id)}
+                        className="px-2 py-1 rounded bg-[#26231F] text-[10px] text-[#6CE5D7] cursor-pointer"
+                      >
+                        Primary
+                      </button>
+                    )}
+                    {roster.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveRosterMember(activeRosterMember.id)}
+                        title="Remove member"
+                        className="p-1 rounded text-[#A8A095] hover:text-[#F6A6A1] cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={activeRosterMember.appearance}
+                    onChange={(e) =>
+                      updateRosterMember(activeRosterMember.id, { appearance: e.target.value })
+                    }
+                    placeholder="Permanent appearance (face, hair, build)..."
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6] placeholder-[#6E685F] resize-y"
+                  />
+                  <textarea
+                    rows={2}
+                    value={activeRosterMember.invariants}
+                    onChange={(e) =>
+                      updateRosterMember(activeRosterMember.id, { invariants: e.target.value })
+                    }
+                    placeholder="Pinned details that never change (hair, jewelry, tattoo)..."
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6] placeholder-[#6E685F] resize-y"
+                  />
+                </div>
+              )}
             </div>
           )}
           <div className="flex flex-wrap gap-1.5 pt-1 text-[11px] text-[#D8D1C6]">
@@ -907,31 +1069,23 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
                   }}
                   className="w-full p-2.5 rounded-xl bg-[#12110F] border border-[#2E2B26] text-[#E6DFD3] focus:outline-none focus:border-[#F0A500]"
                 />
-                {((shot.characters && shot.characters.length > 0) ||
+                {((!isVisualStyle &&
+                  !isMix &&
+                  shot.type !== "broll" &&
+                  (rosterOptions.length > 1 || (shot.characters && shot.characters.length > 0))) ||
                   (shot.props && shot.props.length > 0)) && (
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {(shot.characters ?? []).map((cid) => (
-                      <span
-                        key={`char-${cid}`}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#F26430]/15 text-[#FFB394] border border-[#F26430]/35"
-                      >
-                        Char: {cid}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateShot(
-                              shot.id,
-                              "characters",
-                              (shot.characters ?? []).filter((x) => x !== cid)
-                            )
-                          }
-                          aria-label={`Unbind character ${cid}`}
-                          className="hover:text-white cursor-pointer"
-                        >
-                          <X className="w-2.5 h-2.5" />
-                        </button>
-                      </span>
-                    ))}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {!isVisualStyle && !isMix && shot.type !== "broll" && (
+                      <ShotCastPicker
+                        characters={shot.characters ?? []}
+                        singers={shot.singers ?? []}
+                        roster={rosterOptions}
+                        framing={shot.framing}
+                        canEdit={true}
+                        onChangeCharacters={(nextChars) => updateShot(shot.id, "characters", nextChars)}
+                        onPromoteWide={() => updateShot(shot.id, "framing", "wide")}
+                      />
+                    )}
                     {(shot.props ?? []).map((pid) => (
                       <span
                         key={`prop-${pid}`}
