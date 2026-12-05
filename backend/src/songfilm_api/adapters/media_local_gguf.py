@@ -81,21 +81,21 @@ def rewrite_graph_for_local_gguf(
                 node["inputs"] = {"clip_name": safe_clip, "type": inputs.get("type", "")}
         elif ct == "ResizeImagesByLongerEdge":
             edge = inputs.get("longer_edge")
-            if isinstance(edge, (int, float)) and edge > max_edge:
+            if not isinstance(edge, bool) and isinstance(edge, (int, float)) and edge > max_edge:
                 inputs["longer_edge"] = max_edge
         elif ct == "ResizeImageMaskNode":
             edge = inputs.get("resize_type.longer_size")
-            if isinstance(edge, (int, float)) and edge > max_edge:
+            if not isinstance(edge, bool) and isinstance(edge, (int, float)) and edge > max_edge:
                 inputs["resize_type.longer_size"] = max_edge
         elif ct == "VAEDecodeTiled":
             tile = inputs.get("tile_size")
-            if isinstance(tile, (int, float)) and tile > 512:
+            if not isinstance(tile, bool) and isinstance(tile, (int, float)) and tile > 512:
                 inputs["tile_size"] = 512
             temp = inputs.get("temporal_size")
-            if isinstance(temp, (int, float)) and temp > 64:
+            if not isinstance(temp, bool) and isinstance(temp, (int, float)) and temp > 64:
                 inputs["temporal_size"] = 64
             overlap = inputs.get("temporal_overlap")
-            if isinstance(overlap, (int, float)) and overlap > 16:
+            if not isinstance(overlap, bool) and isinstance(overlap, (int, float)) and overlap > 16:
                 inputs["temporal_overlap"] = 16
     return patched, True
 

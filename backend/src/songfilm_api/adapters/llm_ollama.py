@@ -66,7 +66,11 @@ def unload_local_ollama_models(ollama_base_url: str) -> None:
     if base.endswith("/v1"):
         base = base[:-3]
     parsed = urlparse(base)
-    if (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+    if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() not in (
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    ):
         return
     try:
         with httpx.Client(timeout=5.0) as client:

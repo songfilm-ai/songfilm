@@ -578,11 +578,11 @@ def _apply_workflow_size_grid(root: Path, config: ProjectConfig) -> None:
     multiples: list[int] = []
     for role in ("i2v", "lipsync"):
         declared = _declared_profile_value(root, config, role, "resolution", "size_multiple")
-        if isinstance(declared, int) and declared > 1:
+        if isinstance(declared, int) and not isinstance(declared, bool) and 1 < declared <= 256:
             multiples.append(declared)
             continue
         legacy = _compat_legacy.legacy_size_multiple(_workflow_class_types(root, config, role))
-        if legacy is not None and legacy > 1:
+        if legacy is not None and 1 < legacy <= 256:
             multiples.append(legacy)
     if multiples:
         config.video.size_multiple = max(multiples)
@@ -10734,17 +10734,19 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                 incoming_configs.setdefault(pid, {})[field_schema.key] = raw_val
 
         # Snapshot prior URL values for every provider being updated so origin-bound
-        # write-only credentials are invalidated if any provider's URL origin changes.
-        old_provider_urls: dict[tuple[str, str], str] = {}
+        # write-only credentials are invalidated if any provider's URL origin changes
+        # (including moving from an unset implicit loopback default to a remote origin).
+        old_provider_urls: dict[tuple[str, str], str | None] = {}
         for pid in incoming_configs:
             adapter = registry.find_by_id(pid)
             if adapter is None:
                 continue
             for field_schema in adapter.metadata.config_fields:
-                if field_schema.field_type == "url":
+                if field_schema.field_type == "url" and field_schema.key in incoming_configs[pid]:
                     prev_url = stored.get_config(pid, field_schema.key)
-                    if isinstance(prev_url, str) and prev_url.strip():
-                        old_provider_urls[(pid, field_schema.key)] = prev_url
+                    old_provider_urls[(pid, field_schema.key)] = (
+                        prev_url.strip() if isinstance(prev_url, str) and prev_url.strip() else None
+                    )
 
         # Validate & apply non-secret config updates (allowed_hosts first for URL checks).
         for pid, cfg_patch in incoming_configs.items():
@@ -10821,6 +10823,17 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                             stored.set_config(pid, key, None)
                         else:
                             stored.set_config(pid, key, studio_settings.validate_header_name(val))
+                elif adapter.metadata.capability == "media_engine" and key == "username":
+                    if val is None:
+                        stored.set_config(pid, key, None)
+                    elif not isinstance(val, str):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"{pid}.{key} must be a string.",
+                        )
+                    else:
+                        cleaned_user = studio_settings.validate_basic_auth_username(val)
+                        stored.set_config(pid, key, cleaned_user or None)
                 elif adapter.metadata.capability == "transcription" and key == "model":
                     if val is not None and not isinstance(val, str):
                         raise HTTPException(
@@ -10859,10 +10872,20 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                     )
                     stored.set_config(pid, key, cleaned_txt)
 
-        # Invalidate write-only secrets on any provider whose configured URL origin changed.
+        # Invalidate write-only secrets on any provider whose configured URL origin changed
+        # (including moving from an unset implicit loopback default to a remote host).
         for (pid, url_key), old_url in old_provider_urls.items():
             new_url = stored.get_config(pid, url_key)
-            if not studio_settings.same_url_origin(old_url, new_url):
+            origin_changed = (
+                not studio_settings.same_url_origin(old_url, new_url)
+                if old_url is not None
+                else (
+                    isinstance(new_url, str)
+                    and bool(new_url.strip())
+                    and not _is_loopback_url(new_url)
+                )
+            )
+            if origin_changed:
                 adapter = registry.find_by_id(pid)
                 if adapter is None:
                     continue
@@ -11097,6 +11120,9 @@ def test_llm_connection(req: TestLlmRequest) -> TestLlmResponse:
         for alt in secret_info[2]:
             environ.pop(alt, None)
 
+    if req.api_key is not None:
+        studio_settings._reject_control_chars(req.api_key, "api_key")
+
     stream = (
         (stored.llm_stream if same_provider and meta.supports_streaming else False)
         if req.stream is None
@@ -11131,17 +11157,19 @@ def run_provider_action(
     req: ProviderActionRequest,
 ) -> ProviderActionResponse:
     """Execute an adapter-declared action (e.g. pulling a local model) with SSRF validation."""
-    adapter = get_provider_registry().find_by_id(provider_id)
+    safe_provider_id = _require_safe_id(provider_id, "provider id")
+    safe_action_id = _require_safe_id(action_id, "action id")
+    adapter = get_provider_registry().find_by_id(safe_provider_id)
     if not isinstance(adapter, LLMProvider):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Provider '{provider_id}' does not support actions.",
+            detail=f"Provider '{safe_provider_id}' does not support actions.",
         )
-    action_schema = next((a for a in adapter.metadata.actions if a.id == action_id), None)
+    action_schema = next((a for a in adapter.metadata.actions if a.id == safe_action_id), None)
     if action_schema is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Action '{action_id}' is not registered on provider '{provider_id}'.",
+            detail=f"Action '{safe_action_id}' is not registered on provider '{safe_provider_id}'.",
         )
     stored = studio_settings.load_studio_settings()
     raw_url = (
@@ -11149,7 +11177,7 @@ def run_provider_action(
         if req.base_url and req.base_url.strip()
         else (
             stored.llm_base_url
-            if stored.llm_provider == provider_id and stored.llm_base_url
+            if stored.llm_provider == safe_provider_id and stored.llm_base_url
             else adapter.metadata.default_base_url_placeholder
         )
     )

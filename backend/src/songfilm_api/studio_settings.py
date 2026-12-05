@@ -48,6 +48,31 @@ _STUDIO_SETTINGS_FILENAME = "studio_settings.json"
 _LOCK = threading.RLock()
 
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
+_FORBIDDEN_AUTH_HEADER_NAMES = frozenset(
+    {
+        "host",
+        "content-length",
+        "content-type",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "origin",
+        "referer",
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+    }
+)
+_MAX_STUDIO_SETTINGS_BYTES = 256 * 1024
 _HOST_ENTRY_RE = re.compile(r"^\.?[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
 # Cloud instance-metadata endpoints (AWS/GCP/Azure/Alibaba/OCI). These are never a legitimate
 # render or LLM server and are blocked even for allowlisted / loopback-permitted URLs.
@@ -393,6 +418,21 @@ def validate_header_name(name: str) -> str:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="header_name must be a valid HTTP header name (letters, digits, hyphens).",
         )
+    if cleaned.lower() in _FORBIDDEN_AUTH_HEADER_NAMES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"header_name '{cleaned}' is reserved and cannot be used for authentication.",
+        )
+    return cleaned
+
+
+def validate_basic_auth_username(username: str) -> str:
+    cleaned = _reject_control_chars(username, "username").strip()
+    if ":" in cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Basic authentication username must not contain ':'.",
+        )
     return cleaned
 
 
@@ -631,10 +671,15 @@ def load_studio_settings() -> StudioSettings:
     """Load persisted studio settings from ``SONGFILM_DATA_DIR/studio_settings.json``."""
     with _LOCK:
         path = _settings_path()
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             return StudioSettings()
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            resolved = path.resolve()
+            if not resolved.is_relative_to(get_settings().data_dir.resolve()):
+                return StudioSettings()
+            if resolved.stat().st_size > _MAX_STUDIO_SETTINGS_BYTES:
+                return StudioSettings()
+            raw = json.loads(resolved.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return StudioSettings()
         if not isinstance(raw, dict):
@@ -688,8 +733,9 @@ def sync_process_env(settings: StudioSettings | None = None) -> None:
 
 def build_llm_environ(settings: StudioSettings | None = None) -> dict[str, str]:
     """Return an ``os.environ`` copy overlaid with studio-configured provider secrets."""
-    active = load_studio_settings() if settings is None else settings
-    env = dict(os.environ)
+    with _LOCK:
+        active = load_studio_settings() if settings is None else settings
+        env = dict(os.environ)
     for provider_id, field_schema in get_provider_registry().managed_secret_fields():
         env_var = field_schema.env_var
         if not env_var:

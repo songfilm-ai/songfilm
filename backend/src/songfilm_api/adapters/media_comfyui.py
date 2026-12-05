@@ -115,24 +115,40 @@ class ComfyUIMediaAdapter:
         config: dict[str, Any],
         secrets: dict[str, str],
     ) -> dict[str, str]:
+        from songfilm_api.studio_settings import (
+            _FORBIDDEN_AUTH_HEADER_NAMES,
+            _HEADER_NAME_RE,
+        )
+
         auth_type = str(config.get("auth_type") or "none")
         if auth_type == "basic":
             username = str(config.get("username") or "").strip()
-            if not username:
+            if (
+                not username
+                or ":" in username
+                or any(ord(c) < 32 or ord(c) == 127 for c in username)
+            ):
                 return {}
             password = str(secrets.get("password") or "")
+            if any(ord(c) < 32 or ord(c) == 127 for c in password):
+                return {}
             raw_pair = f"{username}:{password}".encode()
             encoded = base64.b64encode(raw_pair).decode("ascii")
             return {"Authorization": f"Basic {encoded}"}
         if auth_type == "bearer":
             token = str(secrets.get("token") or "").strip()
-            if not token:
+            if not token or any(ord(c) < 32 or ord(c) == 127 for c in token):
                 return {}
             return {"Authorization": f"Bearer {token}"}
         if auth_type == "header":
             header_name = str(config.get("header_name") or "").strip() or "X-API-Key"
             token = str(secrets.get("token") or "").strip()
-            if not token:
+            if (
+                not token
+                or not _HEADER_NAME_RE.match(header_name)
+                or header_name.lower() in _FORBIDDEN_AUTH_HEADER_NAMES
+                or any(ord(c) < 32 or ord(c) == 127 for c in token)
+            ):
                 return {}
             return {header_name: token}
         return {}
