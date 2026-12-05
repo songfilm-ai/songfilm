@@ -11426,7 +11426,10 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                 continue
             prior_origins = old_provider_origins.get(slot_prov, set())
             if slot_meta is not None and slot_meta.requires_base_url:
-                if prior_origins and new_origin not in prior_origins:
+                # A key saved before any URL was bound must not follow the first URL set later
+                # to a remote host (same policy as provider_configs base_url changes above).
+                first_remote_bind = not prior_origins and not _is_loopback_url(slot_url)
+                if first_remote_bind or (prior_origins and new_origin not in prior_origins):
                     stored.set_secret(slot_prov, secret_key, None)
             elif new_origin not in prior_origins:
                 stored.set_secret(slot_prov, secret_key, None)

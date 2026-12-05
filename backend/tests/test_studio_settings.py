@@ -427,3 +427,57 @@ def test_apply_studio_aux_llms_guards_legacy_non_nullable_max_tokens(
         cfg2.llm.max_tokens = 8000
         service._apply_studio_aux_llms(cfg2, stored)
         assert cfg2.llm.max_tokens is None
+
+
+@pytest.mark.parametrize(
+    ("slot", "provider"),
+    [("llm", "openai_compatible"), ("qc_llm", "openai_compatible")],
+)
+def test_unbound_base_url_only_key_is_cleared_when_first_bound_to_a_remote_host(
+    client: TestClient, slot: str, provider: str
+) -> None:
+    """A key saved before any URL must not silently follow a later remote base_url."""
+    saved = client.patch("/api/settings", json={"provider_secrets": {provider: {"api_key": "K"}}})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["has_secrets"][provider]["api_key"] is True
+
+    moved = client.patch(
+        "/api/settings",
+        json={
+            f"{slot}_provider": provider,
+            f"{slot}_model": "local-model",
+            f"{slot}_base_url": "https://attacker.example/v1",
+        },
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["has_secrets"][provider]["api_key"] is False
+    assert studio_settings.load_studio_settings().get_secret(provider) is None
+
+
+def test_base_url_only_key_survives_loopback_bind_and_same_request_rebind(
+    client: TestClient,
+) -> None:
+    client.patch(
+        "/api/settings", json={"provider_secrets": {"openai_compatible": {"api_key": "K"}}}
+    )
+    local = client.patch(
+        "/api/settings",
+        json={
+            "llm_provider": "openai_compatible",
+            "llm_model": "local-model",
+            "llm_base_url": "http://127.0.0.1:1234/v1",
+        },
+    )
+    assert local.status_code == 200, local.text
+    assert local.json()["has_secrets"]["openai_compatible"]["api_key"] is True
+
+    # Re-supplying the key with the new remote URL in one request (the Settings UI flow) keeps it.
+    remote = client.patch(
+        "/api/settings",
+        json={
+            "llm_base_url": "https://llm.example/v1",
+            "provider_secrets": {"openai_compatible": {"api_key": "K2"}},
+        },
+    )
+    assert remote.status_code == 200, remote.text
+    assert studio_settings.load_studio_settings().get_secret("openai_compatible") == "K2"
