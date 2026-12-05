@@ -13,7 +13,9 @@ interface BrowserNotificationInstance {
 
 interface BrowserNotificationCtor {
   permission: "granted" | "denied" | "default";
-  requestPermission(): Promise<"granted" | "denied" | "default">;
+  requestPermission(
+    callback?: (permission: "granted" | "denied" | "default") => void
+  ): Promise<"granted" | "denied" | "default"> | void;
   new (title: string, options?: { body?: string; tag?: string }): BrowserNotificationInstance;
 }
 
@@ -63,7 +65,21 @@ export async function requestBrowserNotificationPermission(): Promise<Notificati
     return notif.permission;
   }
   try {
-    return await notif.requestPermission();
+    return await new Promise<NotificationPermissionState>((resolve) => {
+      let settled = false;
+      const done = (perm: NotificationPermissionState) => {
+        if (settled) return;
+        settled = true;
+        resolve(perm);
+      };
+      const maybePromise = notif.requestPermission((perm) => done(perm));
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(
+          (perm) => done(perm),
+          () => done(notif.permission)
+        );
+      }
+    });
   } catch {
     return notif.permission;
   }

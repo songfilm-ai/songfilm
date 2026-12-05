@@ -943,6 +943,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                       }
                       preload="none"
                       muted
+                      playsInline
                       className="w-full h-full object-cover"
                     />
                   ) : st?.path ? (
@@ -1019,6 +1020,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
               {phase === "videos" && videoAttempt?.path ? (
                 <video
                   key={`${selectedShot.id}_${videoAttempt.number}_${project.updated_at}`}
+                  playsInline
                   src={projectFileUrl(
                     project.id,
                     videoAttempt.path,

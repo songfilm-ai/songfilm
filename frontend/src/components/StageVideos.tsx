@@ -732,6 +732,7 @@ export const StageVideos: React.FC<StageVideosProps> = ({
                       {videoAttempt.path ? (
                         <video
                           controls
+                          playsInline
                           preload="metadata"
                           poster={
                             stillAttempt?.path

@@ -318,12 +318,14 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
 
   const handleStartFinalRender = async () => {
     setError(null);
+    // Request desktop notification permission synchronously inside the user gesture
+    // without blocking the render request (Firefox and ignored prompts can leave
+    // Notification.requestPermission() pending indefinitely).
+    void requestBrowserNotificationPermission().then((perm) => setNotifPermission(perm));
     const ok = await persistFinishingSettings();
     if (!ok) return;
     setStartingFinal(true);
     try {
-      const perm = await requestBrowserNotificationPermission();
-      setNotifPermission(perm);
       const updated = await api.startFinalRender(project.id, resolution);
       onUpdated(updated);
     } catch (err) {
@@ -994,6 +996,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
             <video
               ref={previewVideoRef}
               controls
+              playsInline
               preload="metadata"
               poster={masterPosterUrl}
               src={previewUrl}
@@ -1349,6 +1352,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
             <div className="aspect-video bg-[#0D0C0A]">
               <video
                 controls
+                playsInline
                 preload="metadata"
                 poster={masterPosterUrl}
                 src={finalMasterUrl}

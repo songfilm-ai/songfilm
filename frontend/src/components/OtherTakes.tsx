@@ -92,7 +92,7 @@ export const OtherTakes: React.FC<OtherTakesProps> = ({
                 >
                   <div className="aspect-video bg-black">
                     {kind === "video" ? (
-                      <video src={src} controls preload="metadata" className="w-full h-full object-contain" />
+                      <video src={src} controls playsInline preload="metadata" className="w-full h-full object-contain" />
                     ) : (
                       <img
                         src={src}

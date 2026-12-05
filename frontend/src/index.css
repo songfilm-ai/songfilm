@@ -37,6 +37,10 @@
 }
 
 @layer base {
+  html {
+    color-scheme: dark;
+  }
+
   body {
     background-color: var(--studio-bg);
     color: var(--studio-text);
@@ -73,6 +77,13 @@
 }
 
 /* Custom warm hardware scrollbar */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #3a3630 #12110f;
+  }
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

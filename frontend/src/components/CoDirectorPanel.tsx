@@ -384,6 +384,7 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
                   </div>
                   <video
                     controls
+                    playsInline
                     preload="none"
                     poster={
                       stillAttempt?.path
