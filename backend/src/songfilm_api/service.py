@@ -7256,10 +7256,15 @@ def _apply_character_roster_update(
 
     next_primary_id = next(iter(updated_chars))
     next_primary = updated_chars[next_primary_id]
-    changed = (
-        list(updated_chars.items()) != list(manifest.characters.items())
-        or next_primary != manifest.character
-    )
+    if legacy_primary is not None:
+        # Materializing the legacy solo character into ``characters`` under its slug id is not
+        # a creative change: compare content only, so an unedited save keeps approvals.
+        changed = list(updated_chars.values()) != [legacy_primary]
+    else:
+        changed = (
+            list(updated_chars.items()) != list(manifest.characters.items())
+            or next_primary != manifest.character
+        )
     removed_ids = set(manifest.characters) - set(updated_chars)
     manifest.characters = updated_chars
     manifest.character = next_primary
@@ -7304,6 +7309,8 @@ def upsert_character(
             chars[legacy_id] = manifest.character.model_copy(deep=True)
 
         matched_key = _resolve_character_key(chars, req.id)
+        old_primary_id = next(iter(chars), None)
+        previous_char = chars.get(matched_key) if matched_key is not None else None
         if matched_key is not None:
             existing = chars[matched_key]
             updated_char = existing.model_copy(
@@ -7347,9 +7354,82 @@ def upsert_character(
         next_primary_id = next(iter(manifest.characters))
         manifest.character = manifest.characters[next_primary_id]
 
+        # Approved stills/videos of shots rendering this member are stale once their look
+        # changes, and shots implicitly bound to the primary change identity on a promotion.
+        affected_shots: set[str] = set()
+        if previous_char is not None and updated_char != previous_char:
+            affected_shots |= _shots_rendering_character(
+                manifest,
+                target_key,
+                include_implicit_primary=target_key in (old_primary_id, next_primary_id),
+            )
+        if old_primary_id is not None and next_primary_id != old_primary_id:
+            affected_shots |= _shots_rendering_character(
+                manifest, None, include_implicit_primary=True
+            )
+        has_any_stills = any(s.still.attempts for s in manifest.shots)
+
     project.storage.push()
-    _save_project_meta(project_id)
+    _invalidate_character_shot_approvals(
+        project_id, get_project_row(project_id), affected_shots, has_any_stills=has_any_stills
+    )
     return build_project_detail(project_id)
+
+
+def _shots_rendering_character(
+    manifest: Manifest,
+    character_id: str | None,
+    *,
+    include_implicit_primary: bool,
+) -> set[str]:
+    """IDs of shots that render ``character_id`` (and/or the implicit primary performer)."""
+    out: set[str] = set()
+    for shot in manifest.shots:
+        explicit = character_id is not None and (
+            character_id in (shot.characters or [])
+            or character_id in (shot.singers or [])
+            or shot.character == character_id
+        )
+        implicit = (
+            include_implicit_primary
+            and shot.type.shows_singer
+            and not shot.characters
+            and shot.character is None
+        )
+        if explicit or implicit:
+            out.add(shot.id)
+    return out
+
+
+def _invalidate_character_shot_approvals(
+    project_id: str,
+    meta: dict[str, Any],
+    shot_ids: set[str],
+    *,
+    has_any_stills: bool,
+) -> None:
+    """Reset still/video approvals for ``shot_ids`` and rewind the stage like a bible edit."""
+    if not shot_ids:
+        _save_project_meta(project_id)
+        return
+    still_approvals = dict(meta["still_approvals"])
+    video_approvals = dict(meta["video_approvals"])
+    for sid in shot_ids:
+        still_approvals[sid] = "pending"
+        video_approvals[sid] = "pending"
+    next_stage: str = meta["stage"]
+    if not has_any_stills:
+        next_stage = "prompts_review"
+    elif next_stage in ("video_prompts_review", "videos_review", "assembled"):
+        next_stage = "stills_review"
+    _save_project_meta(
+        project_id,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+        prompts_approved=meta["prompts_approved"] if has_any_stills else False,
+        video_prompts_approved=False,
+        stage=next_stage,
+    )
 
 
 @serialized
@@ -7391,36 +7471,24 @@ def delete_character(
         remaining_chars = {
             cid: char for cid, char in manifest.characters.items() if cid != matched_key
         }
+        removed_primary = matched_key == next(iter(manifest.characters))
         next_primary_id = next(iter(remaining_chars))
         manifest.characters = remaining_chars
         manifest.character = remaining_chars[next_primary_id]
         modified_shots = _prune_removed_characters_from_shots(
             manifest, {matched_key}, next_primary_id
         )
+        if removed_primary:
+            # Shots with no explicit cast render the primary, which is now someone else.
+            modified_shots |= _shots_rendering_character(
+                manifest, None, include_implicit_primary=True
+            )
         has_any_stills = any(s.still.attempts for s in manifest.shots)
 
     project.storage.push()
-    if modified_shots:
-        still_approvals = dict(meta["still_approvals"])
-        video_approvals = dict(meta["video_approvals"])
-        for sid in modified_shots:
-            still_approvals[sid] = "pending"
-            video_approvals[sid] = "pending"
-        next_stage: str = meta["stage"]
-        if not has_any_stills:
-            next_stage = "prompts_review"
-        elif next_stage in ("video_prompts_review", "videos_review", "assembled"):
-            next_stage = "stills_review"
-        _save_project_meta(
-            project_id,
-            still_approvals=still_approvals,
-            video_approvals=video_approvals,
-            prompts_approved=meta["prompts_approved"] if has_any_stills else False,
-            video_prompts_approved=False,
-            stage=next_stage,
-        )
-    else:
-        _save_project_meta(project_id)
+    _invalidate_character_shot_approvals(
+        project_id, meta, modified_shots, has_any_stills=has_any_stills
+    )
     return build_project_detail(project_id)
 
 

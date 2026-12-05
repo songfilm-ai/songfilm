@@ -298,3 +298,129 @@ def test_mix_mode_rejects_character_roster_endpoints(client: TestClient) -> None
     assert res_add.status_code == 400
     res_del = client.delete(f"/api/projects/{pid}/characters/dj")
     assert res_del.status_code == 400
+
+
+def _approve_everything(pid: str, stage: str = "videos_review") -> list[str]:
+    proj = service.open_project(pid)
+    sids = [s.id for s in proj.load_manifest().shots]
+    service._save_project_meta(
+        pid,
+        still_approvals=dict.fromkeys(sids, "approved"),
+        video_approvals=dict.fromkeys(sids, "approved"),
+        prompts_approved=True,
+        video_prompts_approved=True,
+        stage=stage,
+    )
+    return sids
+
+
+def _member(cid: str, **kw: object) -> dict[str, object]:
+    return {"id": cid, "name": cid.title(), "appearance": "", "invariants": "", **kw}
+
+
+def test_upsert_look_change_invalidates_only_shots_rendering_that_member(
+    client: TestClient,
+) -> None:
+    pid = _seed_planned_demo_project(client)
+    added = client.post(f"/api/projects/{pid}/characters", json=_member("drummer"))
+    assert added.status_code == 200, added.text
+    proj = service.open_project(pid)
+    with proj.edit_manifest() as manifest:
+        primary_id = manifest.primary_character_id()
+        assert primary_id is not None
+        singer_shots = [s for s in manifest.shots if s.type.shows_singer]
+        drum_shot = singer_shots[0]
+        drum_shot.character = primary_id
+        drum_shot.characters = [primary_id, "drummer"]
+        solo_shot = singer_shots[1]
+        solo_shot.character = primary_id
+        solo_shot.characters = [primary_id]
+    _approve_everything(pid)
+
+    # Re-sending identical content is a no-op for approvals.
+    stored = proj.load_manifest().characters["drummer"]
+    same = client.post(
+        f"/api/projects/{pid}/characters",
+        json=_member("drummer", name=stored.name, appearance=stored.appearance),
+    )
+    assert same.status_code == 200
+    assert same.json()["still_approvals"][drum_shot.id] == "approved"
+    assert same.json()["stage"] == "videos_review"
+
+    res = client.post(
+        f"/api/projects/{pid}/characters",
+        json=_member("drummer", appearance="Red mohawk, sleeveless denim."),
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["still_approvals"][drum_shot.id] == "pending"
+    assert body["video_approvals"][drum_shot.id] == "pending"
+    assert body["still_approvals"][solo_shot.id] == "approved"
+    assert body["video_prompts_approved"] is False
+    assert body["stage"] in ("prompts_review", "stills_review")
+
+
+def test_promoting_a_new_primary_invalidates_implicitly_bound_singer_shots(
+    client: TestClient,
+) -> None:
+    pid = _seed_planned_demo_project(client)
+    added = client.post(f"/api/projects/{pid}/characters", json=_member("drummer"))
+    assert added.status_code == 200, added.text
+    proj = service.open_project(pid)
+    with proj.edit_manifest() as manifest:
+        implicit = next(s for s in manifest.shots if s.type.shows_singer)
+        implicit.character = None
+        implicit.characters = []
+        implicit.singers = []
+    _approve_everything(pid)
+
+    res = client.post(f"/api/projects/{pid}/characters", json=_member("drummer", is_primary=True))
+    assert res.status_code == 200, res.text
+    assert res.json()["still_approvals"][implicit.id] == "pending"
+
+    # Deleting the (new) primary hands implicit shots to someone else: invalidate them too.
+    _approve_everything(pid)
+    res = client.delete(f"/api/projects/{pid}/characters/drummer")
+    assert res.status_code == 200, res.text
+    assert res.json()["still_approvals"][implicit.id] == "pending"
+
+
+def test_unedited_blueprint_save_of_legacy_solo_project_keeps_approvals(
+    client: TestClient,
+) -> None:
+    pid = _seed_planned_demo_project(client)
+    proj = service.open_project(pid)
+    with proj.edit_manifest() as manifest:
+        manifest.characters = {}
+        manifest.character.name = "Maya Lead"
+        legacy = manifest.character.model_copy(deep=True)
+    sids = _approve_everything(pid)
+
+    # Mirrors BlueprintView.handleSave: the roster is always sent, with the legacy solo
+    # character under its frontend slug id (extractManifestRoster).
+    res = client.put(
+        f"/api/projects/{pid}/prompts",
+        json={
+            "visual_bible": {
+                "character_name": legacy.name,
+                "character_appearance": legacy.appearance,
+                "character_invariants": legacy.invariants,
+                "wardrobe": [w.model_dump() for w in legacy.wardrobe],
+                "characters": [
+                    {
+                        "id": "maya_lead",
+                        "name": legacy.name,
+                        "appearance": legacy.appearance,
+                        "invariants": legacy.invariants,
+                        "wardrobe": [w.model_dump() for w in legacy.wardrobe],
+                        "is_primary": True,
+                    }
+                ],
+            }
+        },
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["stage"] == "videos_review"
+    assert all(body["still_approvals"][sid] == "approved" for sid in sids)
+    assert list(body["manifest"]["characters"]) == ["maya_lead"]
