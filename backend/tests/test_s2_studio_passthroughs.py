@@ -829,11 +829,22 @@ def test_turnaround_qc_sidecar_caps_and_sanitizes_issues(client: TestClient) -> 
 
 
 def test_rational_timebase_and_live_action_color_match_settings(client: TestClient) -> None:
+    from mvdirector.config import VideoConfig
+
     proj = _create_planned_project(client)
     pid = proj["id"]
     ps = proj["pipeline_settings"]
     assert ps["fps_rational"] is None
     assert ps["live_action_color_match"] is True
+
+    supports_fields = {"fps_rational", "live_action_color_match"} <= set(VideoConfig.model_fields)
+    if not supports_fields:
+        # Older mvdirector release tag (e.g. v1.3.1): PATCH must return a clean 400 compat error.
+        for payload in ({"fps_rational": "23.976"}, {"live_action_color_match": False}):
+            res = client.patch(f"/api/projects/{pid}/settings", json=payload)
+            assert res.status_code == 400, res.text
+            assert "newer mvdirector" in res.json()["detail"]
+        return
 
     # Set 23.976 preset -> canonicalized to 24000/1001 and persisted; disable color match.
     res = client.patch(
@@ -846,8 +857,8 @@ def test_rational_timebase_and_live_action_color_match_settings(client: TestClie
     assert updated_ps["live_action_color_match"] is False
 
     reloaded = service.open_project(pid, read_only=True)
-    assert reloaded.config.video.fps_rational == "24000/1001"
-    assert reloaded.config.video.live_action_color_match is False
+    assert getattr(reloaded.config.video, "fps_rational", None) == "24000/1001"
+    assert getattr(reloaded.config.video, "live_action_color_match", None) is False
 
     # Conflicting nominal rate (29.97 or integer 25/1 on a 24fps project) is rejected with 400.
     bad_conflict = client.patch(
