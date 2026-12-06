@@ -901,12 +901,16 @@ def test_mode_switching_preserves_workflows_and_multi_character_refs(
     demo_proj = Project.open(root)
     with demo_proj.edit_manifest() as manifest:
         manifest.characters = {
-            "elias": Character(name="Elias", appearance="Tall baritone singer in dark coat."),
-            "odalie": Character(name="Odalie", appearance="Soprano vocalist with silver braids."),
+            "singer_a": Character(
+                name="Singer A", appearance="Baritone singer in dark trench coat."
+            ),
+            "singer_b": Character(
+                name="Singer B", appearance="Soprano vocalist with braided hair."
+            ),
         }
-        manifest.shots[0].character = "elias"
+        manifest.shots[0].character = "singer_a"
         if len(manifest.shots) > 1:
-            manifest.shots[1].character = "odalie"
+            manifest.shots[1].character = "singer_b"
 
     assert client.post(f"/api/projects/{pid}/prompts/approve").status_code == 200
     stills_res = client.post(
@@ -915,8 +919,8 @@ def test_mode_switching_preserves_workflows_and_multi_character_refs(
     )
     assert stills_res.status_code == 200, stills_res.text
     after_stills = Project.open(root).load_manifest()
-    assert after_stills.characters["elias"].default_reference is not None
-    assert after_stills.characters["odalie"].default_reference is not None
+    assert after_stills.characters["singer_a"].default_reference is not None
+    assert after_stills.characters["singer_b"].default_reference is not None
 
 
 def test_audio_validation_vocals_refresh_and_still_reject_resets_video_approval(
@@ -3048,7 +3052,9 @@ def test_concurrent_delete_and_reads_never_return_500(client: TestClient) -> Non
 def test_style_reference_descriptions_roundtrip(client: TestClient) -> None:
     from PIL import Image
 
-    created = client.post("/api/projects", json={"title": "Sugar and Ash", "demo_mode": True})
+    created = client.post(
+        "/api/projects", json={"title": "Moodboard Style Sample", "demo_mode": True}
+    )
     assert created.status_code == 201
     pid = created.json()["id"]
 
@@ -3056,13 +3062,13 @@ def test_style_reference_descriptions_roundtrip(client: TestClient) -> None:
     Image.new("RGB", (64, 64), (180, 60, 30)).save(buf, format="PNG")
     up = client.post(
         f"/api/projects/{pid}/inputs/style-references",
-        files=[("files", ("ember.png", buf.getvalue(), "image/png"))],
+        files=[("files", ("portrait_ref.png", buf.getvalue(), "image/png"))],
     )
     assert up.status_code == 200
     ref_path = up.json()["inputs"]["style_references"][0]
     filename = ref_path.split("/")[-1]
 
-    desc = "The Architect of Embers — fierce protagonist portrait in dark velvet & sugar-glass."
+    desc = "Lead performer portrait — close-up framing with warm tungsten key and cool rim light."
     patched = client.patch(
         f"/api/projects/{pid}/inputs/style-references/{filename}",
         json={"description": desc},
@@ -3275,7 +3281,7 @@ def test_clear_polish_backup_deletes_remote_storage_artifacts(tmp_path: Path) ->
 def test_rename_project_validation_and_persistence(client: TestClient) -> None:
     created = client.post(
         "/api/projects",
-        json={"title": "Stay a Little Stems", "demo_mode": True},
+        json={"title": "Draft Track Stems", "demo_mode": True},
     )
     assert created.status_code == 201
     pid = created.json()["id"]
@@ -3299,17 +3305,17 @@ def test_rename_project_validation_and_persistence(client: TestClient) -> None:
     )
     assert huge_range.status_code == 200
 
-    renamed = client.patch(f"/api/projects/{pid}", json={"title": "  Stay a Little  "})
+    renamed = client.patch(f"/api/projects/{pid}", json={"title": "  Final Track Title  "})
     assert renamed.status_code == 200, renamed.text
-    assert renamed.json()["title"] == "Stay a Little"
+    assert renamed.json()["title"] == "Final Track Title"
 
     # Persists in both project listing, detail fetch, and project.yaml
-    assert client.get(f"/api/projects/{pid}").json()["title"] == "Stay a Little"
+    assert client.get(f"/api/projects/{pid}").json()["title"] == "Final Track Title"
     listed = client.get("/api/projects").json()
-    assert any(p["id"] == pid and p["title"] == "Stay a Little" for p in listed)
+    assert any(p["id"] == pid and p["title"] == "Final Track Title" for p in listed)
 
     from songfilm_api import service
 
     cfg_text = (service._project_root(pid) / "project.yaml").read_text(encoding="utf-8")
-    assert "Stay a Little" in cfg_text
-    assert "Stay a Little Stems" not in cfg_text
+    assert "Final Track Title" in cfg_text
+    assert "Draft Track Stems" not in cfg_text

@@ -7,7 +7,7 @@
  *
  * mvdirector names candidates ``<prefix>_candidate_NN.png`` (plus ``_seed_`` / ``_video_``
  * variants) and locked sheets ``<prefix>_sheet.png``, where ``<prefix>`` is the outfit key
- * (``heavy_wool_dress``), or ``<characterId>_<key>`` when the project has several characters.
+ * (``stage_outfit``), or ``<characterId>_<key>`` when the project has several characters.
  * The first outfit is the character's base look; with no outfits the key is ``base``.
  * Mirrors ``mvdirector.generation.reference.target_state`` and the backend's
  * ``_infer_reference_target``.

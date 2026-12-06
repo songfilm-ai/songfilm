@@ -6,7 +6,7 @@
  * Outfit (wardrobe state) bookkeeping for the Blueprint's shot list.
  *
  * Outfits are ordered as they appear in the song and only move forward. The planner often keeps
- * every shot in the first outfit, which silently leaves later outfits (e.g. "scorched_dress")
+ * every shot in the first outfit, which silently leaves later outfits (e.g. "outfit_2")
  * unused, so the Blueprint shows usage and offers a one-step "switch from this shot onward".
  */
 

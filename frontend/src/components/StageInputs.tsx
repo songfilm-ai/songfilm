@@ -1441,7 +1441,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
                 <code className="font-mono text-slate-300">[Verse 1]</code>,{" "}
                 <code className="font-mono text-slate-300">[Chorus]</code> tags to mark sections.
                 Multi-singer cues like{" "}
-                <code className="font-mono text-slate-300">[Verse 1: Elias]</code> automatically snap
+                <code className="font-mono text-slate-300">[Verse 1: Singer A]</code> automatically snap
                 shot cuts to section transitions.
               </p>
               <textarea

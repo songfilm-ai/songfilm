@@ -433,7 +433,7 @@ def test_update_mode_auto_optimizes_local_vs_remote_comfy(client: TestClient, mo
 def test_weaveshift_tracklist_and_mix_settings(client: TestClient) -> None:
     created = client.post(
         "/api/projects",
-        json={"title": "Velvet Horizon", "demo_mode": True, "mode": "standard"},
+        json={"title": "Sample Mix Set", "demo_mode": True, "mode": "standard"},
     )
     assert created.status_code == 201
     project_id = created.json()["id"]
@@ -454,7 +454,7 @@ def test_weaveshift_tracklist_and_mix_settings(client: TestClient) -> None:
 
     # Valid WeaveShift JSON setlist switches project to mix mode.
     setlist = {
-        "title": "Velvet Horizon",
+        "title": "Sample Mix Set",
         "source": "weaveshift",
         "tracks": [
             {"start": "00:00", "title": "Opening Horizon", "bpm": 120.0},
@@ -484,7 +484,7 @@ def test_weaveshift_tracklist_and_mix_settings(client: TestClient) -> None:
             "mix_visual_source": "stills",
             "mix_loop_blend": "smoothstep",
             "mix_beat_pulse": 0.5,
-            "mix_hud_watermark": "VELVET VOL 2",
+            "mix_hud_watermark": "STUDIO VOL 2",
             "mix_hud_show_spectrum": False,
         },
     )
@@ -493,7 +493,7 @@ def test_weaveshift_tracklist_and_mix_settings(client: TestClient) -> None:
     assert ps["mix_visual_source"] == "stills"
     assert ps["mix_loop_blend"] == "smoothstep"
     assert ps["mix_beat_pulse"] == 0.5
-    assert ps["mix_hud_watermark"] == "VELVET VOL 2"
+    assert ps["mix_hud_watermark"] == "STUDIO VOL 2"
     assert ps["mix_hud_show_spectrum"] is False
 
     # Clear tracklist.

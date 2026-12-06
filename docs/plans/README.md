@@ -1,7 +1,7 @@
 # Upscale efficiency plans
 
 How to make the draft-to-1080p upscale cheaper and more predictable. Written after benchmarking the
-Stock FlashVSR graph on a real 71-shot project.
+Stock FlashVSR graph on a sample ~70-shot project.
 
 ## What the measurements said
 
@@ -12,8 +12,8 @@ Stock FlashVSR graph on a real 71-shot project.
   does not speed up the upscale. What helps: fewer frames, fewer redone clips, hiding the wait, more
   workers.
 - 17% of the frames upscaled are never played (handles and rounding up to `8n+1`).
-- Five clips in that project were 1280x704 leftovers among 576x320 drafts; at a 4x multiplier one ran
-  over 21 minutes and hit the 30-minute job limit.
+- Mixed-resolution leftover clips (e.g. 1280x704 clips mixed among 576x320 drafts) can take over
+  21 minutes at a 4x multiplier and hit the 30-minute job limit.
 
 ## Status
 

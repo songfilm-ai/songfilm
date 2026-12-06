@@ -105,9 +105,9 @@ _CO_DIRECTOR_SYSTEM = (
     "IN-PLACE STILL REPAIR (`repair_instruction`):\n"
     "- Prefer `repair_instruction` whenever a generated hero still already has usable framing, "
     "character placement, and lighting, and only needs a localized fix (missing signature "
-    "accessory such as a mask or buttons, bad hand/fingers, garbled prop text, stray hallucinated "
-    "object, small facial blemish, minor wardrobe snag, or clearing clutter from a frame edge or "
-    "upper third). Populating `repair_instruction` runs a single targeted in-place edit instead of "
+    "accessory or wardrobe detail, bad hand/fingers, garbled prop text, stray hallucinated "
+    "object, small facial blemish, minor wardrobe snag, or clearing stray background clutter). "
+    "Populating `repair_instruction` runs a single targeted in-place edit instead of "
     "discarding the frame and re-rolling from scratch.\n"
     "- Leave `repair_instruction` null only when the entire composition, camera angle, framing "
     "distance, or setting must be redone from scratch.\n\n"
@@ -156,7 +156,7 @@ _VIDEO_DOMAIN_KEYWORDS = re.compile(
     r"montage|beat|bar|lyric|lyrics|song|music|vibe|qc|artifact|blurry|"
     r"flicker|regenerate|anamorphic|bokeh|rim\s+light|push-in|dolly|mvdirector|comfyui|"
     r"visual|direction|director|verse|chorus|bridge|intro|outro|treatment|concept|"
-    r"storyboard|moodboard|style|cinematography|pacing|cuts?|narrative|theme|fairytale"
+    r"storyboard|moodboard|style|cinematography|pacing|cuts?|narrative|theme|genre|story|motif"
     r")\b",
     re.IGNORECASE,
 )

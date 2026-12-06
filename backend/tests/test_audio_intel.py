@@ -82,11 +82,13 @@ def test_analyze_audio_with_llm_sends_input_audio_and_parses_json(tmp_path: Path
         body = json.loads(request.content.decode("utf-8"))
         captured.append({"url": str(request.url), "body": body})
         reply = {
-            "music_style": (
-                "124 bpm, dark slap house, brazilian bass, whispered male vocals, -guitar"
+            "music_style": ("118 bpm, synth-pop, pulsing analog bass, airy lead vocals, -metal"),
+            "lyrics": (
+                "[Verse 1]\nCity lights flicker across the avenue\nEvery signal fading into blue"
             ),
-            "lyrics": "[Verse 1]\nPhone face-down beside the sink\nThe light's too bright",
-            "director_guidance": "Cold cyan and stark fluorescent shadows with tight lip-sync.",
+            "director_guidance": (
+                "Crisp cool highlights and moody amber rim light with tight lip-sync."
+            ),
         }
         return httpx.Response(
             200,
@@ -102,17 +104,17 @@ def test_analyze_audio_with_llm_sends_input_audio_and_parses_json(tmp_path: Path
     result = analyze_audio_with_llm(
         mix_path=mix,
         vocals_path=vocals,
-        whisper_lyrics="The lights too bright",
-        tempo_bpm=124.0,
+        whisper_lyrics="Every signal fading into blue",
+        tempo_bpm=118.0,
         settings=settings,
         http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(_handler)),
         audio_encoder=lambda p: f"b64:{p.name}",
     )
     assert result is not None
     assert result.backend == "local:custom_audio_llm"
-    assert "dark slap house" in result.music_style
-    assert "Phone face-down beside the sink" in result.lyrics
-    assert "fluorescent" in result.director_guidance
+    assert "synth-pop" in result.music_style
+    assert "City lights flicker across the avenue" in result.lyrics
+    assert "amber rim light" in result.director_guidance
 
     assert len(captured) == 1
     assert captured[0]["url"] == "http://127.0.0.1:8080/v1/chat/completions"

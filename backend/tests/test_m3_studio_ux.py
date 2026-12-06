@@ -525,8 +525,8 @@ def test_global_exclusions_stage2_bible_patch_and_shot_bindings(client: TestClie
             "shots": [
                 {
                     "id": first_shot["id"],
-                    "still_prompt": "Elias holds brass lantern in Neon Rooftop.",
-                    "characters": ["elias", "guest_vocalist"],
+                    "still_prompt": "Lead vocalist holds brass lantern on Neon Rooftop.",
+                    "characters": ["lead_vocalist", "guest_vocalist"],
                     "props": ["brass_lantern", "vintage mic"],
                 }
             ]
@@ -534,8 +534,8 @@ def test_global_exclusions_stage2_bible_patch_and_shot_bindings(client: TestClie
     )
     assert updated_shot.status_code == 200, updated_shot.text
     s0 = next(s for s in updated_shot.json()["manifest"]["shots"] if s["id"] == first_shot["id"])
-    assert s0["characters"] == ["elias", "guest_vocalist"]
-    assert s0["character"] == "elias"
+    assert s0["characters"] == ["lead_vocalist", "guest_vocalist"]
+    assert s0["character"] == "lead_vocalist"
     assert s0["props"] == ["brass_lantern", "vintage mic"]
 
 

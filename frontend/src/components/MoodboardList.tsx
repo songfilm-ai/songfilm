@@ -168,7 +168,7 @@ export const MoodboardList: React.FC<MoodboardListProps> = ({
                 }}
                 placeholder={
                   idx === 0
-                    ? "e.g. The Architect of Embers (Protagonist Portrait) — fierce, composed look, dark velvet & shattered sugar-glass gown lit by warm embers and cold blue moonlight"
+                    ? "e.g. Lead performer portrait — close-up framing, moody rim lighting, minimalist dark studio"
                     : "Describe what this image represents (setting, character, mood, lighting, or song section)..."
                 }
                 className="w-full px-2.5 py-2 rounded-lg bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6] placeholder-[#6E685F] leading-relaxed resize-y focus:outline-none focus:border-[#2DD4BF]"

@@ -10,39 +10,39 @@ import {
   referenceKeyFor,
 } from "../.test-dist/referenceTargets.js";
 
-const witch = [{ id: null, wardrobeIds: ["heavy_wool_dress", "charred_dress"] }];
+const soloCast = [{ id: null, wardrobeIds: ["stage_outfit", "encore_outfit"] }];
 
 test("referenceKeyFor maps base selection to the first outfit, or 'base' with none", () => {
-  assert.equal(referenceKeyFor(["heavy_wool_dress", "charred_dress"], ""), "heavy_wool_dress");
-  assert.equal(referenceKeyFor(["heavy_wool_dress", "charred_dress"], "charred_dress"), "charred_dress");
+  assert.equal(referenceKeyFor(["stage_outfit", "encore_outfit"], ""), "stage_outfit");
+  assert.equal(referenceKeyFor(["stage_outfit", "encore_outfit"], "encore_outfit"), "encore_outfit");
   assert.equal(referenceKeyFor([], null), "base");
-  assert.equal(isBaseKey(["heavy_wool_dress", "charred_dress"], "heavy_wool_dress"), true);
-  assert.equal(isBaseKey(["heavy_wool_dress", "charred_dress"], "charred_dress"), false);
+  assert.equal(isBaseKey(["stage_outfit", "encore_outfit"], "stage_outfit"), true);
+  assert.equal(isBaseKey(["stage_outfit", "encore_outfit"], "encore_outfit"), false);
 });
 
 test("candidateTarget sorts a single character's files by outfit", () => {
-  assert.deepEqual(candidateTarget("assets/reference/charred_dress_candidate_02.png", witch), {
+  assert.deepEqual(candidateTarget("assets/reference/encore_outfit_candidate_02.png", soloCast), {
     characterId: null,
-    stateKey: "charred_dress",
+    stateKey: "encore_outfit",
     kind: "candidate",
     number: 2,
   });
-  assert.deepEqual(candidateTarget("assets/reference/heavy_wool_dress_sheet.png", witch), {
+  assert.deepEqual(candidateTarget("assets/reference/stage_outfit_sheet.png", soloCast), {
     characterId: null,
-    stateKey: "heavy_wool_dress",
+    stateKey: "stage_outfit",
     kind: "sheet",
     number: null,
   });
   assert.equal(
-    candidateTarget("assets/reference/heavy_wool_dress_seed_candidate_01.png", witch)?.kind,
+    candidateTarget("assets/reference/stage_outfit_seed_candidate_01.png", soloCast)?.kind,
     "seed"
   );
   assert.equal(
-    candidateTarget("assets/reference/charred_dress_video_candidate_03.mp4", witch)?.stateKey,
-    "charred_dress"
+    candidateTarget("assets/reference/encore_outfit_video_candidate_03.mp4", soloCast)?.stateKey,
+    "encore_outfit"
   );
-  assert.equal(candidateTarget("assets/reference/mystery.png", witch), null);
-  assert.equal(candidateTarget("assets/reference/other_outfit_candidate_01.png", witch), null);
+  assert.equal(candidateTarget("assets/reference/mystery.png", soloCast), null);
+  assert.equal(candidateTarget("assets/reference/other_outfit_candidate_01.png", soloCast), null);
 });
 
 test("candidateTarget handles a character without outfits ('base')", () => {
@@ -52,21 +52,21 @@ test("candidateTarget handles a character without outfits ('base')", () => {
 
 test("candidateTarget resolves prefixed names in multi-character projects", () => {
   const cast = [
-    { id: "witch", wardrobeIds: ["wool", "charred"] },
-    { id: "hunter", wardrobeIds: [] },
+    { id: "lead", wardrobeIds: ["day_look", "night_look"] },
+    { id: "co_lead", wardrobeIds: [] },
   ];
-  assert.deepEqual(candidateTarget("assets/reference/witch_charred_candidate_01.png", cast), {
-    characterId: "witch",
-    stateKey: "charred",
+  assert.deepEqual(candidateTarget("assets/reference/lead_night_look_candidate_01.png", cast), {
+    characterId: "lead",
+    stateKey: "night_look",
     kind: "candidate",
     number: 1,
   });
   assert.equal(
-    candidateTarget("assets/reference/hunter_base_candidate_02.png", cast)?.characterId,
-    "hunter"
+    candidateTarget("assets/reference/co_lead_base_candidate_02.png", cast)?.characterId,
+    "co_lead"
   );
   // A character's base written as "<id>_base" resolves to its first outfit key.
-  assert.equal(candidateTarget("assets/reference/witch_base_sheet.png", cast)?.stateKey, "wool");
+  assert.equal(candidateTarget("assets/reference/lead_base_sheet.png", cast)?.stateKey, "day_look");
   // Bare outfit names are ambiguous with several characters.
-  assert.equal(candidateTarget("assets/reference/charred_candidate_01.png", cast), null);
+  assert.equal(candidateTarget("assets/reference/night_look_candidate_01.png", cast), null);
 });
