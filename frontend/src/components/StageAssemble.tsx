@@ -46,6 +46,7 @@ import { LiveGenerationBar } from "./LiveGenerationBar";
 import { ShortsGeneratorPanel } from "./ShortsGeneratorPanel";
 import { SimpleMarkdown } from "./SimpleMarkdown";
 import { shotLabel } from "../lib/friendlyLabels";
+import { shouldAutoBuildDraftPreview } from "../lib/draftPreviewUtils";
 
 interface StageAssembleProps {
   project: ProjectDetail;
@@ -55,6 +56,9 @@ interface StageAssembleProps {
 export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated }) => {
   const manifest = project.manifest;
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const activeProjectIdRef = useRef<string>(project.id);
+  activeProjectIdRef.current = project.id;
+  const autoAssembledProjectIdRef = useRef<string | null>(null);
   const [assembling, setAssembling] = useState(false);
   const [showFinishing, setShowFinishing] = useState(false);
   const [startingFinal, setStartingFinal] = useState(false);
@@ -164,18 +168,18 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   ]);
 
   useEffect(() => {
+    setAssembling(false);
+    setError(null);
     setAudioQc(null);
     setFinishingSaved(false);
     setCleanupPlan(null);
     setCleanupRetentionDays("");
   }, [project.id]);
 
-  if (!manifest) return null;
-
-  const isMixMode = (manifest.mode || project.mode) === "mix";
+  const isMixMode = (manifest?.mode || project.mode) === "mix";
   const usesStillsOnly = Boolean(isMixMode && project.mix_config?.visual_source === "stills");
-  const chapters = manifest.chapters || [];
-  const shots = manifest.shots;
+  const chapters = manifest?.chapters || [];
+  const shots = manifest?.shots ?? [];
   const approvedStillCount = shots.filter((s) => project.still_approvals[s.id] === "approved").length;
   const approvedVideoCount = shots.filter((s) => project.video_approvals[s.id] === "approved").length;
   const allVideosApproved =
@@ -253,14 +257,17 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
     }
   };
 
-  const handleAssemble = async (force: boolean) => {
+  const handleAssemble = async (force: boolean, skipPersistFinishing = false) => {
+    const targetProjectId = project.id;
     setError(null);
-    const ok = await persistFinishingSettings();
-    if (!ok) return;
+    if (!skipPersistFinishing) {
+      const ok = await persistFinishingSettings();
+      if (!ok || activeProjectIdRef.current !== targetProjectId) return;
+    }
     setAssembling(true);
     try {
       const updated = await api.assembleVideo(
-        project.id,
+        targetProjectId,
         force,
         true,
         isMixMode
@@ -270,13 +277,44 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
             }
           : undefined
       );
-      onUpdated(updated);
+      if (activeProjectIdRef.current === targetProjectId) {
+        onUpdated(updated);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Assembly failed");
+      if (activeProjectIdRef.current === targetProjectId) {
+        setError(err instanceof Error ? err.message : "Assembly failed");
+      }
     } finally {
-      setAssembling(false);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setAssembling(false);
+      }
     }
   };
+
+  useEffect(() => {
+    if (
+      !shouldAutoBuildDraftPreview({
+        projectId: project.id,
+        hasManifest: Boolean(manifest),
+        allVideosApproved,
+        hasAssembledPreview: Boolean(project.assembled_video_path),
+        assembling,
+        isFinalRendering,
+        lastAutoAttemptProjectId: autoAssembledProjectIdRef.current,
+      })
+    ) {
+      return;
+    }
+    autoAssembledProjectIdRef.current = project.id;
+    void handleAssemble(false, true);
+  }, [
+    project.id,
+    manifest,
+    allVideosApproved,
+    project.assembled_video_path,
+    assembling,
+    isFinalRendering,
+  ]);
 
   const handleStartFinalRender = async () => {
     setError(null);
@@ -367,13 +405,15 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
     }
   };
 
+  if (!manifest) return null;
+
   return (
     <div className="max-w-5xl mx-auto space-y-6">
       {/* Header Banner — Stage 6A: Fast Draft Preview Assembly */}
       <div className="bg-[#1D1B18] border border-[#2E2B26] border-l-[3px] border-l-[#F0A500] rounded-2xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <span className="text-[11px] font-semibold uppercase tracking-wider text-[#F0A500]">
-            Preview
+            Free Draft Preview · No GPU Needed
           </span>
           <h2 className="text-xl font-bold text-[#F4EFE6] mt-0.5">
             {isMixMode
@@ -382,8 +422,8 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
           </h2>
           <p className="text-xs text-[#A8A095] mt-1">
             {isMixMode
-              ? "Joins each chapter's loops with the mix and the on-screen track names. Chapters you haven't changed are reused, so a remake is quick."
-              : "Joins your clips with the full song at a lower quality, so you can check the timing and the cuts before making the final video."}
+              ? "Free local CPU assembly — joins each chapter's loops with the mix and on-screen track names. Unchanged chapters are reused, so a remake is quick."
+              : "Free local CPU assembly (no GPU required) — joins your clips with the full song at native clip resolution so you can check timing and cuts before making the final video."}
           </p>
           {isMixMode && (
             <div className="flex flex-wrap items-center gap-3 mt-3">
@@ -424,10 +464,12 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
               type="button"
               disabled={assembling}
               onClick={() => handleAssemble(true)}
-              title="Joins the clips you have so far with the full song. Shots without a clip hold their still, so you can check pacing before rendering every clip."
+              title="Joins the clips you have so far with the full song on CPU (no GPU needed). Shots without a clip hold their still, so you can check pacing before rendering every clip."
               className="px-4 py-2.5 rounded-xl bg-[#26231F] hover:bg-[#332F29] border border-[#F0A500]/40 text-[#F8C85C] text-xs font-semibold transition cursor-pointer disabled:opacity-50"
             >
-              {assembling ? "Making the preview..." : "Preview now (pictures fill in missing clips)"}
+              {assembling
+                ? "Making free preview..."
+                : "Free preview now (pictures fill in missing clips)"}
             </button>
           )}
 
@@ -439,10 +481,10 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
           >
             <Sparkles className="w-4 h-4" />
             {assembling
-              ? "Making the preview..."
+              ? "Making free draft preview..."
               : project.assembled_video_path
-                ? "Remake the preview"
-                : "Make the preview"}
+                ? "Remake free draft preview"
+                : "Make free draft preview"}
           </button>
         </div>
       </div>
@@ -1066,13 +1108,26 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
         </div>
       ) : (
         <div className="bg-[#1D1B18] border border-dashed border-[#38342E] rounded-2xl p-12 text-center space-y-3">
-          <Film className="w-10 h-10 text-[#2DD4BF] mx-auto" />
-          <h3 className="text-base font-bold text-[#F4EFE6]">Your preview will appear here</h3>
-          <p className="text-xs text-[#A8A095] max-w-md mx-auto">
-            Click &ldquo;Make the preview&rdquo; above to join your approved{" "}
-            {usesStillsOnly ? "pictures" : "clips"} with the song and watch the whole video
-            before making the final version.
-          </p>
+          {assembling ? (
+            <>
+              <Loader2 className="w-10 h-10 text-[#2DD4BF] mx-auto animate-spin" />
+              <h3 className="text-base font-bold text-[#F4EFE6]">Building free draft preview…</h3>
+              <p className="text-xs text-[#A8A095] max-w-md mx-auto">
+                Joining your approved {usesStillsOnly ? "pictures" : "clips"} with the song on CPU
+                (no GPU required). This takes a few seconds.
+              </p>
+            </>
+          ) : (
+            <>
+              <Film className="w-10 h-10 text-[#2DD4BF] mx-auto" />
+              <h3 className="text-base font-bold text-[#F4EFE6]">Your preview will appear here</h3>
+              <p className="text-xs text-[#A8A095] max-w-md mx-auto">
+                Click &ldquo;Make free draft preview&rdquo; above to join your approved{" "}
+                {usesStillsOnly ? "pictures" : "clips"} with the song on CPU and watch the whole
+                video before making the final version.
+              </p>
+            </>
+          )}
         </div>
       )}
 
