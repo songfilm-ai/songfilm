@@ -118,19 +118,27 @@ def clear_polish_backup(project: Project) -> None:
     if not rel_paths:
         return
 
-    try:
-        if callable(delete_objects):
+    if callable(delete_objects):
+        try:
             delete_objects(rel_paths)
-        elif callable(delete_object):
-            for rel in rel_paths:
+        except Exception:
+            logger.warning(
+                "Could not delete remote polish backup artifacts %s for project %s",
+                rel_paths,
+                project.root.name,
+                exc_info=True,
+            )
+    elif callable(delete_object):
+        for rel in rel_paths:
+            try:
                 delete_object(rel)
-    except Exception:
-        logger.warning(
-            "Could not delete remote polish backup artifacts %s for project %s",
-            rel_paths,
-            project.root.name,
-            exc_info=True,
-        )
+            except Exception:
+                logger.warning(
+                    "Could not delete remote polish backup artifact %s for project %s",
+                    rel,
+                    project.root.name,
+                    exc_info=True,
+                )
 
 
 def _finite_or_none(value: Any) -> float | None:

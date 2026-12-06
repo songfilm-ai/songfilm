@@ -3229,6 +3229,48 @@ def test_clear_polish_backup_deletes_remote_storage_artifacts(tmp_path: Path) ->
     assert not meta.exists()
     assert deleted_single == [project.rel(backup), project.rel(meta)]
 
+    # 3. Single-key failure on first artifact must still attempt deleting the second
+    backup.write_bytes(b"old-original-mix-3")
+    meta.write_text('{"preset": "punchy"}', encoding="utf-8")
+    attempted_single: list[str] = []
+
+    class _PartialFailSingleStorage:
+        def pull(self) -> None:
+            return None
+
+        def push(self) -> None:
+            return None
+
+        def delete_object(self, relative_path: str) -> None:
+            attempted_single.append(relative_path)
+            if len(attempted_single) == 1:
+                raise RuntimeError("transient remote error")
+
+    project.storage = _PartialFailSingleStorage()  # type: ignore[assignment]
+    audio_polish.clear_polish_backup(project)
+    assert not backup.exists()
+    assert not meta.exists()
+    assert attempted_single == [project.rel(backup), project.rel(meta)]
+
+    # 4. Batch delete failure is swallowed safely after local cleanup
+    backup.write_bytes(b"old-original-mix-4")
+    meta.write_text('{"preset": "streaming"}', encoding="utf-8")
+
+    class _FailingBatchStorage:
+        def pull(self) -> None:
+            return None
+
+        def push(self) -> None:
+            return None
+
+        def delete_objects(self, relative_paths: list[str]) -> int:
+            raise RuntimeError("remote bucket unavailable")
+
+    project.storage = _FailingBatchStorage()  # type: ignore[assignment]
+    audio_polish.clear_polish_backup(project)
+    assert not backup.exists()
+    assert not meta.exists()
+
 
 def test_rename_project_validation_and_persistence(client: TestClient) -> None:
     created = client.post(
