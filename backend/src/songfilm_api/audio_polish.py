@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -22,6 +23,8 @@ from fastapi import HTTPException, status
 from mvdirector.errors import MVDError
 from mvdirector.project import Project
 from mvdirector.store import atomic_write
+
+logger = logging.getLogger(__name__)
 
 AudioPolishPreset = Literal["streaming", "punchy", "warm"]
 
@@ -92,9 +95,42 @@ def polish_meta_path(project: Project) -> Path:
 
 
 def clear_polish_backup(project: Project) -> None:
-    """Remove polish backup & metadata (call when a brand-new mix track is uploaded)."""
-    original_backup_path(project).unlink(missing_ok=True)
-    polish_meta_path(project).unlink(missing_ok=True)
+    """Remove polish backup & metadata locally and from remote storage if supported."""
+    backup = original_backup_path(project)
+    meta = polish_meta_path(project)
+    backup.unlink(missing_ok=True)
+    meta.unlink(missing_ok=True)
+
+    storage = getattr(project, "storage", None)
+    if storage is None:
+        return
+    delete_objects = getattr(storage, "delete_objects", None)
+    delete_object = getattr(storage, "delete_object", None)
+    if not callable(delete_objects) and not callable(delete_object):
+        return
+
+    rel_paths: list[str] = []
+    for path in (backup, meta):
+        try:
+            rel_paths.append(project.rel(path))
+        except (MVDError, OSError, ValueError):
+            continue
+    if not rel_paths:
+        return
+
+    try:
+        if callable(delete_objects):
+            delete_objects(rel_paths)
+        elif callable(delete_object):
+            for rel in rel_paths:
+                delete_object(rel)
+    except Exception:
+        logger.warning(
+            "Could not delete remote polish backup artifacts %s for project %s",
+            rel_paths,
+            project.root.name,
+            exc_info=True,
+        )
 
 
 def _finite_or_none(value: Any) -> float | None:
