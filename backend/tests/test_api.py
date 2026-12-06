@@ -3169,6 +3169,109 @@ def test_audio_polish_original_ab_compare(client: TestClient) -> None:
     assert client.get(f"/api/projects/{pid}/inputs/polish/original").status_code == 404
 
 
+def test_clear_polish_backup_deletes_remote_storage_artifacts(tmp_path: Path) -> None:
+    """Uploading a new mix or reverting must delete remote polish backup & meta objects so a
+    later storage.pull() cannot resurrect the old pre-polish audio."""
+    from mvdirector import api as mvd_api
+    from mvdirector.models import ProjectMode
+
+    from songfilm_api import audio_polish
+
+    root = tmp_path / "proj_remote_polish"
+    root.mkdir()
+    mvd_api.init_project(root, mode=ProjectMode.STANDARD)
+    project = mvd_api.open_project(root)
+
+    backup = audio_polish.original_backup_path(project)
+    meta = audio_polish.polish_meta_path(project)
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_bytes(b"old-original-mix")
+    meta.write_text('{"preset": "streaming"}', encoding="utf-8")
+
+    # 1. Storage exposing batch delete_objects()
+    deleted_batches: list[list[str]] = []
+
+    class _BatchStorage:
+        def pull(self) -> None:
+            return None
+
+        def push(self) -> None:
+            return None
+
+        def delete_objects(self, relative_paths: list[str]) -> int:
+            deleted_batches.append(list(relative_paths))
+            return len(relative_paths)
+
+    project.storage = _BatchStorage()  # type: ignore[assignment]
+    audio_polish.clear_polish_backup(project)
+    assert not backup.exists()
+    assert not meta.exists()
+    assert deleted_batches == [[project.rel(backup), project.rel(meta)]]
+
+    # 2. Storage exposing single-key delete_object()
+    backup.write_bytes(b"old-original-mix-2")
+    meta.write_text('{"preset": "warm"}', encoding="utf-8")
+    deleted_single: list[str] = []
+
+    class _SingleDeleteStorage:
+        def pull(self) -> None:
+            return None
+
+        def push(self) -> None:
+            return None
+
+        def delete_object(self, relative_path: str) -> None:
+            deleted_single.append(relative_path)
+
+    project.storage = _SingleDeleteStorage()  # type: ignore[assignment]
+    audio_polish.clear_polish_backup(project)
+    assert not backup.exists()
+    assert not meta.exists()
+    assert deleted_single == [project.rel(backup), project.rel(meta)]
+
+    # 3. Single-key failure on first artifact must still attempt deleting the second
+    backup.write_bytes(b"old-original-mix-3")
+    meta.write_text('{"preset": "punchy"}', encoding="utf-8")
+    attempted_single: list[str] = []
+
+    class _PartialFailSingleStorage:
+        def pull(self) -> None:
+            return None
+
+        def push(self) -> None:
+            return None
+
+        def delete_object(self, relative_path: str) -> None:
+            attempted_single.append(relative_path)
+            if len(attempted_single) == 1:
+                raise RuntimeError("transient remote error")
+
+    project.storage = _PartialFailSingleStorage()  # type: ignore[assignment]
+    audio_polish.clear_polish_backup(project)
+    assert not backup.exists()
+    assert not meta.exists()
+    assert attempted_single == [project.rel(backup), project.rel(meta)]
+
+    # 4. Batch delete failure is swallowed safely after local cleanup
+    backup.write_bytes(b"old-original-mix-4")
+    meta.write_text('{"preset": "streaming"}', encoding="utf-8")
+
+    class _FailingBatchStorage:
+        def pull(self) -> None:
+            return None
+
+        def push(self) -> None:
+            return None
+
+        def delete_objects(self, relative_paths: list[str]) -> int:
+            raise RuntimeError("remote bucket unavailable")
+
+    project.storage = _FailingBatchStorage()  # type: ignore[assignment]
+    audio_polish.clear_polish_backup(project)
+    assert not backup.exists()
+    assert not meta.exists()
+
+
 def test_rename_project_validation_and_persistence(client: TestClient) -> None:
     created = client.post(
         "/api/projects",
