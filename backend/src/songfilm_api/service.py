@@ -2843,9 +2843,11 @@ def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
         color_grade=config.video.color_grade,
         film_grain=config.video.film_grain,
         step_down_fps=getattr(config.video, "step_down_fps", None),
+        fps_rational=getattr(config.video, "fps_rational", None),
         paper_grain_strength=getattr(config.video, "paper_grain_strength", 0.0),
         letterbox_aspect=getattr(config.video, "letterbox_aspect", "none"),
         color_drift_correction=config.video.color_drift_correction,
+        live_action_color_match=getattr(config.video, "live_action_color_match", True),
         strip_metadata=config.video.strip_metadata,
         encoder=config.video.encoder,
         assembly_workers=config.video.assembly_workers,
@@ -5270,9 +5272,11 @@ _PIPELINE_SETTING_TARGETS: dict[str, tuple[str, str]] = {
     "color_grade": ("video", "color_grade"),
     "film_grain": ("video", "film_grain"),
     "step_down_fps": ("video", "step_down_fps"),
+    "fps_rational": ("video", "fps_rational"),
     "paper_grain_strength": ("video", "paper_grain_strength"),
     "letterbox_aspect": ("video", "letterbox_aspect"),
     "color_drift_correction": ("video", "color_drift_correction"),
+    "live_action_color_match": ("video", "live_action_color_match"),
     "strip_metadata": ("video", "strip_metadata"),
     "encoder": ("video", "encoder"),
     "assembly_workers": ("video", "assembly_workers"),
@@ -5329,6 +5333,7 @@ _NULLABLE_PIPELINE_SETTINGS = frozenset(
         "qc_llm",
         "audio_llm",
         "step_down_fps",
+        "fps_rational",
         "still_prompt_cue",
         "motion_prompt_cue",
     }
@@ -5439,6 +5444,34 @@ def update_pipeline_settings(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"i2v_fps ({val}) must be less than video fps ({cfg.video.fps}).",
             )
+        if field_name == "fps_rational":
+            from mvdirector.timebase import (
+                nominal_fps as _nominal_fps,
+            )
+            from mvdirector.timebase import (
+                normalize_fps_rational as _normalize_fps_rational,
+            )
+            from mvdirector.timebase import (
+                resolve_frame_rate as _resolve_frame_rate,
+            )
+
+            try:
+                val = _normalize_fps_rational(val)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                ) from exc
+            if val is not None:
+                expected_nominal = _nominal_fps(_resolve_frame_rate(cfg.video.fps, val))
+                if expected_nominal != cfg.video.fps:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"fps_rational ({val!r}, nominal {expected_nominal} fps) "
+                            f"conflicts with project video fps ({cfg.video.fps})."
+                        ),
+                    )
         target_obj: Any = cfg
         for part in section_path.split("."):
             target_obj = getattr(target_obj, part)
@@ -5618,8 +5651,10 @@ _PLANNING_ONLY_VIDEO_FIELDS = (
     "color_grade",
     "film_grain",
     "step_down_fps",
+    "fps_rational",
     "paper_grain_strength",
     "color_drift_correction",
+    "live_action_color_match",
     "strip_metadata",
     "sync_delay_compensation",
     "encoder",

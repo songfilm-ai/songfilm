@@ -1145,9 +1145,11 @@ class PipelineSettings(BaseModel):
     color_grade: ColorGradePreset = "none"
     film_grain: float = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
     step_down_fps: int | None = Field(default=None, ge=1, le=60)
+    fps_rational: str | None = Field(default=None, max_length=32)
     paper_grain_strength: float = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
     letterbox_aspect: LetterboxAspect = "none"
     color_drift_correction: bool = False
+    live_action_color_match: bool = True
     strip_metadata: bool = True
     encoder: VideoEncoder = "libx264"
     assembly_workers: int = Field(default=1, ge=1, le=8)
@@ -1237,9 +1239,11 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     color_grade: ColorGradePreset | None = None
     film_grain: float | None = Field(default=None, ge=0.0, le=25.0, allow_inf_nan=False)
     step_down_fps: int | None = Field(default=None, ge=1, le=60)
+    fps_rational: str | None = Field(default=None, max_length=32)
     paper_grain_strength: float | None = Field(default=None, ge=0.0, le=25.0, allow_inf_nan=False)
     letterbox_aspect: LetterboxAspect | None = None
     color_drift_correction: bool | None = None
+    live_action_color_match: bool | None = None
     strip_metadata: bool | None = None
     encoder: VideoEncoder | None = None
     assembly_workers: int | None = Field(default=None, ge=1, le=8)
