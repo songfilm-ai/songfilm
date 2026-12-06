@@ -124,6 +124,94 @@ def test_prepare_audio_live_preserves_existing_custom_style_brief(
     assert lyrics_path.read_text(encoding="utf-8") == custom_lyrics
 
 
+def test_prepare_from_audio_json_preserves_custom_style_and_lyrics(
+    client: TestClient, monkeypatch
+) -> None:
+    """JSON prepare_project_from_audio with overwrite=False preserves custom style & lyrics."""
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": "JSON Prepare Style Preserve",
+            "demo_mode": False,
+            "music_style": "Nocturnal electro-pop",
+            "director_guidance": "Dark neon cinema with cyan rim light",
+        },
+    )
+    assert created.status_code == 201, created.text
+    project_id = created.json()["id"]
+
+    proj = service.open_project(project_id)
+    assert proj.config.inputs.style is not None
+    assert proj.config.inputs.lyrics is not None
+    mix_path = proj.path(proj.config.inputs.mix)
+    mix_path.parent.mkdir(parents=True, exist_ok=True)
+    mix_path.write_bytes(_wav_bytes(2.0))
+    style_path = proj.path(proj.config.inputs.style)
+    lyrics_path = proj.path(proj.config.inputs.lyrics)
+    custom_style = (
+        "Music style: Nocturnal electro-pop\n\n"
+        "Visual direction: Dark neon cinema with cyan rim light\n"
+    )
+    custom_lyrics = "[Verse 1]\nUser authored lyric line\n"
+    style_path.write_text(custom_style, encoding="utf-8")
+    lyrics_path.write_text(custom_lyrics, encoding="utf-8")
+
+    captured: list[bool] = []
+
+    def _fake_prepare(scoped, **kwargs):
+        captured.append(bool(kwargs.get("overwrite")))
+        ly = scoped.write_text(scoped.config.inputs.lyrics, "[Verse 1]\nInferred overwrite\n")
+        (ly.parent / f".{ly.name}.inferred.json").write_text("{}", encoding="utf-8")
+        st = scoped.write_text(
+            scoped.config.inputs.style, "Music style: Generic\n\nVisual direction: Overwritten\n"
+        )
+        (st.parent / f".{st.name}.inferred.json").write_text("{}", encoding="utf-8")
+        return type(
+            "PrepRes",
+            (),
+            {
+                "style_path": st,
+                "lyrics_path": ly,
+                "tempo_bpm": 124.0,
+                "duration": 2.0,
+                "vocal_windows": 1,
+                "transcribed_words": 4,
+                "inferred_with_llm": False,
+            },
+        )()
+
+    monkeypatch.setattr(service.mvd_api, "prepare", _fake_prepare)
+    monkeypatch.setattr(service, "analyze_audio_with_llm", lambda **kwargs: None)
+
+    out = service.prepare_project_from_audio(project_id, overwrite=False, separate_drums=False)
+    assert captured == [True]
+    assert style_path.read_text(encoding="utf-8") == custom_style
+    assert lyrics_path.read_text(encoding="utf-8") == custom_lyrics
+    assert not (style_path.parent / f".{style_path.name}.inferred.json").exists()
+    assert not (lyrics_path.parent / f".{lyrics_path.name}.inferred.json").exists()
+    assert out.project.music_style == "Nocturnal electro-pop"
+    assert out.project.director_guidance == "Dark neon cinema with cyan rim light"
+
+    # Mid-prepare failure must still restore custom style & lyrics in finally.
+    def _crashing_prepare(scoped, **kwargs):
+        scoped.write_text(scoped.config.inputs.style, "Corrupted before crash")
+        scoped.write_text(scoped.config.inputs.lyrics, "Corrupted lyrics before crash")
+        raise RuntimeError("Simulated mid-prepare crash")
+
+    monkeypatch.setattr(service.mvd_api, "prepare", _crashing_prepare)
+    with pytest.raises(RuntimeError, match="Simulated mid-prepare crash"):
+        service.prepare_project_from_audio(project_id, overwrite=False, separate_drums=False)
+    assert style_path.read_text(encoding="utf-8") == custom_style
+    assert lyrics_path.read_text(encoding="utf-8") == custom_lyrics
+
+    # Explicit overwrite=True still updates style & lyrics.
+    monkeypatch.setattr(service.mvd_api, "prepare", _fake_prepare)
+    out_ow = service.prepare_project_from_audio(project_id, overwrite=True, separate_drums=False)
+    assert "Generic" in style_path.read_text(encoding="utf-8")
+    assert "Inferred overwrite" in lyrics_path.read_text(encoding="utf-8")
+    assert out_ow.project.music_style == "Generic"
+
+
 def test_ensure_reference_auto_locks_missing_secondary_wardrobe_sheets(
     client: TestClient, monkeypatch, tmp_path
 ) -> None:
