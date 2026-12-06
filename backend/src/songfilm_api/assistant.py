@@ -156,7 +156,8 @@ _VIDEO_DOMAIN_KEYWORDS = re.compile(
     r"montage|beat|bar|lyric|lyrics|song|music|vibe|qc|artifact|blurry|"
     r"flicker|regenerate|anamorphic|bokeh|rim\s+light|push-in|dolly|mvdirector|comfyui|"
     r"visual|direction|director|verse|chorus|bridge|intro|outro|treatment|concept|"
-    r"storyboard|moodboard|style|cinematography|pacing|cuts?|narrative|theme|genre|story|motif"
+    r"storyboard|moodboard|style|cinematography|pacing|cuts?|narrative|theme|"
+    r"genre|storyline|story\s+arc|motif"
     r")\b",
     re.IGNORECASE,
 )

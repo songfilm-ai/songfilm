@@ -189,17 +189,20 @@ def test_legacy_mvdirector_fallback_and_deferred_reject_budget(
 
 
 def test_co_director_domain_filter_is_genre_agnostic() -> None:
-    # General genre/story/motif creative direction across diverse styles stays on-topic.
+    # General genre/storyline/motif creative direction across diverse styles stays on-topic.
     for msg in (
         "Shift the visual genre toward 1970s documentary realism",
         "Keep a recurring ocean motif across the story arc",
+        "Give the storyline a surreal animated look",
         "Tighten the framing during the chorus and warm the rim light",
     ):
         assert assistant._is_obviously_off_topic(msg) is False
 
-    # Unrelated off-topic queries are still filtered out.
+    # Unrelated off-topic queries — including casual uses of "story" — are still filtered out.
     for msg in (
         "Give me a pasta recipe with garlic",
         "Write a Python quicksort algorithm",
+        "Tell me a joke or a funny story",
+        "What is the story behind Bitcoin stock price?",
     ):
         assert assistant._is_obviously_off_topic(msg) is True
