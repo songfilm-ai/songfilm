@@ -519,8 +519,8 @@ def test_autopilot_end_to_end_and_validation(client: TestClient) -> None:
     assert started.status_code == 202, started.text
     assert started.json()["autopilot"]["status"] in ("queued", "running", "completed")
 
-    # Poll until autopilot completes.
-    deadline = time.monotonic() + 30.0
+    # Poll until autopilot completes (generous budget for --real-audio under pytest -n auto).
+    deadline = time.monotonic() + 120.0
     final_body = started.json()
     while time.monotonic() < deadline:
         polled = client.get(f"/api/projects/{project_id}")

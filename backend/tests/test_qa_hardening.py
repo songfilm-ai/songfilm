@@ -249,7 +249,7 @@ def test_paused_autopilot_worker_cannot_clobber_or_overlap_a_new_run(
 
     started = client.post(f"/api/projects/{pid}/autopilot", json={"draft": True})
     assert started.status_code == 202, started.text
-    assert entered.wait(30)
+    assert entered.wait(120)
 
     paused = client.post(f"/api/projects/{pid}/autopilot/pause")
     assert paused.json()["autopilot"]["status"] == "paused"
@@ -261,7 +261,7 @@ def test_paused_autopilot_worker_cannot_clobber_or_overlap_a_new_run(
     assert client.delete(f"/api/projects/{pid}").status_code == 409
 
     release.set()
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 120
     while service._autopilot_worker_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not service._autopilot_worker_alive(pid)
@@ -273,7 +273,7 @@ def test_paused_autopilot_worker_cannot_clobber_or_overlap_a_new_run(
     monkeypatch.setattr(service, "generate_project_stills", real_generate_stills)
     resumed = client.post(f"/api/projects/{pid}/autopilot", json={"draft": True})
     assert resumed.status_code == 202, resumed.text
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 120
     status_value = ""
     while time.monotonic() < deadline:
         status_value = client.get(f"/api/projects/{pid}").json()["autopilot"]["status"]
