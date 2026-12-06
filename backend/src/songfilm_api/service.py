@@ -4386,10 +4386,43 @@ class _PrepareInputPreservation:
     effective_overwrite: bool
     preserve_style: bool
     preserve_lyrics: bool
+    preserve_vocals: bool
     style_rel: str | None
     existing_style: str | None
     lyrics_rel: str
     existing_lyrics: str
+
+
+class _PreservingStemSeparator:
+    """Keep a user-uploaded vocal stem intact when ``prepare`` runs with ``overwrite=False``."""
+
+    def __init__(
+        self,
+        inner: mvd_stems.StemSeparator | None,
+        fallback_factory: Callable[[], mvd_stems.StemSeparator],
+    ) -> None:
+        self._inner = inner
+        self._fallback_factory = fallback_factory
+
+    def separate(
+        self,
+        mix_path: Path,
+        vocals_out: Path,
+        *,
+        drums_out: Path | None = None,
+    ) -> mvd_stems.StemResult:
+        if drums_out is None:
+            return mvd_stems.StemResult(vocals=vocals_out, drums=None)
+        sep = self._inner or self._fallback_factory()
+        fd, tmp_name = tempfile.mkstemp(prefix=".mvd_vox_", suffix=".wav", dir=vocals_out.parent)
+        os.close(fd)
+        tmp_vox = Path(tmp_name)
+        try:
+            res = sep.separate(mix_path, tmp_vox, drums_out=drums_out)
+            return mvd_stems.StemResult(vocals=vocals_out, drums=res.drums)
+        finally:
+            with suppress(OSError):
+                tmp_vox.unlink(missing_ok=True)
 
 
 def _plan_prepare_input_preservation(
@@ -4416,9 +4449,17 @@ def _plan_prepare_input_preservation(
     mix_missing = bool(mix_rel) and not scoped.path(mix_rel).is_file()
     vocals_rel = (scoped.config.inputs.vocals or "").strip()
     vocals_missing = bool(vocals_rel) and not scoped.path(vocals_rel).is_file()
+    vocals_from_mix = (scoped.root / "inputs" / ".vocals_from_mix").is_file()
 
     preserve_style = not overwrite and has_custom_style and existing_style is not None
     preserve_lyrics = not overwrite and not needs_lyrics and bool(existing_lyrics.strip())
+    preserve_vocals = (
+        force_overwrite_existing_inputs
+        and not overwrite
+        and bool(vocals_rel)
+        and not vocals_missing
+        and not vocals_from_mix
+    )
     effective_overwrite = overwrite or (
         existing_style is not None and (needs_lyrics or mix_missing or vocals_missing)
     )
@@ -4431,6 +4472,7 @@ def _plan_prepare_input_preservation(
         effective_overwrite=effective_overwrite,
         preserve_style=preserve_style,
         preserve_lyrics=preserve_lyrics,
+        preserve_vocals=preserve_vocals,
         style_rel=style_rel,
         existing_style=existing_style,
         lyrics_rel=lyrics_rel,
@@ -4750,6 +4792,11 @@ def prepare_project_from_audio(
                     },
                     target=mvd_api.prepare,
                 )
+                if prep_plan.preserve_vocals:
+                    demo_prep_kwargs["separator"] = _PreservingStemSeparator(
+                        demo_prep_kwargs.get("separator"),
+                        DemoStemSeparator,
+                    )
                 res = mvd_api.prepare(scoped, **demo_prep_kwargs)
             else:
                 settings = get_settings()
@@ -4775,6 +4822,14 @@ def prepare_project_from_audio(
                     {"overwrite": prep_plan.effective_overwrite},
                     target=mvd_api.prepare,
                 )
+                if prep_plan.preserve_vocals:
+                    live_prep_kwargs["separator"] = _PreservingStemSeparator(
+                        live_prep_kwargs.get("separator"),
+                        lambda: mvd_stems.DemucsSeparator(
+                            model=prep_cfg.prepare.stem_model,
+                            device=prep_cfg.prepare.stem_device,
+                        ),
+                    )
                 res = mvd_api.prepare(prep_project, **live_prep_kwargs)
                 whisper_lyrics = _read_optional_text(res.lyrics_path) or ""
                 vocals_rel = (scoped.config.inputs.vocals or "").strip()

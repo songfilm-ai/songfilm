@@ -212,6 +212,52 @@ def test_prepare_from_audio_json_preserves_custom_style_and_lyrics(
     assert out_ow.project.music_style == "Generic"
 
 
+def test_prepare_from_audio_real_pipeline_preserves_uploaded_vocals_and_inputs(
+    client: TestClient,
+) -> None:
+    """Real mvd_api.prepare in demo mode preserves uploaded vocals, style, and lyrics."""
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": "Real Prepare Preserve",
+            "demo_mode": True,
+            "music_style": "Dark synthwave 120 BPM",
+            "director_guidance": "Moody rain-slicked neon cinema.",
+        },
+    )
+    assert created.status_code == 201, created.text
+    project_id = created.json()["id"]
+
+    proj = service.open_project(project_id)
+    assert proj.config.inputs.style is not None
+    assert proj.config.inputs.lyrics is not None
+    assert proj.config.inputs.vocals is not None
+    mix_bytes = _wav_bytes(2.0)
+    proj.path(proj.config.inputs.mix).write_bytes(mix_bytes)
+    custom_vocals = _wav_bytes(1.5)
+    vocals_path = proj.path(proj.config.inputs.vocals)
+    vocals_path.write_bytes(custom_vocals)
+    (proj.root / "inputs" / ".vocals_from_mix").unlink(missing_ok=True)
+    custom_lyrics = "[Verse 1]\nKeep these exact user lyrics\n"
+    lyrics_path = proj.path(proj.config.inputs.lyrics)
+    lyrics_path.write_text(custom_lyrics, encoding="utf-8")
+    style_path = proj.path(proj.config.inputs.style)
+    style_before = style_path.read_text(encoding="utf-8")
+
+    resp = client.post(f"/api/projects/{project_id}/prepare", json={"overwrite": False})
+    assert resp.status_code == 200, resp.text
+    assert vocals_path.read_bytes() == custom_vocals
+    assert lyrics_path.read_text(encoding="utf-8") == custom_lyrics
+    assert style_path.read_text(encoding="utf-8") == style_before
+    assert not (style_path.parent / f".{style_path.name}.inferred.json").exists()
+    assert not (lyrics_path.parent / f".{lyrics_path.name}.inferred.json").exists()
+
+    # With overwrite=True, DemoStemSeparator replaces vocals.wav cleanly.
+    resp_ow = client.post(f"/api/projects/{project_id}/prepare", json={"overwrite": True})
+    assert resp_ow.status_code == 200, resp_ow.text
+    assert vocals_path.read_bytes() != custom_vocals
+
+
 def test_ensure_reference_auto_locks_missing_secondary_wardrobe_sheets(
     client: TestClient, monkeypatch, tmp_path
 ) -> None:
