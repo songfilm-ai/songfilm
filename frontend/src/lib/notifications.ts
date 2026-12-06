@@ -51,37 +51,72 @@ function getHost(): BrowserHost {
   return globalThis as unknown as BrowserHost;
 }
 
-export function getBrowserNotificationPermission(): NotificationPermissionState {
-  const notif = getHost().Notification;
-  return notif ? notif.permission : "unsupported";
+function normalizePermission(
+  perm: unknown,
+  fallback: NotificationPermissionState
+): NotificationPermissionState {
+  return perm === "granted" || perm === "denied" || perm === "default" ? perm : fallback;
 }
 
-export async function requestBrowserNotificationPermission(): Promise<NotificationPermissionState> {
-  const notif = getHost().Notification;
+function readNotificationCtor(): BrowserNotificationCtor | null {
+  try {
+    return getHost().Notification ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function getBrowserNotificationPermission(): NotificationPermissionState {
+  const notif = readNotificationCtor();
   if (!notif) {
     return "unsupported";
   }
-  if (notif.permission !== "default") {
-    return notif.permission;
+  try {
+    return normalizePermission(notif.permission, "unsupported");
+  } catch {
+    return "unsupported";
   }
+}
+
+export async function requestBrowserNotificationPermission(): Promise<NotificationPermissionState> {
+  const notif = readNotificationCtor();
+  if (!notif) {
+    return "unsupported";
+  }
+  let current: NotificationPermissionState;
+  try {
+    current = normalizePermission(notif.permission, "unsupported");
+  } catch {
+    return "unsupported";
+  }
+  if (current !== "default") {
+    return current;
+  }
+  const safePermission = (): NotificationPermissionState => {
+    try {
+      return normalizePermission(notif.permission, current);
+    } catch {
+      return current;
+    }
+  };
   try {
     return await new Promise<NotificationPermissionState>((resolve) => {
       let settled = false;
-      const done = (perm: NotificationPermissionState) => {
+      const done = (perm?: unknown) => {
         if (settled) return;
         settled = true;
-        resolve(perm);
+        resolve(normalizePermission(perm, safePermission()));
       };
       const maybePromise = notif.requestPermission((perm) => done(perm));
       if (maybePromise && typeof maybePromise.then === "function") {
         maybePromise.then(
           (perm) => done(perm),
-          () => done(notif.permission)
+          () => done(safePermission())
         );
       }
     });
   } catch {
-    return notif.permission;
+    return safePermission();
   }
 }
 

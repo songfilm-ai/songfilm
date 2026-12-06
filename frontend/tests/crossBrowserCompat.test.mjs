@@ -7,7 +7,10 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { requestBrowserNotificationPermission } from "../.test-dist/notifications.js";
+import {
+  getBrowserNotificationPermission,
+  requestBrowserNotificationPermission,
+} from "../.test-dist/notifications.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const frontendRoot = path.resolve(__dirname, "..");
@@ -62,6 +65,37 @@ test("requestBrowserNotificationPermission supports Promise-based, callback-base
       },
     };
     assert.equal(await requestBrowserNotificationPermission(), "default");
+
+    // Legacy WebKit zero-arg callback falls back to Notification.permission
+    globalThis.Notification = {
+      permission: "default",
+      requestPermission(cb) {
+        globalThis.Notification.permission = "granted";
+        cb(undefined);
+      },
+    };
+    assert.equal(await requestBrowserNotificationPermission(), "granted");
+
+    // Synchronous throw inside requestPermission falls back safely without rejecting
+    globalThis.Notification = {
+      permission: "default",
+      requestPermission() {
+        throw new Error("user gesture required");
+      },
+    };
+    assert.equal(await requestBrowserNotificationPermission(), "default");
+
+    // Restricted iframe / privacy mode where accessing Notification.permission throws SecurityError
+    globalThis.Notification = {
+      get permission() {
+        throw new Error("SecurityError");
+      },
+      requestPermission() {
+        return Promise.resolve("denied");
+      },
+    };
+    assert.equal(getBrowserNotificationPermission(), "unsupported");
+    assert.equal(await requestBrowserNotificationPermission(), "unsupported");
   } finally {
     if (original === undefined) {
       delete globalThis.Notification;
