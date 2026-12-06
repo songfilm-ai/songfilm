@@ -30,6 +30,7 @@ from mvdirector.models import ProjectMode, normalize_exclusions
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from songfilm_api import assistant, service
+from songfilm_api.body_limit import is_multipart_form_data
 from songfilm_api.extensions import RequestContext, get_extensions, use_request_context
 from songfilm_api.ffmpeg_check import require_compatible_ffmpeg
 from songfilm_api.schemas import (
@@ -371,8 +372,7 @@ async def prepare_project(
     project_id: str,
     request: Request,
 ) -> ProjectDetail | PrepareResultOut:
-    content_type = request.headers.get("content-type", "").lower()
-    if content_type.startswith("multipart/form-data"):
+    if is_multipart_form_data(request.headers.get("content-type", "")):
         form = await request.form()
         try:
             uploaded = form.get("file")
