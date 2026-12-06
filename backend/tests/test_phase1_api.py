@@ -11,6 +11,7 @@ import json
 import time
 
 import numpy as np
+import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
@@ -106,6 +107,21 @@ def test_prepare_audio_live_preserves_existing_custom_style_brief(
     assert lyrics_path.read_text(encoding="utf-8") == custom_lyrics
     assert not (style_path.parent / f".{style_path.name}.inferred.json").exists()
     assert not (lyrics_path.parent / f".{lyrics_path.name}.inferred.json").exists()
+
+    # Also confirm custom style & lyrics survive even if mvd_api.prepare raises mid-run.
+    def _failing_prepare(scoped, audio_path, **kwargs):
+        scoped.write_text(scoped.config.inputs.style, "Overwritten before crash")
+        scoped.write_text(scoped.config.inputs.lyrics, "Overwritten lyrics before crash")
+        raise RuntimeError("Simulated mid-prepare crash")
+
+    monkeypatch.setattr(service.mvd_api, "prepare", _failing_prepare)
+    with pytest.raises(RuntimeError, match="Simulated mid-prepare crash"):
+        client.post(
+            f"/api/projects/{project_id}/prepare",
+            files={"file": ("track.wav", _wav_bytes(2.0), "audio/wav")},
+        )
+    assert style_path.read_text(encoding="utf-8") == custom_style
+    assert lyrics_path.read_text(encoding="utf-8") == custom_lyrics
 
 
 def test_ensure_reference_auto_locks_missing_secondary_wardrobe_sheets(
@@ -215,6 +231,10 @@ def test_ensure_reference_auto_locks_missing_secondary_wardrobe_sheets(
         "lock_reference",
         lambda _p, path, **kwargs: lock_calls.append({"path": path, **kwargs}),
     )
+
+    # Targeting only s001 (base_jacket) must NOT generate unrelated secondary wardrobe sheets.
+    service._ensure_reference_if_needed(proj, provider=None, skip_preflight=True, shot_ids=["s001"])
+    assert gen_calls == []
 
     service._ensure_reference_if_needed(proj, provider=None, skip_preflight=True)
 

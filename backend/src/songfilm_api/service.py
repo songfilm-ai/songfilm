@@ -4497,23 +4497,25 @@ def prepare_project_audio(
                     target=mvd_api.prepare,
                     positional_count=2,
                 )
-                prep_res = mvd_api.prepare(scoped, clean_mix_tmp, **prep_kwargs)
+                try:
+                    prep_res = mvd_api.prepare(scoped, clean_mix_tmp, **prep_kwargs)
+                finally:
+                    if preserve_custom_lyrics:
+                        restored_lyrics = scoped.write_text(lyrics_rel, existing_lyrics)
+                        lyrics_marker = (
+                            restored_lyrics.parent / f".{restored_lyrics.name}.inferred.json"
+                        )
+                        with suppress(OSError):
+                            lyrics_marker.unlink(missing_ok=True)
+                    if preserve_custom_style and style_rel and existing_style is not None:
+                        restored_style = scoped.write_text(style_rel, existing_style)
+                        inferred_marker = (
+                            restored_style.parent / f".{restored_style.name}.inferred.json"
+                        )
+                        with suppress(OSError):
+                            inferred_marker.unlink(missing_ok=True)
                 (inputs_dir / ".vocals_from_mix").unlink(missing_ok=True)
-                if preserve_custom_lyrics:
-                    restored_lyrics = scoped.write_text(lyrics_rel, existing_lyrics)
-                    lyrics_marker = (
-                        restored_lyrics.parent / f".{restored_lyrics.name}.inferred.json"
-                    )
-                    with suppress(OSError):
-                        lyrics_marker.unlink(missing_ok=True)
-                if preserve_custom_style and style_rel and existing_style is not None:
-                    restored_style = scoped.write_text(style_rel, existing_style)
-                    inferred_marker = (
-                        restored_style.parent / f".{restored_style.name}.inferred.json"
-                    )
-                    with suppress(OSError):
-                        inferred_marker.unlink(missing_ok=True)
-                else:
+                if not (preserve_custom_style and style_rel and existing_style is not None):
                     raw_style = _read_optional_text(getattr(prep_res, "style_path", None)) or ""
                     inferred_music, inferred_guidance = _parse_inferred_style(raw_style)
                     if inferred_music:
@@ -8222,8 +8224,13 @@ def generate_set_plate_turnaround(
 _MAX_AUTO_WARDROBE_SHEETS = 6
 
 
-def _missing_secondary_wardrobe_states(manifest: Manifest) -> list[tuple[str | None, str]]:
-    """Return declared non-base wardrobe states used in singer shots that lack a locked sheet."""
+def _missing_secondary_wardrobe_states(
+    manifest: Manifest,
+    *,
+    shot_ids: Sequence[str] | None = None,
+) -> list[tuple[str | None, str]]:
+    """Return declared non-base wardrobe states used in target singer shots lacking a sheet."""
+    target_ids = set(shot_ids) if shot_ids else None
     seen: set[tuple[str | None, str]] = set()
     missing: list[tuple[str | None, str]] = []
 
@@ -8244,6 +8251,8 @@ def _missing_secondary_wardrobe_states(manifest: Manifest) -> list[tuple[str | N
             missing.append(key)
 
     for shot in manifest.shots:
+        if target_ids is not None and shot.id not in target_ids:
+            continue
         if not shot.type.shows_singer:
             continue
         if manifest.characters:
@@ -8258,6 +8267,8 @@ def _ensure_reference_if_needed(
     project: Project,
     provider: ComfyEndpointProvider | None,
     skip_preflight: bool,
+    *,
+    shot_ids: Sequence[str] | None = None,
 ) -> None:
     """Auto-lock base and used secondary wardrobe sheets when ``skip_preflight`` is True."""
     if not skip_preflight:
@@ -8294,7 +8305,7 @@ def _ensure_reference_if_needed(
 
     # Auto-generate missing secondary wardrobe-state sheets used by singer shots so multi-wardrobe
     # scenes condition on the matching outfit instead of fighting the base sheet's costume.
-    for target_char_id, state_id in _missing_secondary_wardrobe_states(manifest)[
+    for target_char_id, state_id in _missing_secondary_wardrobe_states(manifest, shot_ids=shot_ids)[
         :_MAX_AUTO_WARDROBE_SHEETS
     ]:
         try:
@@ -8414,7 +8425,9 @@ def generate_project_stills(
             ref_provider = _comfy_provider(
                 project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
             )
-            _ensure_reference_if_needed(scoped, ref_provider, skip_preflight=skip_preflight)
+            _ensure_reference_if_needed(
+                scoped, ref_provider, skip_preflight=skip_preflight, shot_ids=shot_ids
+            )
         provider = _comfy_provider(
             project_id,
             scoped,
