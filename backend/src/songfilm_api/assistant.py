@@ -96,6 +96,12 @@ _CO_DIRECTOR_SYSTEM = (
     "- Instead, write a concise, clean-slate affirmative replacement `still_prompt` and/or "
     "`motion_prompt` describing the exact desired visual state, anatomy, lighting, texture, and "
     "camera choreography positively.\n\n"
+    "CONCISENESS & OUTPUT EFFICIENCY:\n"
+    "- Keep `reply` concise and high-signal: 2-4 sentences (<= 120 words) on shot-fix turns — "
+    "state the concrete visual defect(s) and what the rewrite changes, without repeating the "
+    "full prompt text verbatim or writing multi-paragraph essays.\n"
+    "- Put concrete visual direction into a focused 40-85 word affirmative `suggested_fix` "
+    "prompt (`still_prompt` / `motion_prompt` / `repair_instruction`).\n\n"
     "VISUAL BIBLE RULE EXTRACTION (`suggested_bible_rule`):\n"
     "- When diagnosing a recurring style, lighting, framing, skin-texture, shadow, or chirality "
     "defect that applies beyond a single shot, set `suggested_bible_rule` to ONE short affirmative "
@@ -450,11 +456,13 @@ def _build_content_blocks(
         elif manifest.character.appearance:
             lead_name = manifest.character.name or "Lead"
             context_lines.append(f"PERFORMER ({lead_name}): {manifest.character.appearance}")
+        # Keep the project-wide shot overview immutable across remediation status transitions
+        # so the leading prefix before FOCUSED SHOT SPECIFICATION stays prompt-cacheable.
+        # Live STILL STATE / VIDEO STATE for the focused shot is emitted below the marker.
         shot_overview = "\n".join(
             f"- {s.id} ({s.start:.1f}s-{s.end:.1f}s) [{s.section or s.chapter_id or 'n/a'}] "
             f"type={s.type.value} framing={s.framing.value} set={s.setting!r} "
             f"singers={s.singers or ([s.character] if s.character else [])} "
-            f"still={s.still.status.value} video={s.video.status.value} "
             f"lyrics={s.lyrics or '(instrumental)'!r}"
             for s in manifest.shots[:30]
         )
@@ -609,12 +617,43 @@ def _build_content_blocks(
     # Place dynamic conversation history and the new turn after static project context and
     # attached media so repeated turns on the same shot share an identical leading prefix.
     if history:
-        recent = history[-6:]
-        hist_text = "\n".join(f"{m.role.upper()}: {m.content}" for m in recent)
-        blocks.append(text_block(f"RECENT CONVERSATION:\n{hist_text}"))
+        hist_text = _format_recent_history(history, shot_id=shot.id if shot is not None else None)
+        if hist_text:
+            blocks.append(text_block(f"RECENT CONVERSATION:\n{hist_text}"))
 
     blocks.append(text_block(f"DIRECTOR QUESTION / REQUEST:\n{user_message}"))
     return blocks
+
+
+_MAX_HISTORY_TURNS_SAME_SHOT = 4
+_MAX_HISTORY_TURNS_CROSS_SHOT = 2
+_MAX_HISTORY_ASSISTANT_CHARS = 400
+_MAX_HISTORY_USER_CHARS = 600
+
+
+def _truncate_history_message(text: str, limit: int) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _format_recent_history(history: list[ChatMessageOut], *, shot_id: str | None) -> str:
+    """Format bounded recent chat history, trimming verbose prior replies and cross-shot bloat."""
+    if not history:
+        return ""
+    if shot_id is not None and history[-1].shot_id is not None and history[-1].shot_id != shot_id:
+        window = _MAX_HISTORY_TURNS_CROSS_SHOT
+    else:
+        window = _MAX_HISTORY_TURNS_SAME_SHOT
+    recent = history[-window:]
+    lines: list[str] = []
+    for msg in recent:
+        limit = _MAX_HISTORY_ASSISTANT_CHARS if msg.role == "assistant" else _MAX_HISTORY_USER_CHARS
+        snippet = _truncate_history_message(msg.content, limit)
+        if snippet:
+            lines.append(f"{msg.role.upper()}: {snippet}")
+    return "\n".join(lines)
 
 
 _NEGATIVE_CLAUSE_RE = re.compile(

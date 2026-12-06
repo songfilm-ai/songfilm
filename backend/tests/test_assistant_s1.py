@@ -874,3 +874,214 @@ def test_build_content_blocks_places_recent_conversation_after_static_context_an
     assert turn2[-1]["text"] == "DIRECTOR QUESTION / REQUEST:\nRewrite it as a close-up."
     # Every block before the dynamic conversation/question tail is identical across turns.
     assert turn1[:-1] == turn2[:-2]
+
+
+def test_co_director_prefix_stays_immutable_across_shot_status_transitions(
+    client: TestClient,
+) -> None:
+    """SHOT LIST OVERVIEW must stay byte-identical when shot asset statuses change."""
+    from mvdirector.models import AssetStatus
+
+    pid, shot_id = _planned_project_with_stills(client)
+    project = service.open_project(pid)
+    manifest = project.load_manifest()
+    shot = manifest.shot(shot_id)
+    marker = "\n\nFOCUSED SHOT SPECIFICATION:\n"
+
+    before_blocks = assistant._build_content_blocks(
+        project=project,
+        manifest=manifest,
+        shot=shot,
+        history=[],
+        user_message="Inspect framing.",
+        inspect_media=False,
+    )
+    prefix_before = before_blocks[0]["text"].split(marker, 1)[0]
+
+    for s in manifest.shots:
+        s.still.status = AssetStatus.EXHAUSTED
+        s.video.status = AssetStatus.PASSED
+    after_blocks = assistant._build_content_blocks(
+        project=project,
+        manifest=manifest,
+        shot=shot,
+        history=[],
+        user_message="Inspect framing.",
+        inspect_media=False,
+    )
+    prefix_after = after_blocks[0]["text"].split(marker, 1)[0]
+
+    assert prefix_before == prefix_after
+    assert "still=" not in prefix_before and "video=" not in prefix_before
+    assert "STILL STATE:" in after_blocks[0]["text"].split(marker, 1)[1]
+    assert "2-4 sentences" in assistant._CO_DIRECTOR_SYSTEM
+    assert "<= 120 words" in assistant._CO_DIRECTOR_SYSTEM
+
+
+def test_co_director_history_bounds_verbose_replies_and_cross_shot_window(
+    client: TestClient,
+) -> None:
+    """Long assistant essays are trimmed and switching shots narrows cross-shot history."""
+    from songfilm_api.schemas import ChatMessageOut
+
+    pid, shot_id = _planned_project_with_stills(client)
+    project = service.open_project(pid)
+    manifest = project.load_manifest()
+    other_shot_id = next((s.id for s in manifest.shots if s.id != shot_id), "s999")
+    shot = manifest.shot(shot_id)
+
+    verbose_reply = "Detailed analysis sentence. " * 100
+    same_shot_history = [
+        ChatMessageOut(
+            id=f"m{i}",
+            role="user" if i % 2 == 0 else "assistant",
+            content=f"Turn {i}" if i % 2 == 0 else verbose_reply,
+            shot_id=shot_id,
+            created_at=f"2026-01-01T00:00:0{i}Z",
+        )
+        for i in range(6)
+    ]
+    blocks_same = assistant._build_content_blocks(
+        project=project,
+        manifest=manifest,
+        shot=shot,
+        history=same_shot_history,
+        user_message="Tighten framing.",
+        inspect_media=False,
+    )
+    hist_same = blocks_same[-2]["text"].removeprefix("RECENT CONVERSATION:\n").splitlines()
+    assert len(hist_same) == 4
+    assistant_lines = [line for line in hist_same if line.startswith("ASSISTANT: ")]
+    assert assistant_lines and all(
+        len(line.removeprefix("ASSISTANT: ")) <= assistant._MAX_HISTORY_ASSISTANT_CHARS
+        and line.endswith("…")
+        for line in assistant_lines
+    )
+
+    cross_shot_history = [
+        ChatMessageOut(
+            id=f"c{i}",
+            role="user" if i % 2 == 0 else "assistant",
+            content=f"Other shot turn {i}",
+            shot_id=other_shot_id,
+            created_at=f"2026-01-01T00:01:0{i}Z",
+        )
+        for i in range(6)
+    ]
+    blocks_cross = assistant._build_content_blocks(
+        project=project,
+        manifest=manifest,
+        shot=shot,
+        history=cross_shot_history,
+        user_message="Now inspect this shot.",
+        inspect_media=False,
+    )
+    hist_cross = blocks_cross[-2]["text"].removeprefix("RECENT CONVERSATION:\n").splitlines()
+    assert len(hist_cross) == 2
+
+
+def test_batch_regenerate_shots_parallel_stills_videos_dedup_and_security(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch regenerate runs one concurrent mvd_api.generate call and validates inputs strictly."""
+    from mvdirector.models import AssetKind, AssetStatus
+
+    pid, first_shot = _planned_project_with_stills(client)
+    project = service.open_project(pid)
+    manifest = project.load_manifest()
+    shot_ids = [s.id for s in manifest.shots[:2]]
+    assert len(shot_ids) == 2
+    s1, s2 = shot_ids
+
+    # Adversarial and boundary checks before any mutation
+    assert (
+        client.post(
+            f"/api/projects/{pid}/shots/regenerate",
+            json={"target": "still", "shot_ids": []},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/api/projects/{pid}/shots/regenerate",
+            json={"target": "still", "shot_ids": [f"s{i:03d}" for i in range(201)]},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/api/projects/{pid}/shots/regenerate",
+            json={"target": "still", "shot_ids": ["../etc/passwd"]},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            f"/api/projects/{pid}/shots/regenerate",
+            json={"target": "still", "shot_ids": [f"{s1}\x00"]},
+        ).status_code
+        == 422
+    )
+    # Unknown shot id fails atomically without mutating valid shot s1
+    assert (
+        client.post(
+            f"/api/projects/{pid}/shots/regenerate",
+            json={"target": "still", "shot_ids": [s1, "s999"]},
+        ).status_code
+        == 404
+    )
+    assert project.load_manifest().shot(s1).still.status is not AssetStatus.PENDING
+
+    # Pre-reject s1 with regenerate_now=False; leave s2 non-pending so batch handles both cleanly.
+    rej = client.post(
+        f"/api/projects/{pid}/stills/{s1}/review",
+        json={"decision": "reject", "note": "Fix framing.", "regenerate_now": False},
+    )
+    assert rej.status_code == 200
+    s1_budget_before = project.load_manifest().shot(s1).still.attempts_allowed
+
+    gen_calls: list[tuple[list[AssetKind], dict]] = []
+
+    def _fake_generate(proj, assets, **kwargs):
+        gen_calls.append((list(assets), dict(kwargs)))
+        return proj.load_manifest()
+
+    monkeypatch.setattr(service.mvd_api, "generate", _fake_generate)
+
+    # Duplicate s1 is deduplicated preserving order; one parallel generate call runs for [s1, s2]
+    resp = client.post(
+        f"/api/projects/{pid}/shots/regenerate",
+        json={"target": "still", "shot_ids": [s1, s2, s1]},
+    )
+    assert resp.status_code == 200
+    assert len(gen_calls) == 1
+    assets, kwargs = gen_calls[0]
+    assert assets == [AssetKind.STILL]
+    assert kwargs["shots"] == [s1, s2]
+    assert kwargs["max_concurrency"] == service.ENFORCED_COMFY_MAX_CONCURRENCY
+    assert kwargs["skip_preflight"] is True
+    # Pre-rejected s1 was NOT double-rejected
+    assert project.load_manifest().shot(s1).still.attempts_allowed == s1_budget_before
+    # Non-pending s2 was rejected to PENDING before generate
+    assert project.load_manifest().shot(s2).still.status is AssetStatus.PENDING
+    detail = resp.json()
+    assert detail["still_approvals"][s1] == "pending"
+    assert detail["still_approvals"][s2] == "pending"
+
+    # Parallel video batch regeneration forwards draft flag and concurrency
+    gen_calls.clear()
+    v_resp = client.post(
+        f"/api/projects/{pid}/shots/regenerate",
+        json={"target": "video", "shot_ids": [s2, s1, s2], "draft": True},
+    )
+    assert v_resp.status_code == 200
+    assert len(gen_calls) == 1
+    v_assets, v_kwargs = gen_calls[0]
+    assert AssetKind.VIDEO in v_assets
+    assert v_kwargs["shots"] == [s2, s1]
+    assert v_kwargs["draft"] is True
+    assert v_kwargs["max_concurrency"] == service.ENFORCED_COMFY_MAX_CONCURRENCY
+    v_detail = v_resp.json()
+    assert v_detail["video_approvals"][s1] == "pending"
+    assert v_detail["video_approvals"][s2] == "pending"
