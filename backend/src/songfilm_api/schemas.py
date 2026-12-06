@@ -820,6 +820,24 @@ class RepairStillRequest(StrictSchema):
         return value
 
 
+class BatchRegenerateShotsRequest(StrictSchema):
+    """Regenerate multiple stills or video clips concurrently in a single parallel GPU batch."""
+
+    target: Literal["still", "video"]
+    shot_ids: list[str] = Field(min_length=1, max_length=200)
+    draft: bool = True
+
+    @field_validator("shot_ids")
+    @classmethod
+    def _reject_blank_or_nul_shot_ids(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            if "\x00" in item or not item.strip():
+                raise ValueError("Shot ids must be non-empty strings without NUL bytes.")
+            cleaned.append(item.strip())
+        return cleaned
+
+
 class AssembleRequest(StrictSchema):
     force: bool = False
     draft: bool = True

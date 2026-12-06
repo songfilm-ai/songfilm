@@ -46,6 +46,7 @@ from songfilm_api.schemas import (
     AudioPolishResultOut,
     AutoOptimizeRequest,
     AutoOptimizeResultOut,
+    BatchRegenerateShotsRequest,
     BriefRequest,
     BroadcastAudioReportOut,
     CalibrateQcOut,
@@ -894,6 +895,20 @@ def review_still(project_id: str, shot_id: str, req: ShotDecisionRequest) -> Pro
         note=req.note,
         prompt_override=req.prompt_override,
         regenerate_now=req.regenerate_now,
+    )
+
+
+@router.post(
+    "/{project_id}/shots/regenerate",
+    response_model=ProjectDetail,
+    dependencies=[Depends(require_compatible_ffmpeg)],
+)
+def regenerate_shots_batch(project_id: str, req: BatchRegenerateShotsRequest) -> ProjectDetail:
+    return service.regenerate_project_shots_batch(
+        project_id=project_id,
+        target=req.target,
+        shot_ids=req.shot_ids,
+        draft=req.draft,
     )
 
 

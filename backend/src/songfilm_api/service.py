@@ -9606,6 +9606,271 @@ def review_project_video(
     return build_project_detail(project_id)
 
 
+_MAX_BATCH_REGEN_SHOTS = 200
+
+
+@serialized
+def regenerate_project_shots_batch(
+    project_id: str,
+    *,
+    target: Literal["still", "video"],
+    shot_ids: Sequence[str],
+    draft: bool = True,
+) -> ProjectDetail:
+    """Regenerate multiple stills or video clips concurrently in a single parallel GPU batch."""
+    if not shot_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one shot id is required.",
+        )
+    if len(shot_ids) > _MAX_BATCH_REGEN_SHOTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"At most {_MAX_BATCH_REGEN_SHOTS} shots can be regenerated in one batch.",
+        )
+    deduped_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_sid in shot_ids:
+        sid = raw_sid.strip()
+        _require_safe_id(sid, "shot id")
+        if sid not in seen:
+            seen.add(sid)
+            deduped_ids.append(sid)
+
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    manifest = project.load_manifest()
+    for sid in deduped_ids:
+        try:
+            manifest.shot(sid)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Shot '{sid}' not found.",
+            ) from exc
+
+    still_approvals = dict(meta["still_approvals"])
+    video_approvals = dict(meta["video_approvals"])
+    video_prompts_approved = bool(meta["video_prompts_approved"])
+
+    if target == "still":
+        raw_interactive = getattr(project.config.retry, "interactive_redo_attempts", 2)
+        interactive_attempts = (
+            max(1, int(raw_interactive))
+            if isinstance(raw_interactive, int) and not isinstance(raw_interactive, bool)
+            else 2
+        )
+        supports_attempts = "attempts" in inspect.signature(mvd_api.reject).parameters
+        newly_rejected: list[str] = []
+        for sid in deduped_ids:
+            if manifest.shot(sid).still.status is not AssetStatus.PENDING:
+                reject_kwargs: dict[str, Any] = {"target": AssetKind.STILL}
+                if supports_attempts:
+                    reject_kwargs["attempts"] = interactive_attempts
+                mvd_api.reject(
+                    project,
+                    sid,
+                    "Regenerate still per batch reviewer request.",
+                    **reject_kwargs,
+                )
+                newly_rejected.append(sid)
+            still_approvals[sid] = "rejected"
+            video_approvals[sid] = "pending"
+        if newly_rejected:
+            with project.edit_manifest() as editable:
+                for sid in newly_rejected:
+                    target_shot = editable.shot(sid)
+                    if not supports_attempts:
+                        target_shot.still.attempts_allowed = (
+                            len(target_shot.still.attempts) + interactive_attempts
+                        )
+                    target_shot.still.prompt_override = None
+        video_prompts_approved = False
+        rejected_stage = (
+            "stills_review"
+            if meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
+            else meta["stage"]
+        )
+        _save_project_meta(
+            project_id,
+            stage=rejected_stage,
+            video_prompts_approved=video_prompts_approved,
+            still_approvals=still_approvals,
+            video_approvals=video_approvals,
+        )
+        new_events: list[dict[str, Any]] = []
+
+        def _still_batch_observer(ev: RunEvent) -> None:
+            ev_dict = asdict(ev)
+            new_events.append(ev_dict)
+            _publish_run_event(project_id, ev_dict, ctx)
+
+        op = OperationContext(
+            operation="stills",
+            project_id=project_id,
+            ctx=ctx,
+            demo_mode=meta["demo_mode"],
+            shot_ids=tuple(deduped_ids),
+            metadata={"redo": True, "batch": True},
+        )
+        with (
+            _track_live_progress(
+                project_id,
+                operation="batch_regenerate_stills",
+                label=f"Regenerating {len(deduped_ids)} still(s)",
+                total_items=len(deduped_ids),
+                shot_id=deduped_ids[0],
+            ),
+            scoped_project(project, op) as scoped,
+        ):
+            ref_provider = _comfy_provider(
+                project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
+            )
+            _ensure_reference_if_needed(scoped, ref_provider, skip_preflight=True)
+            provider = _comfy_provider(
+                project_id,
+                scoped,
+                demo_mode=meta["demo_mode"],
+                workload="still",
+                shot_ids=deduped_ids,
+            )
+            with _demo_qc_context(meta["demo_mode"]):
+                redo_still_kwargs = resolve_stage_kwargs(
+                    "stills",
+                    scoped,
+                    op,
+                    {
+                        "shots": deduped_ids,
+                        "skip_preflight": True,
+                        "observer": _still_batch_observer,
+                        "comfy_provider": provider,
+                        "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
+                    },
+                    target=mvd_api.generate,
+                    positional_count=2,
+                )
+                mvd_api.generate(scoped, [AssetKind.STILL], **redo_still_kwargs)
+        for sid in deduped_ids:
+            still_approvals[sid] = "pending"
+        _save_project_meta(
+            project_id,
+            stage=rejected_stage,
+            video_prompts_approved=video_prompts_approved,
+            still_approvals=still_approvals,
+            video_approvals=video_approvals,
+            last_events=new_events[-100:],
+        )
+        return build_project_detail(project_id)
+
+    still_reset = not project.config.retry.keep_still_on_video_fail
+    any_still_pending = False
+    newly_rejected_video: list[str] = []
+    for sid in deduped_ids:
+        shot_obj = manifest.shot(sid)
+        if shot_obj.video.status is not AssetStatus.PENDING:
+            mvd_api.reject(
+                project,
+                sid,
+                "Regenerate video clip per batch reviewer request.",
+                target=AssetKind.VIDEO,
+            )
+            newly_rejected_video.append(sid)
+            if still_reset:
+                still_approvals[sid] = "pending"
+                video_prompts_approved = False
+                any_still_pending = True
+        elif shot_obj.still.status is AssetStatus.PENDING:
+            any_still_pending = True
+        video_approvals[sid] = "rejected"
+    if newly_rejected_video:
+        with project.edit_manifest() as editable:
+            for sid in newly_rejected_video:
+                editable.shot(sid).video.prompt_override = None
+    rejected_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
+    _save_project_meta(
+        project_id,
+        stage=rejected_stage,
+        video_prompts_approved=video_prompts_approved,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+    )
+    video_events: list[dict[str, Any]] = []
+
+    def _video_batch_observer(ev: RunEvent) -> None:
+        ev_dict = asdict(ev)
+        video_events.append(ev_dict)
+        _publish_run_event(project_id, ev_dict, ctx)
+
+    op = OperationContext(
+        operation="videos",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        shot_ids=tuple(deduped_ids),
+        draft=draft,
+        metadata={"redo": True, "batch": True},
+    )
+    with (
+        _track_live_progress(
+            project_id,
+            operation="batch_regenerate_videos",
+            label=f"Regenerating {len(deduped_ids)} video clip(s)",
+            total_items=len(deduped_ids),
+            shot_id=deduped_ids[0],
+        ),
+        scoped_project(project, op) as scoped,
+    ):
+        if any_still_pending:
+            ref_provider = _comfy_provider(
+                project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
+            )
+            _ensure_reference_if_needed(scoped, ref_provider, skip_preflight=True)
+        provider = _comfy_provider(
+            project_id,
+            scoped,
+            demo_mode=meta["demo_mode"],
+            workload="video",
+            shot_ids=deduped_ids,
+            shot_class=_classify_video_shot_class(
+                manifest,
+                shot_ids=deduped_ids,
+                draft=draft,
+                opening_seconds=scoped.config.planning.opening_seconds,
+            ),
+        )
+        regen_assets = (
+            [AssetKind.STILL, AssetKind.VIDEO] if any_still_pending else [AssetKind.VIDEO]
+        )
+        with _demo_qc_context(meta["demo_mode"]):
+            redo_video_kwargs = resolve_stage_kwargs(
+                "videos",
+                scoped,
+                op,
+                {
+                    "shots": deduped_ids,
+                    "draft": draft,
+                    "observer": _video_batch_observer,
+                    "comfy_provider": provider,
+                    "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
+                },
+                target=mvd_api.generate,
+                positional_count=2,
+            )
+            mvd_api.generate(scoped, regen_assets, **redo_video_kwargs)
+    for sid in deduped_ids:
+        video_approvals[sid] = "pending"
+    _save_project_meta(
+        project_id,
+        stage=rejected_stage,
+        video_prompts_approved=video_prompts_approved,
+        still_approvals=still_approvals,
+        video_approvals=video_approvals,
+        last_events=video_events[-100:],
+    )
+    return build_project_detail(project_id)
+
+
 @serialized
 def approve_all_videos(
     project_id: str,
