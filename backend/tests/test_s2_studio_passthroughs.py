@@ -826,3 +826,48 @@ def test_turnaround_qc_sidecar_caps_and_sanitizes_issues(client: TestClient) -> 
         assert "\x00" not in issue
         assert "\u202e" not in issue
         assert "\n" not in issue
+
+
+def test_rational_timebase_and_live_action_color_match_settings(client: TestClient) -> None:
+    proj = _create_planned_project(client)
+    pid = proj["id"]
+    ps = proj["pipeline_settings"]
+    assert ps["fps_rational"] is None
+    assert ps["live_action_color_match"] is True
+
+    # Set 23.976 preset -> canonicalized to 24000/1001 and persisted; disable color match.
+    res = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"fps_rational": "23.976", "live_action_color_match": False},
+    )
+    assert res.status_code == 200, res.text
+    updated_ps = res.json()["pipeline_settings"]
+    assert updated_ps["fps_rational"] == "24000/1001"
+    assert updated_ps["live_action_color_match"] is False
+
+    reloaded = service.open_project(pid, read_only=True)
+    assert reloaded.config.video.fps_rational == "24000/1001"
+    assert reloaded.config.video.live_action_color_match is False
+
+    # Conflicting nominal rate (29.97 on a 24fps project) is rejected with 400.
+    bad_conflict = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"fps_rational": "29.97"},
+    )
+    assert bad_conflict.status_code == 400
+
+    # Malformed string is rejected with 400.
+    bad_syntax = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"fps_rational": "24000/0"},
+    )
+    assert bad_syntax.status_code == 400
+
+    # Clearing back to integer 24.000fps works cleanly.
+    cleared = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"fps_rational": None, "live_action_color_match": True},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["pipeline_settings"]["fps_rational"] is None
+    assert cleared.json()["pipeline_settings"]["live_action_color_match"] is True
