@@ -56,6 +56,8 @@ interface StageAssembleProps {
 export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated }) => {
   const manifest = project.manifest;
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const activeProjectIdRef = useRef<string>(project.id);
+  activeProjectIdRef.current = project.id;
   const autoAssembledProjectIdRef = useRef<string | null>(null);
   const [assembling, setAssembling] = useState(false);
   const [showFinishing, setShowFinishing] = useState(false);
@@ -166,6 +168,8 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   ]);
 
   useEffect(() => {
+    setAssembling(false);
+    setError(null);
     setAudioQc(null);
     setFinishingSaved(false);
     setCleanupPlan(null);
@@ -254,15 +258,16 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   };
 
   const handleAssemble = async (force: boolean, skipPersistFinishing = false) => {
+    const targetProjectId = project.id;
     setError(null);
     if (!skipPersistFinishing) {
       const ok = await persistFinishingSettings();
-      if (!ok) return;
+      if (!ok || activeProjectIdRef.current !== targetProjectId) return;
     }
     setAssembling(true);
     try {
       const updated = await api.assembleVideo(
-        project.id,
+        targetProjectId,
         force,
         true,
         isMixMode
@@ -272,11 +277,17 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
             }
           : undefined
       );
-      onUpdated(updated);
+      if (activeProjectIdRef.current === targetProjectId) {
+        onUpdated(updated);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Assembly failed");
+      if (activeProjectIdRef.current === targetProjectId) {
+        setError(err instanceof Error ? err.message : "Assembly failed");
+      }
     } finally {
-      setAssembling(false);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setAssembling(false);
+      }
     }
   };
 

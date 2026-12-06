@@ -849,19 +849,34 @@ def test_rational_timebase_and_live_action_color_match_settings(client: TestClie
     assert reloaded.config.video.fps_rational == "24000/1001"
     assert reloaded.config.video.live_action_color_match is False
 
-    # Conflicting nominal rate (29.97 on a 24fps project) is rejected with 400.
+    # Conflicting nominal rate (29.97 or integer 25/1 on a 24fps project) is rejected with 400.
     bad_conflict = client.patch(
         f"/api/projects/{pid}/settings",
         json={"fps_rational": "29.97"},
     )
     assert bad_conflict.status_code == 400
 
-    # Malformed string is rejected with 400.
-    bad_syntax = client.patch(
+    bad_integer_conflict = client.patch(
         f"/api/projects/{pid}/settings",
-        json={"fps_rational": "24000/0"},
+        json={"fps_rational": "25/1"},
     )
-    assert bad_syntax.status_code == 400
+    assert bad_integer_conflict.status_code == 400
+
+    # Malformed / control-char / injection strings are rejected with 400.
+    for bad_raw in ("24000/0", "24000/1001\n", "24000/1001;whoami", "-24000/1001"):
+        bad_syntax = client.patch(
+            f"/api/projects/{pid}/settings",
+            json={"fps_rational": bad_raw},
+        )
+        assert bad_syntax.status_code == 400, f"expected 400 for {bad_raw!r}"
+
+    # Matching integer ratio (24/1 on a 24fps project) canonicalizes cleanly to None.
+    matched_integer = client.patch(
+        f"/api/projects/{pid}/settings",
+        json={"fps_rational": "24/1"},
+    )
+    assert matched_integer.status_code == 200, matched_integer.text
+    assert matched_integer.json()["pipeline_settings"]["fps_rational"] is None
 
     # Clearing back to integer 24.000fps works cleanly.
     cleared = client.patch(

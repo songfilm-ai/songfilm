@@ -904,8 +904,12 @@ export interface PipelineSettings {
   transition_seconds: number;
   color_grade: ColorGradePreset;
   film_grain: number;
+  step_down_fps?: number | null;
+  fps_rational?: string | null;
+  paper_grain_strength?: number;
   letterbox_aspect?: LetterboxAspect;
   color_drift_correction: boolean;
+  live_action_color_match?: boolean;
   strip_metadata: boolean;
   encoder?: VideoEncoder;
   assembly_workers?: number;

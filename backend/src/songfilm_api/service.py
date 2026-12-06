@@ -5445,25 +5445,28 @@ def update_pipeline_settings(
                 detail=f"i2v_fps ({val}) must be less than video fps ({cfg.video.fps}).",
             )
         if field_name == "fps_rational":
-            from mvdirector.timebase import (
-                nominal_fps as _nominal_fps,
-            )
-            from mvdirector.timebase import (
-                normalize_fps_rational as _normalize_fps_rational,
-            )
-            from mvdirector.timebase import (
-                resolve_frame_rate as _resolve_frame_rate,
-            )
+            try:
+                from mvdirector.timebase import (
+                    nominal_fps as _nominal_fps,
+                )
+                from mvdirector.timebase import (
+                    parse_fps_rational as _parse_fps_rational,
+                )
+            except ImportError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="fps_rational needs a newer mvdirector than the one installed.",
+                ) from exc
 
             try:
-                val = _normalize_fps_rational(val)
+                parsed_rate = _parse_fps_rational(val)
             except ValueError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=str(exc),
                 ) from exc
-            if val is not None:
-                expected_nominal = _nominal_fps(_resolve_frame_rate(cfg.video.fps, val))
+            if parsed_rate is not None:
+                expected_nominal = _nominal_fps(parsed_rate)
                 if expected_nominal != cfg.video.fps:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
@@ -5472,6 +5475,13 @@ def update_pipeline_settings(
                             f"conflicts with project video fps ({cfg.video.fps})."
                         ),
                     )
+                val = (
+                    None
+                    if parsed_rate.denominator == 1
+                    else f"{parsed_rate.numerator}/{parsed_rate.denominator}"
+                )
+            else:
+                val = None
         target_obj: Any = cfg
         for part in section_path.split("."):
             target_obj = getattr(target_obj, part)
