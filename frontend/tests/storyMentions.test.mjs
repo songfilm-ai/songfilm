@@ -14,13 +14,13 @@ import {
 
 const SAMPLE_MANIFEST = {
   character: {
-    name: "Elias Vance",
+    name: "Devon Park",
     appearance: "Silver trench coat, dark tousled hair",
     invariants: "Thin silver scar above left eyebrow",
   },
   characters: {
-    elias: {
-      name: "Elias Vance",
+    devon: {
+      name: "Devon Park",
       appearance: "Silver trench coat, dark tousled hair",
       invariants: "Thin silver scar",
     },
@@ -62,7 +62,7 @@ test("extractStoryElements extracts characters, props, and settings and falls ba
   assert.deepEqual(
     elements.map((e) => `${e.kind}:${e.id}:${e.displayName}`),
     [
-      "character:elias:Elias Vance",
+      "character:devon:Devon Park",
       "character:mira:Mira Chen",
       "prop:brass_lantern:Brass Lantern",
       "prop:vintage_mic:Vintage Ribbon Mic",
@@ -82,11 +82,11 @@ test("extractStoryElements extracts characters, props, and settings and falls ba
 });
 
 test("findActiveMention detects valid @ triggers and ignores emails or punctuation stops", () => {
-  assert.deepEqual(findActiveMention("@el", 3), { start: 0, end: 3, query: "el" });
-  assert.deepEqual(findActiveMention("Close-up of @elias in rain", 18), {
+  assert.deepEqual(findActiveMention("@de", 3), { start: 0, end: 3, query: "de" });
+  assert.deepEqual(findActiveMention("Close-up of @devon in rain", 18), {
     start: 12,
     end: 18,
-    query: "elias",
+    query: "devon",
   });
   assert.deepEqual(findActiveMention("Look at (@Neon Roof", 19), {
     start: 9,
@@ -94,16 +94,16 @@ test("findActiveMention detects valid @ triggers and ignores emails or punctuati
     query: "Neon Roof",
   });
   assert.equal(findActiveMention("Contact foo@bar.com today", 16), null);
-  assert.equal(findActiveMention("Line 1 @el\nLine 2", 17), null);
-  assert.equal(findActiveMention("Hello, @el. Next", 12), null);
+  assert.equal(findActiveMention("Line 1 @de\nLine 2", 17), null);
+  assert.equal(findActiveMention("Hello, @de. Next", 12), null);
 });
 
 test("filterStoryElements ranks prefix and word-boundary matches above substrings and subtitles", () => {
   const elements = extractStoryElements(SAMPLE_MANIFEST);
   assert.equal(filterStoryElements(elements, "").length, 6);
 
-  const elMatch = filterStoryElements(elements, "el");
-  assert.equal(elMatch[0].id, "elias");
+  const devMatch = filterStoryElements(elements, "de");
+  assert.equal(devMatch[0].id, "devon");
 
   const lanternMatch = filterStoryElements(elements, "lantern");
   assert.equal(lanternMatch[0].id, "brass_lantern");
@@ -114,24 +114,24 @@ test("filterStoryElements ranks prefix and word-boundary matches above substring
 
 test("applyStoryMentionSelection inserts plain displayName cleanly and auto-binds shot metadata", () => {
   const elements = extractStoryElements(SAMPLE_MANIFEST);
-  const elias = elements.find((e) => e.id === "elias");
+  const devon = elements.find((e) => e.id === "devon");
   const lantern = elements.find((e) => e.id === "brass_lantern");
   const rooftop = elements.find((e) => e.id === "Neon Rooftop");
-  assert.ok(elias && lantern && rooftop);
+  assert.ok(devon && lantern && rooftop);
 
   // Mid-sentence before punctuation (no extra space before comma)
-  const text1 = "Close-up of @el, holding the lamp.";
+  const text1 = "Close-up of @de, holding the lamp.";
   const mention1 = findActiveMention(text1, 15);
   assert.ok(mention1);
-  const res1 = applyStoryMentionSelection(text1, mention1, elias, {
+  const res1 = applyStoryMentionSelection(text1, mention1, devon, {
     characters: [],
     props: [],
     setting: "Prism Corridor",
   });
-  assert.equal(res1.nextText, "Close-up of Elias Vance, holding the lamp.");
-  assert.equal(res1.nextCursorPos, "Close-up of Elias Vance".length);
+  assert.equal(res1.nextText, "Close-up of Devon Park, holding the lamp.");
+  assert.equal(res1.nextCursorPos, "Close-up of Devon Park".length);
   assert.deepEqual(res1.nextBindings, {
-    characters: ["elias"],
+    characters: ["devon"],
     props: [],
     setting: "Prism Corridor",
   });
@@ -144,14 +144,14 @@ test("applyStoryMentionSelection inserts plain displayName cleanly and auto-bind
   assert.equal(res2.nextText, "Holding Brass Lantern ");
   assert.equal(res2.nextCursorPos, "Holding Brass Lantern ".length);
   assert.deepEqual(res2.nextBindings, {
-    characters: ["elias"],
+    characters: ["devon"],
     props: ["brass_lantern"],
     setting: "Prism Corridor",
   });
 
   // Setting updates setting; duplicate character is not duplicated
-  const dup = mergeShotBindings(res2.nextBindings, elias);
-  assert.deepEqual(dup.characters, ["elias"]);
+  const dup = mergeShotBindings(res2.nextBindings, devon);
+  assert.deepEqual(dup.characters, ["devon"]);
   const withSet = mergeShotBindings(dup, rooftop);
   assert.equal(withSet.setting, "Neon Rooftop");
 });

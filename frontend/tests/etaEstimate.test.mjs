@@ -9,8 +9,8 @@ import { EtaTracker, formatEtaRange } from "../.test-dist/etaEstimate.js";
 const TOTAL = 71;
 
 /**
- * The real timeline of the 1080p upscale that prompted this: five slow 720p sources first
- * (the first also pays the model load), then 66 small clips at about 49 s each.
+ * Synthetic bimodal upscale workload: five slow high-res sources first (the first also pays
+ * model cold-start), followed by 66 smaller clips at roughly 49 s each.
  * Returns the time each item finished, in seconds since the run started.
  */
 function realTimeline() {

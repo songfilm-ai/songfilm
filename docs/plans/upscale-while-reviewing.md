@@ -5,8 +5,8 @@ first, on its own, with its stress test. Read [README](README.md) for what is al
 
 ## Goal
 
-Today nothing is upscaled until every shot is approved and you press "Render Final". The render then
-takes about 3.3 hours (71 shots at about 3.5 minutes). Instead, start upscaling each shot as soon as it
+Today nothing is upscaled until every shot is approved and you press "Render Final". A ~70-shot
+render then takes about 3.3 hours (at roughly 3.5 minutes per shot). Instead, start upscaling each shot as soon as it
 is approved, in the background, so that by the time review is finished most of the work is done and the
 final render is mostly assembly. The wait is hidden behind time you spend reviewing anyway.
 

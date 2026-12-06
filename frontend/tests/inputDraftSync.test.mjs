@@ -7,7 +7,7 @@ import test from "node:test";
 import { mergeIncomingLyrics } from "../.test-dist/inputDraftSync.js";
 
 test("mergeIncomingLyrics preserves local lyrics when stem ingestion returns empty lyrics", () => {
-  const pasted = "[Verse 1]\nStay a little, stay a little";
+  const pasted = "[Verse 1]\nHold the signal through the night";
   assert.equal(mergeIncomingLyrics(pasted, ""), pasted);
   assert.equal(mergeIncomingLyrics(pasted, "   \n  "), pasted);
   assert.equal(mergeIncomingLyrics(pasted, null), pasted);

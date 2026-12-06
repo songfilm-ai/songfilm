@@ -12,7 +12,7 @@ uploaded for upscaling, and make assembly read the trimmed result correctly.
 
 ## Why, with numbers
 
-Measured on the 71-shot project `Stay a Little` (24 fps, `handle_seconds: 0.25`, `frame_multiple: 8`):
+Measured on a 71-shot sample project (24 fps, `handle_seconds: 0.25`, `frame_multiple: 8`):
 
 | | frames |
 |---|---|

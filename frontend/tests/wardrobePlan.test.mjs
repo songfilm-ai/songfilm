@@ -6,31 +6,31 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { applyOutfitFrom, outfitUsage, showsCharacter } from "../.test-dist/wardrobePlan.js";
 
-const outfits = ["clean_wool_dress", "scorched_dress"];
+const outfits = ["opening_look", "finale_look"];
 const shots = [
-  { id: "s001", type: "lipsync", wardrobe: "clean_wool_dress" },
+  { id: "s001", type: "lipsync", wardrobe: "opening_look" },
   { id: "s002", type: "broll", wardrobe: null },
-  { id: "s003", type: "performance", wardrobe: "clean_wool_dress" },
-  { id: "s004", type: "lipsync", wardrobe: "clean_wool_dress" },
+  { id: "s003", type: "performance", wardrobe: "opening_look" },
+  { id: "s004", type: "lipsync", wardrobe: "opening_look" },
   { id: "s005", type: "broll", wardrobe: null },
 ];
 
 test("outfitUsage counts character shots and flags unused outfits", () => {
   assert.deepEqual(outfitUsage(shots, outfits), [
-    { id: "clean_wool_dress", shotCount: 3, firstShotId: "s001" },
-    { id: "scorched_dress", shotCount: 0, firstShotId: null },
+    { id: "opening_look", shotCount: 3, firstShotId: "s001" },
+    { id: "finale_look", shotCount: 0, firstShotId: null },
   ]);
   assert.equal(showsCharacter({ id: "x", type: "broll" }), false);
 });
 
 test("applyOutfitFrom switches character shots from the chosen shot onward", () => {
-  const next = applyOutfitFrom(shots, "s003", "scorched_dress", outfits);
+  const next = applyOutfitFrom(shots, "s003", "finale_look", outfits);
   assert.deepEqual(
     next.map((s) => s.wardrobe),
-    ["clean_wool_dress", null, "scorched_dress", "scorched_dress", null]
+    ["opening_look", null, "finale_look", "finale_look", null]
   );
   // Input is not mutated.
-  assert.equal(shots[2].wardrobe, "clean_wool_dress");
+  assert.equal(shots[2].wardrobe, "opening_look");
 });
 
 test("applyOutfitFrom never moves a shot back to an earlier outfit", () => {
@@ -47,6 +47,6 @@ test("applyOutfitFrom never moves a shot back to an earlier outfit", () => {
 });
 
 test("applyOutfitFrom ignores unknown shots or outfits", () => {
-  assert.deepEqual(applyOutfitFrom(shots, "nope", "scorched_dress", outfits), shots);
+  assert.deepEqual(applyOutfitFrom(shots, "nope", "finale_look", outfits), shots);
   assert.deepEqual(applyOutfitFrom(shots, "s003", "nope", outfits), shots);
 });

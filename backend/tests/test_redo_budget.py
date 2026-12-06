@@ -19,8 +19,8 @@ def _planned_opening_shot(client: TestClient) -> tuple[str, str]:
         "/api/projects",
         json={
             "title": "Bounded Redo Test",
-            "music_style": "Cabaret stop-motion folk",
-            "director_guidance": "Felt puppet in a candlelit Victorian study",
+            "music_style": "Indie acoustic pop, 108 BPM",
+            "director_guidance": "Performer in a warmly lit rehearsal loft",
             "demo_mode": True,
         },
     )
@@ -60,8 +60,8 @@ def test_interactive_still_redo_uses_bounded_attempt_budget(
         pid,
         shot_id,
         decision="reject",
-        note="Add the black domino mask cleanly.",
-        prompt_override="Updated prompt with black felt domino mask.",
+        note="Restore the missing stage lapel pin cleanly.",
+        prompt_override="Updated prompt with silver lapel pin on jacket.",
         regenerate_now=True,
         clear_director_note=True,
     )
@@ -104,14 +104,14 @@ def test_apply_shot_fix_routes_repair_instruction_and_caps_full_redo(
             shot_id=shot_id,
             target_asset="still",
             regenerate_now=True,
-            still_prompt="Puppet with black felt domino mask in study.",
-            repair_instruction="Add the black felt domino mask over the button eyes.",
-            rationale="Localized mask restoration.",
+            still_prompt="Performer wearing silver lapel pin in sunlit studio loft.",
+            repair_instruction="Restore the silver lapel pin on the jacket collar.",
+            rationale="Localized wardrobe detail restoration.",
         ),
     )
     assert len(repair_calls) == 1
     assert repair_calls[0]["shot_id"] == shot_id
-    assert "domino mask" in repair_calls[0]["instruction"]
+    assert "lapel pin" in repair_calls[0]["instruction"]
 
     # Without repair_instruction, full still redo stays capped at interactive_redo_attempts.
     observed_allowed: list[int] = []
@@ -127,7 +127,7 @@ def test_apply_shot_fix_routes_repair_instruction_and_caps_full_redo(
             shot_id=shot_id,
             target_asset="still",
             regenerate_now=True,
-            still_prompt="Wide framing of the felt puppet in a plain-walled room.",
+            still_prompt="Wide framing of the performer on an open rooftop stage.",
             rationale="Full reframing needed.",
         ),
     )
@@ -164,8 +164,8 @@ def test_legacy_mvdirector_fallback_and_deferred_reject_budget(
         pid,
         shot_id,
         decision="reject",
-        note="Fix mask on legacy mvdirector",
-        prompt_override="Updated prompt with mask.",
+        note="Fix wardrobe detail on legacy mvdirector",
+        prompt_override="Updated prompt with corrected collar detail.",
         regenerate_now=True,
         clear_director_note=True,
     )
@@ -186,3 +186,23 @@ def test_legacy_mvdirector_fallback_and_deferred_reject_budget(
     assert refreshed_shot.still.attempts_allowed == (
         before_deferred + project.config.attempt_budget(refreshed_shot.start)
     )
+
+
+def test_co_director_domain_filter_is_genre_agnostic() -> None:
+    # General genre/storyline/motif creative direction across diverse styles stays on-topic.
+    for msg in (
+        "Shift the visual genre toward 1970s documentary realism",
+        "Keep a recurring ocean motif across the story arc",
+        "Give the storyline a surreal animated look",
+        "Tighten the framing during the chorus and warm the rim light",
+    ):
+        assert assistant._is_obviously_off_topic(msg) is False
+
+    # Unrelated off-topic queries — including casual uses of "story" — are still filtered out.
+    for msg in (
+        "Give me a pasta recipe with garlic",
+        "Write a Python quicksort algorithm",
+        "Tell me a joke or a funny story",
+        "What is the story behind Bitcoin stock price?",
+    ):
+        assert assistant._is_obviously_off_topic(msg) is True
