@@ -66,6 +66,8 @@ def test_prepare_audio_live_preserves_existing_custom_style_brief(
 
     # Simulate pre-existing user-authored style.md and lyrics.txt written during Stage 1 setup.
     proj = service.open_project(project_id)
+    assert proj.config.inputs.style is not None
+    assert proj.config.inputs.lyrics is not None
     style_path = proj.path(proj.config.inputs.style)
     lyrics_path = proj.path(proj.config.inputs.lyrics)
     custom_style = (
