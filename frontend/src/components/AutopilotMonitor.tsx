@@ -238,7 +238,7 @@ export const AutopilotMonitor: React.FC<AutopilotMonitorProps> = ({
         {/* Completed Preview Player */}
         {previewUrl && (
           <div className="rounded-2xl overflow-hidden border border-[#2E2B26] bg-[#0D0C0A] aspect-video">
-            <video src={previewUrl} controls preload="metadata" className="w-full h-full" />
+            <video src={previewUrl} controls playsInline preload="metadata" className="w-full h-full" />
           </div>
         )}
 

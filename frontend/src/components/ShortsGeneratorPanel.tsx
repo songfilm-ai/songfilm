@@ -494,6 +494,7 @@ export const ShortsGeneratorPanel: React.FC<ShortsGeneratorPanelProps> = ({ proj
                   >
                     <video
                       controls
+                      playsInline
                       loop={Boolean(clip.is_loop)}
                       preload="metadata"
                       poster={posterUrl}
