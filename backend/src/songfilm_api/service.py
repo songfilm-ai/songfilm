@@ -8219,12 +8219,47 @@ def generate_set_plate_turnaround(
     return build_project_detail(project_id)
 
 
+_MAX_AUTO_WARDROBE_SHEETS = 6
+
+
+def _missing_secondary_wardrobe_states(manifest: Manifest) -> list[tuple[str | None, str]]:
+    """Return declared non-base wardrobe states used in singer shots that lack a locked sheet."""
+    seen: set[tuple[str | None, str]] = set()
+    missing: list[tuple[str | None, str]] = []
+
+    def _maybe_add(char_id: str | None, char: Any, state_id: str | None) -> None:
+        if not state_id:
+            return
+        wardrobe_ids = getattr(char, "wardrobe_ids", ())
+        if not wardrobe_ids or state_id == wardrobe_ids[0] or state_id not in wardrobe_ids:
+            return
+        if getattr(char, "default_reference", None) is None:
+            return
+        refs = getattr(char, "references", {}) or {}
+        if state_id in refs:
+            return
+        key = (char_id, state_id)
+        if key not in seen:
+            seen.add(key)
+            missing.append(key)
+
+    for shot in manifest.shots:
+        if not shot.type.shows_singer:
+            continue
+        if manifest.characters:
+            for char_id, char, state_id in manifest.visible_characters(shot):
+                _maybe_add(char_id, char, state_id)
+        else:
+            _maybe_add(None, manifest.character, shot.wardrobe)
+    return missing
+
+
 def _ensure_reference_if_needed(
     project: Project,
     provider: ComfyEndpointProvider | None,
     skip_preflight: bool,
 ) -> None:
-    """When skip_preflight is True and still binds reference_image, auto-lock base sheet(s)."""
+    """Auto-lock base and used secondary wardrobe sheets when ``skip_preflight`` is True."""
     if not skip_preflight:
         return
     manifest = project.load_manifest()
@@ -8233,6 +8268,7 @@ def _ensure_reference_if_needed(
     templates = load_templates(project, ["still"])
     if not templates["still"].accepts("reference_image"):
         return
+    locked_any = False
     if manifest.characters:
         for char_id, char in manifest.characters.items():
             if char.default_reference is None:
@@ -8244,12 +8280,43 @@ def _ensure_reference_if_needed(
                 )
                 if candidates:
                     mvd_api.lock_reference(project, candidates[0], character=char_id)
+                    locked_any = True
     elif manifest.character.default_reference is None:
         candidates = mvd_api.generate_reference_candidates(
             project, count=1, comfy_provider=provider
         )
         if candidates:
             mvd_api.lock_reference(project, candidates[0])
+            locked_any = True
+
+    if locked_any:
+        manifest = project.load_manifest()
+
+    # Auto-generate missing secondary wardrobe-state sheets used by singer shots so multi-wardrobe
+    # scenes condition on the matching outfit instead of fighting the base sheet's costume.
+    for target_char_id, state_id in _missing_secondary_wardrobe_states(manifest)[
+        :_MAX_AUTO_WARDROBE_SHEETS
+    ]:
+        try:
+            ref_kwargs: dict[str, Any] = {
+                "state": state_id,
+                "count": 1,
+                "comfy_provider": provider,
+            }
+            lock_kwargs: dict[str, Any] = {"state": state_id}
+            if target_char_id is not None:
+                ref_kwargs["character"] = target_char_id
+                lock_kwargs["character"] = target_char_id
+            candidates = mvd_api.generate_reference_candidates(project, **ref_kwargs)
+            if candidates:
+                mvd_api.lock_reference(project, candidates[0], **lock_kwargs)
+        except ConfigError as exc:
+            logger.warning(
+                "Skipping auto wardrobe sheet for character=%s state=%s: %s",
+                target_char_id or "primary",
+                state_id,
+                exc,
+            )
 
 
 def _require_known_shots(project: Project, shot_ids: list[str] | None) -> None:

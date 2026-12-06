@@ -108,6 +108,125 @@ def test_prepare_audio_live_preserves_existing_custom_style_brief(
     assert not (lyrics_path.parent / f".{lyrics_path.name}.inferred.json").exists()
 
 
+def test_ensure_reference_auto_locks_missing_secondary_wardrobe_sheets(
+    client: TestClient, monkeypatch, tmp_path
+) -> None:
+    from mvdirector.models import (
+        AudioSlice,
+        Character,
+        Framing,
+        Manifest,
+        ReferenceSet,
+        Shot,
+        ShotType,
+        VisualBible,
+        WardrobeState,
+    )
+
+    created = client.post(
+        "/api/projects", json={"title": "Wardrobe Auto Sheets", "demo_mode": True}
+    )
+    assert created.status_code == 201
+    project_id = created.json()["id"]
+    proj = service.open_project(project_id)
+
+    manifest = Manifest(
+        title="Wardrobe Auto Sheets",
+        duration=12.0,
+        fps=24,
+        visual_bible=VisualBible(style="Nocturnal realism", palette="Dark"),
+        character=Character(
+            appearance="Woman in her mid-twenties.",
+            wardrobe=[
+                WardrobeState(id="base_jacket", description="Black bomber jacket"),
+                WardrobeState(id="jacket_off", description="Sleeveless ribbed top"),
+                WardrobeState(id="unused_state", description="Silver trench coat"),
+            ],
+            references={
+                "base_jacket": ReferenceSet(
+                    sheet="assets/ref/base.png", panels={"front": "assets/ref/base_front.png"}
+                )
+            },
+        ),
+        shots=[
+            Shot(
+                id="s001",
+                index=0,
+                section="Verse 1",
+                start=0.0,
+                end=4.0,
+                audio_slice=AudioSlice(
+                    path="assets/audio/s001.wav", start=0.0, end=4.0, head_handle=0.0
+                ),
+                num_frames=96,
+                type=ShotType.LIPSYNC,
+                framing=Framing.MEDIUM,
+                wardrobe="base_jacket",
+            ),
+            Shot(
+                id="s002",
+                index=1,
+                section="Chorus",
+                start=4.0,
+                end=8.0,
+                audio_slice=AudioSlice(
+                    path="assets/audio/s002.wav", start=4.0, end=8.0, head_handle=0.0
+                ),
+                num_frames=96,
+                type=ShotType.PERFORMANCE,
+                framing=Framing.MEDIUM,
+                wardrobe="jacket_off",
+            ),
+            Shot(
+                id="s003",
+                index=2,
+                section="Outro",
+                start=8.0,
+                end=12.0,
+                audio_slice=AudioSlice(
+                    path="assets/audio/s003.wav", start=8.0, end=12.0, head_handle=0.0
+                ),
+                num_frames=96,
+                type=ShotType.BROLL,
+                framing=Framing.WIDE,
+                wardrobe="unused_state",
+            ),
+        ],
+    )
+    proj.save_manifest(manifest)
+
+    gen_calls: list[dict[str, object]] = []
+    lock_calls: list[dict[str, object]] = []
+    cand_file = tmp_path / "cand.png"
+    cand_file.write_bytes(b"png")
+
+    class _FakeTemplate:
+        def accepts(self, name: str) -> bool:
+            return name == "reference_image"
+
+    def _fake_gen(_p: object, **kwargs: object) -> list[object]:
+        gen_calls.append(kwargs)
+        return [cand_file]
+
+    monkeypatch.setattr(service, "load_templates", lambda _p, _names: {"still": _FakeTemplate()})
+    monkeypatch.setattr(service.mvd_api, "generate_reference_candidates", _fake_gen)
+    monkeypatch.setattr(
+        service.mvd_api,
+        "lock_reference",
+        lambda _p, path, **kwargs: lock_calls.append({"path": path, **kwargs}),
+    )
+
+    service._ensure_reference_if_needed(proj, provider=None, skip_preflight=True)
+
+    # Base sheet was already locked; only used secondary singer wardrobe state is auto-generated.
+    assert len(gen_calls) == 1
+    assert gen_calls[0]["state"] == "jacket_off"
+    assert gen_calls[0]["count"] == 1
+    assert len(lock_calls) == 1
+    assert lock_calls[0]["state"] == "jacket_off"
+    assert lock_calls[0]["path"] == cand_file
+
+
 def test_update_mode_auto_optimizes_local_vs_remote_comfy(client: TestClient, monkeypatch) -> None:
     created = client.post("/api/projects", json={"title": "Opt Test", "demo_mode": True})
     assert created.status_code == 201
