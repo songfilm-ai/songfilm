@@ -4464,22 +4464,64 @@ def prepare_project_audio(
                     demo_lyrics_rel = lyrics_rel
             else:
                 _convert_audio_to_wav(tmp_audio, clean_mix_tmp)
+                style_rel = scoped.config.inputs.style
+                style_path = scoped.path(style_rel) if style_rel else None
+                existing_style = _read_optional_text(style_path) if style_path else None
+                lyrics_rel = _lyrics_rel(scoped.config)
+                lyrics_path = scoped.path(lyrics_rel)
+                existing_lyrics = _read_optional_text(lyrics_path) or ""
+                has_custom_style = bool(
+                    (meta.get("music_style") or "").strip()
+                    or (meta.get("director_guidance") or "").strip()
+                    or scoped.config.inputs.exclusions
+                )
+                needs_lyrics = not existing_lyrics.strip() or _is_placeholder_lyrics(
+                    existing_lyrics
+                )
+                mix_rel = (scoped.config.inputs.mix or "").strip()
+                mix_missing = bool(mix_rel) and not scoped.path(mix_rel).is_file()
+                effective_overwrite = overwrite or (
+                    existing_style is not None and (needs_lyrics or mix_missing)
+                )
+                preserve_custom_style = (
+                    not overwrite and has_custom_style and existing_style is not None
+                )
+                preserve_custom_lyrics = (
+                    not overwrite and not needs_lyrics and bool(existing_lyrics.strip())
+                )
                 prep_kwargs = resolve_stage_kwargs(
                     "prepare",
                     scoped,
                     op,
-                    {"overwrite": overwrite},
+                    {"overwrite": effective_overwrite},
                     target=mvd_api.prepare,
                     positional_count=2,
                 )
-                prep_res = mvd_api.prepare(scoped, clean_mix_tmp, **prep_kwargs)
+                try:
+                    prep_res = mvd_api.prepare(scoped, clean_mix_tmp, **prep_kwargs)
+                finally:
+                    if preserve_custom_lyrics:
+                        restored_lyrics = scoped.write_text(lyrics_rel, existing_lyrics)
+                        lyrics_marker = (
+                            restored_lyrics.parent / f".{restored_lyrics.name}.inferred.json"
+                        )
+                        with suppress(OSError):
+                            lyrics_marker.unlink(missing_ok=True)
+                    if preserve_custom_style and style_rel and existing_style is not None:
+                        restored_style = scoped.write_text(style_rel, existing_style)
+                        inferred_marker = (
+                            restored_style.parent / f".{restored_style.name}.inferred.json"
+                        )
+                        with suppress(OSError):
+                            inferred_marker.unlink(missing_ok=True)
                 (inputs_dir / ".vocals_from_mix").unlink(missing_ok=True)
-                raw_style = _read_optional_text(getattr(prep_res, "style_path", None)) or ""
-                inferred_music, inferred_guidance = _parse_inferred_style(raw_style)
-                if inferred_music:
-                    live_music_style = inferred_music
-                if inferred_guidance:
-                    live_guidance = inferred_guidance
+                if not (preserve_custom_style and style_rel and existing_style is not None):
+                    raw_style = _read_optional_text(getattr(prep_res, "style_path", None)) or ""
+                    inferred_music, inferred_guidance = _parse_inferred_style(raw_style)
+                    if inferred_music:
+                        live_music_style = inferred_music
+                    if inferred_guidance:
+                        live_guidance = inferred_guidance
             audio_polish.clear_polish_backup(scoped)
         if demo_vocals_rel is not None or demo_lyrics_rel is not None:
             if demo_vocals_rel is not None:
@@ -8179,12 +8221,56 @@ def generate_set_plate_turnaround(
     return build_project_detail(project_id)
 
 
+_MAX_AUTO_WARDROBE_SHEETS = 6
+
+
+def _missing_secondary_wardrobe_states(
+    manifest: Manifest,
+    *,
+    shot_ids: Sequence[str] | None = None,
+) -> list[tuple[str | None, str]]:
+    """Return declared non-base wardrobe states used in target singer shots lacking a sheet."""
+    target_ids = set(shot_ids) if shot_ids else None
+    seen: set[tuple[str | None, str]] = set()
+    missing: list[tuple[str | None, str]] = []
+
+    def _maybe_add(char_id: str | None, char: Any, state_id: str | None) -> None:
+        if not state_id:
+            return
+        wardrobe_ids = getattr(char, "wardrobe_ids", ())
+        if not wardrobe_ids or state_id == wardrobe_ids[0] or state_id not in wardrobe_ids:
+            return
+        if getattr(char, "default_reference", None) is None:
+            return
+        refs = getattr(char, "references", {}) or {}
+        if state_id in refs:
+            return
+        key = (char_id, state_id)
+        if key not in seen:
+            seen.add(key)
+            missing.append(key)
+
+    for shot in manifest.shots:
+        if target_ids is not None and shot.id not in target_ids:
+            continue
+        if not shot.type.shows_singer:
+            continue
+        if manifest.characters:
+            for char_id, char, state_id in manifest.visible_characters(shot):
+                _maybe_add(char_id, char, state_id)
+        else:
+            _maybe_add(None, manifest.character, shot.wardrobe)
+    return missing
+
+
 def _ensure_reference_if_needed(
     project: Project,
     provider: ComfyEndpointProvider | None,
     skip_preflight: bool,
+    *,
+    shot_ids: Sequence[str] | None = None,
 ) -> None:
-    """When skip_preflight is True and still binds reference_image, auto-lock base sheet(s)."""
+    """Auto-lock base and used secondary wardrobe sheets when ``skip_preflight`` is True."""
     if not skip_preflight:
         return
     manifest = project.load_manifest()
@@ -8193,6 +8279,7 @@ def _ensure_reference_if_needed(
     templates = load_templates(project, ["still"])
     if not templates["still"].accepts("reference_image"):
         return
+    locked_any = False
     if manifest.characters:
         for char_id, char in manifest.characters.items():
             if char.default_reference is None:
@@ -8204,12 +8291,43 @@ def _ensure_reference_if_needed(
                 )
                 if candidates:
                     mvd_api.lock_reference(project, candidates[0], character=char_id)
+                    locked_any = True
     elif manifest.character.default_reference is None:
         candidates = mvd_api.generate_reference_candidates(
             project, count=1, comfy_provider=provider
         )
         if candidates:
             mvd_api.lock_reference(project, candidates[0])
+            locked_any = True
+
+    if locked_any:
+        manifest = project.load_manifest()
+
+    # Auto-generate missing secondary wardrobe-state sheets used by singer shots so multi-wardrobe
+    # scenes condition on the matching outfit instead of fighting the base sheet's costume.
+    for target_char_id, state_id in _missing_secondary_wardrobe_states(manifest, shot_ids=shot_ids)[
+        :_MAX_AUTO_WARDROBE_SHEETS
+    ]:
+        try:
+            ref_kwargs: dict[str, Any] = {
+                "state": state_id,
+                "count": 1,
+                "comfy_provider": provider,
+            }
+            lock_kwargs: dict[str, Any] = {"state": state_id}
+            if target_char_id is not None:
+                ref_kwargs["character"] = target_char_id
+                lock_kwargs["character"] = target_char_id
+            candidates = mvd_api.generate_reference_candidates(project, **ref_kwargs)
+            if candidates:
+                mvd_api.lock_reference(project, candidates[0], **lock_kwargs)
+        except ConfigError as exc:
+            logger.warning(
+                "Skipping auto wardrobe sheet for character=%s state=%s: %s",
+                target_char_id or "primary",
+                state_id,
+                exc,
+            )
 
 
 def _require_known_shots(project: Project, shot_ids: list[str] | None) -> None:
@@ -8307,7 +8425,9 @@ def generate_project_stills(
             ref_provider = _comfy_provider(
                 project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
             )
-            _ensure_reference_if_needed(scoped, ref_provider, skip_preflight=skip_preflight)
+            _ensure_reference_if_needed(
+                scoped, ref_provider, skip_preflight=skip_preflight, shot_ids=shot_ids
+            )
         provider = _comfy_provider(
             project_id,
             scoped,

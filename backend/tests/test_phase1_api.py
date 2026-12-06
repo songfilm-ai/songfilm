@@ -11,6 +11,7 @@ import json
 import time
 
 import numpy as np
+import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
@@ -47,6 +48,203 @@ def test_prepare_audio_one_file_and_validation(client: TestClient) -> None:
     assert body["inputs"]["has_mix"] is True
     assert body["inputs"]["has_vocals"] is True
     assert body["inputs"]["has_lyrics"] is True
+
+
+def test_prepare_audio_live_preserves_existing_custom_style_brief(
+    client: TestClient, monkeypatch
+) -> None:
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": "Live Prepare Style Preserve",
+            "demo_mode": False,
+            "music_style": "Nocturnal electro-pop",
+            "director_guidance": "Dark neon cinema with cyan rim light",
+        },
+    )
+    assert created.status_code == 201, created.text
+    project_id = created.json()["id"]
+
+    # Simulate pre-existing user-authored style.md and lyrics.txt written during Stage 1 setup.
+    proj = service.open_project(project_id)
+    assert proj.config.inputs.style is not None
+    assert proj.config.inputs.lyrics is not None
+    style_path = proj.path(proj.config.inputs.style)
+    lyrics_path = proj.path(proj.config.inputs.lyrics)
+    custom_style = (
+        "Music style: Nocturnal electro-pop\n\n"
+        "Visual direction: Dark neon cinema with cyan rim light\n"
+    )
+    custom_lyrics = "[Verse 1]\nUser authored lyric line\n"
+    style_path.write_text(custom_style, encoding="utf-8")
+    lyrics_path.write_text(custom_lyrics, encoding="utf-8")
+
+    captured: dict[str, object] = {}
+
+    def _fake_prepare(scoped, audio_path, **kwargs):
+        captured["overwrite"] = kwargs.get("overwrite")
+        # Simulate mvdirector writing inferred lyrics & overwriting style.md.
+        ly = scoped.write_text(scoped.config.inputs.lyrics, "[Verse 1]\nInferred overwrite\n")
+        (ly.parent / f".{ly.name}.inferred.json").write_text("{}", encoding="utf-8")
+        st = scoped.write_text(
+            scoped.config.inputs.style, "Music style: Generic\n\nVisual direction: Overwritten\n"
+        )
+        (st.parent / f".{st.name}.inferred.json").write_text("{}", encoding="utf-8")
+        return type("PrepRes", (), {"style_path": st})()
+
+    monkeypatch.setattr(service.mvd_api, "prepare", _fake_prepare)
+    monkeypatch.setattr(
+        service, "_convert_audio_to_wav", lambda src, dst: dst.write_bytes(src.read_bytes())
+    )
+
+    res = client.post(
+        f"/api/projects/{project_id}/prepare",
+        files={"file": ("track.wav", _wav_bytes(2.0), "audio/wav")},
+    )
+    assert res.status_code == 200, res.text
+    assert captured["overwrite"] is True
+    assert style_path.read_text(encoding="utf-8") == custom_style
+    assert lyrics_path.read_text(encoding="utf-8") == custom_lyrics
+    assert not (style_path.parent / f".{style_path.name}.inferred.json").exists()
+    assert not (lyrics_path.parent / f".{lyrics_path.name}.inferred.json").exists()
+
+    # Also confirm custom style & lyrics survive even if mvd_api.prepare raises mid-run.
+    def _failing_prepare(scoped, audio_path, **kwargs):
+        scoped.write_text(scoped.config.inputs.style, "Overwritten before crash")
+        scoped.write_text(scoped.config.inputs.lyrics, "Overwritten lyrics before crash")
+        raise RuntimeError("Simulated mid-prepare crash")
+
+    monkeypatch.setattr(service.mvd_api, "prepare", _failing_prepare)
+    with pytest.raises(RuntimeError, match="Simulated mid-prepare crash"):
+        client.post(
+            f"/api/projects/{project_id}/prepare",
+            files={"file": ("track.wav", _wav_bytes(2.0), "audio/wav")},
+        )
+    assert style_path.read_text(encoding="utf-8") == custom_style
+    assert lyrics_path.read_text(encoding="utf-8") == custom_lyrics
+
+
+def test_ensure_reference_auto_locks_missing_secondary_wardrobe_sheets(
+    client: TestClient, monkeypatch, tmp_path
+) -> None:
+    from mvdirector.models import (
+        AudioSlice,
+        Character,
+        Framing,
+        Manifest,
+        ReferenceSet,
+        Shot,
+        ShotType,
+        VisualBible,
+        WardrobeState,
+    )
+
+    created = client.post(
+        "/api/projects", json={"title": "Wardrobe Auto Sheets", "demo_mode": True}
+    )
+    assert created.status_code == 201
+    project_id = created.json()["id"]
+    proj = service.open_project(project_id)
+
+    manifest = Manifest(
+        title="Wardrobe Auto Sheets",
+        duration=12.0,
+        fps=24,
+        visual_bible=VisualBible(style="Nocturnal realism", palette="Dark"),
+        character=Character(
+            appearance="Woman in her mid-twenties.",
+            wardrobe=[
+                WardrobeState(id="base_jacket", description="Black bomber jacket"),
+                WardrobeState(id="jacket_off", description="Sleeveless ribbed top"),
+                WardrobeState(id="unused_state", description="Silver trench coat"),
+            ],
+            references={
+                "base_jacket": ReferenceSet(
+                    sheet="assets/ref/base.png", panels={"front": "assets/ref/base_front.png"}
+                )
+            },
+        ),
+        shots=[
+            Shot(
+                id="s001",
+                index=0,
+                section="Verse 1",
+                start=0.0,
+                end=4.0,
+                audio_slice=AudioSlice(
+                    path="assets/audio/s001.wav", start=0.0, end=4.0, head_handle=0.0
+                ),
+                num_frames=96,
+                type=ShotType.LIPSYNC,
+                framing=Framing.MEDIUM,
+                wardrobe="base_jacket",
+            ),
+            Shot(
+                id="s002",
+                index=1,
+                section="Chorus",
+                start=4.0,
+                end=8.0,
+                audio_slice=AudioSlice(
+                    path="assets/audio/s002.wav", start=4.0, end=8.0, head_handle=0.0
+                ),
+                num_frames=96,
+                type=ShotType.PERFORMANCE,
+                framing=Framing.MEDIUM,
+                wardrobe="jacket_off",
+            ),
+            Shot(
+                id="s003",
+                index=2,
+                section="Outro",
+                start=8.0,
+                end=12.0,
+                audio_slice=AudioSlice(
+                    path="assets/audio/s003.wav", start=8.0, end=12.0, head_handle=0.0
+                ),
+                num_frames=96,
+                type=ShotType.BROLL,
+                framing=Framing.WIDE,
+                wardrobe="unused_state",
+            ),
+        ],
+    )
+    proj.save_manifest(manifest)
+
+    gen_calls: list[dict[str, object]] = []
+    lock_calls: list[dict[str, object]] = []
+    cand_file = tmp_path / "cand.png"
+    cand_file.write_bytes(b"png")
+
+    class _FakeTemplate:
+        def accepts(self, name: str) -> bool:
+            return name == "reference_image"
+
+    def _fake_gen(_p: object, **kwargs: object) -> list[object]:
+        gen_calls.append(kwargs)
+        return [cand_file]
+
+    monkeypatch.setattr(service, "load_templates", lambda _p, _names: {"still": _FakeTemplate()})
+    monkeypatch.setattr(service.mvd_api, "generate_reference_candidates", _fake_gen)
+    monkeypatch.setattr(
+        service.mvd_api,
+        "lock_reference",
+        lambda _p, path, **kwargs: lock_calls.append({"path": path, **kwargs}),
+    )
+
+    # Targeting only s001 (base_jacket) must NOT generate unrelated secondary wardrobe sheets.
+    service._ensure_reference_if_needed(proj, provider=None, skip_preflight=True, shot_ids=["s001"])
+    assert gen_calls == []
+
+    service._ensure_reference_if_needed(proj, provider=None, skip_preflight=True)
+
+    # Base sheet was already locked; only used secondary singer wardrobe state is auto-generated.
+    assert len(gen_calls) == 1
+    assert gen_calls[0]["state"] == "jacket_off"
+    assert gen_calls[0]["count"] == 1
+    assert len(lock_calls) == 1
+    assert lock_calls[0]["state"] == "jacket_off"
+    assert lock_calls[0]["path"] == cand_file
 
 
 def test_update_mode_auto_optimizes_local_vs_remote_comfy(client: TestClient, monkeypatch) -> None:
