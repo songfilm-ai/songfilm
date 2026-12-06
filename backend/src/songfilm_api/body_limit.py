@@ -55,10 +55,21 @@ class _BodyTooLarge(HTTPException):
 
     It is an ``HTTPException`` so FastAPI's body parser re-raises it unchanged (instead of
     wrapping it in a generic ``400``) and the app's exception middleware renders the ``413``.
+    Setting ``Connection: close`` ensures the ASGI server closes the socket instead of trying to
+    parse unread streamed body bytes as the next keep-alive request.
     """
 
     def __init__(self, limit: int) -> None:
-        super().__init__(status_code=413, detail=_limit_detail(limit))
+        super().__init__(
+            status_code=413,
+            detail=_limit_detail(limit),
+            headers={"Connection": "close"},
+        )
+
+
+def is_multipart_form_data(content_type: str) -> bool:
+    """Return True only when the Content-Type media type is exactly ``multipart/form-data``."""
+    return content_type.split(";", 1)[0].strip().lower() == "multipart/form-data"
 
 
 def _limit_detail(limit: int) -> str:
@@ -68,8 +79,8 @@ def _limit_detail(limit: int) -> str:
 
 def request_body_limit(scope: Scope) -> int:
     """Return the maximum accepted body size, in bytes, for this request."""
-    content_type = Headers(scope=scope).get("content-type", "").lower()
-    if content_type.startswith("multipart/form-data"):
+    content_type = Headers(scope=scope).get("content-type", "")
+    if is_multipart_form_data(content_type):
         path = re.sub(r"/+", "/", str(scope.get("path") or ""))
         method = str(scope.get("method") or "").upper()
         is_core_api = any(
