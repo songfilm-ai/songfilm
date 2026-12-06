@@ -4464,22 +4464,62 @@ def prepare_project_audio(
                     demo_lyrics_rel = lyrics_rel
             else:
                 _convert_audio_to_wav(tmp_audio, clean_mix_tmp)
+                style_rel = scoped.config.inputs.style
+                style_path = scoped.path(style_rel) if style_rel else None
+                existing_style = _read_optional_text(style_path) if style_path else None
+                lyrics_rel = _lyrics_rel(scoped.config)
+                lyrics_path = scoped.path(lyrics_rel)
+                existing_lyrics = _read_optional_text(lyrics_path) or ""
+                has_custom_style = bool(
+                    (meta.get("music_style") or "").strip()
+                    or (meta.get("director_guidance") or "").strip()
+                    or scoped.config.inputs.exclusions
+                )
+                needs_lyrics = not existing_lyrics.strip() or _is_placeholder_lyrics(
+                    existing_lyrics
+                )
+                mix_rel = (scoped.config.inputs.mix or "").strip()
+                mix_missing = bool(mix_rel) and not scoped.path(mix_rel).is_file()
+                effective_overwrite = overwrite or (
+                    existing_style is not None and (needs_lyrics or mix_missing)
+                )
+                preserve_custom_style = (
+                    not overwrite and has_custom_style and existing_style is not None
+                )
+                preserve_custom_lyrics = (
+                    not overwrite and not needs_lyrics and bool(existing_lyrics.strip())
+                )
                 prep_kwargs = resolve_stage_kwargs(
                     "prepare",
                     scoped,
                     op,
-                    {"overwrite": overwrite},
+                    {"overwrite": effective_overwrite},
                     target=mvd_api.prepare,
                     positional_count=2,
                 )
                 prep_res = mvd_api.prepare(scoped, clean_mix_tmp, **prep_kwargs)
                 (inputs_dir / ".vocals_from_mix").unlink(missing_ok=True)
-                raw_style = _read_optional_text(getattr(prep_res, "style_path", None)) or ""
-                inferred_music, inferred_guidance = _parse_inferred_style(raw_style)
-                if inferred_music:
-                    live_music_style = inferred_music
-                if inferred_guidance:
-                    live_guidance = inferred_guidance
+                if preserve_custom_lyrics:
+                    restored_lyrics = scoped.write_text(lyrics_rel, existing_lyrics)
+                    lyrics_marker = (
+                        restored_lyrics.parent / f".{restored_lyrics.name}.inferred.json"
+                    )
+                    with suppress(OSError):
+                        lyrics_marker.unlink(missing_ok=True)
+                if preserve_custom_style and style_rel and existing_style is not None:
+                    restored_style = scoped.write_text(style_rel, existing_style)
+                    inferred_marker = (
+                        restored_style.parent / f".{restored_style.name}.inferred.json"
+                    )
+                    with suppress(OSError):
+                        inferred_marker.unlink(missing_ok=True)
+                else:
+                    raw_style = _read_optional_text(getattr(prep_res, "style_path", None)) or ""
+                    inferred_music, inferred_guidance = _parse_inferred_style(raw_style)
+                    if inferred_music:
+                        live_music_style = inferred_music
+                    if inferred_guidance:
+                        live_guidance = inferred_guidance
             audio_polish.clear_polish_backup(scoped)
         if demo_vocals_rel is not None or demo_lyrics_rel is not None:
             if demo_vocals_rel is not None:

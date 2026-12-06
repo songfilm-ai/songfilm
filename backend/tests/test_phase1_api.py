@@ -49,6 +49,63 @@ def test_prepare_audio_one_file_and_validation(client: TestClient) -> None:
     assert body["inputs"]["has_lyrics"] is True
 
 
+def test_prepare_audio_live_preserves_existing_custom_style_brief(
+    client: TestClient, monkeypatch
+) -> None:
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": "Live Prepare Style Preserve",
+            "demo_mode": False,
+            "music_style": "Nocturnal electro-pop",
+            "director_guidance": "Dark neon cinema with cyan rim light",
+        },
+    )
+    assert created.status_code == 201, created.text
+    project_id = created.json()["id"]
+
+    # Simulate pre-existing user-authored style.md and lyrics.txt written during Stage 1 setup.
+    proj = service.open_project(project_id)
+    style_path = proj.path(proj.config.inputs.style)
+    lyrics_path = proj.path(proj.config.inputs.lyrics)
+    custom_style = (
+        "Music style: Nocturnal electro-pop\n\n"
+        "Visual direction: Dark neon cinema with cyan rim light\n"
+    )
+    custom_lyrics = "[Verse 1]\nUser authored lyric line\n"
+    style_path.write_text(custom_style, encoding="utf-8")
+    lyrics_path.write_text(custom_lyrics, encoding="utf-8")
+
+    captured: dict[str, object] = {}
+
+    def _fake_prepare(scoped, audio_path, **kwargs):
+        captured["overwrite"] = kwargs.get("overwrite")
+        # Simulate mvdirector writing inferred lyrics & overwriting style.md.
+        ly = scoped.write_text(scoped.config.inputs.lyrics, "[Verse 1]\nInferred overwrite\n")
+        (ly.parent / f".{ly.name}.inferred.json").write_text("{}", encoding="utf-8")
+        st = scoped.write_text(
+            scoped.config.inputs.style, "Music style: Generic\n\nVisual direction: Overwritten\n"
+        )
+        (st.parent / f".{st.name}.inferred.json").write_text("{}", encoding="utf-8")
+        return type("PrepRes", (), {"style_path": st})()
+
+    monkeypatch.setattr(service.mvd_api, "prepare", _fake_prepare)
+    monkeypatch.setattr(
+        service, "_convert_audio_to_wav", lambda src, dst: dst.write_bytes(src.read_bytes())
+    )
+
+    res = client.post(
+        f"/api/projects/{project_id}/prepare",
+        files={"file": ("track.wav", _wav_bytes(2.0), "audio/wav")},
+    )
+    assert res.status_code == 200, res.text
+    assert captured["overwrite"] is True
+    assert style_path.read_text(encoding="utf-8") == custom_style
+    assert lyrics_path.read_text(encoding="utf-8") == custom_lyrics
+    assert not (style_path.parent / f".{style_path.name}.inferred.json").exists()
+    assert not (lyrics_path.parent / f".{lyrics_path.name}.inferred.json").exists()
+
+
 def test_update_mode_auto_optimizes_local_vs_remote_comfy(client: TestClient, monkeypatch) -> None:
     created = client.post("/api/projects", json={"title": "Opt Test", "demo_mode": True})
     assert created.status_code == 201
