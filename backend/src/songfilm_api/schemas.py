@@ -261,6 +261,7 @@ class UpdateTextInputsRequest(StrictSchema):
     mode: ProjectMode | None = None
     auto_tune: bool | None = None
     mix_config: MixConfigUpdate | None = None
+    video_style: VideoStyle | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -283,6 +284,7 @@ class PatchInputsRequest(StrictSchema):
     mode: ProjectMode | None = None
     auto_tune: bool | None = None
     mix_config: MixConfigUpdate | None = None
+    video_style: VideoStyle | None = None
 
     @model_validator(mode="before")
     @classmethod

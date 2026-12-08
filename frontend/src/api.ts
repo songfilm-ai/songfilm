@@ -377,6 +377,7 @@ export const api = {
       mode?: ProjectMode;
       auto_tune?: boolean;
       mix_config?: MixConfigUpdate;
+      video_style?: VideoStyle;
     }
   ): Promise<ProjectDetail> {
     return request<ProjectDetail>(`/api/projects/${encodeURIComponent(projectId)}/inputs/text`, {
@@ -397,6 +398,7 @@ export const api = {
       mode?: ProjectMode;
       auto_tune?: boolean;
       mix_config?: MixConfigUpdate;
+      video_style?: VideoStyle;
     }
   ): Promise<ProjectDetail> {
     return request<ProjectDetail>(`/api/projects/${encodeURIComponent(projectId)}/inputs`, {

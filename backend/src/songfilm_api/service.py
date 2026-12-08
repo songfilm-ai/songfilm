@@ -3889,6 +3889,7 @@ def upload_project_inputs(
     mode: ProjectMode | None = None,
     auto_tune: bool | None = None,
     mix_config: MixConfigUpdate | None = None,
+    video_style: VideoStyle | None = None,
 ) -> ProjectDetail:
     # Validate lyrics first so an oversized lyrics payload cannot leave audio half-applied.
     final_lyrics: str | None = lyrics_text
@@ -3933,6 +3934,10 @@ def upload_project_inputs(
 
     if auto_tune is not None and project.config.auto_tune != auto_tune:
         project.config.auto_tune = auto_tune
+        config_dirty = True
+
+    if video_style is not None and project.config.planning.video_style != video_style:
+        project.config.planning.video_style = video_style
         config_dirty = True
 
     visual_source_before = project.config.mix.visual_source

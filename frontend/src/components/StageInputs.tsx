@@ -265,6 +265,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
           mode: projectMode,
           auto_tune: autoTune,
           mix_config: mixPatch,
+          video_style: projectMode === "standard" ? videoStyle : undefined,
         });
       } else {
         const form = new FormData();
@@ -278,6 +279,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
         form.append("director_guidance", guidance);
         form.append("exclusions", JSON.stringify(exclusions));
         form.append("mode", projectMode);
+        if (projectMode === "standard") form.append("video_style", videoStyle);
         updated = await api.uploadInputs(project.id, form);
         if (mixPatch) {
           updated = await api.updateMode(project.id, {
