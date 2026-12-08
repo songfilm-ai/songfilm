@@ -349,6 +349,9 @@ def test_delete_project_checks_policy_and_cleans_up_in_memory_state(client: Test
         ) -> None:
             pass
 
+        def cancel_final_render(self, project_id: str, ctx: RequestContext | None) -> bool:
+            return False
+
     prev = service.get_extensions()
     set_extensions(dataclasses.replace(prev, execution_hook=_RecordingHook()))  # type: ignore[arg-type]
     try:

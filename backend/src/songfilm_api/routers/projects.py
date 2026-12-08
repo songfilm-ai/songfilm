@@ -1025,6 +1025,11 @@ def start_final_render(project_id: str, req: StartFinalRenderRequest) -> Project
     )
 
 
+@router.post("/{project_id}/final-render/cancel", response_model=ProjectDetail)
+def cancel_final_render(project_id: str) -> ProjectDetail:
+    return service.cancel_final_render(project_id)
+
+
 @router.get("/{project_id}/shorts", response_model=ShortsStateOut)
 def get_shorts(project_id: str) -> ShortsStateOut:
     return service.get_project_shorts(project_id)

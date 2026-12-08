@@ -62,6 +62,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   const [assembling, setAssembling] = useState(false);
   const [showFinishing, setShowFinishing] = useState(false);
   const [startingFinal, setStartingFinal] = useState(false);
+  const [cancellingFinal, setCancellingFinal] = useState(false);
   const [selectedChapter, setSelectedChapter] = useState<string>("all");
   const [rebuildCache, setRebuildCache] = useState<boolean>(false);
   const [copiedChapters, setCopiedChapters] = useState<boolean>(false);
@@ -91,7 +92,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   const [syncDelayComp, setSyncDelayComp] = useState<boolean>(
     Boolean(ps?.sync_delay_compensation)
   );
-  const [stripMetadata, setStripMetadata] = useState<boolean>(ps?.strip_metadata ?? true);
+  const [stripMetadata, setStripMetadata] = useState<boolean>(ps?.strip_metadata ?? false);
   const [encoder, setEncoder] = useState<VideoEncoder>(ps?.encoder ?? "libx264");
   const [assemblyWorkers, setAssemblyWorkers] = useState<number>(ps?.assembly_workers ?? 1);
   const [assemblyIntercut, setAssemblyIntercut] = useState<boolean>(
@@ -130,7 +131,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
     setTransitionSeconds(s?.transition_seconds ?? 0);
     setColorDriftCorrection(Boolean(s?.color_drift_correction));
     setSyncDelayComp(Boolean(s?.sync_delay_compensation));
-    setStripMetadata(s?.strip_metadata ?? true);
+    setStripMetadata(s?.strip_metadata ?? false);
     setEncoder(s?.encoder ?? "libx264");
     setAssemblyWorkers(s?.assembly_workers ?? 1);
     setAssemblyIntercut(Boolean(s?.assembly_intercut));
@@ -169,6 +170,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
 
   useEffect(() => {
     setAssembling(false);
+    setCancellingFinal(false);
     setError(null);
     setAudioQc(null);
     setFinishingSaved(false);
@@ -332,6 +334,19 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
       setError(err instanceof Error ? err.message : "Failed to start offline final render");
     } finally {
       setStartingFinal(false);
+    }
+  };
+
+  const handleCancelFinalRender = async () => {
+    setError(null);
+    setCancellingFinal(true);
+    try {
+      const updated = await api.cancelFinalRender(project.id);
+      onUpdated(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to cancel final render");
+    } finally {
+      setCancellingFinal(false);
     }
   };
 
@@ -1241,6 +1256,16 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
                 </>
               )}
             </button>
+            {isFinalRendering && (
+              <button
+                type="button"
+                disabled={cancellingFinal}
+                onClick={handleCancelFinalRender}
+                className="px-4 py-2.5 rounded-xl bg-[#26231F] hover:bg-[#332F29] border border-[#E5534B]/45 text-[#F6A6A1] text-xs font-semibold flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
+              >
+                {cancellingFinal ? "Canceling…" : "Cancel Final Render"}
+              </button>
+            )}
           </div>
         </div>
 
@@ -1329,6 +1354,21 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
                   <Bell className="w-3.5 h-3.5" /> Browser alert armed
                 </span>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Canceled render state */}
+        {finalRender?.status === "cancelled" && (
+          <div className="rounded-xl bg-[#26231F] border border-[#3A3630] p-4 flex items-start gap-3 text-xs text-[#D8D1C6]">
+            <AlertTriangle className="w-4 h-4 text-[#F0A500] shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-bold text-[#F4EFE6]">
+                Offline {finalRender.resolution} render canceled
+              </div>
+              <div className="text-[#A8A095]">
+                You can restart the final render at any time.
+              </div>
             </div>
           </div>
         )}

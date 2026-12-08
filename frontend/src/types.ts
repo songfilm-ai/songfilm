@@ -592,7 +592,7 @@ export type MixVisualSource = "clips" | "stills";
 export type MixLoopBlend = "xfade" | "smoothstep";
 export type MixHudPosition = "bottom_left" | "bottom_right" | "top_left" | "top_right";
 export type FinalRenderResolution = "720p" | "1080p";
-export type FinalRenderStatus = "queued" | "running" | "completed" | "failed";
+export type FinalRenderStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 export type AutopilotStatus = "queued" | "running" | "paused" | "completed" | "failed";
 
 export interface AutopilotJob {
@@ -926,6 +926,7 @@ export interface PipelineSettings {
   opening_extra_attempts?: number;
   keep_still_on_video_fail?: boolean;
   max_still_restarts?: number;
+  max_gpu_seconds_per_run?: number | null;
   in_place_repair: boolean;
   lipsync_fallback_mode: LipsyncFallbackMode;
   smart_cutaway_rescue: boolean;

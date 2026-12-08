@@ -11,7 +11,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response, status
@@ -230,6 +230,7 @@ class _RecordingJobRunner:
     def __init__(self) -> None:
         self.submitted: list[tuple[str, str, str]] = []
         self.targets: list[tuple[RequestContext, Callable[[], None]]] = []
+        self.cancelled: list[tuple[str, str]] = []
 
     def submit_final_render(
         self,
@@ -241,14 +242,23 @@ class _RecordingJobRunner:
         self.submitted.append((ctx.tenant_id, project_id, job.resolution))
         self.targets.append((ctx, target))
 
+    def cancel_final_render(self, project_id: str, ctx: RequestContext) -> bool:
+        self.cancelled.append((ctx.tenant_id, project_id))
+        return True
 
-class _FakeCoDirectorLLM(LLMClient):
+
+_T = TypeVar("_T", bound=BaseModel)
+
+
+class _FakeCoDirectorLLM:
     def complete_json(
         self,
+        *,
         system: str,
         content: str | list[ContentBlock],
-        schema: type[BaseModel],
-    ) -> Any:
+        schema: type[_T],
+        **_kwargs: Any,
+    ) -> _T:
         del system, content
         return schema.model_validate(
             {

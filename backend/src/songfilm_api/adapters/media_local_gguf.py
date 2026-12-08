@@ -100,6 +100,29 @@ def rewrite_graph_for_local_gguf(
     return patched, True
 
 
+_MODEL_LOADER_FIELDS = frozenset(
+    {"unet_name", "clip_name", "vae_name", "ckpt_name", "model_name", "audio_encoder_name"}
+)
+
+
+def _graph_model_signature(graph: dict[str, Any]) -> tuple[tuple[str, str, str], ...]:
+    """Return a deterministic signature of model weight loaders referenced by ``graph``."""
+    entries: list[tuple[str, str, str]] = []
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        ct = str(node.get("class_type") or "")
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for field_name in _MODEL_LOADER_FIELDS:
+            val = inputs.get(field_name)
+            if isinstance(val, str) and val.strip():
+                entries.append((ct, field_name, val.strip()))
+    entries.sort()
+    return tuple(entries)
+
+
 class LocalGgufComfyClient(ComfyClient):
     """ComfyClient that rewrites matching graphs to GGUF loaders before queueing."""
 
@@ -112,6 +135,12 @@ class LocalGgufComfyClient(ComfyClient):
     ) -> None:
         super().__init__(config, upload_subfolder=upload_subfolder)
         self._settings = settings
+        self._last_loaded_signature: tuple[tuple[str, str, str], ...] | None = None
+
+    def free_memory(self, *, unload_models: bool = True, free_memory: bool = True) -> None:
+        super().free_memory(unload_models=unload_models, free_memory=free_memory)
+        if unload_models:
+            self._last_loaded_signature = None
 
     def queue(
         self,
@@ -128,13 +157,22 @@ class LocalGgufComfyClient(ComfyClient):
             clip_match=s.local_gguf_clip_match or None,
             max_edge=s.local_gguf_max_edge,
         )
+        sig = _graph_model_signature(patched)
         if rewritten:
-            logger.info(
-                "Rewrote graph for local GGUF (%s, max_edge=%d); freeing ComfyUI memory",
-                s.local_gguf_unet,
-                s.local_gguf_max_edge,
-            )
-            self.free_memory(unload_models=True, free_memory=True)
+            if self._last_loaded_signature != sig:
+                logger.info(
+                    "Rewrote graph for local GGUF (%s, max_edge=%d); freeing ComfyUI memory "
+                    "for model transition",
+                    s.local_gguf_unet,
+                    s.local_gguf_max_edge,
+                )
+                self.free_memory(unload_models=True, free_memory=True)
+            else:
+                logger.debug(
+                    "Reusing loaded local GGUF weights (%s); skipping redundant /free",
+                    s.local_gguf_unet,
+                )
+        self._last_loaded_signature = sig
         return super().queue(patched, partial_execution_targets=partial_execution_targets)
 
 

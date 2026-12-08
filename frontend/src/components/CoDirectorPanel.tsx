@@ -31,6 +31,7 @@ import {
 import { SimpleMarkdown } from "./SimpleMarkdown";
 import { friendlyName, shotLabel } from "../lib/friendlyLabels";
 import { appendVisualBibleRule, hasVisualBibleRule } from "../lib/visualBibleRules";
+import { buildShotInspectionKey, resolveInspectMedia } from "../lib/coDirectorMedia";
 
 interface CoDirectorPanelProps {
   project: ProjectDetail;
@@ -83,6 +84,8 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [autoApply, setAutoApply] = useState(false);
+  const [attachFrames, setAttachFrames] = useState(false);
+  const [inspectedMediaKeys, setInspectedMediaKeys] = useState<Record<string, boolean>>({});
   const [sending, setSending] = useState(false);
   const [applyingMsgId, setApplyingMsgId] = useState<string | null>(null);
   const [appliedFixIds, setAppliedFixIds] = useState<Record<string, boolean>>({});
@@ -106,8 +109,14 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
 
   const stillAttempt = activeShot ? getActiveAttempt(activeShot.still) : null;
   const videoAttempt = activeShot ? getActiveAttempt(activeShot.video) : null;
+  const currentInspectionKey = buildShotInspectionKey(
+    activeShotId,
+    stillAttempt?.number,
+    videoAttempt?.number
+  );
 
   useEffect(() => {
+    setInspectedMediaKeys({});
     let canceled = false;
     api
       .listAssistantMessages(project.id)
@@ -150,13 +159,23 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
     setMessages((prev) => [...prev, optimisticUserMsg]);
     setSending(true);
 
+    const shouldInspectMedia = resolveInspectMedia({
+      attachFrames,
+      message: promptText,
+      inspectionKey: currentInspectionKey,
+      inspectedKeys: inspectedMediaKeys,
+    });
+
     try {
       const res = await api.chatWithAssistant(project.id, {
         message: promptText,
         shot_id: activeShotId,
-        inspect_media: true,
+        inspect_media: shouldInspectMedia,
         auto_apply: autoApply,
       });
+      if (shouldInspectMedia && currentInspectionKey) {
+        setInspectedMediaKeys((prev) => ({ ...prev, [currentInspectionKey]: true }));
+      }
       const refreshed = await api.listAssistantMessages(project.id);
       setMessages(refreshed);
       if (res.applied && res.message.id) {
@@ -253,6 +272,7 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
     try {
       await api.clearAssistantMessages(project.id);
       setMessages([]);
+      setInspectedMediaKeys({});
       setAppliedFixIds({});
       setRepairedFixIds({});
       setSavedRuleMsgIds({});
@@ -689,16 +709,27 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
           embedded ? "p-3" : "p-3.5"
         } border-t border-[#2E2B26] bg-[#12110F]/80 space-y-2 shrink-0`}
       >
-        <div className="flex items-center justify-between">
-          <label className="flex items-center gap-1.5 text-[11px] text-[#A8A095] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoApply}
-              onChange={(e) => setAutoApply(e.target.checked)}
-              className="rounded border-[#3A3630] bg-[#171613] accent-[#F26430]"
-            />
-            Apply suggested fixes automatically
-          </label>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <label className="flex items-center gap-1.5 text-[11px] text-[#A8A095] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={attachFrames}
+                onChange={(e) => setAttachFrames(e.target.checked)}
+                className="rounded border-[#3A3630] bg-[#171613] accent-[#F26430]"
+              />
+              Attach frames
+            </label>
+            <label className="flex items-center gap-1.5 text-[11px] text-[#A8A095] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoApply}
+                onChange={(e) => setAutoApply(e.target.checked)}
+                className="rounded border-[#3A3630] bg-[#171613] accent-[#F26430]"
+              />
+              Apply suggested fixes automatically
+            </label>
+          </div>
 
           <button
             type="button"
