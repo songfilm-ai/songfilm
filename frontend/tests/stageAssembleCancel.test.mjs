@@ -42,5 +42,5 @@ test("StageAssemble renders Cancel Final Render button when rendering and preser
   assert.match(STAGE_ASSEMBLE_SRC, /disabled=\{cancellingFinal\}/);
   assert.match(STAGE_ASSEMBLE_SRC, /Cancel Final Render/);
   assert.match(STAGE_ASSEMBLE_SRC, /finalRender\?\.status\s*===\s*"cancelled"/);
-  assert.match(STAGE_ASSEMBLE_SRC, /ps\?\.strip_metadata\s*\?\?\s*false/);
+  assert.match(STAGE_ASSEMBLE_SRC, /ps\?\.strip_metadata\s*\?\?\s*true/);
 });

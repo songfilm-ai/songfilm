@@ -92,7 +92,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   const [syncDelayComp, setSyncDelayComp] = useState<boolean>(
     Boolean(ps?.sync_delay_compensation)
   );
-  const [stripMetadata, setStripMetadata] = useState<boolean>(ps?.strip_metadata ?? false);
+  const [stripMetadata, setStripMetadata] = useState<boolean>(ps?.strip_metadata ?? true);
   const [encoder, setEncoder] = useState<VideoEncoder>(ps?.encoder ?? "libx264");
   const [assemblyWorkers, setAssemblyWorkers] = useState<number>(ps?.assembly_workers ?? 1);
   const [assemblyIntercut, setAssemblyIntercut] = useState<boolean>(
@@ -131,7 +131,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
     setTransitionSeconds(s?.transition_seconds ?? 0);
     setColorDriftCorrection(Boolean(s?.color_drift_correction));
     setSyncDelayComp(Boolean(s?.sync_delay_compensation));
-    setStripMetadata(s?.strip_metadata ?? false);
+    setStripMetadata(s?.strip_metadata ?? true);
     setEncoder(s?.encoder ?? "libx264");
     setAssemblyWorkers(s?.assembly_workers ?? 1);
     setAssemblyIntercut(Boolean(s?.assembly_intercut));

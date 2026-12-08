@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import math
 import os
 import re
@@ -16,14 +17,78 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import pytest
-from fastapi.testclient import TestClient
+# Cap BLAS/Accelerate/OpenMP/Numba/OpenCV/Torch thread pools unconditionally before importing
+# NumPy/SciPy/Numba so parallel pytest workers never oversubscribe local or CI runner cores.
+for _var in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "NUMBA_NUM_THREADS",
+    "OPENCV_NUM_THREADS",
+    "TORCH_NUM_THREADS",
+):
+    os.environ.setdefault(_var, "1")
+os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
 
-from songfilm_api.config import Settings, set_settings
-from songfilm_api.db import init_db
-from songfilm_api.extensions import set_extensions
-from songfilm_api.main import create_app
+# Lower scheduling priority on local developer machines so test runs stay responsive for
+# interactive apps without slowing down CI runners.
+if hasattr(os, "nice") and os.environ.get("CI", "").strip().lower() not in {"1", "true", "yes"}:
+    try:
+        _nice_delta = 10 - os.nice(0)
+        if _nice_delta > 0:
+            os.nice(_nice_delta)
+    except OSError:
+        pass
+
+# Block heavy optional ML/DSP extras during unit tests unless explicitly allowed via
+# ``MVD_TEST_ALLOW_ML=1`` or stubbed in ``sys.modules``.
+_OPTIONAL_ML_PACKAGES = frozenset(
+    {
+        "beat_this",
+        "blind_rt60",
+        "faster_whisper",
+        "mosqito",
+        "silero_vad",
+        "torchcrepe",
+        "transformers",
+    }
+)
+
+
+class _OptionalMLBlocker:
+    """Block imports of heavy optional ML/DSP packages unless explicitly stubbed in sys.modules."""
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if fullname.split(".", 1)[0] in _OPTIONAL_ML_PACKAGES:
+            raise ModuleNotFoundError(f"Blocked optional ML package in tests: {fullname}")
+        return None
+
+
+if os.environ.get("MVD_TEST_ALLOW_ML") != "1":
+    if not any(type(f).__name__ == "_OptionalMLBlocker" for f in sys.meta_path):
+        sys.meta_path.insert(0, _OptionalMLBlocker())
+    if not getattr(importlib.util.find_spec, "_mvd_ml_filtered", False):
+        _orig_find_spec = importlib.util.find_spec
+
+        def _filtered_find_spec(name: str, package: str | None = None) -> Any:
+            top = name.split(".", 1)[0]
+            if top in _OPTIONAL_ML_PACKAGES and name not in sys.modules and top not in sys.modules:
+                return None
+            return _orig_find_spec(name, package)
+
+        _filtered_find_spec._mvd_ml_filtered = True  # type: ignore[attr-defined]
+        importlib.util.find_spec = _filtered_find_spec  # type: ignore[assignment]
+
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from songfilm_api.config import Settings, set_settings  # noqa: E402
+from songfilm_api.db import init_db  # noqa: E402
+from songfilm_api.extensions import set_extensions  # noqa: E402
+from songfilm_api.main import create_app  # noqa: E402
 
 _NUMBA_WORKER_CACHE_DIR: Path | None = None
 _WORKER_ID_DISALLOWED_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -32,6 +97,22 @@ _WORKER_ID_DISALLOWED_RE = re.compile(r"[^A-Za-z0-9_-]+")
 def _sanitize_xdist_worker_id(worker: str) -> str:
     cleaned = _WORKER_ID_DISALLOWED_RE.sub("", worker)[:32]
     return cleaned or "worker"
+
+
+def _default_local_xdist_workers() -> int | None:
+    """Cap ``pytest -n auto`` locally so full runs leave cores free for interactive apps."""
+    if os.environ.get("PYTEST_XDIST_AUTO_NUM_WORKERS", "").strip():
+        return None
+    if os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}:
+        return None
+    cpus = os.cpu_count() or 2
+    return max(1, min(4, cpus // 2))
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_auto_num_workers(config: pytest.Config) -> int | None:
+    del config
+    return _default_local_xdist_workers()
 
 
 def pytest_configure(config: pytest.Config) -> None:

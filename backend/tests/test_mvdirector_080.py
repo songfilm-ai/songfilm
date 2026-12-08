@@ -54,7 +54,7 @@ def test_pipeline_settings_round_trip_and_validation(client: TestClient) -> None
     defaults = created.json()["pipeline_settings"]
     assert defaults["color_grade"] == "none"
     assert defaults["transition"] == "cut"
-    assert defaults["strip_metadata"] is False
+    assert defaults["strip_metadata"] is True
     assert defaults["cache_enabled"] is False
     assert defaults["min_free_vram_gb"] is None
 
@@ -72,7 +72,7 @@ def test_pipeline_settings_round_trip_and_validation(client: TestClient) -> None
         "color_grade": "portra_dusk",
         "film_grain": 6.5,
         "color_drift_correction": True,
-        "strip_metadata": True,
+        "strip_metadata": False,
         "vision_blind_observer": True,
         "in_place_repair": True,
         "lipsync_fallback_mode": "broll",

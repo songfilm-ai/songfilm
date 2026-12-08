@@ -1169,7 +1169,7 @@ class PipelineSettings(BaseModel):
     letterbox_aspect: LetterboxAspect = "none"
     color_drift_correction: bool = False
     live_action_color_match: bool = True
-    strip_metadata: bool = False
+    strip_metadata: bool = True
     encoder: VideoEncoder = "libx264"
     assembly_workers: int = Field(default=1, ge=1, le=8)
     assembly_intercut: bool = False
