@@ -62,6 +62,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   const [assembling, setAssembling] = useState(false);
   const [showFinishing, setShowFinishing] = useState(false);
   const [startingFinal, setStartingFinal] = useState(false);
+  const [cancellingFinal, setCancellingFinal] = useState(false);
   const [selectedChapter, setSelectedChapter] = useState<string>("all");
   const [rebuildCache, setRebuildCache] = useState<boolean>(false);
   const [copiedChapters, setCopiedChapters] = useState<boolean>(false);
@@ -169,7 +170,11 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
 
   useEffect(() => {
     setAssembling(false);
+    setStartingFinal(false);
+    setCancellingFinal(false);
+    setCleaning(false);
     setError(null);
+    setCleanupError(null);
     setAudioQc(null);
     setFinishingSaved(false);
     setCleanupPlan(null);
@@ -317,21 +322,46 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   ]);
 
   const handleStartFinalRender = async () => {
+    const targetProjectId = project.id;
     setError(null);
     // Request desktop notification permission synchronously inside the user gesture
     // without blocking the render request (Firefox and ignored prompts can leave
     // Notification.requestPermission() pending indefinitely).
     void requestBrowserNotificationPermission().then((perm) => setNotifPermission(perm));
     const ok = await persistFinishingSettings();
-    if (!ok) return;
+    if (!ok || activeProjectIdRef.current !== targetProjectId) return;
     setStartingFinal(true);
     try {
-      const updated = await api.startFinalRender(project.id, resolution);
+      const updated = await api.startFinalRender(targetProjectId, resolution);
+      if (activeProjectIdRef.current !== targetProjectId) return;
       onUpdated(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to start offline final render");
+      if (activeProjectIdRef.current === targetProjectId) {
+        setError(err instanceof Error ? err.message : "Failed to start offline final render");
+      }
     } finally {
-      setStartingFinal(false);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setStartingFinal(false);
+      }
+    }
+  };
+
+  const handleCancelFinalRender = async () => {
+    const targetProjectId = project.id;
+    setError(null);
+    setCancellingFinal(true);
+    try {
+      const updated = await api.cancelFinalRender(targetProjectId);
+      if (activeProjectIdRef.current !== targetProjectId) return;
+      onUpdated(updated);
+    } catch (err) {
+      if (activeProjectIdRef.current === targetProjectId) {
+        setError(err instanceof Error ? err.message : "Failed to cancel final render");
+      }
+    } finally {
+      if (activeProjectIdRef.current === targetProjectId) {
+        setCancellingFinal(false);
+      }
     }
   };
 
@@ -341,21 +371,27 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   };
 
   const handleCleanup = async (execute: boolean) => {
+    const targetProjectId = project.id;
     setError(null);
     setCleanupError(null);
     setCleaning(true);
     try {
       const retentionDays = cleanupRetentionDays ? Number(cleanupRetentionDays) : null;
       const plan = execute
-        ? await api.runCleanup(project.id, retentionDays)
-        : await api.previewCleanup(project.id, retentionDays);
+        ? await api.runCleanup(targetProjectId, retentionDays)
+        : await api.previewCleanup(targetProjectId, retentionDays);
+      if (activeProjectIdRef.current !== targetProjectId) return;
       setCleanupPlan(plan);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Cleanup failed";
-      setCleanupError(msg);
-      setError(msg);
+      if (activeProjectIdRef.current === targetProjectId) {
+        const msg = err instanceof Error ? err.message : "Cleanup failed";
+        setCleanupError(msg);
+        setError(msg);
+      }
     } finally {
-      setCleaning(false);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setCleaning(false);
+      }
     }
   };
 
@@ -1241,6 +1277,16 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
                 </>
               )}
             </button>
+            {isFinalRendering && (
+              <button
+                type="button"
+                disabled={cancellingFinal}
+                onClick={handleCancelFinalRender}
+                className="px-4 py-2.5 rounded-xl bg-[#26231F] hover:bg-[#332F29] border border-[#E5534B]/45 text-[#F6A6A1] text-xs font-semibold flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
+              >
+                {cancellingFinal ? "Canceling…" : "Cancel Final Render"}
+              </button>
+            )}
           </div>
         </div>
 
@@ -1329,6 +1375,21 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
                   <Bell className="w-3.5 h-3.5" /> Browser alert armed
                 </span>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Canceled render state */}
+        {finalRender?.status === "cancelled" && (
+          <div className="rounded-xl bg-[#26231F] border border-[#3A3630] p-4 flex items-start gap-3 text-xs text-[#D8D1C6]">
+            <AlertTriangle className="w-4 h-4 text-[#F0A500] shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-bold text-[#F4EFE6]">
+                Offline {finalRender.resolution} render canceled
+              </div>
+              <div className="text-[#A8A095]">
+                You can restart the final render at any time.
+              </div>
             </div>
           </div>
         )}

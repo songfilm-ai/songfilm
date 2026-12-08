@@ -12,12 +12,15 @@ local fallback when running in Demo Mode. Strictly scoped to music video creatio
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import re
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
+import mvdirector.llm.base as _mvd_llm_base
 from fastapi import HTTPException, status
 from mvdirector import media
 from mvdirector.errors import LLMQuotaError, MVDError, ProjectLocked
@@ -228,6 +231,86 @@ def _safe_asset_path(project: Project, relative: str | None) -> Path | None:
     except (MVDError, ValueError, OSError):
         return None
     return resolved if resolved.is_file() else None
+
+
+def _make_image_block(
+    image: Any,
+    *,
+    cacheable: bool = False,
+    detail: Literal["auto", "low", "high"] = "auto",
+) -> ContentBlock:
+    """Call ``image_block`` while staying compatible with single-arg test mocks."""
+    fn = image_block
+    params: Mapping[str, inspect.Parameter] = {}
+    with contextlib.suppress(TypeError, ValueError):
+        params = inspect.signature(fn).parameters
+    accepts_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if cacheable and (accepts_varkw or "cacheable" in params):
+        kwargs["cacheable"] = True
+    if detail != "auto" and (accepts_varkw or "detail" in params):
+        kwargs["detail"] = detail
+    block = fn(image, **kwargs)
+    if isinstance(block, dict):
+        if cacheable and "cacheable" not in block:
+            block = {**block, "cacheable": True}
+        if detail != "auto" and "detail" not in block:
+            block = {**block, "detail": detail}
+    return block
+
+
+def _make_text_block(text: str, *, cacheable: bool = False) -> ContentBlock:
+    """Call ``text_block`` while staying compatible with older single-arg signatures."""
+    fn = text_block
+    params: Mapping[str, inspect.Parameter] = {}
+    with contextlib.suppress(TypeError, ValueError):
+        params = inspect.signature(fn).parameters
+    accepts_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if cacheable and (accepts_varkw or "cacheable" in params):
+        kwargs["cacheable"] = True
+    block = fn(text, **kwargs)
+    if isinstance(block, dict) and cacheable and "cacheable" not in block:
+        block = {**block, "cacheable": True}
+    return block
+
+
+def _call_complete_json(
+    llm_client: Any,
+    *,
+    system: str,
+    content: list[ContentBlock],
+    schema: Any,
+    cache_system: bool = False,
+) -> Any:
+    """Dispatch through ``mvdirector.llm.base.call_complete_json`` with legacy fallback."""
+    helper = getattr(_mvd_llm_base, "call_complete_json", None)
+    if callable(helper):
+        return helper(
+            llm_client,
+            system=system,
+            content=content,
+            schema=schema,
+            cache_system=cache_system,
+        )
+    complete_fn = llm_client.complete_json
+    params: Mapping[str, inspect.Parameter] = {}
+    with contextlib.suppress(TypeError, ValueError):
+        params = inspect.signature(complete_fn).parameters
+    accepts_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    accepts_cache_system = accepts_varkw or "cache_system" in params
+    cleaned_content: list[ContentBlock] = (
+        content
+        if accepts_cache_system
+        else [
+            {k: v for k, v in b.items() if k not in ("cacheable", "detail")}
+            if isinstance(b, dict)
+            else b
+            for b in content
+        ]
+    )
+    extra: dict[str, Any] = {"cache_system": cache_system} if accepts_cache_system else {}
+    return complete_fn(system=system, content=cleaned_content, schema=schema, **extra)
 
 
 class _LLMFixSchema(BaseModel):
@@ -456,15 +539,24 @@ def _build_content_blocks(
         elif manifest.character.appearance:
             lead_name = manifest.character.name or "Lead"
             context_lines.append(f"PERFORMER ({lead_name}): {manifest.character.appearance}")
-        # Keep the project-wide shot overview immutable across remediation status transitions
-        # so the leading prefix before FOCUSED SHOT SPECIFICATION stays prompt-cacheable.
-        # Live STILL STATE / VIDEO STATE for the focused shot is emitted below the marker.
+        # Keep the shot overview focused on the immediate window around the focused shot
+        # (and immutable across remediation status transitions) so prefix tokens stay small
+        # and prompt-cacheable. Live STILL STATE / VIDEO STATE is emitted below the marker.
+        if shot is not None:
+            shot_idx = next((i for i, s in enumerate(manifest.shots) if s.id == shot.id), None)
+            overview_shots = (
+                manifest.shots[max(0, shot_idx - 2) : shot_idx + 3]
+                if shot_idx is not None
+                else manifest.shots[:30]
+            )
+        else:
+            overview_shots = manifest.shots[:30]
         shot_overview = "\n".join(
             f"- {s.id} ({s.start:.1f}s-{s.end:.1f}s) [{s.section or s.chapter_id or 'n/a'}] "
             f"type={s.type.value} framing={s.framing.value} set={s.setting!r} "
             f"singers={s.singers or ([s.character] if s.character else [])} "
             f"lyrics={s.lyrics or '(instrumental)'!r}"
-            for s in manifest.shots[:30]
+            for s in overview_shots
         )
         context_lines.append(f"SHOT LIST OVERVIEW:\n{shot_overview}")
 
@@ -515,13 +607,19 @@ def _build_content_blocks(
         context_lines.append(_summarize_asset_state("STILL STATE", shot.still))
         context_lines.append(_summarize_asset_state("VIDEO STATE", shot.video))
 
-    blocks.append(text_block("\n".join(context_lines)))
+    blocks.append(_make_text_block("\n".join(context_lines), cacheable=True))
 
     if inspect_media and shot is not None and manifest is not None:
         attached_paths: set[Path] = set()
         attached_images = 0
 
-        def _attach_image(label: str, rel_path: str | None) -> bool:
+        def _attach_image(
+            label: str,
+            rel_path: str | None,
+            *,
+            cacheable: bool = False,
+            detail: Literal["auto", "low", "high"] = "auto",
+        ) -> bool:
             nonlocal attached_images
             if attached_images >= _MAX_ATTACHED_IMAGES:
                 return False
@@ -529,12 +627,12 @@ def _build_content_blocks(
             if resolved is None or resolved in attached_paths:
                 return False
             try:
-                img_block = image_block(resolved)
+                img_block = _make_image_block(resolved, cacheable=cacheable, detail=detail)
             except (OSError, ValueError, MVDError):
                 return False
             attached_paths.add(resolved)
             attached_images += 1
-            blocks.append(text_block(label))
+            blocks.append(_make_text_block(label, cacheable=cacheable))
             blocks.append(img_block)
             return True
 
@@ -560,6 +658,7 @@ def _build_content_blocks(
                     if _attach_image(
                         f"LOCKED CHARACTER REFERENCE SHEET FOR {char_tag}{wardrobe_tag}:",
                         ref_rel,
+                        cacheable=True,
                     ):
                         sheets_attached += 1
                         break
@@ -578,6 +677,7 @@ def _build_content_blocks(
                     if _attach_image(
                         f"LOCKED SET PLATE FOR '{set_design.name}'{angle_tag}:",
                         plate_rel,
+                        cacheable=True,
                     ):
                         break
 
@@ -586,6 +686,7 @@ def _build_content_blocks(
             _attach_image(
                 f"GENERATED STILL IMAGE FOR {shot.id} (attempt #{still_attempt.number}):",
                 still_attempt.path,
+                cacheable=True,
             )
 
         video_attempt = _latest_attempt(shot.video)
@@ -598,10 +699,11 @@ def _build_content_blocks(
                         remaining = min(3, _MAX_ATTACHED_IMAGES - attached_images)
                         step = max(1, len(frames) // max(1, remaining))
                         sampled = frames[::step][:remaining]
+                        frame_detail: Literal["auto", "low"] = "low" if len(sampled) > 1 else "auto"
                         frame_blocks: list[ContentBlock] = []
                         for frame in sampled:
                             try:
-                                frame_blocks.append(image_block(frame))
+                                frame_blocks.append(_make_image_block(frame, detail=frame_detail))
                             except (OSError, ValueError, MVDError):
                                 continue
                         if frame_blocks:
@@ -1617,6 +1719,7 @@ def chat_with_co_director(
                 else:
                     llm_client = build_llm(scoped.config.llm)
                 if llm_client is not None:
+                    service._release_local_comfy_for_llm(scoped)
                     blocks = _build_content_blocks(
                         project=scoped,
                         manifest=manifest,
@@ -1625,10 +1728,12 @@ def chat_with_co_director(
                         user_message=req.message,
                         inspect_media=req.inspect_media,
                     )
-                    llm_reply = llm_client.complete_json(
+                    llm_reply = _call_complete_json(
+                        llm_client,
                         system=_CO_DIRECTOR_SYSTEM,
                         content=blocks,
                         schema=_LLMCoDirectorReply,
+                        cache_system=True,
                     )
             except LLMQuotaError as exc:
                 log.warning(

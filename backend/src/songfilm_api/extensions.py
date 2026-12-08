@@ -321,6 +321,12 @@ class JobRunner(Protocol):
         ctx: RequestContext,
     ) -> None: ...
 
+    def cancel_final_render(
+        self,
+        project_id: str,
+        ctx: RequestContext,
+    ) -> bool: ...
+
 
 @runtime_checkable
 class EventPublisher(Protocol):
@@ -928,6 +934,35 @@ class DefaultComfyProviderResolver:
 class ThreadJobRunner:
     """Runs offline final renders in a local daemon thread, propagating :class:`RequestContext`."""
 
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancel_events: dict[tuple[str, str], threading.Event] = {}
+        self._active_workers: dict[tuple[str, str], threading.Thread] = {}
+
+    def current_cancel_event(self, project_id: str, ctx: RequestContext) -> threading.Event | None:
+        with self._lock:
+            return self._cancel_events.get((ctx.tenant_id, project_id))
+
+    def is_final_render_active(self, project_id: str, ctx: RequestContext) -> bool:
+        key = (ctx.tenant_id, project_id)
+        with self._lock:
+            worker = self._active_workers.get(key)
+            if worker is None:
+                return False
+            is_alive = getattr(worker, "is_alive", None)
+            if callable(is_alive) and is_alive():
+                return True
+            self._active_workers.pop(key, None)
+            return False
+
+    def cancel_final_render(self, project_id: str, ctx: RequestContext) -> bool:
+        with self._lock:
+            ev = self._cancel_events.get((ctx.tenant_id, project_id))
+            if ev is None:
+                return False
+            ev.set()
+            return True
+
     def submit_final_render(
         self,
         project_id: str,
@@ -936,11 +971,20 @@ class ThreadJobRunner:
         ctx: RequestContext,
     ) -> None:
         del job
+        key = (ctx.tenant_id, project_id)
+        cancel_event = threading.Event()
         copied_ctx = contextvars.copy_context()
 
         def _run() -> None:
-            with use_request_context(ctx):
-                target()
+            try:
+                with use_request_context(ctx):
+                    target()
+            finally:
+                with self._lock:
+                    if self._cancel_events.get(key) is cancel_event:
+                        self._cancel_events.pop(key, None)
+                    if self._active_workers.get(key) is worker:
+                        self._active_workers.pop(key, None)
 
         worker = threading.Thread(
             target=copied_ctx.run,
@@ -948,7 +992,18 @@ class ThreadJobRunner:
             daemon=True,
             name=f"songfilm-final-render-{project_id}",
         )
-        worker.start()
+        with self._lock:
+            self._cancel_events[key] = cancel_event
+            self._active_workers[key] = worker
+        try:
+            worker.start()
+        except Exception:
+            with self._lock:
+                if self._cancel_events.get(key) is cancel_event:
+                    self._cancel_events.pop(key, None)
+                if self._active_workers.get(key) is worker:
+                    self._active_workers.pop(key, None)
+            raise
 
 
 class NoOpEventPublisher:

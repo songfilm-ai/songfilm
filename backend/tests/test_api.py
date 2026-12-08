@@ -1683,17 +1683,31 @@ def test_style_references_live_vision_llm_synthesis_and_fallback(
     assert notes_cached == notes
     assert len(captured_blocks) == 1
 
-    # If the vision LLM fails on changed guidance, fall back cleanly to local analysis
+    # Editing music_style / director_guidance text alone hits the img_fp cache (no LLM call)
+    notes_text_edited = style_refs.synthesize_style_notes(
+        project,
+        demo_mode=False,
+        music_style="Atmospheric acoustic folk",
+        director_guidance="Updated director guidance text",
+        use_llm=True,
+    )
+    assert notes_text_edited == notes
+    assert len(captured_blocks) == 1
+
+    # If the vision LLM fails after cache invalidation (e.g. image description change),
+    # fall back cleanly to local analysis.
     class _FailingLLM:
         def complete_json(self, **kwargs: Any) -> Any:
             raise LLMError("model does not support images")
 
+    first_ref = Path(style_refs.list_style_references(project)[0]).name
+    style_refs.update_style_reference_description(project, first_ref, "Neon night street")
     monkeypatch.setattr(style_refs, "build_llm", lambda _cfg: _FailingLLM())
     fallback_notes = style_refs.synthesize_style_notes(
         project,
         demo_mode=False,
         music_style="Dark synthwave",
-        director_guidance="Changed guidance to bypass cache",
+        director_guidance="Slow pushing dolly shots",
         use_llm=True,
     )
     assert "2 uploaded style reference images" in fallback_notes

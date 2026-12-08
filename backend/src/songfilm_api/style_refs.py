@@ -598,20 +598,13 @@ def synthesize_style_notes(
     )
 
     cached = _load_cache(project)
-    if cached is not None:
-        if (
-            wants_llm
-            and cached.get("mode") == "llm"
-            and cached.get("full_fingerprint") == full_fp
-            and isinstance(cached.get("notes"), str)
-        ):
-            return cached["notes"]
-        if (
-            not wants_llm
-            and cached.get("image_fingerprint") == img_fp
-            and isinstance(cached.get("notes"), str)
-        ):
-            return cached["notes"]
+    if (
+        cached is not None
+        and cached.get("image_fingerprint") == img_fp
+        and isinstance(cached.get("notes"), str)
+        and (not wants_llm or cached.get("mode") == "llm")
+    ):
+        return cached["notes"]
 
     if wants_llm:
         llm_notes = _analyze_images_with_llm(

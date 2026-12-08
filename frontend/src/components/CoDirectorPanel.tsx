@@ -31,6 +31,7 @@ import {
 import { SimpleMarkdown } from "./SimpleMarkdown";
 import { friendlyName, shotLabel } from "../lib/friendlyLabels";
 import { appendVisualBibleRule, hasVisualBibleRule } from "../lib/visualBibleRules";
+import { buildShotInspectionKey, resolveInspectMedia } from "../lib/coDirectorMedia";
 
 interface CoDirectorPanelProps {
   project: ProjectDetail;
@@ -83,6 +84,8 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [autoApply, setAutoApply] = useState(false);
+  const [attachFrames, setAttachFrames] = useState(false);
+  const [inspectedMediaKeys, setInspectedMediaKeys] = useState<Record<string, boolean>>({});
   const [sending, setSending] = useState(false);
   const [applyingMsgId, setApplyingMsgId] = useState<string | null>(null);
   const [appliedFixIds, setAppliedFixIds] = useState<Record<string, boolean>>({});
@@ -92,6 +95,8 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
   const [savedRuleMsgIds, setSavedRuleMsgIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const activeProjectIdRef = useRef<string>(project.id);
+  activeProjectIdRef.current = project.id;
 
   const existingBibleRules = project.manifest?.visual_bible.rules || [];
 
@@ -106,8 +111,19 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
 
   const stillAttempt = activeShot ? getActiveAttempt(activeShot.still) : null;
   const videoAttempt = activeShot ? getActiveAttempt(activeShot.video) : null;
+  const currentInspectionKey = buildShotInspectionKey(
+    activeShotId,
+    stillAttempt?.number,
+    videoAttempt?.number
+  );
 
   useEffect(() => {
+    setInspectedMediaKeys({});
+    setSending(false);
+    setApplyingMsgId(null);
+    setRepairingMsgId(null);
+    setSavingRuleMsgId(null);
+    setError(null);
     let canceled = false;
     api
       .listAssistantMessages(project.id)
@@ -150,27 +166,44 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
     setMessages((prev) => [...prev, optimisticUserMsg]);
     setSending(true);
 
+    const targetProjectId = project.id;
+    const shouldInspectMedia = resolveInspectMedia({
+      attachFrames,
+      message: promptText,
+      inspectionKey: currentInspectionKey,
+      inspectedKeys: inspectedMediaKeys,
+    });
+
     try {
-      const res = await api.chatWithAssistant(project.id, {
+      const res = await api.chatWithAssistant(targetProjectId, {
         message: promptText,
         shot_id: activeShotId,
-        inspect_media: true,
+        inspect_media: shouldInspectMedia,
         auto_apply: autoApply,
       });
-      const refreshed = await api.listAssistantMessages(project.id);
+      if (activeProjectIdRef.current !== targetProjectId) return;
+      if (shouldInspectMedia && currentInspectionKey && res.on_topic) {
+        setInspectedMediaKeys((prev) => ({ ...prev, [currentInspectionKey]: true }));
+      }
+      const refreshed = await api.listAssistantMessages(targetProjectId);
+      if (activeProjectIdRef.current !== targetProjectId) return;
       setMessages(refreshed);
       if (res.applied && res.message.id) {
         setAppliedFixIds((prev) => ({ ...prev, [res.message.id]: true }));
       }
       onProjectUpdated(res.project);
     } catch (err) {
-      setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
-      if (!textOverride) {
-        setInput(promptText);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
+        if (!textOverride) {
+          setInput(promptText);
+        }
+        setError(err instanceof Error ? err.message : "Failed to contact AI Co-Director");
       }
-      setError(err instanceof Error ? err.message : "Failed to contact AI Co-Director");
     } finally {
-      setSending(false);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setSending(false);
+      }
     }
   };
 
@@ -179,11 +212,12 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
     fix: SuggestedShotFix,
     regenerateTarget?: "still" | "video" | "prompt_only"
   ) => {
+    const targetProjectId = project.id;
     setError(null);
     setApplyingMsgId(msgId);
     try {
       const targetAsset = regenerateTarget || "prompt_only";
-      const updated = await api.applyAssistantFix(project.id, {
+      const updated = await api.applyAssistantFix(targetProjectId, {
         shot_id: fix.shot_id,
         still_prompt: fix.still_prompt,
         motion_prompt: fix.motion_prompt,
@@ -194,28 +228,39 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
         regenerate_now: targetAsset === "still" || targetAsset === "video",
         rationale: fix.rationale,
       });
+      if (activeProjectIdRef.current !== targetProjectId) return;
       setAppliedFixIds((prev) => ({ ...prev, [msgId]: true }));
       onProjectUpdated(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to apply prompt fix");
+      if (activeProjectIdRef.current === targetProjectId) {
+        setError(err instanceof Error ? err.message : "Failed to apply prompt fix");
+      }
     } finally {
-      setApplyingMsgId(null);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setApplyingMsgId(null);
+      }
     }
   };
 
   const handleRepairStill = async (msgId: string, fix: SuggestedShotFix) => {
     const instruction = fix.repair_instruction?.trim();
     if (!instruction) return;
+    const targetProjectId = project.id;
     setError(null);
     setRepairingMsgId(msgId);
     try {
-      const updated = await api.repairStill(project.id, fix.shot_id, { instruction });
+      const updated = await api.repairStill(targetProjectId, fix.shot_id, { instruction });
+      if (activeProjectIdRef.current !== targetProjectId) return;
       setRepairedFixIds((prev) => ({ ...prev, [msgId]: true }));
       onProjectUpdated(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to edit frame in place");
+      if (activeProjectIdRef.current === targetProjectId) {
+        setError(err instanceof Error ? err.message : "Failed to edit frame in place");
+      }
     } finally {
-      setRepairingMsgId(null);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setRepairingMsgId(null);
+      }
     }
   };
 
@@ -236,28 +281,39 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
       setError("Suggested Visual Bible rule is empty or invalid.");
       return;
     }
+    const targetProjectId = project.id;
     setSavingRuleMsgId(msgId);
     try {
-      const updated = await api.updateBible(project.id, { rules });
+      const updated = await api.updateBible(targetProjectId, { rules });
+      if (activeProjectIdRef.current !== targetProjectId) return;
       setSavedRuleMsgIds((prev) => ({ ...prev, [msgId]: true }));
       onProjectUpdated(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save Visual Bible rule");
+      if (activeProjectIdRef.current === targetProjectId) {
+        setError(err instanceof Error ? err.message : "Failed to save Visual Bible rule");
+      }
     } finally {
-      setSavingRuleMsgId(null);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setSavingRuleMsgId(null);
+      }
     }
   };
 
   const handleClearHistory = async () => {
+    const targetProjectId = project.id;
     setError(null);
     try {
-      await api.clearAssistantMessages(project.id);
+      await api.clearAssistantMessages(targetProjectId);
+      if (activeProjectIdRef.current !== targetProjectId) return;
       setMessages([]);
+      setInspectedMediaKeys({});
       setAppliedFixIds({});
       setRepairedFixIds({});
       setSavedRuleMsgIds({});
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not clear chat history");
+      if (activeProjectIdRef.current === targetProjectId) {
+        setError(err instanceof Error ? err.message : "Could not clear chat history");
+      }
     }
   };
 
@@ -689,16 +745,27 @@ export const CoDirectorPanel: React.FC<CoDirectorPanelProps> = ({
           embedded ? "p-3" : "p-3.5"
         } border-t border-[#2E2B26] bg-[#12110F]/80 space-y-2 shrink-0`}
       >
-        <div className="flex items-center justify-between">
-          <label className="flex items-center gap-1.5 text-[11px] text-[#A8A095] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoApply}
-              onChange={(e) => setAutoApply(e.target.checked)}
-              className="rounded border-[#3A3630] bg-[#171613] accent-[#F26430]"
-            />
-            Apply suggested fixes automatically
-          </label>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <label className="flex items-center gap-1.5 text-[11px] text-[#A8A095] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={attachFrames}
+                onChange={(e) => setAttachFrames(e.target.checked)}
+                className="rounded border-[#3A3630] bg-[#171613] accent-[#F26430]"
+              />
+              Attach frames
+            </label>
+            <label className="flex items-center gap-1.5 text-[11px] text-[#A8A095] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoApply}
+                onChange={(e) => setAutoApply(e.target.checked)}
+                className="rounded border-[#3A3630] bg-[#171613] accent-[#F26430]"
+              />
+              Apply suggested fixes automatically
+            </label>
+          </div>
 
           <button
             type="button"

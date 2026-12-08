@@ -1174,6 +1174,15 @@ export const api = {
     });
   },
 
+  cancelFinalRender(projectId: string): Promise<ProjectDetail> {
+    return request<ProjectDetail>(
+      `/api/projects/${encodeURIComponent(projectId)}/final-render/cancel`,
+      {
+        method: "POST",
+      }
+    );
+  },
+
   // Shorts / Reels Generator
   getShorts(projectId: string): Promise<ShortsState> {
     return request<ShortsState>(`/api/projects/${encodeURIComponent(projectId)}/shorts`);

@@ -846,7 +846,7 @@ class AssembleRequest(StrictSchema):
 
 
 FinalRenderResolution = Literal["720p", "1080p"]
-FinalRenderStatus = Literal["queued", "running", "completed", "failed"]
+FinalRenderStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 
 
 class StartFinalRenderRequest(StrictSchema):
@@ -861,6 +861,7 @@ class StartFinalRenderRequest(StrictSchema):
 
 
 class FinalRenderJob(BaseModel):
+    run_id: str | None = None
     status: FinalRenderStatus
     resolution: FinalRenderResolution
     width: int
@@ -940,7 +941,7 @@ class SuggestedShotFix(BaseModel):
 class AssistantChatRequest(StrictSchema):
     message: str = Field(min_length=1, max_length=4000)
     shot_id: str | None = Field(default=None, max_length=64)
-    inspect_media: bool = True
+    inspect_media: bool = False
     auto_apply: bool = False
 
 
@@ -1187,6 +1188,9 @@ class PipelineSettings(BaseModel):
     opening_extra_attempts: int = Field(default=2, ge=0, le=20)
     keep_still_on_video_fail: bool = True
     max_still_restarts: int = Field(default=1, ge=0, le=10)
+    max_gpu_seconds_per_run: float | None = Field(
+        default=None, gt=0.0, le=86400.0, allow_inf_nan=False
+    )
     in_place_repair: bool = False
     lipsync_fallback_mode: LipsyncFallbackMode = "performance"
     smart_cutaway_rescue: bool = False
@@ -1282,6 +1286,9 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     opening_extra_attempts: int | None = Field(default=None, ge=0, le=20)
     keep_still_on_video_fail: bool | None = None
     max_still_restarts: int | None = Field(default=None, ge=0, le=10)
+    max_gpu_seconds_per_run: float | None = Field(
+        default=None, gt=0.0, le=86400.0, allow_inf_nan=False
+    )
     in_place_repair: bool | None = None
     lipsync_fallback_mode: LipsyncFallbackMode | None = None
     smart_cutaway_rescue: bool | None = None
@@ -1328,6 +1335,7 @@ class UpdatePipelineSettingsRequest(StrictSchema):
         "opening_threshold_margin",
         "opening_extra_attempts",
         "max_still_restarts",
+        "max_gpu_seconds_per_run",
         "audio_vae_offset_seconds",
         "lipsync_min_confidence",
         "desync_face_fraction_min",
