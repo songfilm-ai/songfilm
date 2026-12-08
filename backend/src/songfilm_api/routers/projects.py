@@ -26,7 +26,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from mvdirector.models import ProjectMode, normalize_exclusions
+from mvdirector.models import ProjectMode, VideoStyle, normalize_exclusions
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from songfilm_api import assistant, service
@@ -335,6 +335,7 @@ def upload_inputs(
     exclusions: list[str] | None = Form(default=None),
     do_not_show: list[str] | None = Form(default=None),
     mode: ProjectMode | None = Form(default=None),
+    video_style: VideoStyle | None = Form(default=None),
 ) -> ProjectDetail:
     parsed_exclusions = _parse_form_exclusions(exclusions, do_not_show)
     return service.upload_project_inputs(
@@ -352,6 +353,7 @@ def upload_inputs(
         exclusions=parsed_exclusions,
         style_reference_files=style_references,
         mode=mode,
+        video_style=video_style,
     )
 
 
@@ -467,6 +469,7 @@ def update_text_inputs(project_id: str, req: UpdateTextInputsRequest) -> Project
         mode=req.mode,
         auto_tune=req.auto_tune,
         mix_config=req.mix_config,
+        video_style=req.video_style,
     )
 
 
@@ -483,6 +486,7 @@ def patch_inputs(project_id: str, req: PatchInputsRequest) -> ProjectDetail:
         mode=req.mode,
         auto_tune=req.auto_tune,
         mix_config=req.mix_config,
+        video_style=req.video_style,
     )
 
 
