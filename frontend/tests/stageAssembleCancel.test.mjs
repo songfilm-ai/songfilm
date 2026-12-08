@@ -37,7 +37,8 @@ test("api.cancelFinalRender posts to /final-render/cancel", () => {
 
 test("StageAssemble renders Cancel Final Render button when rendering and preserves strip_metadata default", () => {
   assert.match(STAGE_ASSEMBLE_SRC, /const \[cancellingFinal,\s*setCancellingFinal\]\s*=\s*useState\(false\)/);
-  assert.match(STAGE_ASSEMBLE_SRC, /api\.cancelFinalRender\(project\.id\)/);
+  assert.match(STAGE_ASSEMBLE_SRC, /api\.cancelFinalRender\(targetProjectId\)/);
+  assert.match(STAGE_ASSEMBLE_SRC, /activeProjectIdRef\.current\s*!==\s*targetProjectId/);
   assert.match(STAGE_ASSEMBLE_SRC, /\{isFinalRendering\s*&&\s*\(/);
   assert.match(STAGE_ASSEMBLE_SRC, /disabled=\{cancellingFinal\}/);
   assert.match(STAGE_ASSEMBLE_SRC, /Cancel Final Render/);

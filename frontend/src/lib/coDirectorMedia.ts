@@ -5,7 +5,7 @@
 const VISUAL_DIAGNOSTIC_PATTERNS: readonly RegExp[] = [
   /^\s*(?:audit|inspect|diagnose|check)\b/i,
   /\b(?:audit|inspect|diagnose)\s+(?:this|the)\s+(?:shot|scene|clip|still|frame|frames|picture|image|video)\b/i,
-  /\bdescribe\s+(?:how\s+)?(?:this|the)\s+(?:shot|scene|clip|still|frame|frames|picture|image|video)\b/i,
+  /\bdescribe\s+(?:how\s+)?(?:(?:this|the)\s+(?:shot|scene|clip|still|frame|frames|picture|image|video)|(?:this|it)\s+looks)\b/i,
   /\bwhat(?:'s|\s+is|\s+looks)\s+(?:wrong|off|weird|broken|bad|happening)\b/i,
   /\bwhy\s+does\s+(?:this|the|it)(?:\s+(?:shot|scene|clip|still|frame|picture|image|video|face|skin|lighting|mouth))?\s+look\b/i,
   /\bcheck\s+(?:the\s+)?(?:frames?|still|clip|image|picture|visuals?|continuity|hands|fingers|teeth|eyelines?|skin|shadows?|lipsync|lip-sync|artifacts?|tells)\b/i,
@@ -64,6 +64,7 @@ export function resolveInspectMedia({
   const alreadyInspected =
     inspectedKeys instanceof Set
       ? inspectedKeys.has(inspectionKey)
-      : Boolean((inspectedKeys as Readonly<Record<string, boolean>>)[inspectionKey]);
+      : Object.prototype.hasOwnProperty.call(inspectedKeys, inspectionKey) &&
+        Boolean((inspectedKeys as Readonly<Record<string, boolean>>)[inspectionKey]);
   return !alreadyInspected;
 }

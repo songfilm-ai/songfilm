@@ -20,11 +20,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
+import mvdirector.llm.base as _mvd_llm_base
 from fastapi import HTTPException, status
 from mvdirector import media
 from mvdirector.errors import LLMQuotaError, MVDError, ProjectLocked
 from mvdirector.llm import ContentBlock, build_llm, image_block, text_block
-from mvdirector.llm.base import call_complete_json
 from mvdirector.models import (
     AssetState,
     Attempt,
@@ -257,6 +257,60 @@ def _make_image_block(
         if detail != "auto" and "detail" not in block:
             block = {**block, "detail": detail}
     return block
+
+
+def _make_text_block(text: str, *, cacheable: bool = False) -> ContentBlock:
+    """Call ``text_block`` while staying compatible with older single-arg signatures."""
+    fn = text_block
+    params: Mapping[str, inspect.Parameter] = {}
+    with contextlib.suppress(TypeError, ValueError):
+        params = inspect.signature(fn).parameters
+    accepts_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if cacheable and (accepts_varkw or "cacheable" in params):
+        kwargs["cacheable"] = True
+    block = fn(text, **kwargs)
+    if isinstance(block, dict) and cacheable and "cacheable" not in block:
+        block = {**block, "cacheable": True}
+    return block
+
+
+def _call_complete_json(
+    llm_client: Any,
+    *,
+    system: str,
+    content: list[ContentBlock],
+    schema: Any,
+    cache_system: bool = False,
+) -> Any:
+    """Dispatch through ``mvdirector.llm.base.call_complete_json`` with legacy fallback."""
+    helper = getattr(_mvd_llm_base, "call_complete_json", None)
+    if callable(helper):
+        return helper(
+            llm_client,
+            system=system,
+            content=content,
+            schema=schema,
+            cache_system=cache_system,
+        )
+    complete_fn = llm_client.complete_json
+    params: Mapping[str, inspect.Parameter] = {}
+    with contextlib.suppress(TypeError, ValueError):
+        params = inspect.signature(complete_fn).parameters
+    accepts_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    accepts_cache_system = accepts_varkw or "cache_system" in params
+    cleaned_content: list[ContentBlock] = (
+        content
+        if accepts_cache_system
+        else [
+            {k: v for k, v in b.items() if k not in ("cacheable", "detail")}
+            if isinstance(b, dict)
+            else b
+            for b in content
+        ]
+    )
+    extra: dict[str, Any] = {"cache_system": cache_system} if accepts_cache_system else {}
+    return complete_fn(system=system, content=cleaned_content, schema=schema, **extra)
 
 
 class _LLMFixSchema(BaseModel):
@@ -553,7 +607,7 @@ def _build_content_blocks(
         context_lines.append(_summarize_asset_state("STILL STATE", shot.still))
         context_lines.append(_summarize_asset_state("VIDEO STATE", shot.video))
 
-    blocks.append(text_block("\n".join(context_lines), cacheable=True))
+    blocks.append(_make_text_block("\n".join(context_lines), cacheable=True))
 
     if inspect_media and shot is not None and manifest is not None:
         attached_paths: set[Path] = set()
@@ -578,7 +632,7 @@ def _build_content_blocks(
                 return False
             attached_paths.add(resolved)
             attached_images += 1
-            blocks.append(text_block(label, cacheable=cacheable))
+            blocks.append(_make_text_block(label, cacheable=cacheable))
             blocks.append(img_block)
             return True
 
@@ -1665,6 +1719,7 @@ def chat_with_co_director(
                 else:
                     llm_client = build_llm(scoped.config.llm)
                 if llm_client is not None:
+                    service._release_local_comfy_for_llm(scoped)
                     blocks = _build_content_blocks(
                         project=scoped,
                         manifest=manifest,
@@ -1673,7 +1728,7 @@ def chat_with_co_director(
                         user_message=req.message,
                         inspect_media=req.inspect_media,
                     )
-                    llm_reply = call_complete_json(
+                    llm_reply = _call_complete_json(
                         llm_client,
                         system=_CO_DIRECTOR_SYSTEM,
                         content=blocks,

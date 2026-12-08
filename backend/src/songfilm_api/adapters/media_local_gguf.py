@@ -172,8 +172,9 @@ class LocalGgufComfyClient(ComfyClient):
                     "Reusing loaded local GGUF weights (%s); skipping redundant /free",
                     s.local_gguf_unet,
                 )
+        prompt_id = super().queue(patched, partial_execution_targets=partial_execution_targets)
         self._last_loaded_signature = sig
-        return super().queue(patched, partial_execution_targets=partial_execution_targets)
+        return prompt_id
 
 
 class LocalGgufComfyProvider:

@@ -170,8 +170,11 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
 
   useEffect(() => {
     setAssembling(false);
+    setStartingFinal(false);
     setCancellingFinal(false);
+    setCleaning(false);
     setError(null);
+    setCleanupError(null);
     setAudioQc(null);
     setFinishingSaved(false);
     setCleanupPlan(null);
@@ -319,34 +322,46 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   ]);
 
   const handleStartFinalRender = async () => {
+    const targetProjectId = project.id;
     setError(null);
     // Request desktop notification permission synchronously inside the user gesture
     // without blocking the render request (Firefox and ignored prompts can leave
     // Notification.requestPermission() pending indefinitely).
     void requestBrowserNotificationPermission().then((perm) => setNotifPermission(perm));
     const ok = await persistFinishingSettings();
-    if (!ok) return;
+    if (!ok || activeProjectIdRef.current !== targetProjectId) return;
     setStartingFinal(true);
     try {
-      const updated = await api.startFinalRender(project.id, resolution);
+      const updated = await api.startFinalRender(targetProjectId, resolution);
+      if (activeProjectIdRef.current !== targetProjectId) return;
       onUpdated(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to start offline final render");
+      if (activeProjectIdRef.current === targetProjectId) {
+        setError(err instanceof Error ? err.message : "Failed to start offline final render");
+      }
     } finally {
-      setStartingFinal(false);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setStartingFinal(false);
+      }
     }
   };
 
   const handleCancelFinalRender = async () => {
+    const targetProjectId = project.id;
     setError(null);
     setCancellingFinal(true);
     try {
-      const updated = await api.cancelFinalRender(project.id);
+      const updated = await api.cancelFinalRender(targetProjectId);
+      if (activeProjectIdRef.current !== targetProjectId) return;
       onUpdated(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to cancel final render");
+      if (activeProjectIdRef.current === targetProjectId) {
+        setError(err instanceof Error ? err.message : "Failed to cancel final render");
+      }
     } finally {
-      setCancellingFinal(false);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setCancellingFinal(false);
+      }
     }
   };
 
@@ -356,21 +371,27 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   };
 
   const handleCleanup = async (execute: boolean) => {
+    const targetProjectId = project.id;
     setError(null);
     setCleanupError(null);
     setCleaning(true);
     try {
       const retentionDays = cleanupRetentionDays ? Number(cleanupRetentionDays) : null;
       const plan = execute
-        ? await api.runCleanup(project.id, retentionDays)
-        : await api.previewCleanup(project.id, retentionDays);
+        ? await api.runCleanup(targetProjectId, retentionDays)
+        : await api.previewCleanup(targetProjectId, retentionDays);
+      if (activeProjectIdRef.current !== targetProjectId) return;
       setCleanupPlan(plan);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Cleanup failed";
-      setCleanupError(msg);
-      setError(msg);
+      if (activeProjectIdRef.current === targetProjectId) {
+        const msg = err instanceof Error ? err.message : "Cleanup failed";
+        setCleanupError(msg);
+        setError(msg);
+      }
     } finally {
-      setCleaning(false);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setCleaning(false);
+      }
     }
   };
 

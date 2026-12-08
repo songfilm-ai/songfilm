@@ -41,6 +41,8 @@ test("isVisualDiagnosticPrompt detects visual inspection intent without over-tri
   for (const diagnostic of [
     "Audit this clip for AI tells (teeth, eyelines, skin, hands, shadows)",
     "Describe how this shot looks right now and diagnose any visual or QC issues.",
+    "Describe how it looks and why the lighting feels flat.",
+    "Describe how this looks right now.",
     "What's wrong with this shot?",
     "Check the hands and lighting on this still.",
     "Look at this frame and tell me why the skin looks waxy.",
@@ -140,5 +142,31 @@ test("resolveInspectMedia attaches only on opt-in or first diagnostic inspection
       inspectedKeys: inspected,
     }),
     false
+  );
+
+  // Object.prototype property names must not be treated as already inspected
+  for (const protoKey of ["toString", "constructor", "valueOf", "__proto__"]) {
+    assert.equal(
+      resolveInspectMedia({
+        attachFrames: false,
+        message: "Audit this shot.",
+        inspectionKey: protoKey,
+        inspectedKeys: {},
+      }),
+      true,
+      `Expected protoKey ${protoKey} not to hit Object.prototype`
+    );
+  }
+});
+
+test("StagePrompts Re-plan passes force=true and CoDirectorPanel gates inspected key on on_topic", () => {
+  const stagePromptsSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/components/StagePrompts.tsx"),
+    "utf8"
+  );
+  assert.match(stagePromptsSrc, /api\.planProject\(targetProjectId,\s*true,/);
+  assert.match(
+    CO_DIRECTOR_SRC,
+    /if\s*\(shouldInspectMedia\s*&&\s*currentInspectionKey\s*&&\s*res\.on_topic\)/
   );
 });

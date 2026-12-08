@@ -15,12 +15,12 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from mvdirector.errors import ComfyCancelledError
 from mvdirector.models import AssetKind, AssetStatus
 
 from songfilm_api import service
 from songfilm_api.extensions import RequestContext, ThreadJobRunner, get_extensions, set_extensions
 from songfilm_api.schemas import FinalRenderJob
+from songfilm_api.service import ComfyCancelledError
 
 
 def _create_planned_project(
@@ -598,6 +598,16 @@ def test_max_gpu_seconds_per_run_settings_validation_and_propagation(
         )
         assert bad.status_code == 422, f"Expected 422 for {bad_val!r}, got {bad.status_code}"
 
+    from mvdirector.config import RetryConfig
+
+    if "max_gpu_seconds_per_run" not in RetryConfig.model_fields:
+        unsupported = client.patch(
+            f"/api/projects/{pid}/settings",
+            json={"max_gpu_seconds_per_run": 120.5},
+        )
+        assert unsupported.status_code == 400
+        return
+
     # Valid setting persists to project.config.retry.max_gpu_seconds_per_run
     ok = client.patch(
         f"/api/projects/{pid}/settings",
@@ -606,7 +616,7 @@ def test_max_gpu_seconds_per_run_settings_validation_and_propagation(
     assert ok.status_code == 200, ok.text
     assert ok.json()["pipeline_settings"]["max_gpu_seconds_per_run"] == 120.5
     reopened = service.open_project(pid)
-    assert reopened.config.retry.max_gpu_seconds_per_run == 120.5
+    assert getattr(reopened.config.retry, "max_gpu_seconds_per_run", None) == 120.5
 
     # Propagates into mvd_api.generate and mvd_api.upscale
     seen_gpu_budgets: list[tuple[str, Any]] = []
@@ -614,7 +624,10 @@ def test_max_gpu_seconds_per_run_settings_validation_and_propagation(
 
     def _spy_generate(proj: Any, kinds: Any, **kwargs: Any) -> Any:
         seen_gpu_budgets.append(("generate", kwargs.get("max_gpu_seconds")))
-        return real_generate(proj, kinds, **kwargs)
+        forwarded = {
+            k: v for k, v in kwargs.items() if service._mvd_target_accepts(real_generate, k)
+        }
+        return real_generate(proj, kinds, **forwarded)
 
     monkeypatch.setattr(service.mvd_api, "generate", _spy_generate)
     gen_res = client.post(
@@ -631,4 +644,4 @@ def test_max_gpu_seconds_per_run_settings_validation_and_propagation(
     )
     assert cleared.status_code == 200
     assert cleared.json()["pipeline_settings"]["max_gpu_seconds_per_run"] is None
-    assert service.open_project(pid).config.retry.max_gpu_seconds_per_run is None
+    assert getattr(service.open_project(pid).config.retry, "max_gpu_seconds_per_run", None) is None

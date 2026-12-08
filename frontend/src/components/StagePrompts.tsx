@@ -172,6 +172,16 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
 
   // The plan this draft was built from; sent with saves so a stale draft gets 409, not saved.
   const planIdRef = useRef<string | null>(project.plan_id ?? null);
+  const activeProjectIdRef = useRef<string>(project.id);
+  activeProjectIdRef.current = project.id;
+
+  useEffect(() => {
+    setReplanning(false);
+    setSaving(false);
+    setApproving(false);
+    setError(null);
+    setSavedNotice(null);
+  }, [project.id]);
 
   // Fresh server data (Co-Director replies, approvals, saves) must not wipe unsaved edits:
   // only fields the user has not touched adopt the new server value. A different plan
@@ -334,12 +344,14 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
     if (!window.confirm(warning)) {
       return;
     }
+    const targetProjectId = project.id;
     setError(null);
     setReplanning(true);
     try {
-      const replanned = await api.planProject(project.id, hasExistingWork, undefined, undefined, {
+      const replanned = await api.planProject(targetProjectId, true, undefined, undefined, {
         exclusions,
       });
+      if (activeProjectIdRef.current !== targetProjectId) return;
       // An explicit re-plan overwrites every edit (the user confirmed above): reseed the draft.
       planIdRef.current = replanned.plan_id ?? null;
       replaceDraft(
@@ -350,9 +362,13 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
       );
       onUpdated(replanned, false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to re-run planner");
+      if (activeProjectIdRef.current === targetProjectId) {
+        setError(err instanceof Error ? err.message : "Failed to re-run planner");
+      }
     } finally {
-      setReplanning(false);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setReplanning(false);
+      }
     }
   };
 

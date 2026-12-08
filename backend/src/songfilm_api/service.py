@@ -29,7 +29,7 @@ import urllib.parse
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from importlib import metadata as importlib_metadata
@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Generic, Literal, ParamSpec, TypeVar, cast, get_args
 
 import httpx
+import mvdirector.errors as _mvd_errors
 import soundfile as sf
 import yaml
 from fastapi import HTTPException, Response, UploadFile, status
@@ -72,15 +73,6 @@ from mvdirector.config import (
     merged_project_environ,
 )
 from mvdirector.errors import ConfigError, DependencyMissing, MVDError
-
-try:
-    from mvdirector.errors import ComfyCancelledError
-except ImportError:  # pragma: no cover - compatibility with older mvdirector
-
-    class ComfyCancelledError(MVDError):  # type: ignore[no-redef]
-        pass
-
-
 from mvdirector.generation import plates as mvd_plates
 from mvdirector.generation import reference as mvd_reference
 from mvdirector.generation.runner import RunEvent, load_templates
@@ -220,6 +212,15 @@ from songfilm_api.schemas import (
     validate_recolor_hex,
 )
 
+
+class _FallbackComfyCancelledError(MVDError):
+    pass
+
+
+ComfyCancelledError: type[MVDError] = getattr(
+    _mvd_errors, "ComfyCancelledError", _FallbackComfyCancelledError
+)
+
 FINAL_RENDER_DIMENSIONS: dict[FinalRenderResolution, tuple[int, int]] = {
     "720p": (1280, 720),
     "1080p": (1920, 1080),
@@ -292,6 +293,9 @@ _ACTIVE_RUN_LOCK = threading.Lock()
 _CURRENT_RUN_CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
     "_CURRENT_RUN_CANCEL", default=None
 )
+_CURRENT_RUN_CANCEL_KEY: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "_CURRENT_RUN_CANCEL_KEY", default=None
+)
 
 
 @dataclass
@@ -300,8 +304,13 @@ class _ActiveRunHandle:
     clients: dict[int, Any] = field(default_factory=dict)
 
 
-_ACTIVE_RUN_CANCELS: dict[str, _ActiveRunHandle] = {}
+_ACTIVE_RUN_CANCELS: dict[tuple[str, str], _ActiveRunHandle] = {}
 _FINAL_RENDER_LOCK = threading.Lock()
+
+
+def _active_run_key(project_id: str, ctx: RequestContext | None = None) -> tuple[str, str]:
+    resolved = ctx if ctx is not None else current_request_context()
+    return (resolved.tenant_id, project_id)
 
 
 @contextmanager
@@ -310,51 +319,56 @@ def _register_active_run_cancel(
     cancel_event: threading.Event | None = None,
 ) -> Iterator[threading.Event]:
     """Register a cooperative cancellation event for ``project_id`` while an active run executes."""
-    inherited = _CURRENT_RUN_CANCEL.get()
+    run_key = _active_run_key(project_id)
+    inherited = _CURRENT_RUN_CANCEL.get() if _CURRENT_RUN_CANCEL_KEY.get() == run_key else None
     ev = cancel_event if cancel_event is not None else (inherited or threading.Event())
     ev_key = id(ev)
     added = False
     with _ACTIVE_RUN_LOCK:
-        handle = _ACTIVE_RUN_CANCELS.setdefault(project_id, _ActiveRunHandle())
+        handle = _ACTIVE_RUN_CANCELS.setdefault(run_key, _ActiveRunHandle())
         if ev_key not in handle.cancel_events:
             handle.cancel_events[ev_key] = ev
             added = True
     token = _CURRENT_RUN_CANCEL.set(ev)
+    key_token = _CURRENT_RUN_CANCEL_KEY.set(run_key)
     try:
         yield ev
     finally:
+        _CURRENT_RUN_CANCEL_KEY.reset(key_token)
         _CURRENT_RUN_CANCEL.reset(token)
         if added:
             with _ACTIVE_RUN_LOCK:
-                existing = _ACTIVE_RUN_CANCELS.get(project_id)
+                existing = _ACTIVE_RUN_CANCELS.get(run_key)
                 if existing is not None:
                     existing.cancel_events.pop(ev_key, None)
                     if not existing.cancel_events and not existing.clients:
-                        _ACTIVE_RUN_CANCELS.pop(project_id, None)
+                        _ACTIVE_RUN_CANCELS.pop(run_key, None)
 
 
 @contextmanager
 def _track_leased_comfy_client(project_id: str, client: Any) -> Iterator[Any]:
     """Track an active leased ComfyUI client handle for ``project_id`` during its lease."""
+    run_key = _active_run_key(project_id)
     client_key = id(client)
     with _ACTIVE_RUN_LOCK:
-        handle = _ACTIVE_RUN_CANCELS.setdefault(project_id, _ActiveRunHandle())
+        handle = _ACTIVE_RUN_CANCELS.setdefault(run_key, _ActiveRunHandle())
         handle.clients[client_key] = client
     try:
         yield client
     finally:
         with _ACTIVE_RUN_LOCK:
-            existing = _ACTIVE_RUN_CANCELS.get(project_id)
+            existing = _ACTIVE_RUN_CANCELS.get(run_key)
             if existing is not None:
                 existing.clients.pop(client_key, None)
                 if not existing.cancel_events and not existing.clients:
-                    _ACTIVE_RUN_CANCELS.pop(project_id, None)
+                    _ACTIVE_RUN_CANCELS.pop(run_key, None)
 
 
 def _set_project_active_cancel_events(project_id: str) -> None:
     """Signal all active cooperative cancellation tokens registered for ``project_id``."""
+    run_key = _active_run_key(project_id)
     with _ACTIVE_RUN_LOCK:
-        handle = _ACTIVE_RUN_CANCELS.get(project_id)
+        handle = _ACTIVE_RUN_CANCELS.get(run_key)
         events = list(handle.cancel_events.values()) if handle is not None else []
     for ev in events:
         ev.set()
@@ -812,6 +826,8 @@ def _seed_studio_workflows(project_root: Path) -> None:
 
 _LOCAL_VRAM_STATE_LOCK = threading.Lock()
 _LOCAL_VRAM_OWNER: dict[str, str] = {}
+_ACTIVE_LOCAL_COMFY_LEASES: dict[str, int] = {}
+_LOCAL_LLM_DIRTY: set[str] = set()
 
 
 def _local_vram_key(base_url: str) -> str:
@@ -839,6 +855,10 @@ def _release_local_comfy_for_llm(project: Project) -> None:
         return
     key = _local_vram_key(project.config.comfy.base_url)
     with _LOCAL_VRAM_STATE_LOCK:
+        if _ACTIVE_LOCAL_COMFY_LEASES.get(key, 0) > 0:
+            _LOCAL_LLM_DIRTY.add(key)
+            return
+        _LOCAL_LLM_DIRTY.discard(key)
         if _LOCAL_VRAM_OWNER.get(key) != "comfy":
             _LOCAL_VRAM_OWNER[key] = "llm"
             return
@@ -868,25 +888,42 @@ class _ProgressTrackingComfyProvider:
     def lease(self, project: Project) -> Iterator[ComfyClient]:
         local_llm, llm_adapter = _uses_shared_local_vram(project)
         vram_key = _local_vram_key(project.config.comfy.base_url)
-        if local_llm and llm_adapter is not None:
-            with _LOCAL_VRAM_STATE_LOCK:
-                need_evict_llm = _LOCAL_VRAM_OWNER.get(vram_key) != "comfy"
+        need_evict_llm = False
+        with _LOCAL_VRAM_STATE_LOCK:
+            _ACTIVE_LOCAL_COMFY_LEASES[vram_key] = _ACTIVE_LOCAL_COMFY_LEASES.get(vram_key, 0) + 1
+            if local_llm and llm_adapter is not None:
+                need_evict_llm = (_LOCAL_VRAM_OWNER.get(vram_key) != "comfy") or (
+                    vram_key in _LOCAL_LLM_DIRTY
+                )
+                _LOCAL_LLM_DIRTY.discard(vram_key)
                 _LOCAL_VRAM_OWNER[vram_key] = "comfy"
-            if need_evict_llm:
+        try:
+            if need_evict_llm and llm_adapter is not None:
                 llm_adapter.prepare_for_media_run(base_url=project.config.llm.base_url)
-        with self._inner.lease(project) as client:
-            client.set_progress_callback(
-                lambda prog: _update_comfy_progress(self._project_id, prog)
-            )
-            with _track_leased_comfy_client(self._project_id, client):
-                try:
-                    yield client
-                finally:
-                    client.set_progress_callback(None)
-                    if local_llm and self._evict_on_exit:
-                        client.free_memory(unload_models=True, free_memory=True)
-                        with _LOCAL_VRAM_STATE_LOCK:
-                            _LOCAL_VRAM_OWNER[vram_key] = "llm"
+            with self._inner.lease(project) as client:
+                client.set_progress_callback(
+                    lambda prog: _update_comfy_progress(self._project_id, prog)
+                )
+                with _track_leased_comfy_client(self._project_id, client):
+                    try:
+                        yield client
+                    finally:
+                        client.set_progress_callback(None)
+                        if local_llm and self._evict_on_exit:
+                            should_evict = False
+                            with _LOCAL_VRAM_STATE_LOCK:
+                                if _ACTIVE_LOCAL_COMFY_LEASES.get(vram_key, 0) <= 1:
+                                    _LOCAL_VRAM_OWNER[vram_key] = "llm"
+                                    should_evict = True
+                            if should_evict:
+                                client.free_memory(unload_models=True, free_memory=True)
+        finally:
+            with _LOCAL_VRAM_STATE_LOCK:
+                rem = _ACTIVE_LOCAL_COMFY_LEASES.get(vram_key, 1) - 1
+                if rem <= 0:
+                    _ACTIVE_LOCAL_COMFY_LEASES.pop(vram_key, None)
+                else:
+                    _ACTIVE_LOCAL_COMFY_LEASES[vram_key] = rem
 
 
 def is_project_busy(project_id: str) -> bool:
@@ -2199,7 +2236,7 @@ def delete_project(project_id: str) -> None:
     with _LIVE_PROGRESS_LOCK:
         _LIVE_PROGRESS.pop(project_id, None)
     with _ACTIVE_RUN_LOCK:
-        _ACTIVE_RUN_CANCELS.pop(project_id, None)
+        _ACTIVE_RUN_CANCELS.pop(_active_run_key(project_id, ctx), None)
 
 
 _SAFE_BINDINGS_FILENAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,120}\.bindings\.json$")
@@ -4761,6 +4798,7 @@ def prepare_project_audio(
                     positional_count=2,
                 )
                 try:
+                    _release_local_comfy_for_llm(scoped)
                     prep_res = mvd_api.prepare(scoped, clean_mix_tmp, **prep_kwargs)
                 finally:
                     _restore_preserved_prepare_inputs(scoped, prep_plan)
@@ -5013,6 +5051,7 @@ def prepare_project_from_audio(
                             device=prep_cfg.prepare.stem_device,
                         ),
                     )
+                _release_local_comfy_for_llm(prep_project)
                 res = mvd_api.prepare(prep_project, **live_prep_kwargs)
                 if prep_plan.preserve_lyrics and prep_plan.preserve_style:
                     audio_intel = None
@@ -6007,11 +6046,42 @@ def _record_analysis_fingerprint(project: Project) -> None:
 _PLAN_FINGERPRINT_FILE = ".plan_fingerprint.json"
 
 
+def _json_safe_fingerprint_value(val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if hasattr(val, "value") and isinstance(val.value, (bool, int, float, str)):
+        return val.value
+    if isinstance(val, (list, tuple)):
+        return [_json_safe_fingerprint_value(item) for item in val]
+    if isinstance(val, Mapping):
+        return {
+            str(k): _json_safe_fingerprint_value(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+            if not callable(v)
+        }
+    return repr(type(val).__qualname__)
+
+
+def _manifest_sha256(project: Project) -> str | None:
+    manifest_path = project.manifest_path
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return None
+    try:
+        resolved = manifest_path.resolve()
+        if not resolved.is_relative_to(project.root.resolve()):
+            return None
+        return hashlib.sha256(resolved.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def _plan_fingerprint(
     project: Project,
     *,
     effective_style: VideoStyle,
     demo_mode: bool,
+    plan_kwargs: Mapping[str, Any] | None = None,
+    style_ref_notes: str = "",
 ) -> str:
     """Hash everything ``mvdirector.api.plan`` consumes so unchanged plans can be reused."""
     cfg = project.config
@@ -6052,6 +6122,16 @@ def _plan_fingerprint(
         except OSError:
             analysis_digest = None
 
+    serialized_kwargs = (
+        {
+            str(k): _json_safe_fingerprint_value(v)
+            for k, v in sorted(plan_kwargs.items(), key=lambda kv: str(kv[0]))
+            if k not in ("overwrite", "observer") and not callable(v)
+        }
+        if plan_kwargs
+        else {}
+    )
+    qc_llm_cfg = getattr(cfg.qc, "llm", None)
     payload: dict[str, Any] = {
         "mvdirector": _mvdirector_version(),
         "demo_mode": bool(demo_mode),
@@ -6064,11 +6144,23 @@ def _plan_fingerprint(
         "music": cfg.music.model_dump(mode="json"),
         "video": cfg.video.model_dump(mode="json"),
         "mix": cfg.mix.model_dump(mode="json"),
+        "retry": {
+            "max_attempts": cfg.retry.max_attempts,
+            "opening_extra_attempts": cfg.retry.opening_extra_attempts,
+        },
+        "plugins": {
+            "pacing": getattr(cfg.plugins, "pacing", None),
+        },
         "llm": {
             "enabled": cfg.llm.enabled,
             "provider": cfg.llm.provider,
             "model": cfg.llm.model,
+            "base_url": cfg.llm.base_url,
+            "shots_per_request": getattr(cfg.llm, "shots_per_request", None),
         },
+        "qc_llm": qc_llm_cfg.model_dump(mode="json") if qc_llm_cfg is not None else None,
+        "plan_kwargs": serialized_kwargs,
+        "style_ref_notes": style_ref_notes.strip(),
         "analysis": analysis_digest,
         "lyrics": _file_content_digest(cfg.inputs.lyrics),
         "style": _file_content_digest(cfg.inputs.style),
@@ -6082,6 +6174,8 @@ def _reusable_plan(
     *,
     effective_style: VideoStyle,
     demo_mode: bool,
+    plan_kwargs: Mapping[str, Any] | None = None,
+    style_ref_notes: str = "",
 ) -> bool:
     """True when ``manifest.json`` was produced from the current planning inputs and config."""
     if not project.state.has_manifest():
@@ -6092,11 +6186,24 @@ def _reusable_plan(
     try:
         if project.load_manifest() is None:
             return False
-        stored = json.loads(marker.read_text(encoding="utf-8")).get("fingerprint")
+        raw_marker = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(raw_marker, dict):
+            return False
+        stored = raw_marker.get("fingerprint")
+        stored_manifest_sha = raw_marker.get("manifest_sha256")
+        current_manifest_sha = _manifest_sha256(project)
+        if (
+            not isinstance(stored_manifest_sha, str)
+            or current_manifest_sha is None
+            or stored_manifest_sha != current_manifest_sha
+        ):
+            return False
         return isinstance(stored, str) and stored == _plan_fingerprint(
             project,
             effective_style=effective_style,
             demo_mode=demo_mode,
+            plan_kwargs=plan_kwargs,
+            style_ref_notes=style_ref_notes,
         )
     except (MVDError, OSError, ValueError, AttributeError):
         return False
@@ -6107,6 +6214,8 @@ def _record_plan_fingerprint(
     *,
     effective_style: VideoStyle,
     demo_mode: bool,
+    plan_kwargs: Mapping[str, Any] | None = None,
+    style_ref_notes: str = "",
 ) -> None:
     try:
         atomic_write(
@@ -6117,7 +6226,10 @@ def _record_plan_fingerprint(
                         project,
                         effective_style=effective_style,
                         demo_mode=demo_mode,
-                    )
+                        plan_kwargs=plan_kwargs,
+                        style_ref_notes=style_ref_notes,
+                    ),
+                    "manifest_sha256": _manifest_sha256(project),
                 },
                 indent=2,
             ),
@@ -6430,6 +6542,20 @@ def _run_plan_stages(
 
         # 2. Build the visual bible & shot/chapter manifest via mvdirector.api.plan
         demo_mode_flag = bool(meta["demo_mode"])
+        plan_kwargs = resolve_stage_kwargs(
+            "plan",
+            scoped,
+            op,
+            {
+                "overwrite": True,
+                "mode": scoped.config.mode,
+                "video_style": (
+                    effective_style if scoped.config.mode is ProjectMode.STANDARD else None
+                ),
+                "exclusions": scoped.config.inputs.exclusions or None,
+            },
+            target=mvd_api.plan,
+        )
         if (
             not force
             and not apply_tuning
@@ -6437,6 +6563,8 @@ def _run_plan_stages(
                 scoped,
                 effective_style=effective_style,
                 demo_mode=demo_mode_flag,
+                plan_kwargs=plan_kwargs,
+                style_ref_notes=style_ref_notes,
             )
         ):
             logger.info("Planning inputs unchanged since last plan; reusing manifest.json")
@@ -6456,20 +6584,6 @@ def _run_plan_stages(
                     else "Writing the shot list"
                 ),
                 completed_items=1,
-            )
-            plan_kwargs = resolve_stage_kwargs(
-                "plan",
-                scoped,
-                op,
-                {
-                    "overwrite": True,
-                    "mode": scoped.config.mode,
-                    "video_style": (
-                        effective_style if scoped.config.mode is ProjectMode.STANDARD else None
-                    ),
-                    "exclusions": scoped.config.inputs.exclusions or None,
-                },
-                target=mvd_api.plan,
             )
             scoped, manifest = mvd_api.plan(scoped, **plan_kwargs)
             _issue_plan_token(scoped)
@@ -6499,6 +6613,8 @@ def _run_plan_stages(
                 scoped,
                 effective_style=effective_style,
                 demo_mode=demo_mode_flag,
+                plan_kwargs=plan_kwargs,
+                style_ref_notes=style_ref_notes,
             )
             scoped.storage.push()
 
@@ -9146,6 +9262,7 @@ def review_project_still(
             video_approvals=video_approvals,
         )
         if regenerate_now:
+            before_redo_attempts = len(project.load_manifest().shot(shot_id).still.attempts)
             new_events: list[dict[str, Any]] = []
 
             def _still_redo_observer(ev: RunEvent) -> None:
@@ -9172,40 +9289,55 @@ def review_project_still(
                 _register_active_run_cancel(project_id) as cancel_event,
                 scoped_project(project, op) as scoped,
             ):
-                ref_provider = _comfy_provider(
-                    project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
-                )
-                _ensure_reference_if_needed(
-                    scoped, ref_provider, skip_preflight=True, cancel_event=cancel_event
-                )
-                provider = _comfy_provider(
-                    project_id,
-                    scoped,
-                    demo_mode=meta["demo_mode"],
-                    workload="still",
-                    shot_ids=[shot_id],
-                )
-                with _demo_qc_context(meta["demo_mode"]):
-                    redo_still_kwargs = resolve_stage_kwargs(
-                        "stills",
-                        scoped,
-                        op,
-                        {
-                            "shots": [shot_id],
-                            "skip_preflight": True,
-                            "observer": _still_redo_observer,
-                            "comfy_provider": provider,
-                            "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
-                            **_mvd_run_guardrail_kwargs(
-                                mvd_api.generate,
-                                scoped,
-                                cancel_event=cancel_event,
-                            ),
-                        },
-                        target=mvd_api.generate,
-                        positional_count=2,
+                try:
+                    ref_provider = _comfy_provider(
+                        project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
                     )
-                    mvd_api.generate(scoped, [AssetKind.STILL], **redo_still_kwargs)
+                    _ensure_reference_if_needed(
+                        scoped, ref_provider, skip_preflight=True, cancel_event=cancel_event
+                    )
+                    provider = _comfy_provider(
+                        project_id,
+                        scoped,
+                        demo_mode=meta["demo_mode"],
+                        workload="still",
+                        shot_ids=[shot_id],
+                    )
+                    with _demo_qc_context(meta["demo_mode"]):
+                        redo_still_kwargs = resolve_stage_kwargs(
+                            "stills",
+                            scoped,
+                            op,
+                            {
+                                "shots": [shot_id],
+                                "skip_preflight": True,
+                                "observer": _still_redo_observer,
+                                "comfy_provider": provider,
+                                "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
+                                **_mvd_run_guardrail_kwargs(
+                                    mvd_api.generate,
+                                    scoped,
+                                    cancel_event=cancel_event,
+                                ),
+                            },
+                            target=mvd_api.generate,
+                            positional_count=2,
+                        )
+                        mvd_api.generate(scoped, [AssetKind.STILL], **redo_still_kwargs)
+                except ComfyCancelledError:
+                    scoped.storage.push()
+                    partial_shot = scoped.load_manifest().shot(shot_id)
+                    if len(partial_shot.still.attempts) > before_redo_attempts:
+                        still_approvals[shot_id] = "pending"
+                    _save_project_meta(
+                        project_id,
+                        stage=rejected_stage,
+                        video_prompts_approved=video_prompts_approved,
+                        still_approvals=still_approvals,
+                        video_approvals=video_approvals,
+                        last_events=new_events[-100:] if new_events else events,
+                    )
+                    raise
             events = new_events[-100:]
             still_approvals[shot_id] = "pending"
 
@@ -9446,7 +9578,31 @@ def repair_project_still(
                 target=mvd_api.repair_still,
                 positional_count=2,
             )
-            result = mvd_api.repair_still(scoped, shot_id, **repair_kwargs)
+            try:
+                result = mvd_api.repair_still(scoped, shot_id, **repair_kwargs)
+            except ComfyCancelledError:
+                scoped.storage.push()
+                partial_shot = scoped.load_manifest().shot(shot_id)
+                partial_repaired = len(partial_shot.still.attempts) > before_attempts
+                cancel_still_approvals = dict(meta["still_approvals"])
+                cancel_video_approvals = dict(meta["video_approvals"])
+                cancel_video_prompts_approved: bool = meta["video_prompts_approved"]
+                cancel_stage: str = meta["stage"]
+                if partial_repaired:
+                    cancel_still_approvals[shot_id] = "pending"
+                    cancel_video_approvals[shot_id] = "pending"
+                    cancel_video_prompts_approved = False
+                    if cancel_stage in ("video_prompts_review", "videos_review", "assembled"):
+                        cancel_stage = "stills_review"
+                _save_project_meta(
+                    project_id,
+                    stage=cancel_stage,
+                    video_prompts_approved=cancel_video_prompts_approved,
+                    still_approvals=cancel_still_approvals,
+                    video_approvals=cancel_video_approvals,
+                    last_events=events[-100:] if events else meta["last_events"],
+                )
+                raise
 
     repaired_shot = result.manifest.shot(shot_id)
     repaired = len(repaired_shot.still.attempts) > before_attempts
@@ -9564,7 +9720,39 @@ def generate_project_draft_grid(
                 },
                 target=mvd_api.generate_draft_grid,
             )
-            mvd_api.generate_draft_grid(scoped, **grid_kwargs)
+            try:
+                mvd_api.generate_draft_grid(scoped, **grid_kwargs)
+            except ComfyCancelledError:
+                scoped.storage.push()
+                partial_manifest = scoped.load_manifest()
+                cancel_still_approvals = dict(meta["still_approvals"])
+                cancel_video_approvals = dict(meta["video_approvals"])
+                cancel_video_prompts_approved: bool = meta["video_prompts_approved"]
+                cancel_stage: str = meta["stage"]
+                if req.apply_to_shots and req.mode != "sheet":
+                    partial_stills_added = False
+                    partial_videos_added = False
+                    for s in partial_manifest.shots:
+                        if len(s.still.attempts) > before_still_attempts.get(s.id, 0):
+                            cancel_still_approvals[s.id] = "pending"
+                            cancel_video_approvals[s.id] = "pending"
+                            partial_stills_added = True
+                        if len(s.video.attempts) > before_video_attempts.get(s.id, 0):
+                            cancel_video_approvals[s.id] = "pending"
+                            partial_videos_added = True
+                    if partial_stills_added:
+                        cancel_video_prompts_approved = False
+                        cancel_stage = "stills_review"
+                    elif partial_videos_added:
+                        cancel_stage = "videos_review"
+                _save_project_meta(
+                    project_id,
+                    stage=cancel_stage,
+                    video_prompts_approved=cancel_video_prompts_approved,
+                    still_approvals=cancel_still_approvals,
+                    video_approvals=cancel_video_approvals,
+                )
+                raise
         scoped.storage.push()
 
     updated_manifest = project.load_manifest()
@@ -9990,6 +10178,9 @@ def review_project_video(
             video_approvals=video_approvals,
         )
         if regenerate_now:
+            pre_redo_shot = project.load_manifest().shot(shot_id)
+            before_redo_still_attempts = len(pre_redo_shot.still.attempts)
+            before_redo_video_attempts = len(pre_redo_shot.video.attempts)
             new_events: list[dict[str, Any]] = []
 
             def _video_redo_observer(ev: RunEvent) -> None:
@@ -10017,50 +10208,72 @@ def review_project_video(
                 _register_active_run_cancel(project_id) as cancel_event,
                 scoped_project(project, op) as scoped,
             ):
-                if still_reset:
-                    ref_provider = _comfy_provider(
-                        project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
-                    )
-                    _ensure_reference_if_needed(
-                        scoped, ref_provider, skip_preflight=True, cancel_event=cancel_event
-                    )
-                provider = _comfy_provider(
-                    project_id,
-                    scoped,
-                    demo_mode=meta["demo_mode"],
-                    workload="video",
-                    shot_ids=[shot_id],
-                    shot_class=_classify_video_shot_class(
-                        manifest,
-                        shot_ids=[shot_id],
-                        draft=draft,
-                        opening_seconds=scoped.config.planning.opening_seconds,
-                    ),
-                )
-                regen_assets = (
-                    [AssetKind.STILL, AssetKind.VIDEO] if still_reset else [AssetKind.VIDEO]
-                )
-                with _demo_qc_context(meta["demo_mode"]):
-                    redo_video_kwargs = resolve_stage_kwargs(
-                        "videos",
+                try:
+                    if still_reset:
+                        ref_provider = _comfy_provider(
+                            project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
+                        )
+                        _ensure_reference_if_needed(
+                            scoped, ref_provider, skip_preflight=True, cancel_event=cancel_event
+                        )
+                    provider = _comfy_provider(
+                        project_id,
                         scoped,
-                        op,
-                        {
-                            "shots": [shot_id],
-                            "draft": draft,
-                            "observer": _video_redo_observer,
-                            "comfy_provider": provider,
-                            "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
-                            **_mvd_run_guardrail_kwargs(
-                                mvd_api.generate,
-                                scoped,
-                                cancel_event=cancel_event,
-                            ),
-                        },
-                        target=mvd_api.generate,
-                        positional_count=2,
+                        demo_mode=meta["demo_mode"],
+                        workload="video",
+                        shot_ids=[shot_id],
+                        shot_class=_classify_video_shot_class(
+                            manifest,
+                            shot_ids=[shot_id],
+                            draft=draft,
+                            opening_seconds=scoped.config.planning.opening_seconds,
+                        ),
                     )
-                    mvd_api.generate(scoped, regen_assets, **redo_video_kwargs)
+                    regen_assets = (
+                        [AssetKind.STILL, AssetKind.VIDEO] if still_reset else [AssetKind.VIDEO]
+                    )
+                    with _demo_qc_context(meta["demo_mode"]):
+                        redo_video_kwargs = resolve_stage_kwargs(
+                            "videos",
+                            scoped,
+                            op,
+                            {
+                                "shots": [shot_id],
+                                "draft": draft,
+                                "observer": _video_redo_observer,
+                                "comfy_provider": provider,
+                                "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
+                                **_mvd_run_guardrail_kwargs(
+                                    mvd_api.generate,
+                                    scoped,
+                                    cancel_event=cancel_event,
+                                ),
+                            },
+                            target=mvd_api.generate,
+                            positional_count=2,
+                        )
+                        mvd_api.generate(scoped, regen_assets, **redo_video_kwargs)
+                except ComfyCancelledError:
+                    scoped.storage.push()
+                    partial_shot = scoped.load_manifest().shot(shot_id)
+                    if len(partial_shot.still.attempts) > before_redo_still_attempts:
+                        still_approvals[shot_id] = "pending"
+                    if len(partial_shot.video.attempts) > before_redo_video_attempts:
+                        video_approvals[shot_id] = "pending"
+                    cancel_stage = (
+                        "stills_review"
+                        if still_reset and partial_shot.still.status is not AssetStatus.PASSED
+                        else ("videos_review" if meta["stage"] == "assembled" else meta["stage"])
+                    )
+                    _save_project_meta(
+                        project_id,
+                        stage=cancel_stage,
+                        video_prompts_approved=video_prompts_approved,
+                        still_approvals=still_approvals,
+                        video_approvals=video_approvals,
+                        last_events=new_events[-100:] if new_events else events,
+                    )
+                    raise
             events = new_events[-100:]
             video_approvals[shot_id] = "pending"
 
@@ -10672,33 +10885,31 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
         runner_cancel if isinstance(runner_cancel, threading.Event) else threading.Event()
     )
     run_id = job.run_id
-
-    with _FINAL_RENDER_LOCK:
-        try:
-            meta = get_project_row(project_id)
-        except HTTPException:
-            return
-        owns_job, is_cancelled = _final_render_matches_run(project_id, run_id)
-        if not owns_job or is_cancelled or job.status == "cancelled" or cancel_event.is_set():
-            return
-        job.status = "running"
-        _save_final_render_job(project_id, job)
-
-    op = OperationContext(
-        operation="final_render",
-        project_id=project_id,
-        ctx=ctx,
-        demo_mode=meta["demo_mode"],
-        draft=False,
-        metadata={"resolution": job.resolution, "mode": job.mode},
-    )
-    # Per-shot video state saved before a full-resolution regeneration resets it, so a run that
-    # stops early (interrupt, GPU failure) does not leave unfinished shots stuck as pending.
     video_snapshot: _VideoSnapshot | None = None
+    cancel_stack = ExitStack()
+    cancel_stack.enter_context(_register_active_run_cancel(project_id, cancel_event))
     try:
+        with _FINAL_RENDER_LOCK:
+            try:
+                meta = get_project_row(project_id)
+            except HTTPException:
+                return
+            owns_job, is_cancelled = _final_render_matches_run(project_id, run_id)
+            if not owns_job or is_cancelled or job.status == "cancelled" or cancel_event.is_set():
+                return
+            job.status = "running"
+            _save_final_render_job(project_id, job)
+
+        op = OperationContext(
+            operation="final_render",
+            project_id=project_id,
+            ctx=ctx,
+            demo_mode=meta["demo_mode"],
+            draft=False,
+            metadata={"resolution": job.resolution, "mode": job.mode},
+        )
         project = open_project(project_id)
         with (
-            _register_active_run_cancel(project_id, cancel_event),
             _track_live_progress(
                 project_id,
                 operation="final_render",
@@ -10982,6 +11193,8 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
             job.finished_at = _utc_now_ms()
             with suppress(Exception):
                 _save_final_render_job(project_id, job)
+    finally:
+        cancel_stack.close()
 
 
 @serialized
@@ -11098,6 +11311,12 @@ def start_final_render(
 def cancel_final_render(project_id: str) -> ProjectDetail:
     """Cooperatively cancel an active or queued offline final render job."""
     ctx = current_request_context()
+    _ = get_project_row(project_id)
+    get_extensions().execution_hook.check_policy(
+        "cancel_final_render",
+        {"project_id": project_id},
+        ctx,
+    )
     was_active = False
     demo_mode = True
     with _FINAL_RENDER_LOCK:
@@ -11464,8 +11683,9 @@ def start_autopilot(
 def interrupt_project_comfy(project_id: str) -> InterruptComfyResponse:
     """Signal active cooperative cancellation and interrupt active ComfyUI prompts."""
     meta = get_project_row(project_id)
+    run_key = _active_run_key(project_id)
     with _ACTIVE_RUN_LOCK:
-        handle = _ACTIVE_RUN_CANCELS.get(project_id)
+        handle = _ACTIVE_RUN_CANCELS.get(run_key)
         cancel_events = list(handle.cancel_events.values()) if handle is not None else []
         active_clients = list(handle.clients.values()) if handle is not None else []
     for ev in cancel_events:
@@ -12023,6 +12243,7 @@ def upload_shot_sketch(
                 metadata={"sketch_analyze": True},
             )
             with scoped_project(project, op) as scoped:
+                _release_local_comfy_for_llm(scoped)
                 mvd_api.attach_shot_sketch(
                     scoped,
                     shot_id,
