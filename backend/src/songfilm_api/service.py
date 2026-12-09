@@ -25,10 +25,12 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -75,7 +77,7 @@ from mvdirector.config import (
 from mvdirector.errors import ConfigError, DependencyMissing, MVDError
 from mvdirector.generation import plates as mvd_plates
 from mvdirector.generation import reference as mvd_reference
-from mvdirector.generation.runner import RunEvent, load_templates
+from mvdirector.generation.runner import RunBudget, RunEvent, load_templates
 from mvdirector.llm import audio_block as mvd_audio_block
 from mvdirector.llm.http import redact_url
 from mvdirector.models import (
@@ -138,16 +140,20 @@ from songfilm_api.extensions import (
     resolve_local_project_file,
     resolve_stage_kwargs,
     safe_load_yaml,
+    use_request_context,
     validate_servable_relative_path,
 )
 from songfilm_api.schemas import (
     MAX_DIRECTOR_GUIDANCE_CHARS,
     MAX_ROSTER_MEMBERS,
     AssetCoverageLintOut,
+    AsyncJobAcceptedOut,
+    AsyncJobOperation,
     AudioListenMode,
     AudioPolishResultOut,
     AutoOptimizeRequest,
     AutoOptimizeResultOut,
+    AutopilotCheckpoint,
     AutopilotJob,
     BandMemberCommit,
     BroadcastAudioReportOut,
@@ -189,6 +195,7 @@ from songfilm_api.schemas import (
     PullOllamaModelRequest,
     PullOllamaModelResponse,
     QcReportOut,
+    ResumeAutopilotRequest,
     ShortClipOut,
     ShortSegmentOut,
     ShortsPlanOut,
@@ -211,6 +218,12 @@ from songfilm_api.schemas import (
     sanitize_single_line_text,
     validate_recolor_hex,
 )
+
+_fcntl: Any
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
 
 
 class _FallbackComfyCancelledError(MVDError):
@@ -306,6 +319,12 @@ class _ActiveRunHandle:
 
 _ACTIVE_RUN_CANCELS: dict[tuple[str, str], _ActiveRunHandle] = {}
 _FINAL_RENDER_LOCK = threading.Lock()
+_OSS_BACKGROUND_LOCK = threading.Lock()
+_OSS_ACTIVE_BACKGROUND_JOBS: dict[str, str] = {}
+_OSS_ACTIVE_BACKGROUND_OPS: dict[str, AsyncJobOperation] = {}
+_STAGED_PORTRAITS_THREAD_LOCKS_GUARD = threading.Lock()
+_STAGED_PORTRAITS_THREAD_LOCKS: OrderedDict[Path, threading.Lock] = OrderedDict()
+_MAX_STAGED_PORTRAIT_LOCK_ENTRIES = 512
 
 
 def _active_run_key(project_id: str, ctx: RequestContext | None = None) -> tuple[str, str]:
@@ -562,6 +581,7 @@ def _track_live_progress(
             "queue_position": None,
             "elapsed_seconds": 0.0,
             "started_at": time.monotonic(),
+            "milestones": [],
         }
     try:
         yield
@@ -591,6 +611,92 @@ def _set_live_progress_stage(
 
 #: Stages reported while planning, in order (``completed_items`` = index of the current one).
 PLAN_STAGE_COUNT = 3
+
+_PLAN_MILESTONE_LABELS: dict[str, str] = {
+    "audio_analysis": "1. Beat & Section Analysis",
+    "stem_lyric_sync": "2. Vocal Separation & Lyric Sync",
+    "treatment_cast": "3. Visual World & Cast Design",
+    "shot_planning": "4. Directing Shots",
+}
+_LAST_PLAN_MILESTONES: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+_MAX_CACHED_PLAN_MILESTONE_PROJECTS = 256
+
+
+def _reset_plan_milestones(project_id: str) -> None:
+    with _LIVE_PROGRESS_LOCK:
+        _LAST_PLAN_MILESTONES[project_id] = []
+        _LAST_PLAN_MILESTONES.move_to_end(project_id)
+        while len(_LAST_PLAN_MILESTONES) > _MAX_CACHED_PLAN_MILESTONE_PROJECTS:
+            _LAST_PLAN_MILESTONES.popitem(last=False)
+        entry = _LIVE_PROGRESS.get(project_id)
+        if entry is not None:
+            entry["milestones"] = []
+
+
+def _emit_plan_milestone(
+    project_id: str,
+    key: str,
+    payload: Mapping[str, Any],
+    ctx: RequestContext,
+    *,
+    label: str | None = None,
+    status_str: str = "completed",
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+    emitted_keys: set[str] | None = None,
+) -> None:
+    payload_dict = dict(payload)
+    event_record: dict[str, Any] = {
+        "milestone": key,
+        "label": label or _PLAN_MILESTONE_LABELS.get(key, key),
+        "status": status_str,
+        "timestamp": _utc_now_ms(),
+        "payload": payload_dict,
+    }
+    with _LIVE_PROGRESS_LOCK:
+        cached = list(_LAST_PLAN_MILESTONES.get(project_id) or [])
+        replaced = False
+        for idx, item in enumerate(cached):
+            if item.get("milestone") == key:
+                cached[idx] = event_record
+                replaced = True
+                break
+        if not replaced:
+            cached.append(event_record)
+        _LAST_PLAN_MILESTONES[project_id] = cached
+        _LAST_PLAN_MILESTONES.move_to_end(project_id)
+        while len(_LAST_PLAN_MILESTONES) > _MAX_CACHED_PLAN_MILESTONE_PROJECTS:
+            _LAST_PLAN_MILESTONES.popitem(last=False)
+
+        entry = _LIVE_PROGRESS.get(project_id)
+        if entry is not None:
+            entry["milestones"] = [dict(item) for item in cached]
+
+    if emitted_keys is not None:
+        emitted_keys.add(key)
+
+    _publish_project_event(project_id, "plan_milestone", event_record, ctx)
+
+    hook = get_extensions().execution_hook
+    hook_fn = getattr(hook, "on_plan_milestone", None)
+    if callable(hook_fn):
+        try:
+            hook_fn(project_id, key, payload_dict, ctx)
+        except Exception:  # noqa: BLE001 - milestone hooks must never abort planning
+            logger.warning(
+                "ExecutionHook.on_plan_milestone(%s) failed for project %s",
+                _sanitize_log_value(key),
+                _sanitize_log_value(project_id),
+            )
+
+    if on_milestone is not None:
+        try:
+            on_milestone(key, payload_dict)
+        except Exception:  # noqa: BLE001 - caller callbacks must never abort planning
+            logger.warning(
+                "Plan milestone callback (%s) failed for project %s",
+                _sanitize_log_value(key),
+                _sanitize_log_value(project_id),
+            )
 
 
 _SAFE_WORKFLOW_FILENAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,120}\.(?:api|bindings)\.json$")
@@ -930,16 +1036,193 @@ def is_project_busy(project_id: str) -> bool:
     """Return True if a long-running tracked generation/render is active on ``project_id``."""
     with _LIVE_PROGRESS_LOCK:
         raw = _LIVE_PROGRESS.get(project_id)
-        return bool(raw and raw.get("active"))
+        if raw and raw.get("active"):
+            return True
+    with _OSS_BACKGROUND_LOCK:
+        return project_id in _OSS_ACTIVE_BACKGROUND_JOBS
+
+
+def is_plan_active(project_id: str) -> bool:
+    """Return True if planning is currently active for ``project_id``."""
+    with _LIVE_PROGRESS_LOCK:
+        raw = _LIVE_PROGRESS.get(project_id)
+        if raw and raw.get("active"):
+            return raw.get("operation") == "plan"
+    with _OSS_BACKGROUND_LOCK:
+        return (
+            project_id in _OSS_ACTIVE_BACKGROUND_JOBS
+            and _OSS_ACTIVE_BACKGROUND_OPS.get(project_id) == "plan"
+        )
+
+
+def _launch_oss_background_job(
+    project_id: str,
+    operation: AsyncJobOperation,
+    fn: Callable[[], Any],
+    ctx: RequestContext | None = None,
+) -> AsyncJobAcceptedOut:
+    """Launch an OSS async stage job in a daemon thread and return ``202 Accepted`` metadata."""
+    active_ctx = ctx if ctx is not None else current_request_context()
+    _require_safe_id(project_id, "project id")
+    if is_project_busy(project_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another generation or render job is already active for this project.",
+        )
+
+    meta = get_project_row(project_id)
+    existing_fr = meta.get("final_render")
+    if isinstance(existing_fr, dict) and existing_fr.get("status") in ("queued", "running"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A final render is already in progress for this project.",
+        )
+    existing_ap = meta.get("autopilot")
+    if (
+        isinstance(existing_ap, dict) and existing_ap.get("status") in ("queued", "running")
+    ) or _autopilot_worker_alive(project_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Autopilot is already active for this project.",
+        )
+
+    initial_detail = build_project_detail(project_id)
+    initial_stage = initial_detail.stage
+    job_id = uuid.uuid4().hex
+    with _OSS_BACKGROUND_LOCK:
+        if project_id in _OSS_ACTIVE_BACKGROUND_JOBS:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Another generation or render job is already active for this project.",
+            )
+        with _LIVE_PROGRESS_LOCK:
+            raw_prog = _LIVE_PROGRESS.get(project_id)
+            if raw_prog and raw_prog.get("active"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Another generation or render job is already active for this project.",
+                )
+        _OSS_ACTIVE_BACKGROUND_JOBS[project_id] = job_id
+        _OSS_ACTIVE_BACKGROUND_OPS[project_id] = operation
+
+    _publish_project_event(
+        project_id,
+        "job_updated",
+        {
+            "job_id": job_id,
+            "operation": operation,
+            "status": "queued",
+            "error": None,
+        },
+        active_ctx,
+    )
+
+    copied_ctx = contextvars.copy_context()
+
+    def _run_job() -> None:
+        try:
+            with use_request_context(active_ctx):
+                _publish_project_event(
+                    project_id,
+                    "job_updated",
+                    {
+                        "job_id": job_id,
+                        "operation": operation,
+                        "status": "running",
+                        "error": None,
+                    },
+                    active_ctx,
+                )
+                try:
+                    result = fn()
+                except Exception as exc:
+                    logger.warning(
+                        "OSS async job %s (%s) failed for project %s",
+                        job_id,
+                        operation,
+                        _sanitize_log_value(project_id),
+                        exc_info=True,
+                    )
+                    _publish_project_event(
+                        project_id,
+                        "job_updated",
+                        {
+                            "job_id": job_id,
+                            "operation": operation,
+                            "status": "failed",
+                            "error": redact_data_paths(_format_job_exception(exc)),
+                        },
+                        active_ctx,
+                    )
+                    return
+
+                new_stage = initial_stage
+                assembled_video_path: str | None = None
+                if isinstance(result, ProjectDetail):
+                    new_stage = result.stage
+                    assembled_video_path = result.assembled_video_path
+                else:
+                    with suppress(Exception):
+                        latest_meta = get_project_row(project_id)
+                        new_stage = latest_meta["stage"]
+                        assembled_video_path = latest_meta.get("assembled_video_path")
+
+                _publish_project_event(
+                    project_id,
+                    "job_updated",
+                    {
+                        "job_id": job_id,
+                        "operation": operation,
+                        "status": "completed",
+                        "error": None,
+                    },
+                    active_ctx,
+                )
+                stage_payload: dict[str, Any] = {
+                    "old_stage": initial_stage,
+                    "new_stage": new_stage,
+                    "operation": operation,
+                    "job_id": job_id,
+                }
+                if assembled_video_path:
+                    stage_payload["assembled_video_path"] = assembled_video_path
+                _publish_project_event(project_id, "stage_changed", stage_payload, active_ctx)
+        finally:
+            with _OSS_BACKGROUND_LOCK:
+                if _OSS_ACTIVE_BACKGROUND_JOBS.get(project_id) == job_id:
+                    _OSS_ACTIVE_BACKGROUND_JOBS.pop(project_id, None)
+                    _OSS_ACTIVE_BACKGROUND_OPS.pop(project_id, None)
+
+    thread = threading.Thread(
+        target=lambda: copied_ctx.run(_run_job),
+        name=f"songfilm-{operation}-{project_id}",
+        daemon=True,
+    )
+    try:
+        thread.start()
+    except Exception:
+        with _OSS_BACKGROUND_LOCK:
+            if _OSS_ACTIVE_BACKGROUND_JOBS.get(project_id) == job_id:
+                _OSS_ACTIVE_BACKGROUND_JOBS.pop(project_id, None)
+                _OSS_ACTIVE_BACKGROUND_OPS.pop(project_id, None)
+        raise
+
+    return AsyncJobAcceptedOut(
+        job_id=job_id,
+        operation=operation,
+        status="queued",
+        project=initial_detail,
+    )
 
 
 def get_project_progress(project_id: str) -> LiveProgressOut:
     """Return current live ComfyUI generation progress without blocking on project locks."""
     _ = get_project_row(project_id)
     with _LIVE_PROGRESS_LOCK:
+        cached_milestones = [dict(m) for m in (_LAST_PLAN_MILESTONES.get(project_id) or ())]
         raw = _LIVE_PROGRESS.get(project_id)
         if not raw or not raw.get("active"):
-            return LiveProgressOut(active=False)
+            return LiveProgressOut(active=False, milestones=cached_milestones)
         state = dict(raw)
 
     started_at = float(state.get("started_at") or time.monotonic())
@@ -973,6 +1256,7 @@ def get_project_progress(project_id: str) -> LiveProgressOut:
         queue_position=state.get("queue_position"),
         elapsed_seconds=state["elapsed_seconds"],
         message=_format_progress_message(state),
+        milestones=list(state.get("milestones") or cached_milestones),
     )
 
 
@@ -2229,12 +2513,20 @@ def delete_project(project_id: str) -> None:
         ctx,
     )
     ext.metadata_store.delete_project(project_id, ctx)
+    root_path: Path | None = None
+    with suppress(Exception):
+        root_path = ext.workspace_provider.project_root(project_id, ctx)
     ext.workspace_provider.delete_workspace(project_id, ctx)
     ext.lock_provider.release_project(project_id, ctx)
+    if root_path is not None:
+        lock_key = (root_path / "refs" / "staged_portraits.lock").resolve()
+        with _STAGED_PORTRAITS_THREAD_LOCKS_GUARD:
+            _STAGED_PORTRAITS_THREAD_LOCKS.pop(lock_key, None)
     with _AUTOPILOT_LOCK:
         _AUTOPILOT_PAUSE_EVENTS.pop(project_id, None)
     with _LIVE_PROGRESS_LOCK:
         _LIVE_PROGRESS.pop(project_id, None)
+        _LAST_PLAN_MILESTONES.pop(project_id, None)
     with _ACTIVE_RUN_LOCK:
         _ACTIVE_RUN_CANCELS.pop(_active_run_key(project_id, ctx), None)
 
@@ -6243,7 +6535,108 @@ def _record_plan_fingerprint(
         logger.debug("Could not record plan fingerprint: %s", exc)
 
 
-@serialized
+def _audio_analysis_milestone_payload(analysis: Analysis) -> dict[str, Any]:
+    sections: list[dict[str, Any]] = []
+    if analysis.chapters:
+        for ch in analysis.chapters:
+            sections.append(
+                {
+                    "label": ch.title,
+                    "start": round(float(ch.start), 2),
+                    "end": round(float(ch.end), 2),
+                }
+            )
+    else:
+        for line in analysis.lyric_lines:
+            sec = (line.section or "").strip()
+            if not sec:
+                continue
+            if sections and sections[-1]["label"] == sec:
+                if line.end is not None:
+                    sections[-1]["end"] = round(float(line.end), 2)
+            else:
+                entry: dict[str, Any] = {"label": sec}
+                if line.start is not None:
+                    entry["start"] = round(float(line.start), 2)
+                if line.end is not None:
+                    entry["end"] = round(float(line.end), 2)
+                sections.append(entry)
+    return {
+        "tempo_bpm": round(float(analysis.tempo_bpm), 2),
+        "duration": round(float(analysis.duration), 2),
+        "sections": sections,
+    }
+
+
+def _stem_lyric_sync_milestone_payload(
+    project: Project,
+    analysis: Analysis | None,
+) -> dict[str, Any]:
+    vocals_path = project.path(_vocals_rel(project.config))
+    marker = project.root / "inputs" / ".vocals_from_mix"
+    has_isolated_vocals = vocals_path.is_file() and not marker.is_file()
+    has_vocals = bool(has_isolated_vocals or (analysis is not None and analysis.vocal_windows))
+    word_count = 0
+    if analysis is not None:
+        if analysis.cut_features is not None and analysis.cut_features.word_spans:
+            word_count = len(analysis.cut_features.word_spans)
+        elif analysis.lyric_lines:
+            word_count = sum(
+                len(line.text.split()) for line in analysis.lyric_lines if line.text.strip()
+            )
+    return {
+        "has_vocals": has_vocals,
+        "word_count": word_count,
+    }
+
+
+def _treatment_cast_milestone_payload(manifest: Manifest) -> dict[str, Any]:
+    bible = manifest.visual_bible
+    if manifest.characters:
+        characters = [
+            {
+                "id": cid,
+                "name": char.name,
+                "role": getattr(char, "role", None),
+                "appearance": char.appearance,
+                "wardrobe_ids": list(char.wardrobe_ids),
+            }
+            for cid, char in manifest.characters.items()
+        ]
+    elif (
+        manifest.character.name.strip()
+        or manifest.character.appearance.strip()
+        or manifest.character.wardrobe
+    ):
+        solo = manifest.character
+        solo_id = _slugify_character_id(solo.name, fallback="lead") if solo.name.strip() else "lead"
+        characters = [
+            {
+                "id": solo_id,
+                "name": solo.name,
+                "role": getattr(solo, "role", None),
+                "appearance": solo.appearance,
+                "wardrobe_ids": list(solo.wardrobe_ids),
+            }
+        ]
+    else:
+        characters = []
+    return {
+        "characters": characters,
+        "settings": [{"name": s.name, "description": s.description} for s in bible.settings],
+        "concept": bible.concept,
+    }
+
+
+def _shot_planning_milestone_payload(manifest: Manifest) -> dict[str, Any]:
+    lipsync_shots = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
+    return {
+        "total_shots": len(manifest.shots),
+        "lipsync_shots": lipsync_shots,
+        "broll_shots": len(manifest.shots) - lipsync_shots,
+    }
+
+
 def analyze_and_plan_prompts(
     project_id: str,
     *,
@@ -6261,8 +6654,68 @@ def analyze_and_plan_prompts(
     update_broll_min_clip_seconds: bool = False,
     audio_listen: AudioListenMode | None = None,
     exclusions: Sequence[str] | None = None,
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+    auto_prepare_cast_after_plan: bool = False,
 ) -> ProjectDetail:
     """Run mvdirector.api.analyze and mvdirector.api.plan to generate prompts for user review."""
+    ctx = current_request_context()
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        detail = _analyze_and_plan_prompts_locked(
+            project_id,
+            force=force,
+            max_lipsync_share=max_lipsync_share,
+            update_max_lipsync_share=update_max_lipsync_share,
+            mode=mode,
+            apply_tuning=apply_tuning,
+            auto_tune=auto_tune,
+            video_style=video_style,
+            vocals=vocals,
+            phrase_dp_slicing=phrase_dp_slicing,
+            prefer_vocal_onset=prefer_vocal_onset,
+            broll_min_clip_seconds=broll_min_clip_seconds,
+            update_broll_min_clip_seconds=update_broll_min_clip_seconds,
+            audio_listen=audio_listen,
+            exclusions=exclusions,
+            on_milestone=on_milestone,
+        )
+    if auto_prepare_cast_after_plan:
+        with _OSS_BACKGROUND_LOCK:
+            if (
+                project_id in _OSS_ACTIVE_BACKGROUND_JOBS
+                and _OSS_ACTIVE_BACKGROUND_OPS.get(project_id) == "plan"
+            ):
+                _OSS_ACTIVE_BACKGROUND_OPS[project_id] = "casting"
+        try:
+            detail = prepare_all_casting(project_id)
+        except Exception as exc:  # noqa: BLE001 - auto-prepare is non-fatal after planning
+            logger.warning(
+                "Auto-prepare cast & sets after plan failed for project %s: %s",
+                _sanitize_log_value(project_id),
+                _sanitize_log_value(exc),
+            )
+    return detail
+
+
+def _analyze_and_plan_prompts_locked(
+    project_id: str,
+    *,
+    force: bool = False,
+    max_lipsync_share: float | None = None,
+    update_max_lipsync_share: bool = False,
+    mode: ProjectMode | None = None,
+    apply_tuning: bool = False,
+    auto_tune: bool | None = None,
+    video_style: VideoStyle | None = None,
+    vocals: Literal["auto", "solo", "multi"] | None = None,
+    phrase_dp_slicing: bool | None = None,
+    prefer_vocal_onset: bool | None = None,
+    broll_min_clip_seconds: float | None = None,
+    update_broll_min_clip_seconds: bool = False,
+    audio_listen: AudioListenMode | None = None,
+    exclusions: Sequence[str] | None = None,
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+) -> ProjectDetail:
+    """Locked planning pass (releases lock before any optional cast/set GPU fan-out)."""
     ctx = current_request_context()
     meta = get_project_row(project_id)
     project = open_project(project_id)
@@ -6382,6 +6835,7 @@ def analyze_and_plan_prompts(
         metadata={"video_style": effective_style.value},
     )
     # Stages shown by GET /progress while the user waits (planning takes 1-2 min for a song).
+    _reset_plan_milestones(project_id)
     with _track_live_progress(
         project_id,
         operation="plan",
@@ -6397,6 +6851,7 @@ def analyze_and_plan_prompts(
             apply_tuning=apply_tuning,
             effective_style=effective_style,
             force=force,
+            on_milestone=on_milestone,
         )
 
 
@@ -6480,8 +6935,11 @@ def _run_plan_stages(
     apply_tuning: bool,
     effective_style: VideoStyle,
     force: bool = False,
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> ProjectDetail:
     """Analyze, plan, and build the response, reporting each stage to the live progress feed."""
+    ctx = op.ctx
+    emitted_milestones: set[str] = set()
     with scoped_project(project, op) as scoped:
         if scoped.config.llm.enabled and not meta["demo_mode"]:
             _release_local_comfy_for_llm(scoped)
@@ -6509,11 +6967,14 @@ def _run_plan_stages(
         # Analysis (stem loading, beat tracking, Whisper lyric alignment) is the slowest part of
         # planning and depends only on the audio, lyrics and audio settings, so a re-plan that
         # changed none of them reuses analysis.json. An explicit tuning request always re-runs.
+        analysis_obj: Analysis | None = None
         if not apply_tuning and _reusable_analysis(scoped):
             logger.info("Inputs unchanged since last analysis; reusing analysis.json")
             _set_live_progress_stage(
                 project_id, label="Reusing your earlier audio analysis", completed_items=0
             )
+            with suppress(MVDError):
+                analysis_obj = scoped.load_analysis()
         else:
             _set_live_progress_stage(
                 project_id,
@@ -6530,7 +6991,7 @@ def _run_plan_stages(
                 },
                 target=mvd_api.analyze,
             )
-            analyzed_project, _ = mvd_api.analyze(scoped, **analyze_kwargs)
+            analyzed_project, analysis_obj = mvd_api.analyze(scoped, **analyze_kwargs)
             _record_analysis_fingerprint(analyzed_project)
             if analyzed_project is not scoped:
                 # Re-sync tuned fields onto the active scoped project without dropping runtime
@@ -6545,20 +7006,69 @@ def _run_plan_stages(
                     scoped.config.planning.audio_listen = "never"
                     scoped.config.planning.audio_llm = None
 
+        if analysis_obj is not None:
+            _emit_plan_milestone(
+                project_id,
+                "audio_analysis",
+                _audio_analysis_milestone_payload(analysis_obj),
+                ctx,
+                on_milestone=on_milestone,
+                emitted_keys=emitted_milestones,
+            )
+        _emit_plan_milestone(
+            project_id,
+            "stem_lyric_sync",
+            _stem_lyric_sync_milestone_payload(scoped, analysis_obj),
+            ctx,
+            on_milestone=on_milestone,
+            emitted_keys=emitted_milestones,
+        )
+
         # 2. Build the visual bible & shot/chapter manifest via mvdirector.api.plan
         demo_mode_flag = bool(meta["demo_mode"])
+
+        def _forward_mvd_milestone(milestone_key: str, milestone_payload: dict[str, Any]) -> None:
+            if milestone_key == "treatment_cast":
+                _set_live_progress_stage(
+                    project_id,
+                    label="Designing the visual world & cast",
+                    completed_items=2,
+                )
+            elif milestone_key == "shot_planning":
+                _set_live_progress_stage(
+                    project_id,
+                    label=f"Directed {milestone_payload.get('total_shots', 0)} shots",
+                    completed_items=PLAN_STAGE_COUNT,
+                )
+            _emit_plan_milestone(
+                project_id,
+                milestone_key,
+                milestone_payload,
+                ctx,
+                on_milestone=on_milestone,
+                emitted_keys=emitted_milestones,
+            )
+
+        plan_base_kwargs: dict[str, Any] = {
+            "overwrite": True,
+            "mode": scoped.config.mode,
+            "video_style": (
+                effective_style if scoped.config.mode is ProjectMode.STANDARD else None
+            ),
+            "exclusions": scoped.config.inputs.exclusions or None,
+        }
+        try:
+            supports_on_milestone = "on_milestone" in inspect.signature(mvd_api.plan).parameters
+        except (TypeError, ValueError):
+            supports_on_milestone = False
+        if supports_on_milestone:
+            plan_base_kwargs["on_milestone"] = _forward_mvd_milestone
+
         plan_kwargs = resolve_stage_kwargs(
             "plan",
             scoped,
             op,
-            {
-                "overwrite": True,
-                "mode": scoped.config.mode,
-                "video_style": (
-                    effective_style if scoped.config.mode is ProjectMode.STANDARD else None
-                ),
-                "exclusions": scoped.config.inputs.exclusions or None,
-            },
+            plan_base_kwargs,
             target=mvd_api.plan,
         )
         if (
@@ -6574,6 +7084,25 @@ def _run_plan_stages(
         ):
             logger.info("Planning inputs unchanged since last plan; reusing manifest.json")
             manifest = scoped.load_manifest()
+            if apply_staged_portraits_to_manifest(project_id, scoped) > 0:
+                manifest = scoped.load_manifest()
+                scoped.storage.push()
+            _emit_plan_milestone(
+                project_id,
+                "treatment_cast",
+                _treatment_cast_milestone_payload(manifest),
+                ctx,
+                on_milestone=on_milestone,
+                emitted_keys=emitted_milestones,
+            )
+            _emit_plan_milestone(
+                project_id,
+                "shot_planning",
+                _shot_planning_milestone_payload(manifest),
+                ctx,
+                on_milestone=on_milestone,
+                emitted_keys=emitted_milestones,
+            )
             _set_live_progress_stage(
                 project_id,
                 label=f"Reusing existing shot plan ({len(manifest.shots)} shots)",
@@ -6591,6 +7120,24 @@ def _run_plan_stages(
                 completed_items=1,
             )
             scoped, manifest = mvd_api.plan(scoped, **plan_kwargs)
+            if "treatment_cast" not in emitted_milestones:
+                _emit_plan_milestone(
+                    project_id,
+                    "treatment_cast",
+                    _treatment_cast_milestone_payload(manifest),
+                    ctx,
+                    on_milestone=on_milestone,
+                    emitted_keys=emitted_milestones,
+                )
+            if "shot_planning" not in emitted_milestones:
+                _emit_plan_milestone(
+                    project_id,
+                    "shot_planning",
+                    _shot_planning_milestone_payload(manifest),
+                    ctx,
+                    on_milestone=on_milestone,
+                    emitted_keys=emitted_milestones,
+                )
             _issue_plan_token(scoped)
             _clear_still_choices(scoped)
 
@@ -6613,6 +7160,9 @@ def _run_plan_stages(
                         video_style=effective_style,
                     )
                     manifest = editable
+
+            if apply_staged_portraits_to_manifest(project_id, scoped) > 0:
+                manifest = scoped.load_manifest()
 
             _record_plan_fingerprint(
                 scoped,
@@ -7615,6 +8165,497 @@ def upload_reference_sheet(
     return build_project_detail(project_id)
 
 
+def _has_treatment_cast_milestone(project_id: str) -> bool:
+    with _LIVE_PROGRESS_LOCK:
+        milestones = _LAST_PLAN_MILESTONES.get(project_id) or ()
+        if any(m.get("milestone") == "treatment_cast" for m in milestones):
+            return True
+        entry = _LIVE_PROGRESS.get(project_id)
+        if entry:
+            entry_milestones = entry.get("milestones") or ()
+            if any(m.get("milestone") == "treatment_cast" for m in entry_milestones):
+                return True
+    return False
+
+
+@contextmanager
+def _staged_portraits_lock(project: Project) -> Iterator[None]:
+    """Acquire lightweight per-project staging lock without blocking on run locks."""
+    resolved_root = project.root.resolve()
+    refs_dir = project.root / "refs"
+    if refs_dir.is_symlink():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid staged portraits lock directory.",
+        )
+    refs_dir.mkdir(parents=True, exist_ok=True)
+    lock_raw = refs_dir / "staged_portraits.lock"
+    if lock_raw.is_symlink():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid staged portraits lock path.",
+        )
+    lock_path = lock_raw.resolve()
+    if not lock_path.is_relative_to(resolved_root):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Staged portraits lock path escapes project workspace.",
+        )
+    with _STAGED_PORTRAITS_THREAD_LOCKS_GUARD:
+        thread_lock = _STAGED_PORTRAITS_THREAD_LOCKS.get(lock_path)
+        if thread_lock is None:
+            thread_lock = threading.Lock()
+            _STAGED_PORTRAITS_THREAD_LOCKS[lock_path] = thread_lock
+        _STAGED_PORTRAITS_THREAD_LOCKS.move_to_end(lock_path)
+        while len(_STAGED_PORTRAITS_THREAD_LOCKS) > _MAX_STAGED_PORTRAIT_LOCK_ENTRIES:
+            _STAGED_PORTRAITS_THREAD_LOCKS.popitem(last=False)
+    with thread_lock:
+        if _fcntl is None:
+            yield
+            return
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+
+
+def _staged_portraits_dir(project: Project) -> Path:
+    return project.reference_dir / "staged_portraits"
+
+
+def _staged_portraits_meta_path(project: Project) -> Path:
+    return _staged_portraits_dir(project) / "staged_portraits.json"
+
+
+def stage_early_character_portrait(
+    project_id: str,
+    files: UploadFile | Sequence[UploadFile],
+    *,
+    character: str | None = None,
+    state: str | None = None,
+    angles: Sequence[str] | None = None,
+    single: bool = True,
+    mode: Literal["direct", "generate"] = "direct",
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = None,
+    include_back: bool = True,
+    count: int = 1,
+    lock: bool = True,
+    is_multi: bool | None = None,
+) -> ProjectDetail:
+    """Stage early character portrait upload(s) without acquiring the project run lock."""
+    ctx = current_request_context()
+    _require_safe_id(project_id, "project id")
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Character reference sheets are not used in visual (characterless) video style.",
+        )
+
+    plan_active_at_entry = is_plan_active(project_id)
+    if (
+        not project.state.has_manifest()
+        and not plan_active_at_entry
+        and not _has_treatment_cast_milestone(project_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before uploading a character reference photo.",
+        )
+
+    clean_state = state.strip() if state and state.strip() else None
+    clean_character = character.strip() if character and character.strip() else None
+    if clean_state is not None:
+        _require_safe_id(clean_state, "wardrobe state id")
+    if clean_character is not None:
+        _require_safe_id(clean_character, "character id")
+    if layout is not None and layout not in _supported_reference_layouts(project.config):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"layout '{layout}' needs a newer mvdirector than the one installed.",
+        )
+
+    if isinstance(files, Sequence) and not isinstance(files, (str, bytes)):
+        raw_files = [f for f in files if f is not None]
+    else:
+        raw_files = [files]
+
+    resolved_is_multi = (
+        is_multi
+        if is_multi is not None
+        else (not single or angles is not None or len(raw_files) > 1)
+    )
+    if resolved_is_multi:
+        upload_list = [f for f in raw_files if (f.filename or "").strip()]
+        if not upload_list:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Select at least 1 character reference photo.",
+            )
+        if len(upload_list) > mvd_reference.MAX_SEED_PHOTOS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"At most {mvd_reference.MAX_SEED_PHOTOS} character reference photos are "
+                    f"supported, got {len(upload_list)}."
+                ),
+            )
+        parsed_angles = _parse_seed_angles(angles, len(upload_list))
+    else:
+        if len(raw_files) != 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Select 1 character reference photo.",
+            )
+        upload_list = raw_files
+        parsed_angles = _parse_seed_angles(angles, 1) if angles is not None else None
+
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {
+            "project_id": project_id,
+            "kind": "reference_multi" if resolved_is_multi else "reference_single",
+            "mode": mode,
+            "count": len(upload_list),
+            "staged": True,
+        },
+        ctx,
+    )
+
+    max_bytes = get_settings().max_upload_bytes
+    validated_images: list[Image.Image] = []
+    try:
+        for idx, upload in enumerate(upload_list, start=1):
+            label = (
+                f"Character reference photo #{idx}"
+                if resolved_is_multi
+                else "Character reference photo"
+            )
+            validated_images.append(
+                style_refs.read_and_validate_image(
+                    upload,
+                    max_upload_bytes=max_bytes,
+                    label=label,
+                )
+            )
+
+        with _staged_portraits_lock(project):
+            staged_root = _staged_portraits_dir(project)
+            meta_path = _staged_portraits_meta_path(project)
+            resolved_root = project.root.resolve()
+            if staged_root.is_symlink() or meta_path.is_symlink():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Invalid staged portraits path.",
+                )
+            safe_char_dir = clean_character if clean_character is not None else "default"
+            char_dir = staged_root / safe_char_dir
+            char_dir.mkdir(parents=True, exist_ok=True)
+            if char_dir.is_symlink() or not char_dir.resolve().is_relative_to(resolved_root):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Invalid staged character directory.",
+                )
+
+            pull_file = getattr(project.storage, "pull_file", None)
+            if callable(pull_file):
+                with suppress(Exception):
+                    pull_file(project.rel(meta_path))
+
+            existing_entries: list[dict[str, Any]] = []
+            if meta_path.is_file() and not meta_path.is_symlink():
+                with suppress(OSError, ValueError, TypeError):
+                    raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_meta, dict) and isinstance(raw_meta.get("entries"), list):
+                        existing_entries = [
+                            item for item in raw_meta["entries"] if isinstance(item, dict)
+                        ]
+                    elif isinstance(raw_meta, list):
+                        existing_entries = [item for item in raw_meta if isinstance(item, dict)]
+
+            upload_token = uuid.uuid4().hex[:10]
+            state_tag = clean_state or "base"
+            saved_rels: list[str] = []
+            for idx, pil in enumerate(validated_images, start=1):
+                dest = char_dir / f"{state_tag}_{upload_token}_{idx:02d}.png"
+                tmp_dest = char_dir / f".tmp_{state_tag}_{upload_token}_{idx:02d}.png"
+                try:
+                    pil.save(tmp_dest, format="PNG")
+                    os.replace(tmp_dest, dest)
+                finally:
+                    tmp_dest.unlink(missing_ok=True)
+                saved_rels.append(project.rel(dest))
+
+            # Replace any prior staged entry for the same (character, state) slot.
+            superseded_rels: list[str] = []
+            kept_entries: list[dict[str, Any]] = []
+            for entry in existing_entries:
+                if entry.get("character") == clean_character and entry.get("state") == clean_state:
+                    old_files = entry.get("files")
+                    if isinstance(old_files, list):
+                        superseded_rels.extend(str(f) for f in old_files if isinstance(f, str))
+                else:
+                    kept_entries.append(entry)
+
+            kept_entries.append(
+                {
+                    "character": clean_character,
+                    "state": clean_state,
+                    "single": bool(single),
+                    "is_multi": bool(resolved_is_multi),
+                    "angles": parsed_angles,
+                    "mode": mode,
+                    "layout": layout,
+                    "include_back": bool(include_back),
+                    "count": int(count),
+                    "lock": bool(lock),
+                    "files": saved_rels,
+                    "staged_at": _utc_now_ms(),
+                }
+            )
+            atomic_write(meta_path, json.dumps({"entries": kept_entries}, indent=2))
+
+            staged_root_resolved = staged_root.resolve()
+            for old_rel in superseded_rels:
+                with suppress(MVDError, OSError):
+                    old_path = project.path(old_rel).resolve()
+                    if (
+                        old_path.is_relative_to(staged_root_resolved)
+                        and old_path.is_file()
+                        and not old_path.is_symlink()
+                    ):
+                        old_path.unlink(missing_ok=True)
+
+            push_file = getattr(project.storage, "push_file", None)
+            if callable(push_file):
+                for rel in saved_rels:
+                    push_file(rel)
+                push_file(project.rel(meta_path))
+    finally:
+        for pil in validated_images:
+            pil.close()
+
+    # Close the tiny race where plan finished apply_staged_portraits_to_manifest while
+    # this upload was being validated.
+    if plan_active_at_entry and not is_plan_active(project_id) and project.state.has_manifest():
+        with get_extensions().lock_provider.acquire(project_id, ctx):
+            fresh_project = open_project(project_id)
+            if apply_staged_portraits_to_manifest(project_id, fresh_project) > 0:
+                fresh_project.storage.push()
+                _save_project_meta(project_id)
+
+    return build_project_detail(project_id)
+
+
+def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int:
+    """Lock staged character portraits onto ``project``'s manifest and clear staging."""
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        return 0
+    if not project.state.has_manifest():
+        return 0
+
+    meta = get_project_row(project_id)
+    applied = 0
+    with _staged_portraits_lock(project):
+        staged_root = _staged_portraits_dir(project)
+        meta_path = _staged_portraits_meta_path(project)
+        if staged_root.is_symlink() or meta_path.is_symlink():
+            return 0
+
+        pull_file = getattr(project.storage, "pull_file", None)
+        if callable(pull_file):
+            with suppress(Exception):
+                pull_file(project.rel(meta_path))
+
+        if not meta_path.is_file():
+            return 0
+
+        try:
+            raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning(
+                "Ignoring unreadable staged_portraits.json for project %s: %s",
+                _sanitize_log_value(project_id),
+                _sanitize_log_value(exc),
+            )
+            shutil.rmtree(staged_root, ignore_errors=True)
+            return 0
+
+        if isinstance(raw_meta, dict) and isinstance(raw_meta.get("entries"), list):
+            entries = [e for e in raw_meta["entries"] if isinstance(e, dict)]
+        elif isinstance(raw_meta, list):
+            entries = [e for e in raw_meta if isinstance(e, dict)]
+        else:
+            entries = []
+
+        if entries:
+            manifest = project.load_manifest()
+            staged_root_resolved = staged_root.resolve()
+            for entry in entries:
+                raw_files = entry.get("files")
+                if not isinstance(raw_files, list) or not raw_files:
+                    continue
+                local_paths: list[Path] = []
+                valid_paths = True
+                for raw_rel in raw_files:
+                    if not isinstance(raw_rel, str) or not raw_rel.strip():
+                        valid_paths = False
+                        break
+                    try:
+                        candidate = project.path(raw_rel)
+                        if candidate.is_symlink():
+                            valid_paths = False
+                            break
+                        resolved = candidate.resolve()
+                    except MVDError:
+                        valid_paths = False
+                        break
+                    if not resolved.is_relative_to(staged_root_resolved):
+                        valid_paths = False
+                        break
+                    if callable(pull_file) and not resolved.is_file():
+                        with suppress(Exception):
+                            pull_file(raw_rel)
+                    if not resolved.is_file():
+                        valid_paths = False
+                        break
+                    local_paths.append(resolved)
+                if not valid_paths or not local_paths:
+                    continue
+
+                raw_char = entry.get("character")
+                raw_state = entry.get("state")
+                clean_char = (
+                    str(raw_char).strip()
+                    if isinstance(raw_char, str) and raw_char.strip()
+                    else None
+                )
+                clean_state = (
+                    str(raw_state).strip()
+                    if isinstance(raw_state, str) and raw_state.strip()
+                    else None
+                )
+                try:
+                    if clean_char is not None:
+                        validate_safe_id(clean_char, "character id")
+                    if clean_state is not None:
+                        validate_safe_id(clean_state, "wardrobe state id")
+                except ValueError as exc:
+                    logger.warning(
+                        "Skipping invalid staged portrait identifiers for project %s: %s",
+                        _sanitize_log_value(project_id),
+                        _sanitize_log_value(exc),
+                    )
+                    continue
+
+                target_char: str | None
+                if clean_char is None or clean_char == "default" or not manifest.characters:
+                    target_char = None
+                else:
+                    resolved_char = manifest.resolve_character_id(clean_char)
+                    if resolved_char is None:
+                        logger.warning(
+                            "Skipping staged portrait for unknown character '%s' in project %s",
+                            _sanitize_log_value(clean_char),
+                            _sanitize_log_value(project_id),
+                        )
+                        continue
+                    target_char = resolved_char
+
+                is_single = bool(entry.get("single", True))
+                is_multi_entry = bool(entry.get("is_multi", not is_single or len(local_paths) > 1))
+                entry_angles = entry.get("angles")
+                parsed_angles = (
+                    [str(a) for a in entry_angles] if isinstance(entry_angles, list) else None
+                )
+                entry_mode: Literal["direct", "generate"] = (
+                    "generate" if entry.get("mode") == "generate" else "direct"
+                )
+                raw_layout = entry.get("layout")
+                entry_layout: Literal["row", "grid", "columns", "headless_3panel"] | None = (
+                    raw_layout
+                    if raw_layout in ("row", "grid", "columns", "headless_3panel")
+                    else None
+                )
+                entry_include_back = bool(entry.get("include_back", True))
+                entry_count = int(entry.get("count", 1) or 1)
+                entry_lock = bool(entry.get("lock", True))
+
+                try:
+                    if not is_multi_entry:
+                        mvd_api.lock_reference(
+                            project,
+                            image=local_paths[0],
+                            state=clean_state,
+                            character=target_char,
+                            single=is_single,
+                        )
+                        if is_single:
+                            with Image.open(local_paths[0]) as opened_pil:
+                                rgb_pil = opened_pil.convert("RGB")
+                                try:
+                                    _attach_auto_face_panel(
+                                        project,
+                                        rgb_pil,
+                                        state=clean_state,
+                                        character=target_char,
+                                    )
+                                finally:
+                                    rgb_pil.close()
+                    elif entry_mode == "generate":
+                        provider = _comfy_provider(
+                            project_id,
+                            project,
+                            demo_mode=bool(meta["demo_mode"]),
+                            workload="reference",
+                        )
+                        with _demo_qc_context(bool(meta["demo_mode"])):
+                            mvd_api.seed_reference_from_photos(
+                                project,
+                                local_paths,
+                                angles=parsed_angles,
+                                state=clean_state,
+                                character=target_char,
+                                mode="generate",
+                                layout=entry_layout,
+                                include_back=entry_include_back,
+                                count=entry_count,
+                                lock=entry_lock,
+                                comfy_provider=provider,
+                            )
+                    else:
+                        mvd_api.seed_reference_from_photos(
+                            project,
+                            local_paths,
+                            angles=parsed_angles,
+                            state=clean_state,
+                            character=target_char,
+                            mode="direct",
+                            layout=entry_layout,
+                            include_back=entry_include_back,
+                            count=entry_count,
+                            lock=entry_lock,
+                        )
+                    applied += 1
+                except (MVDError, OSError, ValueError) as exc:
+                    logger.warning(
+                        "Failed to apply staged portrait for project %s: %s",
+                        _sanitize_log_value(project_id),
+                        _sanitize_log_value(exc),
+                    )
+
+        shutil.rmtree(staged_root, ignore_errors=True)
+        delete_prefix = getattr(project.storage, "delete_prefix", None)
+        if callable(delete_prefix):
+            with suppress(Exception):
+                delete_prefix(project.rel(staged_root))
+
+    return applied
+
+
 def _parse_seed_angles(raw_angles: Sequence[str] | None, photo_count: int) -> list[str] | None:
     if raw_angles is None:
         return None
@@ -8546,6 +9587,390 @@ def lock_set_plate(
     return build_project_detail(project_id)
 
 
+@dataclass(frozen=True)
+class _CastingTask:
+    kind: Literal["plate", "reference"]
+    workload: WorkloadKind
+    seed_offset: int
+    set_name: str | None = None
+    style_ref: Path | None = None
+    has_parent_set: bool = False
+    character_id: str | None = None
+    state_id: str | None = None
+    label: str = ""
+
+
+def _workflow_bindings_exist_local(project: Project, name: str) -> bool:
+    rel = project.config.comfy.workflows.get(name)
+    if not rel:
+        return False
+    try:
+        return project.path(Path(project.config.comfy.workflows_dir) / rel).is_file()
+    except MVDError:
+        return False
+
+
+def _collect_missing_casting_tasks(
+    project: Project,
+    manifest: Manifest,
+    *,
+    include_plates: bool,
+    include_characters: bool,
+) -> list[_CastingTask]:
+    tasks: list[_CastingTask] = []
+    seed_idx = 0
+
+    if include_plates and manifest.visual_bible.settings:
+        existing_plate_stems = {
+            Path(p).stem for p in _list_candidate_files(project, project.plates_dir)
+        }
+        uploaded_refs = style_refs.list_style_references(project)
+        resolved_style_ref = (
+            project.path(uploaded_refs[0])
+            if uploaded_refs and _supports_plate_style_ref(project)
+            else None
+        )
+        for scene in manifest.visual_bible.settings:
+            if scene.plate or scene.sheet or scene.panels:
+                continue
+            slug = mvd_plates.plate_slug(scene.name)
+            if any(stem.startswith(f"{slug}_candidate_") for stem in existing_plate_stems):
+                continue
+            if scene.parent_set:
+                parent = manifest.visual_bible.find_set(scene.parent_set)
+                if parent is None or not parent.plate or not project.path(parent.plate).is_file():
+                    continue
+            seed_idx += 1
+            tasks.append(
+                _CastingTask(
+                    kind="plate",
+                    workload="plates",
+                    seed_offset=seed_idx * 1000,
+                    set_name=scene.name,
+                    style_ref=resolved_style_ref,
+                    has_parent_set=bool(scene.parent_set),
+                    label=f"Set plate: {scene.name}",
+                )
+            )
+
+    if (
+        include_characters
+        and project.config.planning.video_style is not VideoStyle.VISUAL
+        and project.config.mode is not ProjectMode.MIX
+    ):
+        existing_ref_stems = {
+            Path(p).stem for p in _list_candidate_files(project, project.reference_dir)
+        }
+
+        def _has_ref_candidates(prefix: str, key: str, is_solo: bool) -> bool:
+            if any(stem.startswith(f"{prefix}_candidate_") for stem in existing_ref_stems):
+                return True
+            return bool(
+                is_solo and any(stem.startswith(f"{key}_candidate_") for stem in existing_ref_stems)
+            )
+
+        entries: list[tuple[str | None, Character, bool]]
+        if manifest.characters:
+            entries = [
+                (cid, char, len(manifest.characters) == 1)
+                for cid, char in manifest.characters.items()
+            ]
+        else:
+            entries = [(None, manifest.character, True)]
+
+        for char_id, char, is_solo in entries:
+            if not char.appearance.strip():
+                continue
+            base_key = char.reference_key(None)
+            base_prefix = f"{char_id}_{base_key}" if char_id else base_key
+            if char.default_reference is None:
+                if _has_ref_candidates(base_prefix, base_key, is_solo):
+                    continue
+                if char.parent_character:
+                    parent_char = manifest.characters.get(char.parent_character)
+                    if (
+                        parent_char is None
+                        or parent_char.default_reference is None
+                        or not parent_char.default_reference.sheet
+                        or not project.path(parent_char.default_reference.sheet).is_file()
+                    ):
+                        continue
+                seed_idx += 1
+                tasks.append(
+                    _CastingTask(
+                        kind="reference",
+                        workload="reference",
+                        seed_offset=seed_idx * 1000,
+                        character_id=char_id,
+                        state_id=None,
+                        label=f"Character sheet: {char.name or char_id or 'lead'}",
+                    )
+                )
+            else:
+                for w_state in char.wardrobe[1:]:
+                    if w_state.id in char.references:
+                        continue
+                    w_prefix = f"{char_id}_{w_state.id}" if char_id else w_state.id
+                    if _has_ref_candidates(w_prefix, w_state.id, is_solo):
+                        continue
+                    seed_idx += 1
+                    tasks.append(
+                        _CastingTask(
+                            kind="reference",
+                            workload="reference",
+                            seed_offset=seed_idx * 1000,
+                            character_id=char_id,
+                            state_id=w_state.id,
+                            label=(
+                                f"Wardrobe sheet: {char.name or char_id or 'lead'} ({w_state.id})"
+                            ),
+                        )
+                    )
+
+    return tasks
+
+
+def validate_prepare_all_casting(project_id: str) -> None:
+    """Synchronously validate preconditions before launching an async casting job."""
+    _ = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before preparing cast and set previews.",
+        )
+
+
+def prepare_all_casting(
+    project_id: str,
+    *,
+    include_plates: bool = True,
+    include_characters: bool = True,
+    count: int = 2,
+) -> ProjectDetail:
+    """Prepare missing Set Plates and Character/Wardrobe 4-panel sheets concurrently.
+
+    Uses a strict 3-step lock pattern (brief lock read -> unlocked concurrent GPU fan-out ->
+    locked atomic merge) so neither ``lock_provider`` nor ``project.run_lock()`` is ever held
+    across GPU calls.
+    """
+    if isinstance(count, bool) or count < 1 or count > 4:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Casting candidate count must be between 1 and 4, got {count!r}.",
+        )
+    ctx = current_request_context()
+    ext = get_extensions()
+
+    # Step 1: Brief locked read to inspect manifest & collect missing plates/characters.
+    with ext.lock_provider.acquire(project_id, ctx):
+        meta = get_project_row(project_id)
+        project = open_project(project_id)
+        if not project.state.has_manifest():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Plan the project before preparing cast and set previews.",
+            )
+        manifest = project.load_manifest()
+        manifest_snapshot = manifest.model_copy(deep=True)
+        tasks = _collect_missing_casting_tasks(
+            project,
+            manifest,
+            include_plates=include_plates,
+            include_characters=include_characters,
+        )
+        demo_mode = bool(meta["demo_mode"])
+
+    if not tasks:
+        _publish_project_event(
+            project_id,
+            "casting_updated",
+            {
+                "status": "completed",
+                "completed": True,
+                "generated_plates": [],
+                "generated_references": [],
+                "completed_items": 0,
+                "total_items": 0,
+            },
+            ctx,
+        )
+        return build_project_detail(project_id)
+
+    # Step 2: Unlocked concurrent GPU fan-out across missing Set Plates and Character Sheets.
+    plate_task_count = sum(1 for t in tasks if t.kind == "plate")
+    ref_task_count = sum(1 for t in tasks if t.kind == "reference")
+    op = OperationContext(
+        operation="reference" if ref_task_count > 0 else "plates",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=demo_mode,
+        metadata={
+            "prepare_all_casting": True,
+            "plate_count": plate_task_count,
+            "character_count": ref_task_count,
+            "count": count,
+        },
+    )
+
+    generated_plates: list[str] = []
+    generated_references: list[str] = []
+    completed_tasks = 0
+    total_tasks = len(tasks)
+
+    with (
+        _track_live_progress(
+            project_id,
+            operation="casting",
+            label="Preparing cast & set previews",
+            total_items=total_tasks,
+            count_comfy_jobs=False,
+        ),
+        _register_active_run_cancel(project_id) as cancel_event,
+        scoped_project(project, op) as scoped,
+        _fresh_candidate_seeds(scoped),
+    ):
+        max_gpu = getattr(scoped.config.retry, "max_gpu_seconds_per_run", None)
+        max_wall = getattr(scoped.config.retry, "max_wall_seconds_per_run", None)
+        budget = RunBudget(
+            scoped.config.retry.max_generations_per_run,
+            max_gpu_seconds=(
+                float(max_gpu)
+                if isinstance(max_gpu, (int, float))
+                and not isinstance(max_gpu, bool)
+                and math.isfinite(float(max_gpu))
+                and float(max_gpu) > 0.0
+                else None
+            ),
+            max_wall_seconds=(
+                float(max_wall)
+                if isinstance(max_wall, (int, float))
+                and not isinstance(max_wall, bool)
+                and math.isfinite(float(max_wall))
+                and float(max_wall) > 0.0
+                else None
+            ),
+        )
+        max_workers = min(max(1, _effective_comfy_max_concurrency(scoped)), total_tasks)
+        base_seed = int(scoped.config.seed)
+
+        def _execute_task(task: _CastingTask) -> tuple[Literal["plate", "reference"], list[str]]:
+            with use_request_context(ctx), _demo_qc_context(demo_mode):
+                if cancel_event.is_set():
+                    raise ComfyCancelledError("Cast and set preparation canceled.")
+                task_cfg = scoped.config.model_copy(deep=True)
+                task_cfg.seed = (base_seed + task.seed_offset) % _CANDIDATE_SEED_LIMIT
+                task_cfg.comfy.max_concurrency = 1
+                task_project = Project(
+                    scoped.root,
+                    task_cfg,
+                    state=scoped.state,
+                    storage=scoped.storage,
+                )
+                provider = _comfy_provider(
+                    project_id,
+                    task_project,
+                    demo_mode=demo_mode,
+                    workload=task.workload,
+                )
+                with provider.lease(task_project) as comfy:
+                    if task.kind == "plate":
+                        base_name = (
+                            "plates_image"
+                            if _workflow_bindings_exist_local(task_project, "plates_image")
+                            else "t2i"
+                        )
+                        needs_still = (task.style_ref is not None) or task.has_parent_set
+                        wf_names = [base_name, "still"] if needs_still else [base_name]
+                        templates = load_templates(task_project, wf_names)
+                        produced_map = mvd_plates.generate_candidates(
+                            task_project,
+                            manifest_snapshot,
+                            comfy,
+                            templates,
+                            task.set_name,
+                            count,
+                            style_ref=task.style_ref,
+                            cancel_event=cancel_event,
+                            budget=budget,
+                        )
+                        rels = [
+                            task_project.rel(p) for paths in produced_map.values() for p in paths
+                        ]
+                        return ("plate", rels)
+                    needs_still = mvd_reference.uses_still_workflow(
+                        manifest_snapshot, task.state_id, task.character_id
+                    )
+                    templates = load_templates(task_project, ["still"] if needs_still else ["t2i"])
+                    produced_paths = mvd_reference.generate_candidates(
+                        task_project,
+                        manifest_snapshot,
+                        comfy,
+                        templates,
+                        task.state_id,
+                        count,
+                        character_id=task.character_id,
+                        cancel_event=cancel_event,
+                        budget=budget,
+                    )
+                    rels = [task_project.rel(p) for p in produced_paths]
+                    return ("reference", rels)
+
+        with ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="songfilm-cast"
+        ) as pool:
+            futures = [
+                pool.submit(contextvars.copy_context().run, _execute_task, task) for task in tasks
+            ]
+            first_error: BaseException | None = None
+            for fut in as_completed(futures):
+                try:
+                    kind, rels = fut.result()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+                    continue
+                if kind == "plate":
+                    generated_plates.extend(rels)
+                else:
+                    generated_references.extend(rels)
+                completed_tasks += 1
+                _set_live_progress_stage(
+                    project_id,
+                    label=f"Prepared {completed_tasks}/{total_tasks} cast & set previews",
+                    completed_items=completed_tasks,
+                    percent=round((completed_tasks / total_tasks) * 100.0, 1),
+                )
+            if first_error is not None:
+                raise first_error
+
+    # Step 3: Brief locked atomic merge & storage push.
+    total_generated = len(generated_plates) + len(generated_references)
+    with ext.lock_provider.acquire(project_id, ctx):
+        fresh_project = open_project(project_id)
+        if total_generated > 0:
+            with fresh_project.edit_manifest() as latest_manifest:
+                latest_manifest.total_generations += total_generated
+        else:
+            fresh_project.storage.push()
+        _save_project_meta(project_id)
+
+    _publish_project_event(
+        project_id,
+        "casting_updated",
+        {
+            "status": "completed",
+            "completed": True,
+            "generated_plates": sorted(generated_plates),
+            "generated_references": sorted(generated_references),
+            "completed_items": completed_tasks,
+            "total_items": total_tasks,
+        },
+        ctx,
+    )
+    return build_project_detail(project_id)
+
+
 @serialized
 def generate_prop_sheets(
     project_id: str,
@@ -9042,6 +10467,7 @@ def generate_project_stills(
     chapters: list[str] | None = None,
     skip_preflight: bool = True,
     draft: bool = False,
+    pending_only: bool = False,
 ) -> ProjectDetail:
     ctx = current_request_context()
     meta = get_project_row(project_id)
@@ -9060,6 +10486,30 @@ def generate_project_stills(
     manifest = project.load_manifest()
     _require_known_shots(project, shot_ids)
     validated_chapters = _require_known_chapters(manifest, chapters)
+    effective_shot_ids = list(shot_ids) if shot_ids is not None else None
+    effective_chapters = validated_chapters or ([chapter_id] if chapter_id else None)
+    if pending_only:
+        if effective_shot_ids is not None:
+            effective_shot_ids = [
+                sid
+                for sid in effective_shot_ids
+                if manifest.shot(sid).still.status is AssetStatus.PENDING
+            ]
+        elif effective_chapters is not None:
+            chapter_shot_ids = manifest.shots_for_chapters(effective_chapters)
+            effective_shot_ids = [
+                sid
+                for sid in chapter_shot_ids
+                if manifest.shot(sid).still.status is AssetStatus.PENDING
+            ]
+            effective_chapters = None
+        else:
+            effective_shot_ids = [
+                s.id for s in manifest.shots if s.still.status is AssetStatus.PENDING
+            ]
+        if not effective_shot_ids:
+            return build_project_detail(project_id)
+
     before_still_attempts = {s.id: len(s.still.attempts) for s in manifest.shots}
     events: list[dict[str, Any]] = []
 
@@ -9073,17 +10523,23 @@ def generate_project_stills(
         project_id=project_id,
         ctx=ctx,
         demo_mode=meta["demo_mode"],
-        shot_ids=tuple(shot_ids) if shot_ids else None,
+        shot_ids=tuple(effective_shot_ids) if effective_shot_ids else None,
         draft=draft,
     )
-    total_target_stills = len(shot_ids) if shot_ids else len(before_still_attempts)
+    total_target_stills = (
+        len(effective_shot_ids) if effective_shot_ids else len(before_still_attempts)
+    )
     with (
         _track_live_progress(
             project_id,
             operation="stills",
             label="Generating storyboard stills",
             total_items=total_target_stills,
-            shot_id=shot_ids[0] if shot_ids and len(shot_ids) == 1 else None,
+            shot_id=(
+                effective_shot_ids[0]
+                if effective_shot_ids and len(effective_shot_ids) == 1
+                else None
+            ),
         ),
         _register_active_run_cancel(project_id) as cancel_event,
         scoped_project(project, op) as scoped,
@@ -9096,7 +10552,7 @@ def generate_project_stills(
                 scoped,
                 ref_provider,
                 skip_preflight=skip_preflight,
-                shot_ids=shot_ids,
+                shot_ids=effective_shot_ids,
                 cancel_event=cancel_event,
             )
         provider = _comfy_provider(
@@ -9104,7 +10560,7 @@ def generate_project_stills(
             scoped,
             demo_mode=meta["demo_mode"],
             workload="still",
-            shot_ids=shot_ids,
+            shot_ids=effective_shot_ids,
         )
         with _demo_qc_context(meta["demo_mode"]):
             stills_kwargs = resolve_stage_kwargs(
@@ -9112,8 +10568,8 @@ def generate_project_stills(
                 scoped,
                 op,
                 {
-                    "shots": shot_ids,
-                    "chapters": validated_chapters or ([chapter_id] if chapter_id else None),
+                    "shots": effective_shot_ids,
+                    "chapters": effective_chapters,
                     "skip_preflight": skip_preflight,
                     "draft": draft,
                     "observer": _observer,
@@ -9957,6 +11413,8 @@ def generate_project_videos(
     chapters: list[str] | None = None,
     draft: bool = True,
     canary: bool = False,
+    auto_draft_assemble: bool = True,
+    pending_only: bool = False,
 ) -> ProjectDetail:
     ctx = current_request_context()
     meta = get_project_row(project_id)
@@ -9978,6 +11436,33 @@ def generate_project_videos(
     chapter_scope = validated_chapters or ([chapter_id] if chapter_id else None)
 
     effective_shot_ids = list(shot_ids) if shot_ids else None
+    if pending_only and not canary:
+        if effective_shot_ids is not None:
+            effective_shot_ids = [
+                sid
+                for sid in effective_shot_ids
+                if manifest.shot(sid).video.status is AssetStatus.PENDING
+            ]
+        elif chapter_scope is not None:
+            chapter_shot_ids = manifest.shots_for_chapters(chapter_scope)
+            effective_shot_ids = [
+                sid
+                for sid in chapter_shot_ids
+                if manifest.shot(sid).video.status is AssetStatus.PENDING
+            ]
+            chapter_scope = None
+        else:
+            effective_shot_ids = [
+                s.id for s in manifest.shots if s.video.status is AssetStatus.PENDING
+            ]
+        if not effective_shot_ids:
+            draft_detail = (
+                maybe_auto_assemble_draft(project_id, triggered_by_batch=True)
+                if auto_draft_assemble
+                else None
+            )
+            return draft_detail if draft_detail is not None else build_project_detail(project_id)
+
     if canary and not effective_shot_ids:
         canary_shot = _select_canary_video_shot(
             manifest,
@@ -10094,7 +11579,12 @@ def generate_project_videos(
         video_approvals=video_approvals,
         last_events=events[-100:],
     )
-    return build_project_detail(project_id)
+    draft_detail = (
+        maybe_auto_assemble_draft(project_id, triggered_by_batch=True)
+        if auto_draft_assemble
+        else None
+    )
+    return draft_detail if draft_detail is not None else build_project_detail(project_id)
 
 
 @serialized
@@ -10313,17 +11803,100 @@ def review_project_video(
 
 
 _MAX_BATCH_REGEN_SHOTS = 200
+_MAX_BATCH_SHOT_TEXT_CHARS = 1000
 
 
-@serialized
-def regenerate_project_shots_batch(
+def _normalize_batch_shot_text_map(
+    raw_map: Mapping[str, str] | None,
+    *,
+    label: str,
+) -> dict[str, str]:
+    if raw_map is None:
+        return {}
+    if len(raw_map) > _MAX_BATCH_REGEN_SHOTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"At most {_MAX_BATCH_REGEN_SHOTS} {label} entries are allowed.",
+        )
+    cleaned: dict[str, str] = {}
+    for raw_sid, raw_text in raw_map.items():
+        if not isinstance(raw_sid, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_sid):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{label} shot keys must not contain control characters.",
+            )
+        sid = raw_sid.strip()
+        _require_safe_id(sid, "shot id")
+        if not isinstance(raw_text, str):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{label} for shot '{sid}' must be a string.",
+            )
+        if "\x00" in raw_text:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{label} must not contain NUL bytes.",
+            )
+        if len(raw_text) > _MAX_BATCH_SHOT_TEXT_CHARS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"{label} for shot '{sid}' must be at most "
+                    f"{_MAX_BATCH_SHOT_TEXT_CHARS} characters."
+                ),
+            )
+        cleaned[sid] = raw_text.strip()
+    return cleaned
+
+
+def _moderate_batch_fix_text_if_available(
+    project_id: str,
+    *,
+    target: Literal["still", "video"],
+    notes_by_shot: Mapping[str, str],
+    prompt_overrides_by_shot: Mapping[str, str],
+    ctx: RequestContext,
+) -> None:
+    fields: dict[str, str] = {}
+    for sid, note in notes_by_shot.items():
+        if note:
+            fields[f"note:{sid}"] = note
+    for sid, prompt in prompt_overrides_by_shot.items():
+        if prompt:
+            fields[f"prompt_override:{sid}"] = prompt
+    if not fields:
+        return
+    try:
+        from songfilm_enterprise.content_safety import moderate_text_fields
+    except ImportError:
+        return
+    allow_verified = False
+    try:
+        from songfilm_enterprise.likeness import get_project_compliance_flags
+
+        allow_verified = bool(
+            get_project_compliance_flags(project_id).get("verified_artist_clearance", False)
+        )
+    except ImportError:
+        pass
+    moderate_text_fields(
+        fields,
+        stage="still_review" if target == "still" else "video_review",
+        project_id=project_id,
+        actor_id=str(ctx.user_id or ctx.tenant_id),
+        allow_verified_artist=allow_verified,
+    )
+
+
+def validate_batch_regenerate_inputs(
     project_id: str,
     *,
     target: Literal["still", "video"],
     shot_ids: Sequence[str],
-    draft: bool = True,
-) -> ProjectDetail:
-    """Regenerate multiple stills or video clips concurrently in a single parallel GPU batch."""
+    notes_by_shot: Mapping[str, str] | None = None,
+    prompt_overrides_by_shot: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str], dict[str, str], dict[str, Any], Project, Manifest]:
+    """Validate and moderate batch regeneration inputs before mutating manifest or metadata."""
     if not shot_ids:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -10343,11 +11916,16 @@ def regenerate_project_shots_batch(
             seen.add(sid)
             deduped_ids.append(sid)
 
+    cleaned_notes = _normalize_batch_shot_text_map(notes_by_shot, label="Review note")
+    cleaned_overrides = _normalize_batch_shot_text_map(
+        prompt_overrides_by_shot, label="Prompt override"
+    )
+
     ctx = current_request_context()
     meta = get_project_row(project_id)
     project = open_project(project_id)
     manifest = project.load_manifest()
-    for sid in deduped_ids:
+    for sid in (*deduped_ids, *cleaned_notes.keys(), *cleaned_overrides.keys()):
         try:
             manifest.shot(sid)
         except KeyError as exc:
@@ -10355,6 +11933,56 @@ def regenerate_project_shots_batch(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Shot '{sid}' not found.",
             ) from exc
+    for sid in (*cleaned_notes.keys(), *cleaned_overrides.keys()):
+        if sid not in seen:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Shot '{sid}' must be included in shot_ids.",
+            )
+
+    get_extensions().execution_hook.check_policy(
+        "batch_regenerate_shots",
+        {
+            "project_id": project_id,
+            "target": target,
+            "shot_ids": deduped_ids,
+            "notes_by_shot": {k: v for k, v in cleaned_notes.items() if v},
+            "prompt_overrides_by_shot": {k: v for k, v in cleaned_overrides.items() if v},
+        },
+        ctx,
+    )
+    _moderate_batch_fix_text_if_available(
+        project_id,
+        target=target,
+        notes_by_shot=cleaned_notes,
+        prompt_overrides_by_shot=cleaned_overrides,
+        ctx=ctx,
+    )
+    return deduped_ids, cleaned_notes, cleaned_overrides, meta, project, manifest
+
+
+@serialized
+def regenerate_project_shots_batch(
+    project_id: str,
+    *,
+    target: Literal["still", "video"],
+    shot_ids: Sequence[str],
+    draft: bool = True,
+    notes_by_shot: Mapping[str, str] | None = None,
+    prompt_overrides_by_shot: Mapping[str, str] | None = None,
+    auto_draft_assemble: bool = True,
+) -> ProjectDetail:
+    """Regenerate multiple stills or video clips concurrently in a single parallel GPU batch."""
+    ctx = current_request_context()
+    deduped_ids, cleaned_notes, cleaned_overrides, meta, project, manifest = (
+        validate_batch_regenerate_inputs(
+            project_id,
+            target=target,
+            shot_ids=shot_ids,
+            notes_by_shot=notes_by_shot,
+            prompt_overrides_by_shot=prompt_overrides_by_shot,
+        )
+    )
 
     still_approvals = dict(meta["still_approvals"])
     video_approvals = dict(meta["video_approvals"])
@@ -10366,7 +11994,10 @@ def regenerate_project_shots_batch(
         supports_attempts = "attempts" in inspect.signature(mvd_api.reject).parameters
         before_still_attempts = {sid: len(manifest.shot(sid).still.attempts) for sid in deduped_ids}
         newly_rejected: list[str] = []
+        shots_to_edit: list[str] = []
         for sid in deduped_ids:
+            note_text = cleaned_notes.get(sid, "")
+            override_text = cleaned_overrides.get(sid, "")
             if manifest.shot(sid).still.status is not AssetStatus.PENDING:
                 reject_kwargs: dict[str, Any] = {"target": AssetKind.STILL}
                 if supports_attempts:
@@ -10374,21 +12005,36 @@ def regenerate_project_shots_batch(
                 mvd_api.reject(
                     project,
                     sid,
-                    "Regenerate still per batch reviewer request.",
+                    note_text or "Regenerate still per batch reviewer request.",
                     **reject_kwargs,
                 )
                 newly_rejected.append(sid)
+                shots_to_edit.append(sid)
+            elif note_text or override_text:
+                shots_to_edit.append(sid)
             still_approvals[sid] = "rejected"
             video_approvals[sid] = "pending"
-        if newly_rejected:
+        if shots_to_edit:
+            newly_rejected_set = set(newly_rejected)
             with project.edit_manifest() as editable:
-                for sid in newly_rejected:
+                for sid in shots_to_edit:
                     target_shot = editable.shot(sid)
-                    if not supports_attempts:
-                        target_shot.still.attempts_allowed = (
-                            len(target_shot.still.attempts) + interactive_attempts
-                        )
-                    target_shot.still.prompt_override = None
+                    note_text = cleaned_notes.get(sid, "")
+                    override_text = cleaned_overrides.get(sid, "")
+                    if sid in newly_rejected_set:
+                        if not supports_attempts:
+                            target_shot.still.attempts_allowed = (
+                                len(target_shot.still.attempts) + interactive_attempts
+                            )
+                        target_shot.still.prompt_override = None
+                    if override_text:
+                        target_shot.still.prompt_override = None
+                        target_shot.still_prompt = override_text
+                        if sid in newly_rejected_set and not note_text:
+                            target_shot.still.director_note = None
+                    if note_text and sid not in newly_rejected_set:
+                        target_shot.still.director_note = note_text
+                        target_shot.review.note = note_text
         video_prompts_approved = False
         rejected_stage = (
             "stills_review"
@@ -10499,8 +12145,11 @@ def regenerate_project_shots_batch(
     before_video_attempts = {sid: len(manifest.shot(sid).video.attempts) for sid in deduped_ids}
     any_still_pending = False
     newly_rejected_video: list[str] = []
+    video_shots_to_edit: list[str] = []
     for sid in deduped_ids:
         shot_obj = manifest.shot(sid)
+        note_text = cleaned_notes.get(sid, "")
+        override_text = cleaned_overrides.get(sid, "")
         if shot_obj.video.status is not AssetStatus.PENDING:
             reject_kwargs = {"target": AssetKind.VIDEO}
             if supports_attempts:
@@ -10508,26 +12157,42 @@ def regenerate_project_shots_batch(
             mvd_api.reject(
                 project,
                 sid,
-                "Regenerate video clip per batch reviewer request.",
+                note_text or "Regenerate video clip per batch reviewer request.",
                 **reject_kwargs,
             )
             newly_rejected_video.append(sid)
+            video_shots_to_edit.append(sid)
             if still_reset:
                 still_approvals[sid] = "pending"
                 video_prompts_approved = False
                 any_still_pending = True
-        elif shot_obj.still.status is AssetStatus.PENDING:
-            any_still_pending = True
+        else:
+            if shot_obj.still.status is AssetStatus.PENDING:
+                any_still_pending = True
+            if note_text or override_text:
+                video_shots_to_edit.append(sid)
         video_approvals[sid] = "rejected"
-    if newly_rejected_video:
+    if video_shots_to_edit:
+        newly_rejected_video_set = set(newly_rejected_video)
         with project.edit_manifest() as editable:
-            for sid in newly_rejected_video:
+            for sid in video_shots_to_edit:
                 target_shot = editable.shot(sid)
-                if not supports_attempts:
-                    target_shot.video.attempts_allowed = (
-                        len(target_shot.video.attempts) + interactive_attempts
-                    )
-                target_shot.video.prompt_override = None
+                note_text = cleaned_notes.get(sid, "")
+                override_text = cleaned_overrides.get(sid, "")
+                if sid in newly_rejected_video_set:
+                    if not supports_attempts:
+                        target_shot.video.attempts_allowed = (
+                            len(target_shot.video.attempts) + interactive_attempts
+                        )
+                    target_shot.video.prompt_override = None
+                if override_text:
+                    target_shot.video.prompt_override = None
+                    target_shot.motion_prompt = override_text
+                    if sid in newly_rejected_video_set and not note_text:
+                        target_shot.video.director_note = None
+                if note_text and sid not in newly_rejected_video_set:
+                    target_shot.video.director_note = note_text
+                    target_shot.review.note = note_text
     rejected_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
     _save_project_meta(
         project_id,
@@ -10632,7 +12297,12 @@ def regenerate_project_shots_batch(
         video_approvals=video_approvals,
         last_events=video_events[-100:],
     )
-    return build_project_detail(project_id)
+    draft_detail = (
+        maybe_auto_assemble_draft(project_id, triggered_by_batch=True)
+        if auto_draft_assemble
+        else None
+    )
+    return draft_detail if draft_detail is not None else build_project_detail(project_id)
 
 
 @serialized
@@ -10797,6 +12467,75 @@ def assemble_project_video(
     return build_project_detail(project_id)
 
 
+def maybe_auto_assemble_draft(
+    project_id: str,
+    *,
+    triggered_by_batch: bool = True,
+) -> ProjectDetail | None:
+    """Assemble a working draft cut when all shots have a selected video take or stills-only.
+
+    Preserves editable ``video_approvals`` (never freezes approvals) and swallows assembly errors
+    so a completed video generation batch is never marked failed by draft post-assembly.
+    """
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    if _parse_project_mode_value(meta.get("mode")) is ProjectMode.MIX:
+        return None
+    existing_fr = meta.get("final_render")
+    if isinstance(existing_fr, dict) and existing_fr.get("status") in ("queued", "running"):
+        return None
+    is_fr_active = getattr(get_extensions().job_runner, "is_final_render_active", None)
+    if callable(is_fr_active) and is_fr_active(project_id, ctx):
+        return None
+    with _LIVE_PROGRESS_LOCK:
+        active_prog = _LIVE_PROGRESS.get(project_id)
+        if (
+            active_prog
+            and active_prog.get("active")
+            and active_prog.get("operation") in ("assemble", "final_render")
+        ):
+            return None
+
+    project = open_project(project_id, read_only=True)
+    if project.config.mode == ProjectMode.MIX:
+        return None
+    if not project.state.has_manifest():
+        return None
+    manifest = project.load_manifest()
+    if manifest.mode == ProjectMode.MIX:
+        return None
+    if not manifest.shots:
+        return None
+    stills_only = uses_stills_only(manifest, project.config)
+    all_videos_ready = all(s.video.selected is not None for s in manifest.shots)
+    if not (all_videos_ready or stills_only):
+        return None
+
+    try:
+        detail = assemble_project_video(project_id, force=True, draft=True)
+    except Exception:
+        logger.warning(
+            "Auto-draft assembly failed for project %s; keeping generated takes.",
+            _sanitize_log_value(project_id),
+            exc_info=True,
+        )
+        return None
+
+    _publish_project_event(
+        project_id,
+        "stage_changed",
+        {
+            "old_stage": detail.stage,
+            "new_stage": detail.stage,
+            "assembled_video_path": detail.assembled_video_path,
+            "working_draft": True,
+            "triggered_by_batch": triggered_by_batch,
+        },
+        ctx,
+    )
+    return detail
+
+
 def _upscale_resume_supported() -> bool:
     """True when the installed mvdirector fingerprints its upscales (``AssetState.upscaled_key``).
 
@@ -10842,10 +12581,11 @@ def _restore_unfinished_video_state(project: Project, snapshot: _VideoSnapshot) 
 
 
 def _format_job_exception(exc: Exception) -> str:
-    try:
-        from songfilm_enterprise.support_errors import sanitize_job_error
-    except ImportError:
-        sanitize_job_error = None
+    sanitize_job_error: Callable[[Exception], Any] | None = None
+    with suppress(ImportError):
+        from songfilm_enterprise.support_errors import sanitize_job_error as _sanitize_job_error
+
+        sanitize_job_error = _sanitize_job_error
     if sanitize_job_error is not None:
         try:
             sanitized = sanitize_job_error(exc)
@@ -11202,16 +12942,12 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
         cancel_stack.close()
 
 
-@serialized
-def start_final_render(
+def _check_final_render_conflicts(
     project_id: str,
-    *,
-    resolution: FinalRenderResolution = "720p",
-    force_upscale: bool = False,
-) -> ProjectDetail:
-    ctx = current_request_context()
-    ext = get_extensions()
-    meta = get_project_row(project_id)
+    meta: Mapping[str, Any],
+    ext: Any,
+    ctx: RequestContext,
+) -> None:
     existing = meta.get("final_render")
     if isinstance(existing, dict) and existing.get("status") in ("queued", "running"):
         raise HTTPException(
@@ -11238,6 +12974,40 @@ def start_final_render(
             status_code=status.HTTP_409_CONFLICT,
             detail="Autopilot is still finishing its current step. Try again in a moment.",
         )
+    if is_project_busy(project_id):
+        with _LIVE_PROGRESS_LOCK:
+            live_entry = _LIVE_PROGRESS.get(project_id)
+            live_op = (
+                live_entry.get("operation") if live_entry and live_entry.get("active") else None
+            )
+        with _OSS_BACKGROUND_LOCK:
+            has_oss_job = project_id in _OSS_ACTIVE_BACKGROUND_JOBS
+        cancelled_final_render_unwinding = (
+            isinstance(existing, dict)
+            and existing.get("status") == "cancelled"
+            and live_op == "final_render"
+            and not has_oss_job
+        )
+        if not cancelled_final_render_unwinding:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Another generation or render job is already active for this project.",
+            )
+
+
+def start_final_render(
+    project_id: str,
+    *,
+    resolution: FinalRenderResolution = "720p",
+    force_upscale: bool = False,
+) -> ProjectDetail:
+    ctx = current_request_context()
+    ext = get_extensions()
+    _check_final_render_conflicts(project_id, get_project_row(project_id), ext, ctx)
+    with ext.lock_provider.acquire(project_id, ctx):
+        meta = get_project_row(project_id)
+        _check_final_render_conflicts(project_id, meta, ext, ctx)
+        is_active_fn = getattr(ext.job_runner, "is_final_render_active", None)
 
     project = open_project(project_id)
     if not project.state.has_manifest():
@@ -11374,6 +13144,171 @@ def _autopilot_worker_alive(project_id: str) -> bool:
         return thread is not None and thread.is_alive()
 
 
+def is_autopilot_active(project_id: str) -> bool:
+    """Return True when Autopilot is actively queued/running or its worker thread is alive.
+
+    ``paused_at_checkpoint`` (and ``paused``/``completed``/``failed``) are non-blocking so users
+    can lock cast/sets, fix failed stills, or adjust prompts at checkpoints.
+    """
+    meta = get_project_row(project_id)
+    existing_ap = meta.get("autopilot")
+    if isinstance(existing_ap, dict) and existing_ap.get("status") in ("queued", "running"):
+        return True
+    return _autopilot_worker_alive(project_id)
+
+
+def _normalize_checkpoints(
+    checkpoints: Sequence[AutopilotCheckpoint] | None,
+) -> list[AutopilotCheckpoint]:
+    if not checkpoints:
+        return []
+    deduped: list[AutopilotCheckpoint] = []
+    for cp in checkpoints:
+        if cp not in deduped:
+            deduped.append(cp)
+    return deduped
+
+
+def _normalize_section_label(raw: str | None) -> str:
+    if not raw:
+        return ""
+    return unicodedata.normalize("NFKC", raw).strip().casefold()
+
+
+def _base_section_label(raw: str | None) -> str:
+    norm = _normalize_section_label(raw)
+    if "[" in norm:
+        norm = norm.split("[", 1)[0].strip()
+    return norm
+
+
+def _resolve_hero_section_targets(
+    project: Project,
+    manifest: Manifest,
+    requested_section: str | None,
+) -> tuple[str | None, list[str] | None, list[str] | None]:
+    """Resolve the hero section name, shot IDs, and (for mix mode) chapter IDs."""
+    if not manifest.shots:
+        return (requested_section, None, None)
+
+    if manifest.mode is ProjectMode.MIX and manifest.chapters:
+        wanted_norm = _normalize_section_label(requested_section)
+        chosen_ch = None
+        if wanted_norm:
+            for ch in manifest.chapters:
+                if (
+                    _normalize_section_label(ch.id) == wanted_norm
+                    or _normalize_section_label(ch.title) == wanted_norm
+                ):
+                    chosen_ch = ch
+                    break
+        if chosen_ch is None:
+            chosen_ch = manifest.chapters[0]
+        return (
+            chosen_ch.title or chosen_ch.id,
+            manifest.shots_for_chapters([chosen_ch.id]),
+            [chosen_ch.id],
+        )
+
+    ordered_sections: list[str] = []
+    seen_sections: set[str] = set()
+    for shot in manifest.shots:
+        sec = (shot.section or "").strip()
+        if not sec:
+            continue
+        norm = _normalize_section_label(sec)
+        if norm not in seen_sections:
+            seen_sections.add(norm)
+            ordered_sections.append(sec)
+
+    chosen_section: str | None = None
+    wanted_norm = _normalize_section_label(requested_section)
+    wanted_base = _base_section_label(requested_section)
+    if wanted_norm and ordered_sections:
+        for sec in ordered_sections:
+            if _normalize_section_label(sec) == wanted_norm:
+                chosen_section = sec
+                break
+        if chosen_section is None and wanted_base:
+            for sec in ordered_sections:
+                if _base_section_label(sec) == wanted_base:
+                    chosen_section = sec
+                    break
+
+    if chosen_section is None and ordered_sections:
+        hook_tokens = ("chorus", "hook", "drop")
+        hook_candidates = [
+            sec
+            for sec in ordered_sections
+            if any(tok in _normalize_section_label(sec) for tok in hook_tokens)
+        ]
+        if hook_candidates:
+            for sec in hook_candidates:
+                sec_norm = _normalize_section_label(sec)
+                if any(
+                    _normalize_section_label(s.section) == sec_norm and s.type is ShotType.LIPSYNC
+                    for s in manifest.shots
+                ):
+                    chosen_section = sec
+                    break
+            if chosen_section is None:
+                chosen_section = hook_candidates[0]
+        else:
+            # Prefer a section with lipsync/vocal activity if present, else first section.
+            for sec in ordered_sections:
+                sec_norm = _normalize_section_label(sec)
+                if any(
+                    _normalize_section_label(s.section) == sec_norm and s.type is ShotType.LIPSYNC
+                    for s in manifest.shots
+                ):
+                    chosen_section = sec
+                    break
+            if chosen_section is None:
+                chosen_section = ordered_sections[0]
+
+    if chosen_section is not None:
+        chosen_norm = _normalize_section_label(chosen_section)
+        chosen_base = _base_section_label(chosen_section)
+        shot_ids = [
+            s.id for s in manifest.shots if _normalize_section_label(s.section) == chosen_norm
+        ]
+        if not shot_ids and chosen_base:
+            shot_ids = [
+                s.id for s in manifest.shots if _base_section_label(s.section) == chosen_base
+            ]
+        if shot_ids:
+            return (chosen_section, shot_ids, None)
+
+    # Fallback when shots lack section tags: pick a small representative opening slice.
+    fallback_shots = manifest.shots[: min(4, len(manifest.shots))]
+    return (requested_section or "Opening", [s.id for s in fallback_shots], None)
+
+
+def _still_passed_qc(shot: Shot, still_approvals: Mapping[str, str]) -> bool:
+    if still_approvals.get(shot.id) == "rejected":
+        return False
+    if still_approvals.get(shot.id) == "approved":
+        return shot.still.selected is not None
+    if shot.still.accepted_by_reviewer and shot.still.selected is not None:
+        return True
+    if shot.still.status is not AssetStatus.PASSED or shot.still.selected is None:
+        return False
+    qc = shot.still.selected.qc
+    return qc is None or bool(qc.passed)
+
+
+def _compute_stills_qc_stats(
+    manifest: Manifest,
+    still_approvals: Mapping[str, str],
+) -> tuple[float, list[str]]:
+    total = len(manifest.shots)
+    if total == 0:
+        return (1.0, [])
+    failed_ids = [s.id for s in manifest.shots if not _still_passed_qc(s, still_approvals)]
+    passed_count = total - len(failed_ids)
+    return (round(passed_count / total, 4), failed_ids)
+
+
 def _get_pause_event(project_id: str, *, reset: bool = False) -> threading.Event:
     with _AUTOPILOT_LOCK:
         ev = _AUTOPILOT_PAUSE_EVENTS.get(project_id)
@@ -11393,6 +13328,370 @@ def _save_autopilot_job(project_id: str, job: AutopilotJob) -> None:
     _publish_project_event(project_id, "autopilot_updated", job_dict, ctx)
 
 
+def _run_checkpoint_autopilot_job(
+    project_id: str,
+    job: AutopilotJob,
+    *,
+    video_style: VideoStyle | None = None,
+    mode: ProjectMode | None = None,
+    pause_event: threading.Event,
+    autopilot_cancel_event: threading.Event,
+    save_fn: Callable[[], None],
+    check_paused_fn: Callable[[], bool],
+    skip_casting_prepare: bool = False,
+    skip_stills_qc_pause: bool = False,
+) -> None:
+    ctx = current_request_context()
+    initial_stage = str(get_project_row(project_id)["stage"])
+
+    def _pause_at_checkpoint(
+        checkpoint: AutopilotCheckpoint,
+        *,
+        step_name: str,
+        stage_name: str,
+        output_path: str | None = None,
+    ) -> None:
+        with _AUTOPILOT_LOCK:
+            if pause_event.is_set():
+                autopilot_cancel_event.set()
+                job.status = "paused"
+                job.current_shot_id = None
+                job.error = None
+                job.finished_at = _utc_now_ms()
+                _save_autopilot_job(project_id, job)
+                return
+            job.status = "paused_at_checkpoint"
+            job.active_checkpoint = checkpoint
+            job.current_step = step_name
+            job.current_shot_id = None
+            if output_path is not None:
+                job.output_path = output_path
+            job.finished_at = _utc_now_ms()
+            _save_autopilot_job(project_id, job)
+        stage_payload: dict[str, Any] = {
+            "old_stage": initial_stage,
+            "new_stage": stage_name,
+            "checkpoint": checkpoint,
+        }
+        if output_path is not None:
+            stage_payload["assembled_video_path"] = output_path
+        _publish_project_event(project_id, "stage_changed", stage_payload, ctx)
+
+    # --- Wave 1: Plan & Prepare Cast/Sets ---
+    job.status = "running"
+    job.active_checkpoint = None
+    job.step_index = 1
+    job.current_step = "plan"
+    save_fn()
+
+    if check_paused_fn():
+        return
+
+    project = open_project(project_id, read_only=True)
+    needs_plan = (
+        not project.state.has_manifest()
+        or (video_style is not None and project.config.planning.video_style != video_style)
+        or (mode is not None and project.config.mode != mode)
+    )
+    if needs_plan:
+        detail = analyze_and_plan_prompts(
+            project_id,
+            force=True,
+            mode=mode,
+            video_style=video_style,
+        )
+    else:
+        detail = build_project_detail(project_id)
+
+    if detail.manifest:
+        job.total_shots = len(detail.manifest.shots)
+
+    if check_paused_fn():
+        return
+
+    if (
+        not skip_casting_prepare
+        and detail.manifest is not None
+        and detail.mode is not ProjectMode.MIX
+    ):
+        fresh_project = open_project(project_id, read_only=True)
+        missing_casting = _collect_missing_casting_tasks(
+            fresh_project,
+            detail.manifest,
+            include_plates=True,
+            include_characters=True,
+        )
+        if missing_casting:
+            job.step_index = 2
+            job.current_step = "casting"
+            save_fn()
+            detail = prepare_all_casting(project_id)
+
+    if check_paused_fn():
+        return
+
+    if "casting" in job.checkpoints:
+        _pause_at_checkpoint("casting", step_name="casting", stage_name=detail.stage)
+        return
+
+    # --- Wave 2: Optional Hero Section Proof ---
+    if "hero_section" in job.checkpoints:
+        job.step_index = 2
+        job.current_step = "hero_section"
+        save_fn()
+
+        if not detail.prompts_approved:
+            detail = approve_still_prompts(project_id)
+
+        if check_paused_fn():
+            return
+
+        project = open_project(project_id, read_only=True)
+        manifest = project.load_manifest()
+        resolved_section, hero_shot_ids, hero_chapters = _resolve_hero_section_targets(
+            project, manifest, job.hero_section_name
+        )
+        job.hero_section_name = resolved_section
+        save_fn()
+
+        if hero_shot_ids:
+            pending_hero_stills = [
+                sid
+                for sid in hero_shot_ids
+                if manifest.shot(sid).still.status is AssetStatus.PENDING
+            ]
+            if pending_hero_stills:
+                stills_chapters = (
+                    hero_chapters
+                    if (hero_chapters and len(pending_hero_stills) == len(hero_shot_ids))
+                    else None
+                )
+                detail = generate_project_stills(
+                    project_id,
+                    shot_ids=pending_hero_stills,
+                    chapters=stills_chapters,
+                    skip_preflight=True,
+                    draft=job.draft,
+                )
+
+        if check_paused_fn():
+            return
+
+        meta = get_project_row(project_id)
+        project = open_project(project_id, read_only=False)
+        manifest = project.load_manifest()
+        hero_set = set(hero_shot_ids or [])
+        hero_exhausted = [
+            s.id
+            for s in manifest.shots
+            if s.id in hero_set
+            and s.still.status is AssetStatus.EXHAUSTED
+            and s.still.selected is not None
+        ]
+        if hero_exhausted:
+            mvd_api.approve(project, hero_exhausted, still=True)
+            manifest = project.load_manifest()
+
+        still_approvals = dict(meta["still_approvals"])
+        video_approvals = dict(meta["video_approvals"])
+        stills_only = uses_stills_only(manifest, project.config)
+        hero_approved_ids: list[str] = []
+        for shot in manifest.shots:
+            if shot.id in hero_set and shot.still.selected is not None:
+                still_approvals[shot.id] = "approved"
+                hero_approved_ids.append(shot.id)
+                if stills_only:
+                    video_approvals[shot.id] = "approved"
+
+        if stills_only:
+            if hero_approved_ids:
+                mvd_api.approve(project, hero_approved_ids)
+            _save_project_meta(
+                project_id,
+                stage="videos_review",
+                still_approvals=still_approvals,
+                video_approvals=video_approvals,
+                video_prompts_approved=True,
+            )
+        else:
+            _save_project_meta(
+                project_id,
+                stage="videos_review",
+                still_approvals=still_approvals,
+                video_prompts_approved=True,
+            )
+            pending_hero_videos = [
+                sid
+                for sid in (hero_shot_ids or [])
+                if manifest.shot(sid).video.status is AssetStatus.PENDING
+            ]
+            if pending_hero_videos:
+                video_kwargs: dict[str, Any] = {
+                    "shot_ids": pending_hero_videos,
+                    "draft": job.draft,
+                }
+                if hero_chapters and len(pending_hero_videos) == len(hero_shot_ids or []):
+                    video_kwargs["chapters"] = hero_chapters
+                if _mvd_target_accepts(generate_project_videos, "auto_draft_assemble"):
+                    video_kwargs["auto_draft_assemble"] = False
+                detail = generate_project_videos(project_id, **video_kwargs)
+
+        if check_paused_fn():
+            return
+
+        detail = assemble_project_video(
+            project_id,
+            force=True,
+            draft=True,
+            chapters=hero_chapters,
+        )
+        if detail.manifest:
+            job.total_shots = len(detail.manifest.shots)
+            job.completed_shots = sum(
+                1 for s in detail.manifest.shots if s.video.selected is not None
+            )
+        _pause_at_checkpoint(
+            "hero_section",
+            step_name="hero_section",
+            stage_name=detail.stage,
+            output_path=detail.assembled_video_path,
+        )
+        return
+
+    # --- Wave 3: Remaining Stills, QC Gate, Draft Clips & Screening Room ---
+    if not detail.prompts_approved:
+        detail = approve_still_prompts(project_id)
+
+    if check_paused_fn():
+        return
+
+    job.step_index = 3
+    job.current_step = "stills"
+    save_fn()
+
+    project = open_project(project_id, read_only=True)
+    manifest = project.load_manifest()
+    pending_still_ids = [s.id for s in manifest.shots if s.still.status is AssetStatus.PENDING]
+    if pending_still_ids:
+        still_kwargs: dict[str, Any] = {
+            "skip_preflight": True,
+            "draft": job.draft,
+        }
+        if _mvd_target_accepts(generate_project_stills, "pending_only"):
+            still_kwargs["pending_only"] = True
+        else:
+            still_kwargs["shot_ids"] = pending_still_ids
+        detail = generate_project_stills(project_id, **still_kwargs)
+
+    if check_paused_fn():
+        return
+
+    meta = get_project_row(project_id)
+    project = open_project(project_id, read_only=True)
+    manifest = project.load_manifest()
+    stills_qc_pass_rate, failed_shot_ids = _compute_stills_qc_stats(
+        manifest, meta["still_approvals"]
+    )
+    job.total_shots = len(manifest.shots)
+    job.completed_shots = len(manifest.shots) - len(failed_shot_ids)
+    job.qc_pass_rate = stills_qc_pass_rate
+    job.stills_qc_pass_rate = stills_qc_pass_rate
+    job.failed_shot_ids = failed_shot_ids
+    save_fn()
+
+    if not skip_stills_qc_pause and (
+        "stills" in job.checkpoints or stills_qc_pass_rate < job.auto_continue_if_qc_pass_rate_gte
+    ):
+        _pause_at_checkpoint("stills", step_name="stills", stage_name=detail.stage)
+        return
+
+    # Auto-approve stills when QC gate passes (or after user resumed from "stills" checkpoint).
+    if any(s.still.attempts for s in manifest.shots):
+        detail = approve_all_stills(project_id)
+
+    if check_paused_fn():
+        return
+
+    project = open_project(project_id, read_only=True)
+    manifest = project.load_manifest()
+    stills_only = uses_stills_only(manifest, project.config)
+    if not stills_only:
+        job.step_index = 4
+        job.current_step = "videos"
+        save_fn()
+        if not detail.video_prompts_approved:
+            try:
+                detail = approve_video_prompts(project_id)
+            except HTTPException:
+                _save_project_meta(
+                    project_id,
+                    stage="videos_review",
+                    video_prompts_approved=True,
+                )
+        pending_video_ids = [s.id for s in manifest.shots if s.video.status is AssetStatus.PENDING]
+        if pending_video_ids:
+            video_kwargs = {"draft": job.draft}
+            if _mvd_target_accepts(generate_project_videos, "pending_only"):
+                video_kwargs["pending_only"] = True
+            else:
+                video_kwargs["shot_ids"] = pending_video_ids
+            if _mvd_target_accepts(generate_project_videos, "auto_draft_assemble"):
+                video_kwargs["auto_draft_assemble"] = False
+            detail = generate_project_videos(project_id, **video_kwargs)
+            if detail.manifest:
+                job.completed_shots = sum(
+                    1 for s in detail.manifest.shots if s.video.selected is not None
+                )
+                save_fn()
+
+    if check_paused_fn():
+        return
+
+    # Auto-CPU Draft Assembly preserving editable video_approvals (Working Draft Cut).
+    job.step_index = 5
+    job.current_step = "assemble"
+    save_fn()
+    detail = assemble_project_video(project_id, force=True, draft=True)
+    prev_stage = detail.stage
+    if detail.assembled_video_path and detail.stage != "assembled":
+        _save_project_meta(project_id, stage="assembled")
+        detail = build_project_detail(project_id)
+
+    if check_paused_fn():
+        return
+
+    with _AUTOPILOT_LOCK:
+        if pause_event.is_set():
+            job.status = "paused"
+            job.current_shot_id = None
+            job.error = None
+            job.finished_at = _utc_now_ms()
+            _save_autopilot_job(project_id, job)
+            return
+        job.step_index = job.total_steps
+        job.current_step = "completed"
+        job.status = "completed"
+        job.active_checkpoint = "screening_room"
+        job.completed_shots = job.total_shots
+        job.current_shot_id = None
+        job.output_path = detail.assembled_video_path
+        job.finished_at = _utc_now_ms()
+        _save_autopilot_job(project_id, job)
+
+    _publish_project_event(
+        project_id,
+        "stage_changed",
+        {
+            "old_stage": prev_stage,
+            "new_stage": detail.stage,
+            "assembled_video_path": detail.assembled_video_path,
+            "checkpoint": "screening_room",
+            "working_draft": True,
+        },
+        ctx,
+    )
+
+
 def _run_autopilot_job(
     project_id: str,
     job: AutopilotJob,
@@ -11400,6 +13699,8 @@ def _run_autopilot_job(
     video_style: VideoStyle | None = None,
     mode: ProjectMode | None = None,
     pause_event: threading.Event,
+    skip_casting_prepare: bool = False,
+    skip_stills_qc_pause: bool = False,
 ) -> None:
     autopilot_cancel_event = threading.Event()
 
@@ -11425,6 +13726,21 @@ def _run_autopilot_job(
 
     try:
         with _register_active_run_cancel(project_id, autopilot_cancel_event):
+            if job.checkpoints:
+                _run_checkpoint_autopilot_job(
+                    project_id,
+                    job,
+                    video_style=video_style,
+                    mode=mode,
+                    pause_event=pause_event,
+                    autopilot_cancel_event=autopilot_cancel_event,
+                    save_fn=_save,
+                    check_paused_fn=_check_paused,
+                    skip_casting_prepare=skip_casting_prepare,
+                    skip_stills_qc_pause=skip_stills_qc_pause,
+                )
+                return
+
             job.status = "running"
             job.step_index = 1
             job.current_step = "plan"
@@ -11584,70 +13900,17 @@ def _run_autopilot_job(
                 _AUTOPILOT_PAUSE_EVENTS.pop(project_id, None)
 
 
-@serialized
-def start_autopilot(
+def _launch_autopilot_thread(
     project_id: str,
+    job: AutopilotJob,
     *,
-    draft: bool = True,
     video_style: VideoStyle | None = None,
     mode: ProjectMode | None = None,
-) -> ProjectDetail:
-    """Start a background 1-click Autopilot run (fast draft preview by default)."""
-    ctx = current_request_context()
-    meta = get_project_row(project_id)
-    existing_ap = meta.get("autopilot")
-    if isinstance(existing_ap, dict) and existing_ap.get("status") in ("queued", "running"):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Autopilot is already running for this project.",
-        )
-    if _autopilot_worker_alive(project_id):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "The paused Autopilot run is still finishing its current step. "
-                "Try again in a moment."
-            ),
-        )
-    existing_fr = meta.get("final_render")
-    if isinstance(existing_fr, dict) and existing_fr.get("status") in ("queued", "running"):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot start Autopilot while an offline final render is in progress.",
-        )
-
-    project = open_project(project_id, read_only=True)
-    if not project.path(project.config.inputs.mix).is_file():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Upload or prepare an audio track before starting Autopilot.",
-        )
-
-    get_extensions().execution_hook.check_policy(
-        "start_autopilot",
-        {
-            "project_id": project_id,
-            "draft": draft,
-            "video_style": video_style.value if video_style else None,
-            "mode": mode.value if mode else project.config.mode.value,
-        },
-        ctx,
-    )
-
-    pause_event = _get_pause_event(project_id, reset=True)
-    total_shots = len(project.load_manifest().shots) if project.state.has_manifest() else 0
-    job = AutopilotJob(
-        status="queued",
-        draft=draft,
-        current_step="queued",
-        step_index=0,
-        total_steps=6,
-        completed_shots=0,
-        total_shots=total_shots,
-        started_at=_utc_now_ms(),
-    )
+    pause_event: threading.Event,
+    skip_casting_prepare: bool = False,
+    skip_stills_qc_pause: bool = False,
+) -> None:
     _save_autopilot_job(project_id, job)
-
     copied_ctx = contextvars.copy_context()
 
     def _worker() -> None:
@@ -11659,6 +13922,8 @@ def start_autopilot(
                 video_style=video_style,
                 mode=mode,
                 pause_event=pause_event,
+                skip_casting_prepare=skip_casting_prepare,
+                skip_stills_qc_pause=skip_stills_qc_pause,
             )
         finally:
             with _AUTOPILOT_LOCK:
@@ -11682,7 +13947,244 @@ def start_autopilot(
         with suppress(Exception):
             _save_autopilot_job(project_id, job)
         raise
-    return build_project_detail(project_id)
+
+
+def _check_autopilot_start_conflicts(
+    project_id: str,
+    meta: Mapping[str, Any],
+    *,
+    resume: bool = False,
+) -> None:
+    if resume:
+        if _autopilot_worker_alive(project_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "The paused Autopilot run is still finishing its current step. "
+                    "Try again in a moment."
+                ),
+            )
+        existing_fr = meta.get("final_render")
+        if isinstance(existing_fr, dict) and existing_fr.get("status") in ("queued", "running"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot resume Autopilot while an offline final render is in progress.",
+            )
+        existing_ap = meta.get("autopilot")
+        if isinstance(existing_ap, dict) and existing_ap.get("status") in ("queued", "running"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Autopilot is already running for this project.",
+            )
+    else:
+        existing_ap = meta.get("autopilot")
+        if isinstance(existing_ap, dict) and existing_ap.get("status") in ("queued", "running"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Autopilot is already running for this project.",
+            )
+        if _autopilot_worker_alive(project_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "The paused Autopilot run is still finishing its current step. "
+                    "Try again in a moment."
+                ),
+            )
+        existing_fr = meta.get("final_render")
+        if isinstance(existing_fr, dict) and existing_fr.get("status") in ("queued", "running"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot start Autopilot while an offline final render is in progress.",
+            )
+    if is_project_busy(project_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another generation or render job is already active for this project.",
+        )
+
+
+def start_autopilot(
+    project_id: str,
+    *,
+    draft: bool = True,
+    video_style: VideoStyle | None = None,
+    mode: ProjectMode | None = None,
+    checkpoints: Sequence[AutopilotCheckpoint] | None = None,
+    hero_section_name: str | None = None,
+    auto_continue_if_qc_pass_rate_gte: float = 0.85,
+) -> ProjectDetail:
+    """Start a background Autopilot run (legacy 1-click when ``checkpoints`` is empty)."""
+    ctx = current_request_context()
+    _check_autopilot_start_conflicts(project_id, get_project_row(project_id), resume=False)
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        meta = get_project_row(project_id)
+        _check_autopilot_start_conflicts(project_id, meta, resume=False)
+        existing_ap = meta.get("autopilot")
+
+        project = open_project(project_id, read_only=True)
+        if not project.path(project.config.inputs.mix).is_file():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Upload or prepare an audio track before starting Autopilot.",
+            )
+
+        get_extensions().execution_hook.check_policy(
+            "start_autopilot",
+            {
+                "project_id": project_id,
+                "draft": draft,
+                "video_style": video_style.value if video_style else None,
+                "mode": mode.value if mode else project.config.mode.value,
+            },
+            ctx,
+        )
+
+        normalized_checkpoints = _normalize_checkpoints(checkpoints)
+        already_at_checkpoint = (
+            isinstance(existing_ap, dict) and existing_ap.get("status") == "paused_at_checkpoint"
+        )
+        skip_casting_prepare = bool(
+            already_at_checkpoint and "casting" not in normalized_checkpoints
+        )
+        pause_event = _get_pause_event(project_id, reset=True)
+        total_shots = len(project.load_manifest().shots) if project.state.has_manifest() else 0
+        job = AutopilotJob(
+            status="queued",
+            draft=draft,
+            current_step="queued",
+            step_index=0,
+            total_steps=6,
+            completed_shots=0,
+            total_shots=total_shots,
+            started_at=_utc_now_ms(),
+            checkpoints=normalized_checkpoints,
+            active_checkpoint=None,
+            hero_section_name=hero_section_name,
+            auto_continue_if_qc_pass_rate_gte=auto_continue_if_qc_pass_rate_gte,
+        )
+        _launch_autopilot_thread(
+            project_id,
+            job,
+            video_style=video_style,
+            mode=mode,
+            pause_event=pause_event,
+            skip_casting_prepare=skip_casting_prepare,
+        )
+        return build_project_detail(project_id)
+
+
+def resume_project_autopilot(
+    project_id: str,
+    req: ResumeAutopilotRequest | None = None,
+) -> ProjectDetail:
+    """Resume a paused or checkpoint-paused Autopilot run from its next wave."""
+    ctx = current_request_context()
+    _check_autopilot_start_conflicts(project_id, get_project_row(project_id), resume=True)
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        meta = get_project_row(project_id)
+        _check_autopilot_start_conflicts(project_id, meta, resume=True)
+        existing_ap = meta.get("autopilot")
+        if not isinstance(existing_ap, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No Autopilot job exists to resume for this project.",
+            )
+        prev_job = AutopilotJob.model_validate(existing_ap)
+        if prev_job.status in ("queued", "running"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Autopilot is already running for this project.",
+            )
+        if prev_job.status not in ("paused_at_checkpoint", "paused"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Autopilot job in status '{prev_job.status}' cannot be resumed.",
+            )
+
+        project = open_project(project_id, read_only=True)
+        draft = req.draft if (req is not None and req.draft is not None) else prev_job.draft
+        hero_section_name = (
+            req.hero_section_name
+            if (req is not None and req.hero_section_name is not None)
+            else prev_job.hero_section_name
+        )
+        threshold = (
+            req.auto_continue_if_qc_pass_rate_gte
+            if (req is not None and req.auto_continue_if_qc_pass_rate_gte is not None)
+            else prev_job.auto_continue_if_qc_pass_rate_gte
+        )
+
+        get_extensions().execution_hook.check_policy(
+            "start_autopilot",
+            {
+                "project_id": project_id,
+                "draft": draft,
+                "video_style": project.config.planning.video_style.value,
+                "mode": project.config.mode.value,
+                "resume": True,
+            },
+            ctx,
+        )
+
+        completed_checkpoints: set[AutopilotCheckpoint] = set()
+        if prev_job.status == "paused_at_checkpoint":
+            if prev_job.active_checkpoint == "casting":
+                completed_checkpoints = {"casting"}
+            elif prev_job.active_checkpoint == "hero_section":
+                completed_checkpoints = {"casting", "hero_section"}
+            elif prev_job.active_checkpoint == "stills":
+                completed_checkpoints = {"casting", "hero_section", "stills"}
+
+        requested_checkpoints = (
+            _normalize_checkpoints(req.checkpoints)
+            if (req is not None and req.checkpoints is not None)
+            else list(prev_job.checkpoints)
+        )
+        remaining_checkpoints: list[AutopilotCheckpoint] = [
+            cp for cp in requested_checkpoints if cp not in completed_checkpoints
+        ]
+        was_checkpoint_mode = (
+            prev_job.status == "paused_at_checkpoint"
+            or bool(prev_job.checkpoints)
+            or bool(req is not None and req.checkpoints)
+        )
+        if was_checkpoint_mode and not remaining_checkpoints:
+            remaining_checkpoints = ["screening_room"]
+
+        pause_event = _get_pause_event(project_id, reset=True)
+        total_shots = (
+            len(project.load_manifest().shots)
+            if project.state.has_manifest()
+            else prev_job.total_shots
+        )
+        job = AutopilotJob(
+            status="queued",
+            draft=draft,
+            current_step="queued",
+            step_index=prev_job.step_index,
+            total_steps=prev_job.total_steps,
+            completed_shots=prev_job.completed_shots,
+            total_shots=total_shots,
+            started_at=prev_job.started_at,
+            checkpoints=remaining_checkpoints,
+            active_checkpoint=None,
+            hero_section_name=hero_section_name,
+            auto_continue_if_qc_pass_rate_gte=threshold,
+            qc_pass_rate=prev_job.qc_pass_rate,
+            stills_qc_pass_rate=prev_job.stills_qc_pass_rate,
+            failed_shot_ids=list(prev_job.failed_shot_ids),
+        )
+        _launch_autopilot_thread(
+            project_id,
+            job,
+            pause_event=pause_event,
+            skip_casting_prepare=prev_job.status == "paused_at_checkpoint",
+            skip_stills_qc_pause=(
+                prev_job.status == "paused_at_checkpoint" and prev_job.active_checkpoint == "stills"
+            ),
+        )
+        return build_project_detail(project_id)
 
 
 def interrupt_project_comfy(project_id: str) -> InterruptComfyResponse:

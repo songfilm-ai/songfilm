@@ -1014,7 +1014,7 @@ def test_batch_regenerate_shots_parallel_stills_videos_dedup_and_security(
             f"/api/projects/{pid}/shots/regenerate",
             json={"target": "still", "shot_ids": ["../etc/passwd"]},
         ).status_code
-        == 400
+        == 422
     )
     assert (
         client.post(
