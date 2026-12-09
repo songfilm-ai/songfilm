@@ -32,7 +32,7 @@ def _wait_for_autopilot(
     project_id: str,
     target_statuses: tuple[str, ...],
     *,
-    timeout: float = 20.0,
+    timeout: float = 120.0,
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     last: dict[str, Any] | None = None

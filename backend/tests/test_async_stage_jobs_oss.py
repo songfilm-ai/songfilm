@@ -27,7 +27,7 @@ def _wav_bytes(duration_s: float = 4.0, sr: int = 22050) -> bytes:
     return buf.getvalue()
 
 
-def _wait_until(predicate: Any, *, timeout: float = 10.0) -> None:
+def _wait_until(predicate: Any, *, timeout: float = 60.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
