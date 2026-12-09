@@ -13595,6 +13595,7 @@ def _run_checkpoint_autopilot_job(
     job.total_shots = len(manifest.shots)
     job.completed_shots = len(manifest.shots) - len(failed_shot_ids)
     job.qc_pass_rate = stills_qc_pass_rate
+    job.stills_qc_pass_rate = stills_qc_pass_rate
     job.failed_shot_ids = failed_shot_ids
     save_fn()
 
@@ -14171,6 +14172,7 @@ def resume_project_autopilot(
             hero_section_name=hero_section_name,
             auto_continue_if_qc_pass_rate_gte=threshold,
             qc_pass_rate=prev_job.qc_pass_rate,
+            stills_qc_pass_rate=prev_job.stills_qc_pass_rate,
             failed_shot_ids=list(prev_job.failed_shot_ids),
         )
         _launch_autopilot_thread(

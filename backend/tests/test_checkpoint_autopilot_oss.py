@@ -142,6 +142,7 @@ def test_oss_checkpoint_autopilot_full_3_touchpoint_progression_and_events(
     assert ap3["status"] == "completed"
     assert ap3["active_checkpoint"] == "screening_room"
     assert ap3["qc_pass_rate"] == pytest.approx(1.0, abs=0.01)
+    assert ap3["stills_qc_pass_rate"] == pytest.approx(1.0, abs=0.01)
     assert ap3["failed_shot_ids"] == []
     assert after_wave3["assembled_video_path"] is not None
     # Working Draft Cut leaves video_approvals editable (never frozen as "approved")
@@ -208,6 +209,7 @@ def test_oss_checkpoint_autopilot_stills_qc_gate_pauses_below_threshold(
     assert ap["status"] == "paused_at_checkpoint"
     assert ap["active_checkpoint"] == "stills"
     assert ap["qc_pass_rate"] == pytest.approx(0.5, abs=0.01)
+    assert ap["stills_qc_pass_rate"] == pytest.approx(0.5, abs=0.01)
     assert ap["failed_shot_ids"] == [bad_id]
 
     # Resuming from "stills" checkpoint continues through videos & screening_room
@@ -219,6 +221,7 @@ def test_oss_checkpoint_autopilot_stills_qc_gate_pauses_below_threshold(
     done = _wait_for_autopilot(client, pid, ("completed", "failed"))
     assert done["autopilot"]["status"] == "completed"
     assert done["autopilot"]["active_checkpoint"] == "screening_room"
+    assert done["autopilot"]["stills_qc_pass_rate"] == pytest.approx(0.5, abs=0.01)
 
 
 def test_oss_autopilot_legacy_empty_checkpoints_and_invalid_resume_guards(

@@ -1007,6 +1007,7 @@ class AutopilotJob(BaseModel):
     hero_section_name: str | None = None
     auto_continue_if_qc_pass_rate_gte: float = 0.85
     qc_pass_rate: float | None = None
+    stills_qc_pass_rate: float | None = None
     failed_shot_ids: list[str] = Field(default_factory=list)
 
 
