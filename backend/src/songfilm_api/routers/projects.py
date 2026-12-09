@@ -26,6 +26,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.responses import JSONResponse
 from mvdirector.models import ProjectMode, VideoStyle, normalize_exclusions
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
@@ -42,6 +43,7 @@ from songfilm_api.schemas import (
     AssetCoverageLintOut,
     AssistantChatRequest,
     AssistantChatResponse,
+    AsyncJobAcceptedOut,
     AudioPolishRequest,
     AudioPolishResultOut,
     AutoOptimizeRequest,
@@ -76,6 +78,7 @@ from songfilm_api.schemas import (
     PatchInputsRequest,
     PlanProjectRequest,
     PlanShortsRequest,
+    PrepareAllCastingRequest,
     PrepareProjectRequest,
     PrepareResultOut,
     ProjectDetail,
@@ -85,6 +88,7 @@ from songfilm_api.schemas import (
     QcReportOut,
     RenameProjectRequest,
     RepairStillRequest,
+    ResumeAutopilotRequest,
     ShortsPlanOut,
     ShortsStateOut,
     ShotDecisionRequest,
@@ -521,14 +525,17 @@ def draft_brief(project_id: str, req: BriefRequest) -> ProjectDetail:
 
 @router.post(
     "/{project_id}/plan",
-    response_model=ProjectDetail,
+    response_model=ProjectDetail | AsyncJobAcceptedOut,
     dependencies=[Depends(require_compatible_ffmpeg)],
 )
 def plan_project(
     project_id: str,
     req: PlanProjectRequest | None = Body(default=None),
-) -> ProjectDetail:
-    return service.analyze_and_plan_prompts(
+    async_mode: bool | None = Query(default=None),
+) -> ProjectDetail | JSONResponse:
+    effective_async = async_mode if async_mode is not None else bool(req and req.async_mode)
+    call = functools.partial(
+        service.analyze_and_plan_prompts,
         project_id,
         force=bool(req and req.force),
         max_lipsync_share=req.max_lipsync_share if req is not None else None,
@@ -548,7 +555,20 @@ def plan_project(
         ),
         audio_listen=req.audio_listen if req is not None else None,
         exclusions=req.exclusions if req is not None else None,
+        auto_prepare_cast_after_plan=bool(req and req.auto_prepare_cast_after_plan),
     )
+    if effective_async:
+        accepted = service._launch_oss_background_job(
+            project_id,
+            "plan",
+            call,
+            service.current_request_context(),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=accepted.model_dump(mode="json"),
+        )
+    return call()
 
 
 @router.put("/{project_id}/prompts", response_model=ProjectDetail)
@@ -699,6 +719,15 @@ def upload_reference(
     character: str | None = Form(default=None, max_length=128),
     single: bool = Form(default=True),
 ) -> ProjectDetail:
+    if service.is_plan_active(project_id):
+        return service.stage_early_character_portrait(
+            project_id,
+            [file],
+            character=character,
+            state=state,
+            single=single,
+            is_multi=False,
+        )
     return service.upload_reference_sheet(
         project_id=project_id,
         file=file,
@@ -721,6 +750,21 @@ def upload_multi_references(
     count: int = Form(default=1, ge=1, le=8),
     lock: bool = Form(default=True),
 ) -> ProjectDetail:
+    if service.is_plan_active(project_id):
+        return service.stage_early_character_portrait(
+            project_id,
+            files,
+            character=character,
+            state=state,
+            angles=angles,
+            single=False,
+            mode=mode,
+            layout=layout,
+            include_back=include_back,
+            count=count,
+            lock=lock,
+            is_multi=True,
+        )
     return service.upload_multi_reference_photos(
         project_id=project_id,
         files=files,
@@ -793,6 +837,40 @@ def lock_plate(project_id: str, req: LockPlateRequest) -> ProjectDetail:
         image_path=req.image_path,
         set_name=req.set_name,
     )
+
+
+@router.post(
+    "/{project_id}/casting/prepare-all",
+    response_model=ProjectDetail | AsyncJobAcceptedOut,
+    dependencies=[Depends(require_compatible_ffmpeg)],
+)
+def prepare_all_casting(
+    project_id: str,
+    req: PrepareAllCastingRequest | None = Body(default=None),
+    async_mode: bool | None = Query(default=None),
+) -> ProjectDetail | JSONResponse:
+    body = req or PrepareAllCastingRequest()
+    effective_async = async_mode if async_mode is not None else body.async_mode
+    call = functools.partial(
+        service.prepare_all_casting,
+        project_id=project_id,
+        include_plates=body.include_plates,
+        include_characters=body.include_characters,
+        count=body.count,
+    )
+    if effective_async:
+        service.validate_prepare_all_casting(project_id)
+        accepted = service._launch_oss_background_job(
+            project_id,
+            "casting",
+            call,
+            service.current_request_context(),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=accepted.model_dump(mode="json"),
+        )
+    return call()
 
 
 @router.post(
@@ -876,11 +954,17 @@ def generate_draft_grid(
 
 @router.post(
     "/{project_id}/stills/generate",
-    response_model=ProjectDetail,
+    response_model=ProjectDetail | AsyncJobAcceptedOut,
     dependencies=[Depends(require_compatible_ffmpeg)],
 )
-def generate_stills(project_id: str, req: GenerateStillsRequest) -> ProjectDetail:
-    return service.generate_project_stills(
+def generate_stills(
+    project_id: str,
+    req: GenerateStillsRequest,
+    async_mode: bool | None = Query(default=None),
+) -> ProjectDetail | JSONResponse:
+    effective_async = async_mode if async_mode is not None else req.async_mode
+    call = functools.partial(
+        service.generate_project_stills,
         project_id=project_id,
         shot_ids=req.shot_ids,
         chapter_id=req.chapter_id,
@@ -888,6 +972,18 @@ def generate_stills(project_id: str, req: GenerateStillsRequest) -> ProjectDetai
         skip_preflight=req.skip_preflight,
         draft=req.draft,
     )
+    if effective_async:
+        accepted = service._launch_oss_background_job(
+            project_id,
+            "stills",
+            call,
+            service.current_request_context(),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=accepted.model_dump(mode="json"),
+        )
+    return call()
 
 
 @router.post("/{project_id}/stills/{shot_id}/review", response_model=ProjectDetail)
@@ -904,16 +1000,43 @@ def review_still(project_id: str, shot_id: str, req: ShotDecisionRequest) -> Pro
 
 @router.post(
     "/{project_id}/shots/regenerate",
-    response_model=ProjectDetail,
+    response_model=ProjectDetail | AsyncJobAcceptedOut,
     dependencies=[Depends(require_compatible_ffmpeg)],
 )
-def regenerate_shots_batch(project_id: str, req: BatchRegenerateShotsRequest) -> ProjectDetail:
-    return service.regenerate_project_shots_batch(
+def regenerate_shots_batch(
+    project_id: str,
+    req: BatchRegenerateShotsRequest,
+    async_mode: bool | None = Query(default=None),
+) -> ProjectDetail | JSONResponse:
+    effective_async = async_mode if async_mode is not None else req.async_mode
+    call = functools.partial(
+        service.regenerate_project_shots_batch,
         project_id=project_id,
         target=req.target,
         shot_ids=req.shot_ids,
         draft=req.draft,
+        notes_by_shot=req.notes_by_shot,
+        prompt_overrides_by_shot=req.prompt_overrides_by_shot,
     )
+    if effective_async:
+        service.validate_batch_regenerate_inputs(
+            project_id,
+            target=req.target,
+            shot_ids=req.shot_ids,
+            notes_by_shot=req.notes_by_shot,
+            prompt_overrides_by_shot=req.prompt_overrides_by_shot,
+        )
+        accepted = service._launch_oss_background_job(
+            project_id,
+            "batch_fix",
+            call,
+            service.current_request_context(),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=accepted.model_dump(mode="json"),
+        )
+    return call()
 
 
 @router.post("/{project_id}/shots/{shot_id}/takes/choose", response_model=ProjectDetail)
@@ -962,11 +1085,17 @@ def approve_video_prompts(project_id: str) -> ProjectDetail:
 
 @router.post(
     "/{project_id}/videos/generate",
-    response_model=ProjectDetail,
+    response_model=ProjectDetail | AsyncJobAcceptedOut,
     dependencies=[Depends(require_compatible_ffmpeg)],
 )
-def generate_videos(project_id: str, req: GenerateVideosRequest) -> ProjectDetail:
-    return service.generate_project_videos(
+def generate_videos(
+    project_id: str,
+    req: GenerateVideosRequest,
+    async_mode: bool | None = Query(default=None),
+) -> ProjectDetail | JSONResponse:
+    effective_async = async_mode if async_mode is not None else req.async_mode
+    call = functools.partial(
+        service.generate_project_videos,
         project_id=project_id,
         shot_ids=req.shot_ids,
         chapter_id=req.chapter_id,
@@ -974,6 +1103,18 @@ def generate_videos(project_id: str, req: GenerateVideosRequest) -> ProjectDetai
         draft=req.draft,
         canary=req.canary,
     )
+    if effective_async:
+        accepted = service._launch_oss_background_job(
+            project_id,
+            "videos",
+            call,
+            service.current_request_context(),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=accepted.model_dump(mode="json"),
+        )
+    return call()
 
 
 @router.post("/{project_id}/videos/{shot_id}/review", response_model=ProjectDetail)
@@ -1084,7 +1225,25 @@ def start_autopilot(
         draft=req.draft if req is not None else True,
         video_style=req.video_style if req is not None else None,
         mode=req.mode if req is not None else None,
+        checkpoints=req.checkpoints if req is not None else None,
+        hero_section_name=req.hero_section_name if req is not None else None,
+        auto_continue_if_qc_pass_rate_gte=(
+            req.auto_continue_if_qc_pass_rate_gte if req is not None else 0.85
+        ),
     )
+
+
+@router.post(
+    "/{project_id}/autopilot/resume",
+    response_model=ProjectDetail,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_compatible_ffmpeg)],
+)
+def resume_autopilot(
+    project_id: str,
+    req: ResumeAutopilotRequest | None = Body(default=None),
+) -> ProjectDetail:
+    return service.resume_project_autopilot(project_id, req)
 
 
 @router.post("/{project_id}/autopilot/pause", response_model=ProjectDetail)

@@ -344,6 +344,8 @@ class PlanProjectRequest(StrictSchema):
     broll_min_clip_seconds: float | None = Field(default=None, gt=0.0, le=8.0, allow_inf_nan=False)
     audio_listen: Literal["auto", "always", "never"] | None = None
     exclusions: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    async_mode: bool = False
+    auto_prepare_cast_after_plan: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -656,6 +658,18 @@ class GeneratePlatesRequest(StrictSchema):
     use_style_ref: bool = True
 
 
+class PrepareAllCastingRequest(StrictSchema):
+    include_plates: bool = True
+    include_characters: bool = True
+    count: int = Field(default=2, ge=1, le=4)
+    async_mode: bool = True
+
+    @field_validator("count", mode="before")
+    @classmethod
+    def _no_bool_count(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_for_number(value, info)
+
+
 class CropBoxSchema(StrictSchema):
     x1: int = Field(ge=0)
     y1: int = Field(ge=0)
@@ -772,6 +786,7 @@ class GenerateStillsRequest(StrictSchema):
     chapters: list[str] | None = None
     skip_preflight: bool = True
     draft: bool = False
+    async_mode: bool = False
 
 
 class GenerateVideosRequest(StrictSchema):
@@ -780,6 +795,7 @@ class GenerateVideosRequest(StrictSchema):
     chapters: list[str] | None = None
     draft: bool = True
     canary: bool = False
+    async_mode: bool = False
 
 
 class ApproveBatchRequest(StrictSchema):
@@ -828,6 +844,9 @@ class BatchRegenerateShotsRequest(StrictSchema):
     target: Literal["still", "video"]
     shot_ids: list[str] = Field(min_length=1, max_length=200)
     draft: bool = True
+    async_mode: bool = False
+    notes_by_shot: dict[str, str] | None = None
+    prompt_overrides_by_shot: dict[str, str] | None = None
 
     @field_validator("shot_ids")
     @classmethod
@@ -837,6 +856,34 @@ class BatchRegenerateShotsRequest(StrictSchema):
             if "\x00" in item or not item.strip():
                 raise ValueError("Shot ids must be non-empty strings without NUL bytes.")
             cleaned.append(item.strip())
+        return cleaned
+
+    @field_validator("notes_by_shot", "prompt_overrides_by_shot")
+    @classmethod
+    def _validate_shot_text_map(
+        cls, value: dict[str, str] | None, info: ValidationInfo
+    ) -> dict[str, str] | None:
+        if value is None:
+            return None
+        if len(value) > 200:
+            raise ValueError(f"{info.field_name} may contain at most 200 shot entries.")
+        cleaned: dict[str, str] = {}
+        for raw_key, raw_text in value.items():
+            if not isinstance(raw_key, str) or any(
+                ord(ch) < 32 or ord(ch) == 127 for ch in raw_key
+            ):
+                raise ValueError(f"{info.field_name} keys must not contain control characters.")
+            key = raw_key.strip()
+            if not key or len(key) > 64:
+                raise ValueError(f"{info.field_name} shot keys must be 1-64 characters.")
+            validate_safe_id(key, "shot id")
+            if "\x00" in raw_text:
+                raise ValueError(f"{info.field_name} values must not contain NUL bytes.")
+            if len(raw_text) > 1000:
+                raise ValueError(
+                    f"{info.field_name} entry for '{key}' must be at most 1000 characters."
+                )
+            cleaned[key] = raw_text
         return cleaned
 
 
@@ -879,13 +926,67 @@ class FinalRenderJob(BaseModel):
     finished_at: str | None = None
 
 
-AutopilotStatus = Literal["queued", "running", "paused", "completed", "failed"]
+AutopilotCheckpoint = Literal["casting", "hero_section", "stills", "screening_room"]
+AutopilotStatus = Literal[
+    "queued", "running", "paused", "paused_at_checkpoint", "completed", "failed"
+]
+
+
+def _clean_hero_section_name(value: Any) -> Any:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("hero_section_name must be a string.")
+    if any(
+        ord(ch) < 32
+        or 0x7F <= ord(ch) <= 0x9F
+        or ch in ("\u2028", "\u2029")
+        or ch in _BIDI_CONTROL_CHARS
+        for ch in value
+    ):
+        raise ValueError("hero_section_name must not contain control or bidi override characters.")
+    cleaned = value.strip()
+    return cleaned or None
 
 
 class StartAutopilotRequest(StrictSchema):
     draft: bool = True
     video_style: VideoStyle | None = None
     mode: ProjectMode | None = None
+    checkpoints: list[AutopilotCheckpoint] = Field(default_factory=list, max_length=10)
+    hero_section_name: str | None = Field(default=None, max_length=160)
+    auto_continue_if_qc_pass_rate_gte: float = Field(
+        default=0.85, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+
+    @field_validator("hero_section_name", mode="before")
+    @classmethod
+    def _validate_hero_section_name(cls, value: Any) -> Any:
+        return _clean_hero_section_name(value)
+
+    @field_validator("auto_continue_if_qc_pass_rate_gte", mode="before")
+    @classmethod
+    def _no_bool_threshold(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_for_number(value, info)
+
+
+class ResumeAutopilotRequest(StrictSchema):
+    checkpoints: list[AutopilotCheckpoint] | None = Field(default=None, max_length=10)
+    hero_section_name: str | None = Field(default=None, max_length=160)
+    auto_continue_if_qc_pass_rate_gte: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    draft: bool | None = None
+
+    @field_validator("hero_section_name", mode="before")
+    @classmethod
+    def _validate_hero_section_name(cls, value: Any) -> Any:
+        return _clean_hero_section_name(value)
+
+    @field_validator("auto_continue_if_qc_pass_rate_gte", mode="before")
+    @classmethod
+    def _no_bool_threshold(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_for_number(value, info)
 
 
 class AutopilotJob(BaseModel):
@@ -901,6 +1002,12 @@ class AutopilotJob(BaseModel):
     error: str | None = None
     started_at: str
     finished_at: str | None = None
+    checkpoints: list[AutopilotCheckpoint] = Field(default_factory=list)
+    active_checkpoint: AutopilotCheckpoint | None = None
+    hero_section_name: str | None = None
+    auto_continue_if_qc_pass_rate_gte: float = 0.85
+    qc_pass_rate: float | None = None
+    failed_shot_ids: list[str] = Field(default_factory=list)
 
 
 class LiveProgressOut(BaseModel):
@@ -922,6 +1029,7 @@ class LiveProgressOut(BaseModel):
     queue_position: int | None = None
     elapsed_seconds: float = 0.0
     message: str | None = None
+    milestones: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # --- AI Co-Director Assistant -------------------------------------------------
@@ -1957,6 +2065,16 @@ class ProjectDetail(BaseModel):
         if isinstance(chars, dict):
             for ch in chars.values():
                 _inject_refs(ch)
+
+
+AsyncJobOperation = Literal["plan", "stills", "videos", "batch_fix", "casting"]
+
+
+class AsyncJobAcceptedOut(BaseModel):
+    job_id: str
+    operation: AsyncJobOperation
+    status: Literal["queued", "running"] = "queued"
+    project: ProjectDetail
 
 
 class TuneResultOut(BaseModel):
