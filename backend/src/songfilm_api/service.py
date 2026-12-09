@@ -249,7 +249,7 @@ def _sanitize_log_value(value: object) -> str:
 
 
 MAX_LYRICS_BYTES = 50 * 1024  # 50 KB
-MAX_TRACKLIST_BYTES = 100 * 1024  # 100 KB
+MAX_TRACKLIST_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_DRIVING_VIDEO_BYTES = 100 * 1024 * 1024  # 100 MiB
 MIN_DRIVING_VIDEO_SECONDS = 0.2
 MAX_DRIVING_VIDEO_SECONDS = 30.0
@@ -3856,7 +3856,7 @@ def _strip_audio_to_wav(
             check=True,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=300,
         )
         if tmp_out.is_file() and tmp_out.stat().st_size > max_decoded_bytes:
             raise HTTPException(
@@ -4051,9 +4051,10 @@ def _save_tracklist_input(
             )
         raw_bytes = tracklist_file.file.read(MAX_TRACKLIST_BYTES + 1)
         if len(raw_bytes) > MAX_TRACKLIST_BYTES:
+            limit_mb = max(1, MAX_TRACKLIST_BYTES // (1024 * 1024))
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail="Uploaded tracklist file exceeds 100 KB limit.",
+                detail=f"Uploaded tracklist file exceeds {limit_mb} MB limit.",
             )
         raw_content = raw_bytes.decode("utf-8-sig", errors="replace")
         if not raw_content.strip():
@@ -4064,9 +4065,10 @@ def _save_tracklist_input(
         target_ext = ext
     elif tracklist_text is not None:
         if len(tracklist_text.encode("utf-8")) > MAX_TRACKLIST_BYTES:
+            limit_mb = max(1, MAX_TRACKLIST_BYTES // (1024 * 1024))
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail="Tracklist text exceeds 100 KB limit.",
+                detail=f"Tracklist text exceeds {limit_mb} MB limit.",
             )
         if not tracklist_text.strip():
             for sfx in SUPPORTED_TRACKLIST_SUFFIXES:
@@ -4199,9 +4201,10 @@ def upload_project_inputs(
             detail="Lyrics text exceeds 50 KB limit.",
         )
     if tracklist_text is not None and len(tracklist_text.encode("utf-8")) > MAX_TRACKLIST_BYTES:
+        limit_mb = max(1, MAX_TRACKLIST_BYTES // (1024 * 1024))
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail="Tracklist text exceeds 100 KB limit.",
+            detail=f"Tracklist text exceeds {limit_mb} MB limit.",
         )
 
     meta = get_project_row(project_id)
@@ -4491,6 +4494,24 @@ def import_local_mix_into_project(
 _STEM_UPLOAD_SUFFIXES = mvd_stem_pack.STEM_AUDIO_SUFFIXES | mvd_stem_pack.ARCHIVE_SUFFIXES
 
 
+def _is_ignored_stem_upload(raw_filename: str) -> bool:
+    cleaned = raw_filename.replace("\\", "/").strip()
+    if not cleaned:
+        return True
+    if "\x00" in cleaned:
+        return False
+    return mvd_stem_pack._is_ignored_entry(cleaned)
+
+
+def _extract_stem_folder_hint(raw_filenames: Sequence[str]) -> str:
+    folders: set[str] = set()
+    for raw in raw_filenames:
+        parts = [p for p in raw.replace("\\", "/").strip().split("/") if p]
+        if len(parts) >= 2:
+            folders.add(parts[0])
+    return next(iter(folders)) if len(folders) == 1 else ""
+
+
 def _sanitize_stem_upload_name(raw_filename: str) -> str:
     cleaned = raw_filename.replace("\\", "/").strip()
     if "\x00" in cleaned:
@@ -4530,7 +4551,13 @@ def upload_stem_pack(
     files: list[UploadFile],
 ) -> ProjectDetail:
     """Ingest a Suno/DAW multi-stem .zip archive or loose stem audio files via mvdirector 0.7+."""
-    valid_files = [f for f in files if f is not None and (f.filename or "").strip()]
+    valid_files = [
+        f
+        for f in files
+        if f is not None
+        and (f.filename or "").strip()
+        and not _is_ignored_stem_upload(f.filename or "")
+    ]
     if not valid_files:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -4586,9 +4613,20 @@ def upload_stem_pack(
                 )
             staged_paths.append(dest)
 
+        folder_hint = _extract_stem_folder_hint([u.filename or "" for u in valid_files])
+        master_mix_staged, stem_staged = mvd_stem_pack.partition_master_mix_from_stems(
+            staged_paths,
+            project_title=project.config.title,
+            folder_name=folder_hint,
+        )
+
         # Extract into an isolated directory first so failed/corrupt uploads leave existing
         # stems and audio files untouched.
-        ingested = mvd_stem_pack.ingest_stem_sources(staged_paths, extract_dir, overwrite=True)
+        ingested = (
+            mvd_stem_pack.ingest_stem_sources(stem_staged, extract_dir, overwrite=True)
+            if stem_staged
+            else []
+        )
         if not ingested:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -4642,10 +4680,14 @@ def upload_stem_pack(
         mix_from_stems_marker = inputs_dir / ".mix_from_stems"
         prepared_mix: Path | None = None
         if not mix_target.is_file() or mix_from_stems_marker.is_file():
-            mix_stems = mvd_stem_pack.select_mix_stems(new_stems)
-            if mix_stems:
+            if master_mix_staged is not None:
                 prepared_mix = staging_dir / ".routed_mix.wav"
-                mvd_stem_pack.mix_stems_to_wav([s.path for s in mix_stems], prepared_mix)
+                _convert_audio_to_wav(master_mix_staged, prepared_mix, sample_rate=44100)
+            else:
+                mix_stems = mvd_stem_pack.select_mix_stems(new_stems)
+                if mix_stems:
+                    prepared_mix = staging_dir / ".routed_mix.wav"
+                    mvd_stem_pack.mix_stems_to_wav([s.path for s in mix_stems], prepared_mix)
 
         # Commit: replace stems_dir contents and swap routed audio atomically.
         stems_dir.mkdir(parents=True, exist_ok=True)
@@ -5410,6 +5452,13 @@ def prepare_project_from_audio(
             director_guidance=new_guidance,
             use_llm=False,
         )
+    if (
+        not (project.config.inputs.lyrics or "").strip()
+        and getattr(res, "lyrics_path", None) is not None
+        and res.lyrics_path.is_file()
+    ):
+        project.config.inputs.lyrics = project.rel(res.lyrics_path)
+        _write_project_config(root, project.config)
     project.storage.push()
     _save_project_meta(
         project_id,

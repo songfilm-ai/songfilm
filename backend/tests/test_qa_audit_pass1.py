@@ -410,7 +410,7 @@ def test_prepare_project_audio_rejects_mix_mode(client: TestClient) -> None:
 def test_upload_tracklist_enforces_size_limit_and_redacts_paths(client: TestClient) -> None:
     """Tracklist uploads must enforce MAX_TRACKLIST_BYTES and avoid leaking internal paths."""
     pid = _create_project(client, mode="mix")
-    oversized = b"0:00 Track\n" * 600_000  # > 5 MiB
+    oversized = b"0:00 Track\n" * ((service.MAX_TRACKLIST_BYTES // 11) + 100)
     res = client.post(
         f"/api/projects/{pid}/inputs/tracklist",
         files={"file": ("setlist.txt", oversized, "text/plain")},
