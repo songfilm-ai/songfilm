@@ -292,3 +292,10 @@ def test_oss_batch_regenerate_notes_and_overrides_validation(client: TestClient)
         },
     )
     assert too_long_override.status_code == 422
+
+    for bad_shot_id in ("../etc/passwd", "s001\r\nInjected", "A" * 65, "_leading_underscore"):
+        bad_id_resp = client.post(
+            f"/api/projects/{pid}/shots/regenerate",
+            json={"target": "still", "shot_ids": [bad_shot_id]},
+        )
+        assert bad_id_resp.status_code == 422, f"Expected 422 for {bad_shot_id!r}"

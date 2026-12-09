@@ -852,10 +852,17 @@ class BatchRegenerateShotsRequest(StrictSchema):
     @classmethod
     def _reject_blank_or_nul_shot_ids(cls, value: list[str]) -> list[str]:
         cleaned: list[str] = []
+        seen: set[str] = set()
         for item in value:
-            if "\x00" in item or not item.strip():
-                raise ValueError("Shot ids must be non-empty strings without NUL bytes.")
-            cleaned.append(item.strip())
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+                raise ValueError("Shot ids must not contain control characters.")
+            stripped = item.strip()
+            if not stripped or len(stripped) > 64:
+                raise ValueError("Shot ids must be 1-64 non-empty characters.")
+            validate_safe_id(stripped, "shot id")
+            if stripped not in seen:
+                seen.add(stripped)
+                cleaned.append(stripped)
         return cleaned
 
     @field_validator("notes_by_shot", "prompt_overrides_by_shot")
