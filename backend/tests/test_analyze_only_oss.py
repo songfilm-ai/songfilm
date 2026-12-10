@@ -35,13 +35,18 @@ def _wait_until(predicate: Any, *, timeout: float = 60.0) -> None:
     raise AssertionError("Timed out waiting for the analyze job.")
 
 
-def _create_project(client: TestClient, title: str = "Analyze Only") -> str:
+def _create_project(
+    client: TestClient,
+    title: str = "Analyze Only",
+    *,
+    guidance: str = "Moody night rooftops",
+) -> str:
     created = client.post(
         "/api/projects",
         json={
             "title": title,
             "music_style": "Indie synthwave",
-            "director_guidance": "Moody night rooftops",
+            "director_guidance": guidance,
             "demo_mode": True,
         },
     )
@@ -184,3 +189,69 @@ def test_analyze_after_planning_is_a_noop(client: TestClient, analyze_calls: lis
     assert res.status_code == 200, res.text
     assert len(analyze_calls) == ran
     assert res.json()["manifest"] is not None
+
+
+def _set_text(client: TestClient, pid: str, **fields: str) -> None:
+    """Update some text inputs; the endpoint replaces all of them, so resend the rest."""
+    current = client.get(f"/api/projects/{pid}").json()
+    body = {
+        "lyrics": current["inputs"].get("lyrics_text") or "",
+        "music_style": current.get("music_style") or "",
+        "director_guidance": current.get("director_guidance") or "",
+    }
+    body.update(fields)
+    res = client.put(f"/api/projects/{pid}/inputs/text", json=body)
+    assert res.status_code == 200, res.text
+
+
+def test_director_guidance_edits_do_not_invalidate_analysis(
+    client: TestClient, analyze_calls: list[int]
+) -> None:
+    """A blank brief that is later filled in (auto-brief, interview answers) reuses analysis."""
+    pid = _create_project(client, guidance="")
+    _upload_song(client, pid)
+    assert client.post(f"/api/projects/{pid}/analyze").status_code == 200
+    assert len(analyze_calls) == 1
+
+    _set_text(client, pid, director_guidance="Neon rain, slow push-ins, a lone drummer")
+    plan = client.post(f"/api/projects/{pid}/plan", json={"force": True})
+    assert plan.status_code == 200, plan.text
+    assert len(analyze_calls) == 1, "visual direction must not trigger a re-analysis"
+
+
+def test_exclusion_edits_do_not_invalidate_analysis(
+    client: TestClient, analyze_calls: list[int]
+) -> None:
+    pid = _create_project(client)
+    _upload_song(client, pid)
+    assert client.post(f"/api/projects/{pid}/analyze").status_code == 200
+    plan = client.post(
+        f"/api/projects/{pid}/plan", json={"force": True, "exclusions": ["logos", "text overlays"]}
+    )
+    assert plan.status_code == 200, plan.text
+    assert len(analyze_calls) == 1
+
+
+def test_music_style_edits_do_invalidate_analysis(
+    client: TestClient, analyze_calls: list[int]
+) -> None:
+    pid = _create_project(client)
+    _upload_song(client, pid)
+    assert client.post(f"/api/projects/{pid}/analyze").status_code == 200
+    _set_text(client, pid, music_style="Fast rap, 140 BPM, double-time")
+    plan = client.post(f"/api/projects/{pid}/plan", json={"force": True})
+    assert plan.status_code == 200, plan.text
+    assert len(analyze_calls) == 2, "the musical style is read by analysis"
+
+
+def test_older_engine_keeps_strict_style_hashing(
+    client: TestClient, analyze_calls: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the engine capability flag, guidance edits still invalidate (old behavior)."""
+    monkeypatch.setattr(service.mvd_tuning, "ANALYSIS_IGNORES_DIRECTOR_GUIDANCE", False)
+    pid = _create_project(client, guidance="")
+    _upload_song(client, pid)
+    assert client.post(f"/api/projects/{pid}/analyze").status_code == 200
+    _set_text(client, pid, director_guidance="Neon rain")
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
+    assert len(analyze_calls) == 2

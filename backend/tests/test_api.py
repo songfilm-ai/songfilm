@@ -700,7 +700,10 @@ def test_replan_reuses_analysis_until_inputs_change(
     assert len(calls) == 1  # planning-only knobs don't invalidate the analysis
 
     plan(exclusions=["no logos"])
-    assert len(calls) == 2  # exclusions are written to style.md, which track profiling reads
+    # Exclusions land in style.md as "Never show:", which track profiling skips (visual direction),
+    # so they don't invalidate the analysis. Older engines read the whole file and still would.
+    assert len(calls) == (1 if service._engine_ignores_director_guidance() else 2)
+    base = len(calls)
 
     lyrics = client.get(f"/api/projects/{pid}").json()["inputs"]["lyrics_text"]
     resp = client.put(
@@ -709,7 +712,7 @@ def test_replan_reuses_analysis_until_inputs_change(
     )
     assert resp.status_code == 200, resp.text
     plan()
-    assert len(calls) == 3  # lyrics changed -> re-analyze
+    assert len(calls) == base + 1  # lyrics changed -> re-analyze
 
     # Re-upload / polish changes the audio itself; a bare mtime bump on a small file does not.
     import soundfile as sf
@@ -717,14 +720,14 @@ def test_replan_reuses_analysis_until_inputs_change(
     mix_path = service._project_root(pid) / "inputs" / "mix.wav"
     mix_path.touch()
     plan()
-    assert len(calls) == 3
+    assert len(calls) == base + 1
     audio, sr = sf.read(mix_path)
     sf.write(mix_path, audio * 0.5, sr)
     plan()
-    assert len(calls) == 4
+    assert len(calls) == base + 2
 
     plan(apply_tuning=True)
-    assert len(calls) == 5  # an explicit tuning request always re-analyses
+    assert len(calls) == base + 3  # an explicit tuning request always re-analyses
 
 
 @pytest.mark.parametrize(

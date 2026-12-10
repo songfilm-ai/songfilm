@@ -52,6 +52,7 @@ from mvdirector import report as mvd_report
 from mvdirector import setup as mvd_setup
 from mvdirector import tuning as mvd_tuning
 from mvdirector.audio import analysis as mvd_audio_analysis
+from mvdirector.audio import lyrics as mvd_audio_lyrics
 from mvdirector.audio import stem_pack as mvd_stem_pack
 from mvdirector.audio import stems as mvd_stems
 from mvdirector.audio import tracklist as mvd_tracklist
@@ -6489,6 +6490,15 @@ _PLANNING_ONLY_VIDEO_FIELDS = (
 )
 
 
+def _engine_ignores_director_guidance() -> bool:
+    """True when the installed mvdirector reads only the musical part of ``style.md``.
+
+    Older engines also read director guidance, so for them the whole file stays in the
+    analysis fingerprint.
+    """
+    return bool(getattr(mvd_tuning, "ANALYSIS_IGNORES_DIRECTOR_GUIDANCE", False))
+
+
 def _analysis_fingerprint(project: Project) -> str:
     """Hash everything ``mvdirector.api.analyze`` reads, so an unchanged re-plan can skip it.
 
@@ -6497,8 +6507,9 @@ def _analysis_fingerprint(project: Project) -> str:
     prepare, video minus planning-only slicing toggles, mix, mode, title, auto_tune,
     planning.video_style), and the mvdirector version. ``exclusions`` is popped from
     ``inputs_cfg`` only to avoid double-counting: ``_sync_style_document`` writes it into
-    ``inputs/style.md`` (which track profiling reads), so exclusion changes invalidate the cache
-    via ``style.md``. LLM/ComfyUI settings and planning-only knobs do not affect analysis and are
+    ``inputs/style.md``. With an engine that ignores director guidance, only the musical portion
+    of ``style.md`` is hashed (exclusions and guidance are visual direction); with an older engine
+    the whole file is hashed, so exclusion changes invalidate the cache via ``style.md``. LLM/ComfyUI settings and planning-only knobs do not affect analysis and are
     left out, so changing them re-plans without re-analyzing.
     """
     cfg = project.config
@@ -6563,6 +6574,10 @@ def _analysis_fingerprint(project: Project) -> str:
             ):
                 for p in stems.rglob("*"):
                     _collect_if_contained(p)
+    style_path: Path | None = None
+    if cfg.inputs.style and _engine_ignores_director_guidance():
+        with suppress(MVDError, OSError, ValueError):
+            style_path = project.path(cfg.inputs.style).resolve()
     files: dict[str, Any] = {}
     for path in sorted(paths):
         if path.is_symlink() or not path.is_relative_to(resolved_root):
@@ -6570,7 +6585,23 @@ def _analysis_fingerprint(project: Project) -> str:
         try:
             st = path.stat()
             key = str(path)
-            if st.st_size <= _ANALYSIS_HASH_MAX_BYTES:
+            if (
+                style_path is not None
+                and path == style_path
+                and st.st_size <= _ANALYSIS_HASH_MAX_BYTES
+            ):
+                # Analysis reads only the musical portion of style.md (and whether it is still
+                # exactly what `prepare` wrote). Director guidance, style-reference notes and
+                # "Never show" exclusions are visual direction, so editing or auto-generating
+                # them must not invalidate a cached analysis.
+                text = path.read_text("utf-8-sig")
+                files[key] = {
+                    "musical": hashlib.sha256(
+                        " ".join(mvd_tuning.musical_style_text(text).split()).encode("utf-8")
+                    ).hexdigest(),
+                    "prepare_written": mvd_audio_lyrics.input_inferred(path, text),
+                }
+            elif st.st_size <= _ANALYSIS_HASH_MAX_BYTES:
                 files[key] = hashlib.sha256(path.read_bytes()).hexdigest()
             else:
                 files[key] = [st.st_size, st.st_mtime_ns]
