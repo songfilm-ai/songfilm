@@ -1,0 +1,186 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""``POST /api/projects/{id}/analyze``: analysis before planning, reused by a later plan."""
+
+from __future__ import annotations
+
+import io
+import time
+from typing import Any
+
+import numpy as np
+import pytest
+import soundfile as sf
+from fastapi.testclient import TestClient
+
+from songfilm_api import service
+
+
+def _wav_bytes(duration_s: float = 4.0, sr: int = 22050) -> bytes:
+    t = np.linspace(0.0, duration_s, int(duration_s * sr), endpoint=False, dtype=np.float32)
+    wave = 0.25 * np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)
+    buf = io.BytesIO()
+    sf.write(buf, wave, sr, format="WAV")
+    return buf.getvalue()
+
+
+def _wait_until(predicate: Any, *, timeout: float = 60.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("Timed out waiting for the analyze job.")
+
+
+def _create_project(client: TestClient, title: str = "Analyze Only") -> str:
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": title,
+            "music_style": "Indie synthwave",
+            "director_guidance": "Moody night rooftops",
+            "demo_mode": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    return str(created.json()["id"])
+
+
+def _upload_song(client: TestClient, project_id: str) -> None:
+    prep = client.post(
+        f"/api/projects/{project_id}/prepare",
+        files={"file": ("track.wav", _wav_bytes(), "audio/wav")},
+    )
+    assert prep.status_code == 200, prep.text
+
+
+@pytest.fixture()
+def analyze_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count real ``mvdirector.api.analyze`` runs so reuse can be asserted."""
+    calls: list[int] = []
+    real = service.mvd_api.analyze
+
+    def _spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(service.mvd_api, "analyze", _spy)
+    return calls
+
+
+def test_analyze_without_a_song_is_a_409(client: TestClient) -> None:
+    pid = _create_project(client)
+    res = client.post(f"/api/projects/{pid}/analyze")
+    assert res.status_code == 409, res.text
+    assert "song" in res.json()["detail"].lower()
+
+
+def test_analyze_returns_analysis_without_planning(
+    client: TestClient, analyze_calls: list[int]
+) -> None:
+    pid = _create_project(client)
+    _upload_song(client, pid)
+    stage_before = client.get(f"/api/projects/{pid}").json()["stage"]
+
+    res = client.post(f"/api/projects/{pid}/analyze")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["id"] == pid
+    assert "job_id" not in body
+    assert body["analysis"] is not None
+    assert body["analysis"]["tempo_bpm"] > 0
+    assert body["analysis"]["duration"] > 0
+    assert body["manifest"] is None, "analyze must not plan shots"
+    assert body["stage"] == stage_before
+    assert len(analyze_calls) == 1
+
+
+def test_plan_reuses_analysis_when_inputs_are_unchanged(
+    client: TestClient, analyze_calls: list[int]
+) -> None:
+    pid = _create_project(client)
+    _upload_song(client, pid)
+    assert client.post(f"/api/projects/{pid}/analyze").status_code == 200
+    assert len(analyze_calls) == 1
+
+    plan = client.post(f"/api/projects/{pid}/plan", json={"force": True})
+    assert plan.status_code == 200, plan.text
+    assert plan.json()["stage"] == "prompts_review"
+    assert len(analyze_calls) == 1, "plan must reuse the earlier analysis"
+
+
+def test_plan_reanalyzes_when_lyrics_change_after_analysis(
+    client: TestClient, analyze_calls: list[int]
+) -> None:
+    pid = _create_project(client)
+    _upload_song(client, pid)
+    assert client.post(f"/api/projects/{pid}/analyze").status_code == 200
+    assert len(analyze_calls) == 1
+
+    lyrics = client.put(
+        f"/api/projects/{pid}/inputs/text",
+        json={"lyrics": "[Verse]\nHello world\n[Chorus]\nSing it out"},
+    )
+    assert lyrics.status_code == 200, lyrics.text
+
+    plan = client.post(f"/api/projects/{pid}/plan", json={"force": True})
+    assert plan.status_code == 200, plan.text
+    assert len(analyze_calls) == 2, "changed lyrics must invalidate the cached analysis"
+
+
+def test_analyze_twice_reuses_the_cached_result(
+    client: TestClient, analyze_calls: list[int]
+) -> None:
+    pid = _create_project(client)
+    _upload_song(client, pid)
+    assert client.post(f"/api/projects/{pid}/analyze").status_code == 200
+    assert client.post(f"/api/projects/{pid}/analyze").status_code == 200
+    assert len(analyze_calls) == 1
+
+
+def test_analyze_async_reports_job_lifecycle(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    orig_pub = service._publish_project_event
+
+    def _capture(project_id: str, event_type: str, payload: Any, ctx: Any) -> None:
+        events.append((event_type, dict(payload)))
+        orig_pub(project_id, event_type, payload, ctx)
+
+    monkeypatch.setattr(service, "_publish_project_event", _capture)
+
+    pid = _create_project(client)
+    _upload_song(client, pid)
+    res = client.post(f"/api/projects/{pid}/analyze?async_mode=true")
+    assert res.status_code == 202, res.text
+    accepted = res.json()
+    assert accepted["operation"] == "analyze"
+    assert accepted["project"]["id"] == pid
+    job_id = accepted["job_id"]
+
+    _wait_until(
+        lambda: any(
+            ev == "job_updated" and p.get("job_id") == job_id and p.get("status") == "completed"
+            for ev, p in events
+        )
+    )
+    statuses = [
+        p.get("status") for ev, p in events if ev == "job_updated" and p.get("job_id") == job_id
+    ]
+    assert statuses == ["queued", "running", "completed"]
+    assert client.get(f"/api/projects/{pid}").json()["analysis"] is not None
+
+
+def test_analyze_after_planning_is_a_noop(client: TestClient, analyze_calls: list[int]) -> None:
+    pid = _create_project(client)
+    _upload_song(client, pid)
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
+    ran = len(analyze_calls)
+    res = client.post(f"/api/projects/{pid}/analyze")
+    assert res.status_code == 200, res.text
+    assert len(analyze_calls) == ran
+    assert res.json()["manifest"] is not None

@@ -7074,22 +7074,8 @@ def _analyze_and_plan_prompts_locked(
             project.config.inputs.exclusions = cleaned_exclusions
             config_changed = True
 
-    if project.config.mode is ProjectMode.MIX:
-        if project.config.video.max_clip_seconds < project.config.mix.clip_seconds:
-            project.config.video.max_clip_seconds = project.config.mix.clip_seconds
-            config_changed = True
-        if project.config.inputs.tracklist:
-            tl_path = project.path(project.config.inputs.tracklist)
-            if not tl_path.is_file():
-                project.config.inputs.tracklist = None
-                config_changed = True
-    elif meta["demo_mode"]:
-        wt_path = root / "inputs" / "word_timestamps.json"
-        if not wt_path.is_file():
-            wt_path.write_text("[]\n", encoding="utf-8")
-        if project.config.inputs.word_timestamps != "inputs/word_timestamps.json":
-            project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
-            config_changed = True
+    if _apply_mode_input_defaults(project, meta):
+        config_changed = True
 
     if config_changed:
         _write_project_config(root, project.config)
@@ -7198,6 +7184,159 @@ def _ensure_isolated_vocals_for_lipsync(
     return True
 
 
+def _apply_mode_input_defaults(project: Project, meta: dict[str, Any]) -> bool:
+    """Apply the MIX-mode and demo-mode input defaults that analysis reads.
+
+    Shared by planning and analyze-only so both hash identical inputs and a later plan reuses an
+    earlier analysis. Returns True when ``project.config`` changed and must be written back.
+    """
+    changed = False
+    if project.config.mode is ProjectMode.MIX:
+        if project.config.video.max_clip_seconds < project.config.mix.clip_seconds:
+            project.config.video.max_clip_seconds = project.config.mix.clip_seconds
+            changed = True
+        if project.config.inputs.tracklist:
+            tl_path = project.path(project.config.inputs.tracklist)
+            if not tl_path.is_file():
+                project.config.inputs.tracklist = None
+                changed = True
+    elif meta["demo_mode"]:
+        wt_path = project.root / "inputs" / "word_timestamps.json"
+        if not wt_path.is_file():
+            wt_path.write_text("[]\n", encoding="utf-8")
+        if project.config.inputs.word_timestamps != "inputs/word_timestamps.json":
+            project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
+            changed = True
+    return changed
+
+
+ANALYZE_STAGE_COUNT = 1
+
+
+def analyze_audio_only(project_id: str) -> ProjectDetail:
+    """Analyze the uploaded song without planning, so ``analysis.json`` exists before launch.
+
+    Lets a client show tempo, sections and vocals (and keep the user busy with optional
+    questions) while analysis runs. It performs the same style sync, vocal isolation and
+    analysis as the first half of :func:`analyze_and_plan_prompts` and records the same
+    fingerprint, so a later plan reuses this result when the audio, lyrics, style and title are
+    unchanged. If any of them changed, the plan re-analyzes as it always did. Style reference
+    images are not synthesized here (no LLM call); that stays part of planning.
+
+    A project that already has a manifest is returned unchanged.
+    """
+    ctx = current_request_context()
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        meta = get_project_row(project_id)
+        project = open_project(project_id)
+        if project.state.has_manifest():
+            return build_project_detail(project_id)
+        mix_path = project.path(project.config.inputs.mix)
+        if mix_path.is_symlink() or not mix_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Upload a song before analyzing it.",
+            )
+        if _apply_mode_input_defaults(project, meta):
+            _write_project_config(project.root, project.config)
+            project = open_project(project_id)
+        effective_style = project.config.planning.video_style
+        op = OperationContext(
+            operation="plan",
+            project_id=project_id,
+            ctx=ctx,
+            demo_mode=meta["demo_mode"],
+            metadata={"video_style": effective_style.value, "analysis_only": True},
+        )
+        with _track_live_progress(
+            project_id,
+            operation="analyze",
+            label="Preparing your song",
+            total_items=ANALYZE_STAGE_COUNT,
+            comfy_state=None,
+        ):
+            with scoped_project(project, op) as scoped:
+                _sync_style_document(
+                    scoped,
+                    demo_mode=meta["demo_mode"],
+                    music_style=meta["music_style"],
+                    director_guidance=meta["director_guidance"],
+                    exclusions=scoped.config.inputs.exclusions,
+                    use_llm=False,
+                    project_id=project_id,
+                )
+                _ensure_isolated_vocals_for_lipsync(
+                    scoped,
+                    demo_mode=meta["demo_mode"],
+                    effective_style=effective_style,
+                    project_id=project_id,
+                )
+                _run_analysis_stage(project_id, scoped, op, meta, apply_tuning=False)
+            _set_live_progress_stage(
+                project_id, label="Song analysis ready", completed_items=ANALYZE_STAGE_COUNT
+            )
+    return build_project_detail(project_id)
+
+
+def _run_analysis_stage(
+    project_id: str,
+    scoped: Project,
+    op: OperationContext,
+    meta: dict[str, Any],
+    *,
+    apply_tuning: bool,
+) -> Analysis | None:
+    """Run (or reuse) ``mvdirector.api.analyze`` on an already-scoped project.
+
+    Shared by the plan flow and the analyze-only flow so both reuse the same
+    ``analysis.json`` + fingerprint. Reuses the cached analysis when no input or setting that
+    analysis reads has changed since it was recorded.
+    """
+    # 1. Analyze audio track (& stems or mix chapters) via mvdirector.api.analyze.
+    # Analysis (stem loading, beat tracking, Whisper lyric alignment) is the slowest part of
+    # planning and depends only on the audio, lyrics and audio settings, so a re-plan that
+    # changed none of them reuses analysis.json. An explicit tuning request always re-runs.
+    analysis_obj: Analysis | None = None
+    if not apply_tuning and _reusable_analysis(scoped):
+        logger.info("Inputs unchanged since last analysis; reusing analysis.json")
+        _set_live_progress_stage(
+            project_id, label="Reusing your earlier audio analysis", completed_items=0
+        )
+        with suppress(MVDError):
+            analysis_obj = scoped.load_analysis()
+    else:
+        _set_live_progress_stage(
+            project_id,
+            label="Analyzing the audio: beats, sections and lyric timing",
+            completed_items=0,
+        )
+        analyze_kwargs = resolve_stage_kwargs(
+            "analyze",
+            scoped,
+            op,
+            {
+                "apply_tuning": apply_tuning,
+                "mode": scoped.config.mode,
+            },
+            target=mvd_api.analyze,
+        )
+        analyzed_project, analysis_obj = mvd_api.analyze(scoped, **analyze_kwargs)
+        _record_analysis_fingerprint(analyzed_project)
+        if analyzed_project is not scoped:
+            # Re-sync tuned fields onto the active scoped project without dropping runtime
+            # credentials, project_scoper overrides, or demo-mode suppression.
+            scoped.config.planning = analyzed_project.config.planning
+            scoped.config.music = analyzed_project.config.music
+            scoped.config.video = analyzed_project.config.video
+            scoped.config.mix = analyzed_project.config.mix
+            if not meta["demo_mode"]:
+                _apply_runtime_lipsync_backend(scoped.config, project_root=scoped.root)
+            else:
+                scoped.config.planning.audio_listen = "never"
+                scoped.config.planning.audio_llm = None
+    return analysis_obj
+
+
 def _run_plan_stages(
     project_id: str,
     project: Project,
@@ -7236,47 +7375,9 @@ def _run_plan_stages(
         )
 
         # 1. Analyze audio track (& stems or mix chapters) via mvdirector.api.analyze.
-        # Analysis (stem loading, beat tracking, Whisper lyric alignment) is the slowest part of
-        # planning and depends only on the audio, lyrics and audio settings, so a re-plan that
-        # changed none of them reuses analysis.json. An explicit tuning request always re-runs.
-        analysis_obj: Analysis | None = None
-        if not apply_tuning and _reusable_analysis(scoped):
-            logger.info("Inputs unchanged since last analysis; reusing analysis.json")
-            _set_live_progress_stage(
-                project_id, label="Reusing your earlier audio analysis", completed_items=0
-            )
-            with suppress(MVDError):
-                analysis_obj = scoped.load_analysis()
-        else:
-            _set_live_progress_stage(
-                project_id,
-                label="Analyzing the audio: beats, sections and lyric timing",
-                completed_items=0,
-            )
-            analyze_kwargs = resolve_stage_kwargs(
-                "analyze",
-                scoped,
-                op,
-                {
-                    "apply_tuning": apply_tuning,
-                    "mode": scoped.config.mode,
-                },
-                target=mvd_api.analyze,
-            )
-            analyzed_project, analysis_obj = mvd_api.analyze(scoped, **analyze_kwargs)
-            _record_analysis_fingerprint(analyzed_project)
-            if analyzed_project is not scoped:
-                # Re-sync tuned fields onto the active scoped project without dropping runtime
-                # credentials, project_scoper overrides, or demo-mode suppression.
-                scoped.config.planning = analyzed_project.config.planning
-                scoped.config.music = analyzed_project.config.music
-                scoped.config.video = analyzed_project.config.video
-                scoped.config.mix = analyzed_project.config.mix
-                if not meta["demo_mode"]:
-                    _apply_runtime_lipsync_backend(scoped.config, project_root=scoped.root)
-                else:
-                    scoped.config.planning.audio_listen = "never"
-                    scoped.config.planning.audio_llm = None
+        analysis_obj = _run_analysis_stage(
+            project_id, scoped, op, meta, apply_tuning=apply_tuning
+        )
 
         if analysis_obj is not None:
             _emit_plan_milestone(
