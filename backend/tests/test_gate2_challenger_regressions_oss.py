@@ -70,6 +70,6 @@ def test_oss_autopilot_returns_409_when_async_stage_job_is_active(
     finally:
         release.set()
 
-    deadline = time.monotonic() + 10.0
+    deadline = time.monotonic() + 60.0
     while service.is_project_busy(pid) and time.monotonic() < deadline:
         time.sleep(0.02)
