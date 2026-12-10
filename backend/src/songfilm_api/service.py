@@ -31,7 +31,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from importlib import metadata as importlib_metadata
@@ -61,7 +61,11 @@ from mvdirector.audio.tracklist import (
     load_tracklist,
 )
 from mvdirector.comfy.client import ComfyClient, ComfyProgress
-from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
+from mvdirector.comfy.provider import (
+    ComfyEndpointProvider,
+    ProfileAwareComfyProvider,
+    StaticComfyProvider,
+)
 from mvdirector.comfy.workflow import WorkflowBindings, WorkflowTemplate
 from mvdirector.config import (
     CONFIG_FILENAME,
@@ -991,7 +995,11 @@ class _ProgressTrackingComfyProvider:
         self._evict_on_exit = evict_on_exit
 
     @contextmanager
-    def lease(self, project: Project) -> Iterator[ComfyClient]:
+    def _lease_with_tracking(
+        self,
+        project: Project,
+        lease_cm_fn: Callable[[], AbstractContextManager[ComfyClient]],
+    ) -> Iterator[ComfyClient]:
         local_llm, llm_adapter = _uses_shared_local_vram(project)
         vram_key = _local_vram_key(project.config.comfy.base_url)
         need_evict_llm = False
@@ -1006,7 +1014,7 @@ class _ProgressTrackingComfyProvider:
         try:
             if need_evict_llm and llm_adapter is not None:
                 llm_adapter.prepare_for_media_run(base_url=project.config.llm.base_url)
-            with self._inner.lease(project) as client:
+            with lease_cm_fn() as client:
                 client.set_progress_callback(
                     lambda prog: _update_comfy_progress(self._project_id, prog)
                 )
@@ -1030,6 +1038,47 @@ class _ProgressTrackingComfyProvider:
                     _ACTIVE_LOCAL_COMFY_LEASES.pop(vram_key, None)
                 else:
                     _ACTIVE_LOCAL_COMFY_LEASES[vram_key] = rem
+
+    @contextmanager
+    def lease(self, project: Project) -> Iterator[ComfyClient]:
+        with self._lease_with_tracking(project, lambda: self._inner.lease(project)) as client:
+            yield client
+
+
+class _ProfileAwareProgressTrackingComfyProvider(_ProgressTrackingComfyProvider):
+    """Profile-aware wrapper forwarding ``lease_for_profile`` with identical tracking."""
+
+    @contextmanager
+    def lease_for_profile(
+        self,
+        project: Project,
+        *,
+        profile_id: str,
+        vram_class: str,
+    ) -> Iterator[ComfyClient]:
+        inner = cast(ProfileAwareComfyProvider, self._inner)
+        with self._lease_with_tracking(
+            project,
+            lambda: inner.lease_for_profile(
+                project,
+                profile_id=profile_id,
+                vram_class=vram_class,
+            ),
+        ) as client:
+            yield client
+
+
+def _wrap_progress_comfy_provider(
+    project_id: str,
+    inner: ComfyEndpointProvider,
+    *,
+    evict_on_exit: bool = False,
+) -> _ProgressTrackingComfyProvider:
+    if callable(getattr(inner, "lease_for_profile", None)):
+        return _ProfileAwareProgressTrackingComfyProvider(
+            project_id, inner, evict_on_exit=evict_on_exit
+        )
+    return _ProgressTrackingComfyProvider(project_id, inner, evict_on_exit=evict_on_exit)
 
 
 def is_project_busy(project_id: str) -> bool:
@@ -2083,7 +2132,7 @@ def _comfy_provider(
         resolve_provider_fn = getattr(media_adapter, "resolve_provider", None)
         if callable(resolve_provider_fn):
             resolved = resolve_provider_fn(demo_mode=demo_mode)
-    return _ProgressTrackingComfyProvider(project_id, resolved or StaticComfyProvider())
+    return _wrap_progress_comfy_provider(project_id, resolved or StaticComfyProvider())
 
 
 resolve_comfy_provider = _comfy_provider
