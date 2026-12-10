@@ -7272,8 +7272,10 @@ def analyze_audio_only(project_id: str) -> ProjectDetail:
             _write_project_config(project.root, project.config)
             project = open_project(project_id)
         effective_style = project.config.planning.video_style
+        # Scoped as ``prepare`` (CPU-only audio work), not ``plan``: hosts that bill or moderate
+        # plan runs must not see an early analysis as a planning pass.
         op = OperationContext(
-            operation="plan",
+            operation="prepare",
             project_id=project_id,
             ctx=ctx,
             demo_mode=meta["demo_mode"],
