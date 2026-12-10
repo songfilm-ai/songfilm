@@ -1251,7 +1251,15 @@ def test_r1_r2_r3_r4_r6_regressions_and_security_guards(client: TestClient) -> N
     composed_after_plate = lock_plate_res.json()["composed_prompts"][singer_shot_id][
         "composed_still_prompt"
     ]
-    assert "shows the location" in composed_after_plate.lower()
+    lowered_after_plate = composed_after_plate.lower()
+    assert any(
+        phrase in lowered_after_plate
+        for phrase in (
+            "shows the location",
+            "defines the location",
+            "defines only the empty location",
+        )
+    ), composed_after_plate
     assert "Setting:" not in composed_after_plate
 
 

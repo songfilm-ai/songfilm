@@ -55,7 +55,7 @@ from pydantic import (
 # Generous caps: LLM prompts and art bibles can be long, but payloads must stay bounded.
 MAX_PROMPT_CHARS = 10_000
 MAX_DIRECTOR_GUIDANCE_CHARS = 50_000
-MAX_TRACKLIST_CHARS = 100_000
+MAX_TRACKLIST_CHARS = 2_000_000
 DEFAULT_MAX_SIMULTANEOUS_MEMBERS: int = int(
     getattr(_mvd_models, "DEFAULT_MAX_SIMULTANEOUS_MEMBERS", 5)
 )

@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+import soundfile as sf
 from fastapi import HTTPException, status
 from mvdirector.errors import MVDError
 from mvdirector.project import Project
@@ -31,6 +32,7 @@ AudioPolishPreset = Literal["streaming", "punchy", "warm"]
 _ORIGINAL_BACKUP_NAME = ".mix_original.wav"
 _POLISH_META_NAME = ".polish_meta.json"
 _FFMPEG_TIMEOUT_SECONDS = 300
+_MAX_FFMPEG_TIMEOUT_SECONDS = 3600
 _LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
 
 
@@ -272,14 +274,30 @@ def _parse_loudnorm_stats(stderr: str) -> dict[str, float] | None:
     return parsed
 
 
-def _run_ffmpeg(args: list[str]) -> subprocess.CompletedProcess[str]:
+def _ffmpeg_timeout_for_audio(audio_path: Path) -> int:
+    """Scale FFmpeg polish timeout for long-form mixes (60-90+ min)."""
+    try:
+        duration = float(sf.info(str(audio_path)).duration)
+    except (OSError, RuntimeError, ValueError):
+        return _FFMPEG_TIMEOUT_SECONDS
+    if not math.isfinite(duration) or duration <= 0.0:
+        return _FFMPEG_TIMEOUT_SECONDS
+    return min(
+        _MAX_FFMPEG_TIMEOUT_SECONDS,
+        max(_FFMPEG_TIMEOUT_SECONDS, int(math.ceil(duration * 0.25)) + 120),
+    )
+
+
+def _run_ffmpeg(
+    args: list[str], *, timeout_seconds: int = _FFMPEG_TIMEOUT_SECONDS
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             ["ffmpeg", "-hide_banner", "-y", *args],
             check=True,
             capture_output=True,
             text=True,
-            timeout=_FFMPEG_TIMEOUT_SECONDS,
+            timeout=timeout_seconds,
             shell=False,
         )
     except FileNotFoundError as exc:
@@ -326,9 +344,13 @@ def polish_project_mix(project: Project, preset: AudioPolishPreset) -> PolishPre
 
     # Always process from the clean original backup so trying presets never degrades audio.
     source_path = backup
+    ffmpeg_timeout = _ffmpeg_timeout_for_audio(source_path)
     base_loudnorm = f"loudnorm=I={spec.target_lufs}:TP={spec.true_peak_dbtp}:LRA={spec.lra}"
     pass1_chain = ",".join((*spec.pre_filters, f"{base_loudnorm}:print_format=json"))
-    pass1 = _run_ffmpeg(["-i", str(source_path), "-af", pass1_chain, "-f", "null", "-"])
+    pass1 = _run_ffmpeg(
+        ["-i", str(source_path), "-af", pass1_chain, "-f", "null", "-"],
+        timeout_seconds=ffmpeg_timeout,
+    )
     stats = _parse_loudnorm_stats(pass1.stderr)
 
     if stats is not None:
@@ -360,7 +382,8 @@ def polish_project_mix(project: Project, preset: AudioPolishPreset) -> PolishPre
                 "-c:a",
                 "pcm_s16le",
                 str(tmp_out),
-            ]
+            ],
+            timeout_seconds=ffmpeg_timeout,
         )
         os.replace(tmp_out, mix_path)
     finally:

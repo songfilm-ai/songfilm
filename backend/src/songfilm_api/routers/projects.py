@@ -322,7 +322,11 @@ def revert_polish_audio(project_id: str) -> ProjectDetail:
     return service.revert_project_audio_polish(project_id)
 
 
-@router.post("/{project_id}/inputs", response_model=ProjectDetail)
+@router.post(
+    "/{project_id}/inputs",
+    response_model=ProjectDetail,
+    form_limits={"max_part_size": service.MAX_TRACKLIST_BYTES},
+)
 def upload_inputs(
     project_id: str,
     mix: UploadFile | None = File(default=None),
