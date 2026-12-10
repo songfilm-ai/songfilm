@@ -4506,10 +4506,68 @@ def _is_ignored_stem_upload(raw_filename: str) -> bool:
 def _extract_stem_folder_hint(raw_filenames: Sequence[str]) -> str:
     folders: set[str] = set()
     for raw in raw_filenames:
-        parts = [p for p in raw.replace("\\", "/").strip().split("/") if p]
+        parts = [p for p in raw.replace("\\", "/").strip().split("/") if p and p not in {".", ".."}]
         if len(parts) >= 2:
             folders.add(parts[0])
     return next(iter(folders)) if len(folders) == 1 else ""
+
+
+_STEM_LEADING_INDEX_RE = re.compile(r"^\s*\d+[\s._-]+")
+_STEM_MIX_ALIASES = frozenset({"mix", "master", "full mix", "full_mix", "song", "track"})
+_STEM_GENERIC_OTHER_LABELS = frozenset(
+    {"other", "misc", "miscellaneous", "extra", "extras", "unknown", "stem", "stems", "rest"}
+)
+
+
+def _norm_stem_title_words(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-z0-9]+", " ", folded.casefold()).strip()
+    stripped = re.sub(r"\b(?:stems?|tracks?|pack|wav|mp3|flac|audio)\b", "", cleaned)
+    return " ".join(stripped.split())
+
+
+def _partition_master_mix_from_stems(
+    sources: Sequence[Path],
+    *,
+    project_title: str = "",
+    folder_name: str = "",
+) -> tuple[Path | None, list[Path]]:
+    """Separate a bundled master mix from loose stems, staying compatible with mvdirector 1.x."""
+    mvd_fn = getattr(mvd_stem_pack, "partition_master_mix_from_stems", None)
+    if callable(mvd_fn):
+        return cast(
+            tuple[Path | None, list[Path]],
+            mvd_fn(sources, project_title=project_title, folder_name=folder_name),
+        )
+    audio_files = [p for p in sources if p.suffix.lower() in mvd_stem_pack.STEM_AUDIO_SUFFIXES]
+    recognized = [p for p in audio_files if mvd_stem_pack.classify_stem_name(p.name) != "other"]
+    if len(recognized) < 3:
+        return None, list(sources)
+    unrecognized = [p for p in audio_files if mvd_stem_pack.classify_stem_name(p.name) == "other"]
+    explicit = [
+        p
+        for p in unrecognized
+        if mvd_stem_pack.clean_stem_label(p.name).lower() in _STEM_MIX_ALIASES
+    ]
+    candidate: Path | None = None
+    if len(explicit) == 1:
+        candidate = explicit[0]
+    elif len(unrecognized) == 1:
+        cand = unrecognized[0]
+        cand_label = mvd_stem_pack.clean_stem_label(cand.name).lower()
+        if cand_label not in _STEM_GENERIC_OTHER_LABELS:
+            cand_norm = _norm_stem_title_words(cand.stem)
+            folder_norm = _norm_stem_title_words(folder_name) if folder_name else ""
+            title_norm = _norm_stem_title_words(project_title) if project_title else ""
+            matches_folder = bool(folder_norm) and cand_norm == folder_norm
+            matches_title = bool(title_norm) and cand_norm == title_norm
+            indexed_recognized = sum(1 for p in recognized if _STEM_LEADING_INDEX_RE.match(p.name))
+            unindexed_cand = _STEM_LEADING_INDEX_RE.match(cand.name) is None
+            if matches_folder or matches_title or (indexed_recognized >= 3 and unindexed_cand):
+                candidate = cand
+    if candidate is None:
+        return None, list(sources)
+    return candidate, [p for p in sources if p != candidate]
 
 
 def _sanitize_stem_upload_name(raw_filename: str) -> str:
@@ -4614,7 +4672,7 @@ def upload_stem_pack(
             staged_paths.append(dest)
 
         folder_hint = _extract_stem_folder_hint([u.filename or "" for u in valid_files])
-        master_mix_staged, stem_staged = mvd_stem_pack.partition_master_mix_from_stems(
+        master_mix_staged, stem_staged = _partition_master_mix_from_stems(
             staged_paths,
             project_title=project.config.title,
             folder_name=folder_hint,

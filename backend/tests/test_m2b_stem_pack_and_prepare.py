@@ -164,6 +164,42 @@ def test_audio_polish_timeout_scales_for_long_form_mix(
     )
     assert audio_polish._ffmpeg_timeout_for_audio(short_wav) >= 1026
 
+    # Spoofed/corrupt headers claiming absurd durations must clamp to a hard ceiling.
+    monkeypatch.setattr(
+        audio_polish.sf,
+        "info",
+        lambda _path: type("Info", (), {"duration": 1e12})(),
+    )
+    assert audio_polish._ffmpeg_timeout_for_audio(short_wav) == 3600
+
+    monkeypatch.setattr(
+        audio_polish.sf,
+        "info",
+        lambda _path: type("Info", (), {"duration": float("inf")})(),
+    )
+    assert audio_polish._ffmpeg_timeout_for_audio(short_wav) == 300
+
+
+def test_partition_master_mix_fallback_when_mvdirector_lacks_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fallback partitioning must work when running against mvdirector <= 1.6.0."""
+    monkeypatch.delattr(service.mvd_stem_pack, "partition_master_mix_from_stems", raising=False)
+    stems = [
+        tmp_path / "0 Lead Vocals.wav",
+        tmp_path / "1 Drums.wav",
+        tmp_path / "2 Bass.wav",
+        tmp_path / "3 Keyboard.wav",
+    ]
+    master = tmp_path / "Solar Echoes.wav"
+    found, rest = service._partition_master_mix_from_stems(
+        [*stems, master],
+        project_title="Unrelated",
+        folder_name="Solar Echoes Stems",
+    )
+    assert found == master
+    assert rest == stems
+
 
 def _build_large_weaveshift_setlist_report(num_tracks: int = 16) -> bytes:
     """Build a realistic >100 KB WeaveShift setlist report containing ranked_candidates."""

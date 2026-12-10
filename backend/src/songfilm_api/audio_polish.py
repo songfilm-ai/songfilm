@@ -32,6 +32,7 @@ AudioPolishPreset = Literal["streaming", "punchy", "warm"]
 _ORIGINAL_BACKUP_NAME = ".mix_original.wav"
 _POLISH_META_NAME = ".polish_meta.json"
 _FFMPEG_TIMEOUT_SECONDS = 300
+_MAX_FFMPEG_TIMEOUT_SECONDS = 3600
 _LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
 
 
@@ -281,7 +282,10 @@ def _ffmpeg_timeout_for_audio(audio_path: Path) -> int:
         return _FFMPEG_TIMEOUT_SECONDS
     if not math.isfinite(duration) or duration <= 0.0:
         return _FFMPEG_TIMEOUT_SECONDS
-    return max(_FFMPEG_TIMEOUT_SECONDS, int(math.ceil(duration * 0.25)) + 120)
+    return min(
+        _MAX_FFMPEG_TIMEOUT_SECONDS,
+        max(_FFMPEG_TIMEOUT_SECONDS, int(math.ceil(duration * 0.25)) + 120),
+    )
 
 
 def _run_ffmpeg(
