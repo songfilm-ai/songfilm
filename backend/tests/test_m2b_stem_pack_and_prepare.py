@@ -277,3 +277,26 @@ def test_upload_large_weaveshift_tracklist_over_100kb_and_enforce_10mb_cap(
         files={"tracklist_file": ("broken.json", b"{not valid json", "application/json")},
     )
     assert res_400.status_code == 400
+
+
+def test_upload_inputs_multipart_accepts_tracklist_text_up_to_2m_chars(
+    client: TestClient,
+) -> None:
+    """POST /inputs multipart form must accept tracklist_text up to MAX_TRACKLIST_CHARS (2M)."""
+    created = client.post(
+        "/api/projects",
+        json={"title": "Large Multipart Tracklist", "demo_mode": False, "mode": "mix"},
+    )
+    assert created.status_code == 201, created.text
+    pid = created.json()["id"]
+
+    lines = [f"{i // 60:02d}:{i % 60:02d} Track Number {i:05d} Extended\n" for i in range(35_000)]
+    large_txt = "".join(lines)[:1_200_000].rsplit("\n", 1)[0]
+    assert 1_048_576 < len(large_txt) <= 2_000_000
+
+    res = client.post(
+        f"/api/projects/{pid}/inputs",
+        data={"mode": "mix", "tracklist_text": large_txt},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["inputs"]["has_tracklist"] is True
