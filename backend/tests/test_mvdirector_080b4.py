@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 import yaml
 from fastapi.testclient import TestClient
+from mvdirector.config import ImageQCConfig, VideoQCConfig
 
 from songfilm_api import service
 from songfilm_api.config import Settings
@@ -145,8 +146,12 @@ def test_vision_threshold_shorthands_propagate_and_reset(client: TestClient) -> 
     assert reset.status_code == 200, reset.text
     reopened_reset = service.open_project(pid)
     assert reopened_reset.config.qc.vision_spec is None
-    assert reopened_reset.config.qc.image.vision_spec_hard_min == pytest.approx(0.60)
-    assert reopened_reset.config.qc.video.vision_spec_hard_min == pytest.approx(0.60)
+    assert reopened_reset.config.qc.image.vision_spec_hard_min == pytest.approx(
+        ImageQCConfig().vision_spec_hard_min
+    )
+    assert reopened_reset.config.qc.video.vision_spec_hard_min == pytest.approx(
+        VideoQCConfig().vision_spec_hard_min
+    )
     assert reopened_reset.config.qc.image.vision_hard_min == pytest.approx(0.50)
     assert reopened_reset.config.qc.image.vision_character_hard_min == pytest.approx(0.40)
 

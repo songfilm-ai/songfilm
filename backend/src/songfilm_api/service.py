@@ -31,7 +31,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from importlib import metadata as importlib_metadata
@@ -61,7 +61,11 @@ from mvdirector.audio.tracklist import (
     load_tracklist,
 )
 from mvdirector.comfy.client import ComfyClient, ComfyProgress
-from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
+from mvdirector.comfy.provider import (
+    ComfyEndpointProvider,
+    ProfileAwareComfyProvider,
+    StaticComfyProvider,
+)
 from mvdirector.comfy.workflow import WorkflowBindings, WorkflowTemplate
 from mvdirector.config import (
     CONFIG_FILENAME,
@@ -131,6 +135,7 @@ from songfilm_api.demo import (
     synthesize_demo_mix_inputs,
 )
 from songfilm_api.extensions import (
+    DEFAULT_REQUEST_CONTEXT,
     OperationContext,
     RequestContext,
     WorkloadKind,
@@ -315,9 +320,12 @@ _CURRENT_RUN_CANCEL_KEY: contextvars.ContextVar[tuple[str, str] | None] = contex
 class _ActiveRunHandle:
     cancel_events: dict[int, threading.Event] = field(default_factory=dict)
     clients: dict[int, Any] = field(default_factory=dict)
+    client_refs: dict[int, int] = field(default_factory=dict)
 
 
 _ACTIVE_RUN_CANCELS: dict[tuple[str, str], _ActiveRunHandle] = {}
+_ACTIVE_CLIENT_CALLBACK_LOCK = threading.Lock()
+_ACTIVE_CLIENT_CALLBACK_REFS: dict[int, int] = {}
 _FINAL_RENDER_LOCK = threading.Lock()
 _OSS_BACKGROUND_LOCK = threading.Lock()
 _OSS_ACTIVE_BACKGROUND_JOBS: dict[str, str] = {}
@@ -365,20 +373,31 @@ def _register_active_run_cancel(
 
 
 @contextmanager
-def _track_leased_comfy_client(project_id: str, client: Any) -> Iterator[Any]:
+def _track_leased_comfy_client(
+    project_id: str,
+    client: Any,
+    *,
+    ctx: RequestContext | None = None,
+) -> Iterator[Any]:
     """Track an active leased ComfyUI client handle for ``project_id`` during its lease."""
-    run_key = _active_run_key(project_id)
+    run_key = _active_run_key(project_id, ctx)
     client_key = id(client)
     with _ACTIVE_RUN_LOCK:
         handle = _ACTIVE_RUN_CANCELS.setdefault(run_key, _ActiveRunHandle())
         handle.clients[client_key] = client
+        handle.client_refs[client_key] = handle.client_refs.get(client_key, 0) + 1
     try:
         yield client
     finally:
         with _ACTIVE_RUN_LOCK:
             existing = _ACTIVE_RUN_CANCELS.get(run_key)
             if existing is not None:
-                existing.clients.pop(client_key, None)
+                rem_refs = existing.client_refs.get(client_key, 1) - 1
+                if rem_refs <= 0:
+                    existing.client_refs.pop(client_key, None)
+                    existing.clients.pop(client_key, None)
+                else:
+                    existing.client_refs[client_key] = rem_refs
                 if not existing.cancel_events and not existing.clients:
                     _ACTIVE_RUN_CANCELS.pop(run_key, None)
 
@@ -445,7 +464,15 @@ def _format_progress_message(state: dict[str, Any]) -> str | None:
     if comfy_state == "done":
         return "Completed ComfyUI generation"
     if isinstance(step, int) and isinstance(total_steps, int) and total_steps > 0:
-        pct_str = f"{int(round(pct))}%" if isinstance(pct, (int, float)) else ""
+        pct_str = (
+            f"{int(round(pct))}%"
+            if (
+                isinstance(pct, (int, float))
+                and not isinstance(pct, bool)
+                and math.isfinite(float(pct))
+            )
+            else ""
+        )
         node_str = f" · Node {node}" if node else ""
         return f"Step {step}/{total_steps} ({pct_str}){node_str}"
     if comfy_state == "running":
@@ -484,14 +511,25 @@ def _update_comfy_progress(project_id: str, progress: ComfyProgress) -> None:
             entry["step"] = progress.step
         if progress.total_steps is not None:
             entry["total_steps"] = progress.total_steps
-        if progress.percent is not None:
-            entry["percent"] = progress.percent
+        if (
+            progress.percent is not None
+            and isinstance(progress.percent, (int, float))
+            and not isinstance(progress.percent, bool)
+            and math.isfinite(float(progress.percent))
+        ):
+            entry["percent"] = float(progress.percent)
         elif progress.state == "queued":
             entry["percent"] = 0.0
         if progress.node is not None:
             entry["node"] = progress.node
         entry["queue_position"] = progress.queue_position
-        entry["elapsed_seconds"] = progress.elapsed_seconds
+        if (
+            progress.elapsed_seconds is not None
+            and isinstance(progress.elapsed_seconds, (int, float))
+            and not isinstance(progress.elapsed_seconds, bool)
+            and math.isfinite(float(progress.elapsed_seconds))
+        ):
+            entry["elapsed_seconds"] = max(0.0, float(progress.elapsed_seconds))
 
 
 def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> None:
@@ -930,6 +968,7 @@ def _seed_studio_workflows(project_root: Path) -> None:
             shutil.copy2(src, dst)
 
 
+_LOCAL_VRAM_HANDOFF_LOCK = threading.Lock()
 _LOCAL_VRAM_STATE_LOCK = threading.Lock()
 _LOCAL_VRAM_OWNER: dict[str, str] = {}
 _ACTIVE_LOCAL_COMFY_LEASES: dict[str, int] = {}
@@ -960,20 +999,23 @@ def _release_local_comfy_for_llm(project: Project) -> None:
     if not shared:
         return
     key = _local_vram_key(project.config.comfy.base_url)
-    with _LOCAL_VRAM_STATE_LOCK:
-        if _ACTIVE_LOCAL_COMFY_LEASES.get(key, 0) > 0:
-            _LOCAL_LLM_DIRTY.add(key)
-            return
-        _LOCAL_LLM_DIRTY.discard(key)
-        if _LOCAL_VRAM_OWNER.get(key) != "comfy":
-            _LOCAL_VRAM_OWNER[key] = "llm"
-            return
-        _LOCAL_VRAM_OWNER[key] = "llm"
-    try:
-        with ComfyClient(project.config.comfy) as client:
-            client.free_memory(unload_models=True, free_memory=True)
-    except Exception:  # noqa: BLE001 - best-effort VRAM handoff must not break LLM runs
-        logger.debug("Best-effort ComfyUI VRAM release before local LLM failed", exc_info=True)
+    with _LOCAL_VRAM_HANDOFF_LOCK:
+        with _LOCAL_VRAM_STATE_LOCK:
+            if _ACTIVE_LOCAL_COMFY_LEASES.get(key, 0) > 0:
+                _LOCAL_LLM_DIRTY.add(key)
+                return
+            _LOCAL_LLM_DIRTY.discard(key)
+            if _LOCAL_VRAM_OWNER.get(key) != "comfy":
+                _LOCAL_VRAM_OWNER[key] = "llm"
+                return
+        try:
+            with ComfyClient(project.config.comfy) as client:
+                client.free_memory(unload_models=True, free_memory=True)
+        except Exception:  # noqa: BLE001 - best-effort VRAM handoff must not break LLM runs
+            logger.debug("Best-effort ComfyUI VRAM release before local LLM failed", exc_info=True)
+        else:
+            with _LOCAL_VRAM_STATE_LOCK:
+                _LOCAL_VRAM_OWNER[key] = "llm"
 
 
 class _ProgressTrackingComfyProvider:
@@ -985,44 +1027,98 @@ class _ProgressTrackingComfyProvider:
         inner: ComfyEndpointProvider,
         *,
         evict_on_exit: bool = False,
+        ctx: RequestContext | None = None,
     ) -> None:
         self._project_id = project_id
         self._inner = inner
         self._evict_on_exit = evict_on_exit
+        self._ctx = ctx
 
     @contextmanager
-    def lease(self, project: Project) -> Iterator[ComfyClient]:
+    def _lease_with_tracking(
+        self,
+        project: Project,
+        lease_cm_fn: Callable[[], AbstractContextManager[ComfyClient]],
+    ) -> Iterator[ComfyClient]:
         local_llm, llm_adapter = _uses_shared_local_vram(project)
         vram_key = _local_vram_key(project.config.comfy.base_url)
-        need_evict_llm = False
+        active_ctx = current_request_context()
+        effective_ctx = (
+            active_ctx if active_ctx != DEFAULT_REQUEST_CONTEXT or self._ctx is None else self._ctx
+        )
         with _LOCAL_VRAM_STATE_LOCK:
             _ACTIVE_LOCAL_COMFY_LEASES[vram_key] = _ACTIVE_LOCAL_COMFY_LEASES.get(vram_key, 0) + 1
-            if local_llm and llm_adapter is not None:
-                need_evict_llm = (_LOCAL_VRAM_OWNER.get(vram_key) != "comfy") or (
-                    vram_key in _LOCAL_LLM_DIRTY
-                )
-                _LOCAL_LLM_DIRTY.discard(vram_key)
-                _LOCAL_VRAM_OWNER[vram_key] = "comfy"
         try:
-            if need_evict_llm and llm_adapter is not None:
-                llm_adapter.prepare_for_media_run(base_url=project.config.llm.base_url)
-            with self._inner.lease(project) as client:
-                client.set_progress_callback(
-                    lambda prog: _update_comfy_progress(self._project_id, prog)
-                )
-                with _track_leased_comfy_client(self._project_id, client):
+            if local_llm and llm_adapter is not None:
+                with _LOCAL_VRAM_HANDOFF_LOCK:
+                    with _LOCAL_VRAM_STATE_LOCK:
+                        need_evict_llm = (_LOCAL_VRAM_OWNER.get(vram_key) != "comfy") or (
+                            vram_key in _LOCAL_LLM_DIRTY
+                        )
+                    if need_evict_llm:
+                        llm_adapter.prepare_for_media_run(base_url=project.config.llm.base_url)
+                        with _LOCAL_VRAM_STATE_LOCK:
+                            _LOCAL_LLM_DIRTY.discard(vram_key)
+                            _LOCAL_VRAM_OWNER[vram_key] = "comfy"
+            with lease_cm_fn() as client:
+                set_cb = getattr(client, "set_progress_callback", None)
+                client_key = id(client)
+                cb_registered = False
+                if callable(set_cb):
+                    with _ACTIVE_CLIENT_CALLBACK_LOCK:
+                        _ACTIVE_CLIENT_CALLBACK_REFS[client_key] = (
+                            _ACTIVE_CLIENT_CALLBACK_REFS.get(client_key, 0) + 1
+                        )
+                        cb_registered = True
+                    try:
+                        set_cb(lambda prog: _update_comfy_progress(self._project_id, prog))
+                    except Exception:
+                        with _ACTIVE_CLIENT_CALLBACK_LOCK:
+                            rem_cb = _ACTIVE_CLIENT_CALLBACK_REFS.get(client_key, 1) - 1
+                            if rem_cb <= 0:
+                                _ACTIVE_CLIENT_CALLBACK_REFS.pop(client_key, None)
+                            else:
+                                _ACTIVE_CLIENT_CALLBACK_REFS[client_key] = rem_cb
+                        raise
+                with _track_leased_comfy_client(self._project_id, client, ctx=effective_ctx):
                     try:
                         yield client
                     finally:
-                        client.set_progress_callback(None)
+                        if cb_registered and callable(set_cb):
+                            clear_cb = False
+                            with _ACTIVE_CLIENT_CALLBACK_LOCK:
+                                rem_cb = _ACTIVE_CLIENT_CALLBACK_REFS.get(client_key, 1) - 1
+                                if rem_cb <= 0:
+                                    _ACTIVE_CLIENT_CALLBACK_REFS.pop(client_key, None)
+                                    clear_cb = True
+                                else:
+                                    _ACTIVE_CLIENT_CALLBACK_REFS[client_key] = rem_cb
+                            if clear_cb:
+                                try:
+                                    set_cb(None)
+                                except Exception:  # noqa: BLE001 - best-effort callback cleanup
+                                    logger.debug(
+                                        "Failed clearing progress callback on Comfy client",
+                                        exc_info=True,
+                                    )
                         if local_llm and self._evict_on_exit:
-                            should_evict = False
-                            with _LOCAL_VRAM_STATE_LOCK:
-                                if _ACTIVE_LOCAL_COMFY_LEASES.get(vram_key, 0) <= 1:
-                                    _LOCAL_VRAM_OWNER[vram_key] = "llm"
-                                    should_evict = True
-                            if should_evict:
-                                client.free_memory(unload_models=True, free_memory=True)
+                            free_fn = getattr(client, "free_memory", None)
+                            with _LOCAL_VRAM_HANDOFF_LOCK:
+                                should_evict = False
+                                with _LOCAL_VRAM_STATE_LOCK:
+                                    if _ACTIVE_LOCAL_COMFY_LEASES.get(vram_key, 0) <= 1:
+                                        should_evict = True
+                                if should_evict and callable(free_fn):
+                                    try:
+                                        free_fn(unload_models=True, free_memory=True)
+                                    except Exception:  # noqa: BLE001 - best-effort VRAM release
+                                        logger.debug(
+                                            "ComfyUI VRAM eviction on lease exit failed",
+                                            exc_info=True,
+                                        )
+                                    else:
+                                        with _LOCAL_VRAM_STATE_LOCK:
+                                            _LOCAL_VRAM_OWNER[vram_key] = "llm"
         finally:
             with _LOCAL_VRAM_STATE_LOCK:
                 rem = _ACTIVE_LOCAL_COMFY_LEASES.get(vram_key, 1) - 1
@@ -1030,6 +1126,55 @@ class _ProgressTrackingComfyProvider:
                     _ACTIVE_LOCAL_COMFY_LEASES.pop(vram_key, None)
                 else:
                     _ACTIVE_LOCAL_COMFY_LEASES[vram_key] = rem
+
+    @contextmanager
+    def lease(self, project: Project) -> Iterator[ComfyClient]:
+        with self._lease_with_tracking(project, lambda: self._inner.lease(project)) as client:
+            yield client
+
+
+class _ProfileAwareProgressTrackingComfyProvider(_ProgressTrackingComfyProvider):
+    """Profile-aware wrapper forwarding ``lease_for_profile`` with identical tracking."""
+
+    @contextmanager
+    def lease_for_profile(
+        self,
+        project: Project,
+        *,
+        profile_id: str,
+        vram_class: str,
+    ) -> Iterator[ComfyClient]:
+        inner = cast(ProfileAwareComfyProvider, self._inner)
+        with self._lease_with_tracking(
+            project,
+            lambda: inner.lease_for_profile(
+                project,
+                profile_id=profile_id,
+                vram_class=vram_class,
+            ),
+        ) as client:
+            yield client
+
+
+def _wrap_progress_comfy_provider(
+    project_id: str,
+    inner: ComfyEndpointProvider,
+    *,
+    evict_on_exit: bool = False,
+    ctx: RequestContext | None = None,
+) -> _ProgressTrackingComfyProvider:
+    if (
+        isinstance(inner, _ProgressTrackingComfyProvider)
+        and inner._project_id == project_id
+        and inner._evict_on_exit == evict_on_exit
+        and (ctx is None or inner._ctx == ctx)
+    ):
+        return inner
+    if callable(getattr(inner, "lease_for_profile", None)):
+        return _ProfileAwareProgressTrackingComfyProvider(
+            project_id, inner, evict_on_exit=evict_on_exit, ctx=ctx
+        )
+    return _ProgressTrackingComfyProvider(project_id, inner, evict_on_exit=evict_on_exit, ctx=ctx)
 
 
 def is_project_busy(project_id: str) -> bool:
@@ -1226,18 +1371,33 @@ def get_project_progress(project_id: str) -> LiveProgressOut:
         state = dict(raw)
 
     started_at = float(state.get("started_at") or time.monotonic())
-    elapsed = max(float(state.get("elapsed_seconds") or 0.0), time.monotonic() - started_at)
+    raw_elapsed = state.get("elapsed_seconds")
+    finite_elapsed = (
+        float(raw_elapsed)
+        if isinstance(raw_elapsed, (int, float))
+        and not isinstance(raw_elapsed, bool)
+        and math.isfinite(float(raw_elapsed))
+        else 0.0
+    )
+    elapsed = max(finite_elapsed, max(0.0, time.monotonic() - started_at))
     state["elapsed_seconds"] = round(elapsed, 1)
 
     total_items = int(state.get("total_items") or 0)
     completed_items = int(state.get("completed_items") or 0)
-    job_pct = state.get("percent")
+    raw_pct = state.get("percent")
+    job_pct = (
+        float(raw_pct)
+        if isinstance(raw_pct, (int, float))
+        and not isinstance(raw_pct, bool)
+        and math.isfinite(float(raw_pct))
+        else None
+    )
     overall_pct: float | None = None
     if total_items > 1:
-        frac = (float(job_pct) / 100.0) if isinstance(job_pct, (int, float)) else 0.0
+        frac = (job_pct / 100.0) if job_pct is not None else 0.0
         overall_pct = round(min(99.0, ((completed_items + frac) / total_items) * 100.0), 1)
-    elif isinstance(job_pct, (int, float)):
-        overall_pct = round(float(job_pct), 1)
+    elif job_pct is not None:
+        overall_pct = round(job_pct, 1)
 
     return LiveProgressOut(
         active=True,
@@ -2068,12 +2228,13 @@ def _comfy_provider(
     shot_ids: list[str] | None = None,
     shot_class: str | None = None,
 ) -> ComfyEndpointProvider:
+    active_ctx = current_request_context()
     resolve_fn = get_extensions().comfy_provider_resolver.resolve
     resolve_kwargs: dict[str, Any] = {
         "demo_mode": demo_mode,
         "workload": workload,
         "shot_ids": shot_ids,
-        "ctx": current_request_context(),
+        "ctx": active_ctx,
     }
     if _resolver_accepts_shot_class(resolve_fn):
         resolve_kwargs["shot_class"] = shot_class
@@ -2083,7 +2244,11 @@ def _comfy_provider(
         resolve_provider_fn = getattr(media_adapter, "resolve_provider", None)
         if callable(resolve_provider_fn):
             resolved = resolve_provider_fn(demo_mode=demo_mode)
-    return _ProgressTrackingComfyProvider(project_id, resolved or StaticComfyProvider())
+    return _wrap_progress_comfy_provider(
+        project_id,
+        resolved or StaticComfyProvider(),
+        ctx=active_ctx,
+    )
 
 
 resolve_comfy_provider = _comfy_provider
