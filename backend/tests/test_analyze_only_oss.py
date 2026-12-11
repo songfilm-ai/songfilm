@@ -204,6 +204,10 @@ def _set_text(client: TestClient, pid: str, **fields: str) -> None:
     assert res.status_code == 200, res.text
 
 
+@pytest.mark.skipif(
+    not service._engine_ignores_director_guidance(),
+    reason="Requires mvdirector with ANALYSIS_IGNORES_DIRECTOR_GUIDANCE",
+)
 def test_director_guidance_edits_do_not_invalidate_analysis(
     client: TestClient, analyze_calls: list[int]
 ) -> None:
@@ -220,8 +224,11 @@ def test_director_guidance_edits_do_not_invalidate_analysis(
 
 
 def test_exclusion_edits_do_not_invalidate_analysis(
-    client: TestClient, analyze_calls: list[int]
+    client: TestClient, analyze_calls: list[int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        service.mvd_tuning, "ANALYSIS_IGNORES_DIRECTOR_GUIDANCE", True, raising=False
+    )
     pid = _create_project(client)
     _upload_song(client, pid)
     assert client.post(f"/api/projects/{pid}/analyze").status_code == 200
@@ -248,10 +255,36 @@ def test_older_engine_keeps_strict_style_hashing(
     client: TestClient, analyze_calls: list[int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Without the engine capability flag, guidance edits still invalidate (old behavior)."""
-    monkeypatch.setattr(service.mvd_tuning, "ANALYSIS_IGNORES_DIRECTOR_GUIDANCE", False)
+    monkeypatch.setattr(
+        service.mvd_tuning, "ANALYSIS_IGNORES_DIRECTOR_GUIDANCE", False, raising=False
+    )
     pid = _create_project(client, guidance="")
     _upload_song(client, pid)
     assert client.post(f"/api/projects/{pid}/analyze").status_code == 200
     _set_text(client, pid, director_guidance="Neon rain")
     assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
     assert len(analyze_calls) == 2
+
+
+def test_non_utf8_style_file_falls_back_to_raw_hash(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Malformed non-UTF-8 bytes in style.md must not crash analysis fingerprinting."""
+    monkeypatch.setattr(
+        service.mvd_tuning, "ANALYSIS_IGNORES_DIRECTOR_GUIDANCE", True, raising=False
+    )
+    pid = _create_project(client)
+    _upload_song(client, pid)
+    project = service.open_project(pid)
+    style_path = project.root / "inputs" / "style.md"
+    style_path.write_bytes(b"\xff\xfe\x00invalid utf-8 style")
+    fp1 = service._analysis_fingerprint(project)
+    style_path.write_bytes(b"\xff\xfe\x00changed invalid utf-8 style")
+    fp2 = service._analysis_fingerprint(project)
+    assert isinstance(fp1, str) and len(fp1) == 64
+    assert fp1 != fp2
+
+
+def test_analyze_rejects_missing_and_invalid_project_ids(client: TestClient) -> None:
+    assert client.post("/api/projects/nonexistent-project/analyze").status_code == 404
+    assert client.post("/api/projects/..%2Fescape/analyze").status_code in (400, 404)

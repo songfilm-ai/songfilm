@@ -6509,8 +6509,9 @@ def _analysis_fingerprint(project: Project) -> str:
     ``inputs_cfg`` only to avoid double-counting: ``_sync_style_document`` writes it into
     ``inputs/style.md``. With an engine that ignores director guidance, only the musical portion
     of ``style.md`` is hashed (exclusions and guidance are visual direction); with an older engine
-    the whole file is hashed, so exclusion changes invalidate the cache via ``style.md``. LLM/ComfyUI settings and planning-only knobs do not affect analysis and are
-    left out, so changing them re-plans without re-analyzing.
+    the whole file is hashed, so exclusion changes invalidate the cache via ``style.md``.
+    LLM/ComfyUI settings and planning-only knobs do not affect analysis and are left out, so
+    changing them re-plans without re-analyzing.
     """
     cfg = project.config
     inputs_cfg = cfg.inputs.model_dump(mode="json")
@@ -6594,13 +6595,18 @@ def _analysis_fingerprint(project: Project) -> str:
                 # exactly what `prepare` wrote). Director guidance, style-reference notes and
                 # "Never show" exclusions are visual direction, so editing or auto-generating
                 # them must not invalidate a cached analysis.
-                text = path.read_text("utf-8-sig")
-                files[key] = {
-                    "musical": hashlib.sha256(
-                        " ".join(mvd_tuning.musical_style_text(text).split()).encode("utf-8")
-                    ).hexdigest(),
-                    "prepare_written": mvd_audio_lyrics.input_inferred(path, text),
-                }
+                raw = path.read_bytes()
+                try:
+                    text = raw.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    files[key] = hashlib.sha256(raw).hexdigest()
+                else:
+                    files[key] = {
+                        "musical": hashlib.sha256(
+                            " ".join(mvd_tuning.musical_style_text(text).split()).encode("utf-8")
+                        ).hexdigest(),
+                        "prepare_written": mvd_audio_lyrics.input_inferred(path, text),
+                    }
             elif st.st_size <= _ANALYSIS_HASH_MAX_BYTES:
                 files[key] = hashlib.sha256(path.read_bytes()).hexdigest()
             else:
@@ -7408,9 +7414,7 @@ def _run_plan_stages(
         )
 
         # 1. Analyze audio track (& stems or mix chapters) via mvdirector.api.analyze.
-        analysis_obj = _run_analysis_stage(
-            project_id, scoped, op, meta, apply_tuning=apply_tuning
-        )
+        analysis_obj = _run_analysis_stage(project_id, scoped, op, meta, apply_tuning=apply_tuning)
 
         if analysis_obj is not None:
             _emit_plan_milestone(
