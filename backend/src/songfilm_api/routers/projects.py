@@ -575,6 +575,35 @@ def plan_project(
     return call()
 
 
+@router.post(
+    "/{project_id}/analyze",
+    response_model=ProjectDetail | AsyncJobAcceptedOut,
+    dependencies=[Depends(require_compatible_ffmpeg)],
+)
+def analyze_project_audio(
+    project_id: str,
+    async_mode: bool | None = Query(default=None),
+) -> ProjectDetail | JSONResponse:
+    """Analyze the uploaded song (beats, sections, vocals) without planning shots.
+
+    The result is cached, so a later ``/plan`` reuses it when the audio, lyrics, style and title
+    are unchanged.
+    """
+    call = functools.partial(service.analyze_audio_only, project_id)
+    if async_mode:
+        accepted = service._launch_oss_background_job(
+            project_id,
+            "analyze",
+            call,
+            service.current_request_context(),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=accepted.model_dump(mode="json"),
+        )
+    return call()
+
+
 @router.put("/{project_id}/prompts", response_model=ProjectDetail)
 def update_prompts(project_id: str, req: UpdatePromptsRequest) -> ProjectDetail:
     return service.update_prompts(project_id, req)

@@ -2075,7 +2075,7 @@ class ProjectDetail(BaseModel):
                 _inject_refs(ch)
 
 
-AsyncJobOperation = Literal["plan", "stills", "videos", "batch_fix", "casting"]
+AsyncJobOperation = Literal["plan", "analyze", "stills", "videos", "batch_fix", "casting"]
 
 
 class AsyncJobAcceptedOut(BaseModel):

@@ -13,6 +13,21 @@ fallbacks in `songfilm_api/compat_legacy.py`, except for the local Mac adapter (
 
 ### Added
 
+- **`POST /api/projects/{id}/analyze`:** runs audio analysis (beats, sections, vocals, lyric
+  timing) on its own, optionally as an async job (`?async_mode=true`, operation `"analyze"`).
+  The result is cached with the same fingerprint `/plan` uses, so a later plan reuses it when the
+  audio, lyrics, style and title are unchanged and re-analyzes otherwise. Lets clients show
+  analysis results and collect optional creative input while analysis runs. Returns the project
+  unchanged once it has been planned; `409` if no song has been uploaded.
+
+### Changed
+
+- **Cached audio analysis ignores visual direction.** When the installed `mvdirector` advertises
+  `tuning.ANALYSIS_IGNORES_DIRECTOR_GUIDANCE`, the analysis fingerprint hashes only the musical
+  portion of `inputs/style.md`, so editing or auto-generating director guidance, style-reference
+  notes or "Never show" exclusions no longer forces `/plan` to re-analyze the audio. Music style,
+  lyrics, title and the audio itself still do. Older engines keep the strict whole-file hash.
+
 - **Configurable Live workflow map:** `SONGFILM_LIVE_WORKFLOWS` (JSON) or
   `<SONGFILM_DATA_DIR>/workflows/live_workflows.json` maps `t2i`, `still`, `lipsync`, `i2v` (and
   optional roles) to bindings files.
