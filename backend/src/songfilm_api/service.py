@@ -738,6 +738,37 @@ def _emit_plan_milestone(
             )
 
 
+def _enrich_cached_plan_milestone(
+    project_id: str,
+    key: str,
+    extra_fields: Mapping[str, Any],
+) -> None:
+    """Backfill missing fields on an already-emitted milestone without re-emitting an event."""
+    if not extra_fields:
+        return
+    with _LIVE_PROGRESS_LOCK:
+        cached = list(_LAST_PLAN_MILESTONES.get(project_id) or [])
+        updated = False
+        for idx, item in enumerate(cached):
+            if item.get("milestone") != key:
+                continue
+            payload = dict(item.get("payload") or {})
+            missing = {k: v for k, v in extra_fields.items() if k not in payload}
+            if not missing:
+                return
+            payload.update(missing)
+            cached[idx] = {**item, "payload": payload}
+            updated = True
+            break
+        if not updated:
+            return
+        _LAST_PLAN_MILESTONES[project_id] = cached
+        _LAST_PLAN_MILESTONES.move_to_end(project_id)
+        entry = _LIVE_PROGRESS.get(project_id)
+        if entry is not None:
+            entry["milestones"] = [dict(item) for item in cached]
+
+
 _SAFE_WORKFLOW_FILENAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,120}\.(?:api|bindings)\.json$")
 
 
@@ -6899,6 +6930,67 @@ def _stem_lyric_sync_milestone_payload(
     }
 
 
+def _clean_milestone_str_list(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+
+
+def _clean_milestone_text(raw: Any) -> str:
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _serialize_interpretation_milestone(
+    interp: SongInterpretation | None,
+) -> dict[str, Any] | None:
+    if interp is None:
+        return None
+    meaning = _clean_milestone_text(getattr(interp, "meaning", None))
+    tone = _clean_milestone_text(getattr(interp, "tone", None))
+    music_feel = _clean_milestone_text(getattr(interp, "music_feel", None))
+    visual_motifs = _clean_milestone_str_list(getattr(interp, "visual_motifs", None))
+    lyric_music_friction = _clean_milestone_text(getattr(interp, "lyric_music_friction", None))
+    anchor_lines = _clean_milestone_str_list(getattr(interp, "anchor_lines", None))
+    napkin_motif = _clean_milestone_text(getattr(interp, "napkin_motif", None))
+    literal_traps = _clean_milestone_str_list(getattr(interp, "literal_traps", None))
+    raw_beats = getattr(interp, "section_beats", None)
+    beats_iter = raw_beats if isinstance(raw_beats, (list, tuple)) else ()
+    section_beats = [
+        {
+            "section": _clean_milestone_text(getattr(beat, "section", None)),
+            "emotion": _clean_milestone_text(getattr(beat, "emotion", None)),
+            "story_function": _clean_milestone_text(getattr(beat, "story_function", None)),
+            "visual_beat": _clean_milestone_text(getattr(beat, "visual_beat", None)),
+            "camera_energy": _clean_milestone_text(getattr(beat, "camera_energy", None)),
+        }
+        for beat in beats_iter
+        if _clean_milestone_text(getattr(beat, "section", None))
+    ]
+    if not (
+        meaning
+        or tone
+        or music_feel
+        or visual_motifs
+        or lyric_music_friction
+        or anchor_lines
+        or napkin_motif
+        or literal_traps
+        or section_beats
+    ):
+        return None
+    return {
+        "meaning": meaning,
+        "tone": tone,
+        "music_feel": music_feel,
+        "visual_motifs": visual_motifs,
+        "lyric_music_friction": lyric_music_friction,
+        "anchor_lines": anchor_lines,
+        "napkin_motif": napkin_motif,
+        "literal_traps": literal_traps,
+        "section_beats": section_beats,
+    }
+
+
 def _treatment_cast_milestone_payload(manifest: Manifest) -> dict[str, Any]:
     bible = manifest.visual_bible
     if manifest.characters:
@@ -6930,11 +7022,15 @@ def _treatment_cast_milestone_payload(manifest: Manifest) -> dict[str, Any]:
         ]
     else:
         characters = []
-    return {
+    payload: dict[str, Any] = {
         "characters": characters,
         "settings": [{"name": s.name, "description": s.description} for s in bible.settings],
         "concept": bible.concept,
     }
+    interp_payload = _serialize_interpretation_milestone(bible.interpretation)
+    if interp_payload is not None:
+        payload["interpretation"] = interp_payload
+    return payload
 
 
 def _shot_planning_milestone_payload(manifest: Manifest) -> dict[str, Any]:
@@ -7539,6 +7635,16 @@ def _run_plan_stages(
                     on_milestone=on_milestone,
                     emitted_keys=emitted_milestones,
                 )
+            else:
+                interp_payload = _serialize_interpretation_milestone(
+                    manifest.visual_bible.interpretation
+                )
+                if interp_payload is not None:
+                    _enrich_cached_plan_milestone(
+                        project_id,
+                        "treatment_cast",
+                        {"interpretation": interp_payload},
+                    )
             if "shot_planning" not in emitted_milestones:
                 _emit_plan_milestone(
                     project_id,
@@ -7706,17 +7812,14 @@ def update_prompts(
             old_rules = list(manifest.visual_bible.rules)
             old_negative = manifest.visual_bible.negative_prompt
             if vb.interpretation is not None:
-                existing_beats = {
-                    eb.section.casefold(): eb
-                    for eb in (
-                        manifest.visual_bible.interpretation.section_beats
-                        if manifest.visual_bible.interpretation is not None
-                        else ()
-                    )
-                }
+                existing_interp = manifest.visual_bible.interpretation
+                existing_beats: dict[str, list[SectionBeat]] = {}
+                for eb in existing_interp.section_beats if existing_interp is not None else ():
+                    existing_beats.setdefault(eb.section.casefold(), []).append(eb)
                 next_beats: list[SectionBeat] = []
                 for b in vb.interpretation.section_beats:
-                    prev_beat = existing_beats.get(b.section.casefold())
+                    bucket = existing_beats.get(b.section.casefold())
+                    prev_beat = bucket.pop(0) if bucket else None
                     if prev_beat is not None:
                         next_beats.append(
                             prev_beat.model_copy(
@@ -7737,13 +7840,24 @@ def update_prompts(
                                 camera_energy=b.camera_energy,
                             )
                         )
-                next_interp = SongInterpretation(
-                    meaning=vb.interpretation.meaning,
-                    tone=vb.interpretation.tone,
-                    music_feel=vb.interpretation.music_feel,
-                    visual_motifs=list(vb.interpretation.visual_motifs),
-                    section_beats=next_beats,
-                )
+                if existing_interp is not None:
+                    next_interp = existing_interp.model_copy(
+                        update={
+                            "meaning": vb.interpretation.meaning,
+                            "tone": vb.interpretation.tone,
+                            "music_feel": vb.interpretation.music_feel,
+                            "visual_motifs": list(vb.interpretation.visual_motifs),
+                            "section_beats": next_beats,
+                        }
+                    )
+                else:
+                    next_interp = SongInterpretation(
+                        meaning=vb.interpretation.meaning,
+                        tone=vb.interpretation.tone,
+                        music_feel=vb.interpretation.music_feel,
+                        visual_motifs=list(vb.interpretation.visual_motifs),
+                        section_beats=next_beats,
+                    )
                 if next_interp != manifest.visual_bible.interpretation:
                     manifest.visual_bible.interpretation = next_interp
                     bible_dirty = True
