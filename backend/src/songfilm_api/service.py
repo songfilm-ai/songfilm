@@ -6899,6 +6899,60 @@ def _stem_lyric_sync_milestone_payload(
     }
 
 
+def _serialize_interpretation_milestone(
+    interp: SongInterpretation | None,
+) -> dict[str, Any] | None:
+    if interp is None:
+        return None
+    meaning = str(getattr(interp, "meaning", "") or "").strip()
+    tone = str(getattr(interp, "tone", "") or "").strip()
+    music_feel = str(getattr(interp, "music_feel", "") or "").strip()
+    visual_motifs = [
+        str(m).strip() for m in (getattr(interp, "visual_motifs", None) or ()) if str(m).strip()
+    ]
+    lyric_music_friction = str(getattr(interp, "lyric_music_friction", "") or "").strip()
+    anchor_lines = [
+        str(a).strip() for a in (getattr(interp, "anchor_lines", None) or ()) if str(a).strip()
+    ]
+    napkin_motif = str(getattr(interp, "napkin_motif", "") or "").strip()
+    literal_traps = [
+        str(t).strip() for t in (getattr(interp, "literal_traps", None) or ()) if str(t).strip()
+    ]
+    section_beats = [
+        {
+            "section": str(getattr(beat, "section", "") or "").strip(),
+            "emotion": str(getattr(beat, "emotion", "") or "").strip(),
+            "story_function": str(getattr(beat, "story_function", "") or "").strip(),
+            "visual_beat": str(getattr(beat, "visual_beat", "") or "").strip(),
+            "camera_energy": str(getattr(beat, "camera_energy", "") or "").strip(),
+        }
+        for beat in (getattr(interp, "section_beats", None) or ())
+        if str(getattr(beat, "section", "") or "").strip()
+    ]
+    if not (
+        meaning
+        or tone
+        or music_feel
+        or visual_motifs
+        or lyric_music_friction
+        or anchor_lines
+        or napkin_motif
+        or section_beats
+    ):
+        return None
+    return {
+        "meaning": meaning,
+        "tone": tone,
+        "music_feel": music_feel,
+        "visual_motifs": visual_motifs,
+        "lyric_music_friction": lyric_music_friction,
+        "anchor_lines": anchor_lines,
+        "napkin_motif": napkin_motif,
+        "literal_traps": literal_traps,
+        "section_beats": section_beats,
+    }
+
+
 def _treatment_cast_milestone_payload(manifest: Manifest) -> dict[str, Any]:
     bible = manifest.visual_bible
     if manifest.characters:
@@ -6930,11 +6984,15 @@ def _treatment_cast_milestone_payload(manifest: Manifest) -> dict[str, Any]:
         ]
     else:
         characters = []
-    return {
+    payload: dict[str, Any] = {
         "characters": characters,
         "settings": [{"name": s.name, "description": s.description} for s in bible.settings],
         "concept": bible.concept,
     }
+    interp_payload = _serialize_interpretation_milestone(bible.interpretation)
+    if interp_payload is not None:
+        payload["interpretation"] = interp_payload
+    return payload
 
 
 def _shot_planning_milestone_payload(manifest: Manifest) -> dict[str, Any]:

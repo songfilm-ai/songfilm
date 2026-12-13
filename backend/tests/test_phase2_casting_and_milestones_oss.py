@@ -112,6 +112,13 @@ def test_oss_plan_emits_ordered_milestones_persists_progress_and_auto_chains_cas
         "treatment_cast",
         "shot_planning",
     ]
+    cast_milestone = next(m for m in prog_milestones if m["milestone"] == "treatment_cast")
+    cast_interp = cast_milestone["payload"].get("interpretation")
+    assert isinstance(cast_interp, dict)
+    assert isinstance(cast_interp.get("meaning"), str) and cast_interp["meaning"].strip()
+    assert isinstance(cast_interp.get("tone"), str)
+    assert isinstance(cast_interp.get("visual_motifs"), list)
+    assert isinstance(cast_interp.get("section_beats"), list)
 
     # 2. auto_prepare_cast_after_plan=True chains prepare_all_casting after planning
     events.clear()
