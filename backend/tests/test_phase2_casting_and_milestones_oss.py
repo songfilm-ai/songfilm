@@ -416,3 +416,38 @@ def test_update_prompts_preserves_interpretation_enrichment_and_duplicate_beats(
         "first release",
         "climactic payoff",
     ]
+
+
+def test_plan_backfills_interpretation_when_upstream_treatment_cast_omits_it(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Backfill interpretation if an older mvdirector omits it from treatment_cast."""
+    orig_plan = service.mvd_api.plan
+
+    def _plan_without_interp_milestone(scoped: Any, **kwargs: Any) -> Any:
+        cb = kwargs.pop("on_milestone", None)
+
+        def _stripped_cb(key: str, payload: dict[str, Any]) -> None:
+            if cb is None:
+                return
+            if key == "treatment_cast":
+                stripped = {k: v for k, v in payload.items() if k != "interpretation"}
+                cb(key, stripped)
+            else:
+                cb(key, payload)
+
+        return orig_plan(scoped, on_milestone=_stripped_cb, **kwargs)
+
+    monkeypatch.setattr(service.mvd_api, "plan", _plan_without_interp_milestone)
+
+    pid = _create_prepared_demo_project(client, title="Backfill Interp Milestone")
+    res = client.post(f"/api/projects/{pid}/plan", json={"force": True})
+    assert res.status_code == 200, res.text
+
+    prog = client.get(f"/api/projects/{pid}/progress").json()
+    cast_milestones = [m for m in prog["milestones"] if m["milestone"] == "treatment_cast"]
+    assert len(cast_milestones) == 1
+    cast_interp = cast_milestones[0]["payload"].get("interpretation")
+    assert isinstance(cast_interp, dict)
+    assert isinstance(cast_interp.get("meaning"), str) and cast_interp["meaning"].strip()

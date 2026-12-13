@@ -738,6 +738,37 @@ def _emit_plan_milestone(
             )
 
 
+def _enrich_cached_plan_milestone(
+    project_id: str,
+    key: str,
+    extra_fields: Mapping[str, Any],
+) -> None:
+    """Backfill missing fields on an already-emitted milestone without re-emitting an event."""
+    if not extra_fields:
+        return
+    with _LIVE_PROGRESS_LOCK:
+        cached = list(_LAST_PLAN_MILESTONES.get(project_id) or [])
+        updated = False
+        for idx, item in enumerate(cached):
+            if item.get("milestone") != key:
+                continue
+            payload = dict(item.get("payload") or {})
+            missing = {k: v for k, v in extra_fields.items() if k not in payload}
+            if not missing:
+                return
+            payload.update(missing)
+            cached[idx] = {**item, "payload": payload}
+            updated = True
+            break
+        if not updated:
+            return
+        _LAST_PLAN_MILESTONES[project_id] = cached
+        _LAST_PLAN_MILESTONES.move_to_end(project_id)
+        entry = _LIVE_PROGRESS.get(project_id)
+        if entry is not None:
+            entry["milestones"] = [dict(item) for item in cached]
+
+
 _SAFE_WORKFLOW_FILENAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,120}\.(?:api|bindings)\.json$")
 
 
@@ -7604,6 +7635,16 @@ def _run_plan_stages(
                     on_milestone=on_milestone,
                     emitted_keys=emitted_milestones,
                 )
+            else:
+                interp_payload = _serialize_interpretation_milestone(
+                    manifest.visual_bible.interpretation
+                )
+                if interp_payload is not None:
+                    _enrich_cached_plan_milestone(
+                        project_id,
+                        "treatment_cast",
+                        {"interpretation": interp_payload},
+                    )
             if "shot_planning" not in emitted_milestones:
                 _emit_plan_milestone(
                     project_id,
