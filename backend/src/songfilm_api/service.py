@@ -6899,35 +6899,41 @@ def _stem_lyric_sync_milestone_payload(
     }
 
 
+def _clean_milestone_str_list(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+
+
+def _clean_milestone_text(raw: Any) -> str:
+    return raw.strip() if isinstance(raw, str) else ""
+
+
 def _serialize_interpretation_milestone(
     interp: SongInterpretation | None,
 ) -> dict[str, Any] | None:
     if interp is None:
         return None
-    meaning = str(getattr(interp, "meaning", "") or "").strip()
-    tone = str(getattr(interp, "tone", "") or "").strip()
-    music_feel = str(getattr(interp, "music_feel", "") or "").strip()
-    visual_motifs = [
-        str(m).strip() for m in (getattr(interp, "visual_motifs", None) or ()) if str(m).strip()
-    ]
-    lyric_music_friction = str(getattr(interp, "lyric_music_friction", "") or "").strip()
-    anchor_lines = [
-        str(a).strip() for a in (getattr(interp, "anchor_lines", None) or ()) if str(a).strip()
-    ]
-    napkin_motif = str(getattr(interp, "napkin_motif", "") or "").strip()
-    literal_traps = [
-        str(t).strip() for t in (getattr(interp, "literal_traps", None) or ()) if str(t).strip()
-    ]
+    meaning = _clean_milestone_text(getattr(interp, "meaning", None))
+    tone = _clean_milestone_text(getattr(interp, "tone", None))
+    music_feel = _clean_milestone_text(getattr(interp, "music_feel", None))
+    visual_motifs = _clean_milestone_str_list(getattr(interp, "visual_motifs", None))
+    lyric_music_friction = _clean_milestone_text(getattr(interp, "lyric_music_friction", None))
+    anchor_lines = _clean_milestone_str_list(getattr(interp, "anchor_lines", None))
+    napkin_motif = _clean_milestone_text(getattr(interp, "napkin_motif", None))
+    literal_traps = _clean_milestone_str_list(getattr(interp, "literal_traps", None))
+    raw_beats = getattr(interp, "section_beats", None)
+    beats_iter = raw_beats if isinstance(raw_beats, (list, tuple)) else ()
     section_beats = [
         {
-            "section": str(getattr(beat, "section", "") or "").strip(),
-            "emotion": str(getattr(beat, "emotion", "") or "").strip(),
-            "story_function": str(getattr(beat, "story_function", "") or "").strip(),
-            "visual_beat": str(getattr(beat, "visual_beat", "") or "").strip(),
-            "camera_energy": str(getattr(beat, "camera_energy", "") or "").strip(),
+            "section": _clean_milestone_text(getattr(beat, "section", None)),
+            "emotion": _clean_milestone_text(getattr(beat, "emotion", None)),
+            "story_function": _clean_milestone_text(getattr(beat, "story_function", None)),
+            "visual_beat": _clean_milestone_text(getattr(beat, "visual_beat", None)),
+            "camera_energy": _clean_milestone_text(getattr(beat, "camera_energy", None)),
         }
-        for beat in (getattr(interp, "section_beats", None) or ())
-        if str(getattr(beat, "section", "") or "").strip()
+        for beat in beats_iter
+        if _clean_milestone_text(getattr(beat, "section", None))
     ]
     if not (
         meaning
@@ -6937,6 +6943,7 @@ def _serialize_interpretation_milestone(
         or lyric_music_friction
         or anchor_lines
         or napkin_motif
+        or literal_traps
         or section_beats
     ):
         return None
@@ -7764,17 +7771,14 @@ def update_prompts(
             old_rules = list(manifest.visual_bible.rules)
             old_negative = manifest.visual_bible.negative_prompt
             if vb.interpretation is not None:
-                existing_beats = {
-                    eb.section.casefold(): eb
-                    for eb in (
-                        manifest.visual_bible.interpretation.section_beats
-                        if manifest.visual_bible.interpretation is not None
-                        else ()
-                    )
-                }
+                existing_interp = manifest.visual_bible.interpretation
+                existing_beats: dict[str, list[SectionBeat]] = {}
+                for eb in existing_interp.section_beats if existing_interp is not None else ():
+                    existing_beats.setdefault(eb.section.casefold(), []).append(eb)
                 next_beats: list[SectionBeat] = []
                 for b in vb.interpretation.section_beats:
-                    prev_beat = existing_beats.get(b.section.casefold())
+                    bucket = existing_beats.get(b.section.casefold())
+                    prev_beat = bucket.pop(0) if bucket else None
                     if prev_beat is not None:
                         next_beats.append(
                             prev_beat.model_copy(
@@ -7795,13 +7799,24 @@ def update_prompts(
                                 camera_energy=b.camera_energy,
                             )
                         )
-                next_interp = SongInterpretation(
-                    meaning=vb.interpretation.meaning,
-                    tone=vb.interpretation.tone,
-                    music_feel=vb.interpretation.music_feel,
-                    visual_motifs=list(vb.interpretation.visual_motifs),
-                    section_beats=next_beats,
-                )
+                if existing_interp is not None:
+                    next_interp = existing_interp.model_copy(
+                        update={
+                            "meaning": vb.interpretation.meaning,
+                            "tone": vb.interpretation.tone,
+                            "music_feel": vb.interpretation.music_feel,
+                            "visual_motifs": list(vb.interpretation.visual_motifs),
+                            "section_beats": next_beats,
+                        }
+                    )
+                else:
+                    next_interp = SongInterpretation(
+                        meaning=vb.interpretation.meaning,
+                        tone=vb.interpretation.tone,
+                        music_feel=vb.interpretation.music_feel,
+                        visual_motifs=list(vb.interpretation.visual_motifs),
+                        section_beats=next_beats,
+                    )
                 if next_interp != manifest.visual_bible.interpretation:
                     manifest.visual_bible.interpretation = next_interp
                     bible_dirty = True

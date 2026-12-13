@@ -299,3 +299,120 @@ def test_oss_prepare_all_casting_concurrent_fanout_async_sync_and_skip_rules(
     assert vis_res.status_code == 200, vis_res.text
     assert plate_calls == ["Desert Horizon"]
     assert ref_calls == []
+
+
+def test_serialize_interpretation_milestone_defensive_boundaries() -> None:
+    from types import SimpleNamespace
+
+    from mvdirector.models import SongInterpretation
+
+    assert service._serialize_interpretation_milestone(None) is None
+    assert service._serialize_interpretation_milestone(SongInterpretation()) is None
+
+    # literal_traps alone must still serialize
+    traps_only = service._serialize_interpretation_milestone(
+        SongInterpretation(literal_traps=["  giant glowing clock  ", ""])
+    )
+    assert traps_only is not None
+    assert traps_only["literal_traps"] == ["giant glowing clock"]
+
+    # Malformed duck-typed fields must not turn None into "None" or split strings into chars
+    malformed = SimpleNamespace(
+        meaning="  Restrained determination  ",
+        tone=None,
+        music_feel=123,
+        visual_motifs=[None, "  rain on glass  ", 42],
+        lyric_music_friction="",
+        anchor_lines="not-a-list",
+        napkin_motif=None,
+        literal_traps=[None, ""],
+        section_beats="not-a-list",
+    )
+    cleaned = service._serialize_interpretation_milestone(malformed)  # type: ignore[arg-type]
+    assert cleaned is not None
+    assert cleaned["meaning"] == "Restrained determination"
+    assert cleaned["tone"] == ""
+    assert cleaned["music_feel"] == ""
+    assert cleaned["visual_motifs"] == ["rain on glass"]
+    assert cleaned["anchor_lines"] == []
+    assert cleaned["literal_traps"] == []
+    assert cleaned["section_beats"] == []
+
+
+def test_update_prompts_preserves_interpretation_enrichment_and_duplicate_beats(
+    client: TestClient,
+) -> None:
+    from mvdirector.models import SectionBeat, SongInterpretation
+
+    pid = _create_prepared_demo_project(client, title="Preserve Interpretation Enrichment")
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
+
+    proj = service.open_project(pid)
+    with proj.edit_manifest() as ed:
+        ed.visual_bible.interpretation = SongInterpretation(
+            meaning="Original meaning",
+            tone="bittersweet",
+            music_feel="Pulse builds gradually",
+            visual_motifs=["doorways", "rain"],
+            lyric_music_friction="Quiet lyrics over an energetic beat.",
+            anchor_lines=["hold onto the light"],
+            napkin_motif="Single figure under a station awning.",
+            literal_traps=["giant broken clocks"],
+            section_beats=[
+                SectionBeat(
+                    section="Chorus",
+                    emotion="yearning",
+                    story_function="first release",
+                    visual_beat="Wide dolly shot across the platform.",
+                    camera_energy="sweeping",
+                ),
+                SectionBeat(
+                    section="Chorus",
+                    emotion="catharsis",
+                    story_function="climactic payoff",
+                    visual_beat="Golden sunrise over open water.",
+                    camera_energy="soaring",
+                ),
+            ],
+        )
+
+    res = client.put(
+        f"/api/projects/{pid}/prompts",
+        json={
+            "visual_bible": {
+                "interpretation": {
+                    "meaning": "Edited meaning from Pro Studio",
+                    "tone": "hopeful",
+                    "music_feel": "Driving rhythmic build",
+                    "visual_motifs": ["doorways", "rain"],
+                    "section_beats": [
+                        {
+                            "section": "Chorus",
+                            "emotion": "yearning",
+                            "visual_beat": "Wide dolly shot across the platform.",
+                            "camera_energy": "sweeping",
+                        },
+                        {
+                            "section": "Chorus",
+                            "emotion": "catharsis",
+                            "visual_beat": "Golden sunrise over open water.",
+                            "camera_energy": "soaring",
+                        },
+                    ],
+                }
+            }
+        },
+    )
+    assert res.status_code == 200, res.text
+    interp = res.json()["manifest"]["visual_bible"]["interpretation"]
+    assert interp["meaning"] == "Edited meaning from Pro Studio"
+    assert interp["tone"] == "hopeful"
+    assert interp["music_feel"] == "Driving rhythmic build"
+    assert interp["lyric_music_friction"] == "Quiet lyrics over an energetic beat."
+    assert interp["anchor_lines"] == ["hold onto the light"]
+    assert interp["napkin_motif"] == "Single figure under a station awning."
+    assert interp["literal_traps"] == ["giant broken clocks"]
+    assert [b["story_function"] for b in interp["section_beats"]] == [
+        "first release",
+        "climactic payoff",
+    ]
