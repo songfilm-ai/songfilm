@@ -10998,8 +10998,9 @@ def generate_project_stills(
                 result = mvd_api.generate(scoped, [AssetKind.STILL], **stills_kwargs)
             except ComfyCancelledError:
                 partial_manifest = project.load_manifest()
-                partial_still_approvals = dict(meta["still_approvals"])
-                partial_video_approvals = dict(meta["video_approvals"])
+                fresh_meta = get_project_row(project_id)
+                partial_still_approvals = dict(fresh_meta["still_approvals"])
+                partial_video_approvals = dict(fresh_meta["video_approvals"])
                 for shot in partial_manifest.shots:
                     regenerated = len(shot.still.attempts) > before_still_attempts.get(shot.id, 0)
                     if regenerated or shot.id not in partial_still_approvals:
@@ -11015,8 +11016,9 @@ def generate_project_stills(
                 )
                 raise
 
-    still_approvals = dict(meta["still_approvals"])
-    video_approvals = dict(meta["video_approvals"])
+    fresh_meta = get_project_row(project_id)
+    still_approvals = dict(fresh_meta["still_approvals"])
+    video_approvals = dict(fresh_meta["video_approvals"])
     for shot in result.manifest.shots:
         regenerated = len(shot.still.attempts) > before_still_attempts.get(shot.id, 0)
         if regenerated or shot.id not in still_approvals:
@@ -11964,7 +11966,8 @@ def generate_project_videos(
                 result = mvd_api.generate(scoped, [AssetKind.VIDEO], **videos_kwargs)
             except ComfyCancelledError:
                 partial_manifest = project.load_manifest()
-                partial_video_approvals = dict(meta["video_approvals"])
+                fresh_meta = get_project_row(project_id)
+                partial_video_approvals = dict(fresh_meta["video_approvals"])
                 for shot in partial_manifest.shots:
                     regenerated = len(shot.video.attempts) > before_video_attempts.get(shot.id, 0)
                     if regenerated or shot.id not in partial_video_approvals:
@@ -11977,7 +11980,8 @@ def generate_project_videos(
                 )
                 raise
 
-    video_approvals = dict(meta["video_approvals"])
+    fresh_meta = get_project_row(project_id)
+    video_approvals = dict(fresh_meta["video_approvals"])
     for shot in result.manifest.shots:
         regenerated = len(shot.video.attempts) > before_video_attempts.get(shot.id, 0)
         if regenerated or shot.id not in video_approvals:
@@ -12521,29 +12525,39 @@ def regenerate_project_shots_batch(
                     mvd_api.generate(scoped, [AssetKind.STILL], **redo_still_kwargs)
                 except ComfyCancelledError:
                     partial_manifest = project.load_manifest()
+                    fresh_meta = get_project_row(project_id)
+                    merged_still_approvals = dict(fresh_meta["still_approvals"])
+                    merged_video_approvals = dict(fresh_meta["video_approvals"])
                     for sid in deduped_ids:
+                        if sid in video_approvals:
+                            merged_video_approvals[sid] = video_approvals[sid]
                         if (
                             len(partial_manifest.shot(sid).still.attempts)
                             > before_still_attempts[sid]
                         ):
-                            still_approvals[sid] = "pending"
+                            merged_still_approvals[sid] = "pending"
                     _save_project_meta(
                         project_id,
                         stage=rejected_stage,
                         video_prompts_approved=video_prompts_approved,
-                        still_approvals=still_approvals,
-                        video_approvals=video_approvals,
+                        still_approvals=merged_still_approvals,
+                        video_approvals=merged_video_approvals,
                         last_events=new_events[-100:],
                     )
                     raise
+        fresh_meta = get_project_row(project_id)
+        merged_still_approvals = dict(fresh_meta["still_approvals"])
+        merged_video_approvals = dict(fresh_meta["video_approvals"])
         for sid in deduped_ids:
-            still_approvals[sid] = "pending"
+            merged_still_approvals[sid] = "pending"
+            if sid in video_approvals:
+                merged_video_approvals[sid] = video_approvals[sid]
         _save_project_meta(
             project_id,
             stage=rejected_stage,
             video_prompts_approved=video_prompts_approved,
-            still_approvals=still_approvals,
-            video_approvals=video_approvals,
+            still_approvals=merged_still_approvals,
+            video_approvals=merged_video_approvals,
             last_events=new_events[-100:],
         )
         return build_project_detail(project_id)
@@ -12685,26 +12699,36 @@ def regenerate_project_shots_batch(
                 mvd_api.generate(scoped, regen_assets, **redo_video_kwargs)
             except ComfyCancelledError:
                 partial_manifest = project.load_manifest()
+                fresh_meta = get_project_row(project_id)
+                merged_still_approvals = dict(fresh_meta["still_approvals"])
+                merged_video_approvals = dict(fresh_meta["video_approvals"])
                 for sid in deduped_ids:
+                    if sid in still_approvals:
+                        merged_still_approvals[sid] = still_approvals[sid]
                     if len(partial_manifest.shot(sid).video.attempts) > before_video_attempts[sid]:
-                        video_approvals[sid] = "pending"
+                        merged_video_approvals[sid] = "pending"
                 _save_project_meta(
                     project_id,
                     stage=rejected_stage,
                     video_prompts_approved=video_prompts_approved,
-                    still_approvals=still_approvals,
-                    video_approvals=video_approvals,
+                    still_approvals=merged_still_approvals,
+                    video_approvals=merged_video_approvals,
                     last_events=video_events[-100:],
                 )
                 raise
+    fresh_meta = get_project_row(project_id)
+    merged_still_approvals = dict(fresh_meta["still_approvals"])
+    merged_video_approvals = dict(fresh_meta["video_approvals"])
     for sid in deduped_ids:
-        video_approvals[sid] = "pending"
+        if sid in still_approvals:
+            merged_still_approvals[sid] = still_approvals[sid]
+        merged_video_approvals[sid] = "pending"
     _save_project_meta(
         project_id,
         stage=rejected_stage,
         video_prompts_approved=video_prompts_approved,
-        still_approvals=still_approvals,
-        video_approvals=video_approvals,
+        still_approvals=merged_still_approvals,
+        video_approvals=merged_video_approvals,
         last_events=video_events[-100:],
     )
     draft_detail = (
