@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-14
+
+Requires **`mvdirector>=1.10.0,<2.0`** (in-place plate edits and set dressing). Rolls up the
+changes previously tagged as `v1.1.0`.
+
 Model-agnostic Live mode. SongFilm no longer names or detects specific image or video models:
 Live workflows, size grids, and lip-sync audio offsets come from operator configuration and each
 workflow's bindings `profile` block. Existing deployments keep working through deprecated
@@ -13,6 +18,13 @@ fallbacks in `songfilm_api/compat_legacy.py`, except for the local Mac adapter (
 
 ### Added
 
+- **`POST /api/projects/{id}/plates/{set_name}/edit`:** edits a locked set plate, or one
+  turnaround panel (`angle`: `wide`/`reverse`/`side`/`detail`), in place from a short instruction
+  (`count` 1–4, optional `lock`), wrapping `mvdirector.api.edit_plate`. Runs as the new
+  `plate_edit` pipeline stage. Returns `400` when the plate or panel is not locked and `404` for
+  an unknown set. The Cast & World view gets an inline **Edit Plate (In-Place)** form.
+- **Set dressing and continuity fields in the UI types:** `SetDesign.set_dressing` is shown as
+  badges on set cards; `Shot.previz_frame`, `look_direction` and `ots_shoulder` are typed.
 - **`POST /api/projects/{id}/analyze`:** runs audio analysis (beats, sections, vocals, lyric
   timing) on its own, optionally as an async job (`?async_mode=true`, operation `"analyze"`).
   The result is cached with the same fingerprint `/plan` uses, so a later plan reuses it when the
