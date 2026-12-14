@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-14
+
+Requires **`mvdirector>=1.11.0,<2.0`** (two-phase planning).
+
+- **Story treatment checkpoint (#43):** `PlanProjectRequest` gains `phase` (`full` | `treatment` | `shots`, default `full`) and `director_guidance`, and Checkpoint Autopilot gains a `treatment` checkpoint that pauses after the Story Treatment is drafted (no GPU spend) so it can be edited before shots are directed. Mix mode rejects non-`full` phases; `shots` requires an existing treatment manifest (`409`).
+- **Automatic lyric transcription:** projects with a live vocal track and no lyrics are transcribed locally before analysis and planning, and stale word timestamps are cleared when the audio changes.
+
 ## [1.2.0] - 2026-12-14
 
 Requires **`mvdirector>=1.10.0,<2.0`** (in-place plate edits and set dressing). Rolls up the
