@@ -31,8 +31,10 @@ const DEFAULT_UNTIMED_LINE_DURATION_SEC = 2.5;
 const MIN_OVERLAP_SECONDS = 0.4;
 const MIN_OVERLAP_RATIO = 0.3;
 
-function normalizeLyricWhitespace(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
+function normalizeLyricWhitespace(text: unknown): string {
+  // Tolerate malformed API payloads (null / numbers / objects) so a bad lyric field can never
+  // throw inside a React render and blank the whole page.
+  return typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
 }
 
 /**
@@ -48,7 +50,7 @@ export function resolveShotLyrics(
   analysis?: MinimalAnalysisForLyrics | null
 ): string {
   if (!shot) return "";
-  const direct = normalizeLyricWhitespace(shot.lyrics ?? "");
+  const direct = normalizeLyricWhitespace(shot.lyrics);
   if (direct) return direct;
 
   const lines = analysis?.lyric_lines;
@@ -66,7 +68,7 @@ export function resolveShotLyrics(
   const matched: string[] = [];
 
   for (const line of lines) {
-    const text = normalizeLyricWhitespace(line.text ?? "");
+    const text = normalizeLyricWhitespace(line.text);
     if (!text) continue;
     const lineStart =
       typeof line.start === "number" && Number.isFinite(line.start) ? line.start : null;
@@ -112,7 +114,7 @@ export function resolveClipLyrics(
   },
   analysis?: MinimalAnalysisForLyrics | null
 ): string {
-  const explicit = normalizeLyricWhitespace(clip.lyric_excerpt ?? clip.lyrics ?? "");
+  const explicit = normalizeLyricWhitespace(clip.lyric_excerpt) || normalizeLyricWhitespace(clip.lyrics);
   if (explicit) return explicit;
   return resolveShotLyrics({ start: clip.start, end: clip.end, lyrics: "" }, analysis);
 }

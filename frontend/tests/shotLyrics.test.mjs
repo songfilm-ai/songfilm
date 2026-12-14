@@ -124,3 +124,31 @@ test("OSS clip UI components wire shot/clip lyric helpers", () => {
     );
   }
 });
+
+test("lyric helpers never throw on malformed (non-string / non-finite) API payloads", () => {
+  const analysis = {
+    lyric_lines: [
+      { text: null, start: 0, end: 2 },
+      { text: 42, start: 0, end: 2 },
+      { text: "ok line", start: Number.NaN, end: Number.NaN },
+      { text: "<img src=x onerror=alert(1)>", start: 0, end: 2 },
+    ],
+  };
+  for (const bad of [null, undefined, 42, Number.NaN, {}, []]) {
+    assert.doesNotThrow(() => resolveShotLyrics({ start: 0, end: 2, lyrics: bad }, analysis));
+    assert.doesNotThrow(() =>
+      resolveClipLyrics({ start: 0, end: 2, lyric_excerpt: bad, lyrics: bad }, analysis)
+    );
+    assert.doesNotThrow(() => truncateLyricSnippet(bad, 10));
+  }
+  // Markup is returned verbatim as plain text (React escapes it on render).
+  assert.equal(
+    resolveShotLyrics({ start: 0, end: 2, lyrics: "" }, analysis),
+    "<img src=x onerror=alert(1)>"
+  );
+  // An empty explicit excerpt falls back to clip.lyrics.
+  assert.equal(
+    resolveClipLyrics({ start: 0, end: 2, lyric_excerpt: "", lyrics: "from lyrics" }, null),
+    "from lyrics"
+  );
+});
