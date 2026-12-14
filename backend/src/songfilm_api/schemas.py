@@ -331,8 +331,12 @@ def _reject_bool_for_number(value: Any, info: ValidationInfo) -> Any:
     return value
 
 
+PlanPhase = Literal["full", "treatment", "shots"]
+
+
 class PlanProjectRequest(StrictSchema):
     force: bool = False
+    phase: PlanPhase = "full"
     mode: ProjectMode | None = None
     max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     apply_tuning: bool = False
@@ -343,6 +347,7 @@ class PlanProjectRequest(StrictSchema):
     prefer_vocal_onset: bool | None = None
     broll_min_clip_seconds: float | None = Field(default=None, gt=0.0, le=8.0, allow_inf_nan=False)
     audio_listen: Literal["auto", "always", "never"] | None = None
+    director_guidance: str | None = Field(default=None, max_length=MAX_DIRECTOR_GUIDANCE_CHARS)
     exclusions: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     async_mode: bool = False
     auto_prepare_cast_after_plan: bool = False
@@ -351,6 +356,15 @@ class PlanProjectRequest(StrictSchema):
     @classmethod
     def _accept_alias(cls, data: Any) -> Any:
         return _accept_optional_do_not_show_alias(data)
+
+    @field_validator("director_guidance", mode="before")
+    @classmethod
+    def _clean_director_guidance(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("director_guidance must be a string.")
+        return "".join(ch for ch in value if ch != "\x00" and ch not in _BIDI_CONTROL_CHARS)
 
     @field_validator("exclusions", mode="before")
     @classmethod
@@ -948,7 +962,7 @@ class FinalRenderJob(BaseModel):
     finished_at: str | None = None
 
 
-AutopilotCheckpoint = Literal["casting", "hero_section", "stills", "screening_room"]
+AutopilotCheckpoint = Literal["treatment", "casting", "hero_section", "stills", "screening_room"]
 AutopilotStatus = Literal[
     "queued", "running", "paused", "paused_at_checkpoint", "completed", "failed"
 ]

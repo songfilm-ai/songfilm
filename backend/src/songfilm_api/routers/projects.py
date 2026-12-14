@@ -543,6 +543,7 @@ def plan_project(
         service.analyze_and_plan_prompts,
         project_id,
         force=bool(req and req.force),
+        phase=req.phase if req is not None else "full",
         max_lipsync_share=req.max_lipsync_share if req is not None else None,
         update_max_lipsync_share=bool(
             req is not None and "max_lipsync_share" in req.model_fields_set
@@ -559,6 +560,7 @@ def plan_project(
             req is not None and "broll_min_clip_seconds" in req.model_fields_set
         ),
         audio_listen=req.audio_listen if req is not None else None,
+        director_guidance=req.director_guidance if req is not None else None,
         exclusions=req.exclusions if req is not None else None,
         auto_prepare_cast_after_plan=bool(req and req.auto_prepare_cast_after_plan),
     )
