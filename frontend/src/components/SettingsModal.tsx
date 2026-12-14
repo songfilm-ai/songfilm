@@ -5,6 +5,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { CheckCircle2, HelpCircle, KeyRound, Server, Settings, Sparkles, X } from "lucide-react";
 import { api } from "../api";
+import { getAppVersion } from "../lib/appVersion";
 import { DynamicProviderForm, isProviderFieldVisible } from "./DynamicProviderForm";
 import type {
   AudioListenMode,
@@ -35,6 +36,8 @@ interface SettingsModalProps {
 }
 
 type SettingsTab = "general" | "advanced";
+
+const APP_VERSION = getAppVersion();
 
 const LLM_MAX_TOKEN_PRESETS: Array<{ value: string; label: string }> = [
   { value: "8192", label: "8,192 tokens (local / fast)" },
@@ -2418,21 +2421,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 border-t border-[#2E2B26] flex justify-end gap-2 shrink-0 bg-[#1D1B18]">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3.5 py-1.5 rounded-lg text-xs text-[#A8A095] hover:text-[#F4EFE6] cursor-pointer"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={saving || (!project && tab !== "general")}
-            className="px-4 py-1.5 rounded-lg text-xs font-bold bg-[#F26430] hover:bg-[#FF7847] text-[#141311] disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-          >
-            {saving ? "Saving..." : "Save Settings"}
-          </button>
+        <div className="px-5 py-3.5 border-t border-[#2E2B26] flex items-center justify-between gap-2 shrink-0 bg-[#1D1B18]">
+          <div className="text-[11px] font-mono text-[#948C82]">
+            {APP_VERSION && (
+              <span data-testid="settings-app-version">SongFilm {APP_VERSION}</span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3.5 py-1.5 rounded-lg text-xs text-[#A8A095] hover:text-[#F4EFE6] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving || (!project && tab !== "general")}
+              className="px-4 py-1.5 rounded-lg text-xs font-bold bg-[#F26430] hover:bg-[#FF7847] text-[#141311] disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+            >
+              {saving ? "Saving..." : "Save Settings"}
+            </button>
+          </div>
         </div>
       </form>
 

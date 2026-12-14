@@ -150,7 +150,12 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "engine": "mvdirector", "mix_engine": "weaveshift"}
+        return {
+            "status": "ok",
+            "version": __version__,
+            "engine": "mvdirector",
+            "mix_engine": "weaveshift",
+        }
 
     @app.get(
         "/api/environment",
