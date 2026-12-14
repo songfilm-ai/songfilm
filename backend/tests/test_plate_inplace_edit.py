@@ -139,3 +139,44 @@ def test_edit_plate_endpoint_calls_mvd_edit_plate(
             "ceramic mugs",
             "chrome napkin holder",
         ]
+
+        # Black-box boundaries: never reach the image model on invalid input.
+        calls_before = dict(captured)
+        missing_panel = client.post(
+            f"/api/projects/{pid}/plates/Diner%20Booth/edit",
+            json={"instruction": "Move lamp", "angle": "reverse"},
+        )
+        assert missing_panel.status_code == 400
+        assert "reverse" in missing_panel.json()["detail"]
+        unknown_set = client.post(
+            f"/api/projects/{pid}/plates/Nowhere/edit", json={"instruction": "Move lamp"}
+        )
+        assert unknown_set.status_code == 404
+        blank = client.post(
+            f"/api/projects/{pid}/plates/Diner%20Booth/edit", json={"instruction": "   "}
+        )
+        assert blank.status_code == 422
+        bad_angle = client.post(
+            f"/api/projects/{pid}/plates/Diner%20Booth/edit",
+            json={"instruction": "Move lamp", "angle": "../../etc"},
+        )
+        assert bad_angle.status_code == 422
+        too_many = client.post(
+            f"/api/projects/{pid}/plates/Diner%20Booth/edit",
+            json={"instruction": "Move lamp", "count": 50},
+        )
+        assert too_many.status_code == 422
+        extra_field = client.post(
+            f"/api/projects/{pid}/plates/Diner%20Booth/edit",
+            json={"instruction": "Move lamp", "mask": "/etc/passwd"},
+        )
+        assert extra_field.status_code == 422
+        assert captured == calls_before
+
+
+def test_plate_edit_is_a_known_pipeline_stage() -> None:
+    from typing import get_args
+
+    from songfilm_api.extensions import PipelineStage
+
+    assert "plate_edit" in get_args(PipelineStage)
