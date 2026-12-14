@@ -31,6 +31,7 @@ import {
 import { PLATE_ANGLE_LABELS, PLATE_ANGLE_ORDER } from "../lib/continuityAssets";
 import { mergeById, mergeField } from "../lib/mergeDraft";
 import { extractStoryElements } from "../lib/storyMentions";
+import { resolveShotLyrics } from "../lib/shotLyrics";
 import {
   type ContinuityMode,
   type Framing,
@@ -955,7 +956,9 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
 
         {showShots && (
           <div className="divide-y divide-[#2E2B26]">
-            {shots.map((shot) => (
+            {shots.map((shot) => {
+              const shotLyrics = resolveShotLyrics(shot, project.analysis);
+              return (
               <div key={shot.id} className="py-3.5 space-y-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -970,6 +973,11 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
                     <span className="text-[#A8A095] font-mono">
                       {shot.start.toFixed(1)}s–{shot.end.toFixed(1)}s
                     </span>
+                    {shot.section && (
+                      <span className="px-2 py-0.5 rounded bg-[#26231F] text-[#E6DFD3] text-[10px]">
+                        [{shot.section}]
+                      </span>
+                    )}
                     <select
                       value={shot.type}
                       onChange={(e) => updateShot(shot.id, "type", e.target.value as ShotType)}
@@ -1064,6 +1072,12 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
                   )}
                 </div>
 
+                {shotLyrics && (
+                  <div className="text-[11px] italic text-[#93C5FD] bg-[#3B82F6]/12 border border-[#3B82F6]/30 rounded-lg px-2.5 py-1">
+                    &ldquo;{shotLyrics}&rdquo;
+                  </div>
+                )}
+
                 <MentionTextarea
                   rows={2}
                   variant="cinema"
@@ -1133,7 +1147,8 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
                   </div>
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

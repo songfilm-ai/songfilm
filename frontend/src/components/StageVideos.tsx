@@ -20,6 +20,7 @@ import {
 import { api, projectFileUrl } from "../api";
 import { mergeField } from "../lib/mergeDraft";
 import { isOpeningShot } from "../lib/reviewQueue";
+import { resolveShotLyrics } from "../lib/shotLyrics";
 import { getActiveAttempt, type Manifest, type ProjectDetail, type Shot } from "../types";
 import { CostComparisonCard } from "./CostComparisonCard";
 import { QCBadges, RunEventsDrawer } from "./QCBadges";
@@ -435,6 +436,7 @@ export const StageVideos: React.FC<StageVideosProps> = ({
           const clipApproval = project.video_approvals[shot.id] || "pending";
           const isBusy = busyShotId === shot.id;
           const isEditing = editingClipId === shot.id;
+          const shotLyrics = resolveShotLyrics(shot, project.analysis);
 
           return (
             <div
@@ -466,6 +468,11 @@ export const StageVideos: React.FC<StageVideosProps> = ({
                     {shot.start.toFixed(2)}s – {shot.end.toFixed(2)}s · {shot.num_frames} frames @{" "}
                     {manifest.fps}fps
                   </span>
+                  {shot.section && (
+                    <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-200">
+                      [{shot.section}]
+                    </span>
+                  )}
                   <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-300">
                     {shot.type} · {shot.framing}
                   </span>
@@ -523,11 +530,6 @@ export const StageVideos: React.FC<StageVideosProps> = ({
                       Check lip-sync
                     </span>
                   )}
-                  {shot.lyrics && (
-                    <span className="text-xs italic text-fuchsia-300">
-                      &ldquo;{shot.lyrics}&rdquo;
-                    </span>
-                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -559,6 +561,12 @@ export const StageVideos: React.FC<StageVideosProps> = ({
                   )}
                 </div>
               </div>
+
+              {shotLyrics && (
+                <div className="text-xs italic text-fuchsia-200 bg-fuchsia-500/10 border border-fuchsia-500/30 rounded-xl px-3 py-1.5">
+                  &ldquo;{shotLyrics}&rdquo;
+                </div>
+              )}
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
                 {/* Left: Approved Still Image */}
@@ -752,6 +760,12 @@ export const StageVideos: React.FC<StageVideosProps> = ({
                         </div>
                       )}
                     </div>
+
+                    {shotLyrics && (
+                      <div className="text-[11px] italic text-fuchsia-200 bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 leading-snug">
+                        &ldquo;{shotLyrics}&rdquo;
+                      </div>
+                    )}
 
                     <QCBadges qc={videoAttempt.qc} />
 
