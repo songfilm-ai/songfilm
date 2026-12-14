@@ -189,6 +189,7 @@ from songfilm_api.schemas import (
     OptionalLlmConfig,
     PipelineSettings,
     PlannedShortOut,
+    PlanPhase,
     PlanShortsRequest,
     PrepareResultOut,
     ProjectDetail,
@@ -7078,6 +7079,7 @@ def analyze_and_plan_prompts(
     project_id: str,
     *,
     force: bool = False,
+    phase: PlanPhase = "full",
     max_lipsync_share: float | None = None,
     update_max_lipsync_share: bool = False,
     mode: ProjectMode | None = None,
@@ -7090,6 +7092,7 @@ def analyze_and_plan_prompts(
     broll_min_clip_seconds: float | None = None,
     update_broll_min_clip_seconds: bool = False,
     audio_listen: AudioListenMode | None = None,
+    director_guidance: str | None = None,
     exclusions: Sequence[str] | None = None,
     on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
     auto_prepare_cast_after_plan: bool = False,
@@ -7100,6 +7103,7 @@ def analyze_and_plan_prompts(
         detail = _analyze_and_plan_prompts_locked(
             project_id,
             force=force,
+            phase=phase,
             max_lipsync_share=max_lipsync_share,
             update_max_lipsync_share=update_max_lipsync_share,
             mode=mode,
@@ -7112,10 +7116,11 @@ def analyze_and_plan_prompts(
             broll_min_clip_seconds=broll_min_clip_seconds,
             update_broll_min_clip_seconds=update_broll_min_clip_seconds,
             audio_listen=audio_listen,
+            director_guidance=director_guidance,
             exclusions=exclusions,
             on_milestone=on_milestone,
         )
-    if auto_prepare_cast_after_plan:
+    if auto_prepare_cast_after_plan and phase != "treatment":
         with _OSS_BACKGROUND_LOCK:
             if (
                 project_id in _OSS_ACTIVE_BACKGROUND_JOBS
@@ -7137,6 +7142,7 @@ def _analyze_and_plan_prompts_locked(
     project_id: str,
     *,
     force: bool = False,
+    phase: PlanPhase = "full",
     max_lipsync_share: float | None = None,
     update_max_lipsync_share: bool = False,
     mode: ProjectMode | None = None,
@@ -7149,6 +7155,7 @@ def _analyze_and_plan_prompts_locked(
     broll_min_clip_seconds: float | None = None,
     update_broll_min_clip_seconds: bool = False,
     audio_listen: AudioListenMode | None = None,
+    director_guidance: str | None = None,
     exclusions: Sequence[str] | None = None,
     on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> ProjectDetail:
@@ -7157,6 +7164,19 @@ def _analyze_and_plan_prompts_locked(
     meta = get_project_row(project_id)
     project = open_project(project_id)
     root = project.root
+
+    effective_mode = mode if mode is not None else project.config.mode
+    if effective_mode is ProjectMode.MIX and phase != "full":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Plan phase '{phase}' is only supported in standard mode, not mix mode.",
+        )
+
+    if phase == "shots" and not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Draft a story treatment first before directing shots.",
+        )
 
     if project.state.has_manifest():
         try:
@@ -7248,6 +7268,12 @@ def _analyze_and_plan_prompts_locked(
         if mode_changed and mode is not None:
             _save_project_meta(project_id, mode=mode)
 
+    if director_guidance is not None:
+        cleaned_guidance = director_guidance.strip()
+        if cleaned_guidance != str(meta.get("director_guidance") or "").strip():
+            _save_project_meta(project_id, director_guidance=cleaned_guidance)
+            meta = get_project_row(project_id)
+
     effective_style = project.config.planning.video_style
 
     op = OperationContext(
@@ -7255,14 +7281,22 @@ def _analyze_and_plan_prompts_locked(
         project_id=project_id,
         ctx=ctx,
         demo_mode=meta["demo_mode"],
-        metadata={"video_style": effective_style.value},
+        metadata={"video_style": effective_style.value, "phase": phase},
     )
     # Stages shown by GET /progress while the user waits (planning takes 1-2 min for a song).
     _reset_plan_milestones(project_id)
     with _track_live_progress(
         project_id,
         operation="plan",
-        label="Preparing your style notes",
+        label=(
+            "Reading your song & drafting a story treatment"
+            if phase == "treatment"
+            else (
+                "Directing beat-locked shots from your story"
+                if phase == "shots"
+                else "Preparing your style notes"
+            )
+        ),
         total_items=PLAN_STAGE_COUNT,
         comfy_state=None,
     ):
@@ -7274,6 +7308,7 @@ def _analyze_and_plan_prompts_locked(
             apply_tuning=apply_tuning,
             effective_style=effective_style,
             force=force,
+            phase=phase,
             on_milestone=on_milestone,
         )
 
@@ -7513,6 +7548,7 @@ def _run_plan_stages(
     apply_tuning: bool,
     effective_style: VideoStyle,
     force: bool = False,
+    phase: PlanPhase = "full",
     on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> ProjectDetail:
     """Analyze, plan, and build the response, reporting each stage to the live progress feed."""
@@ -7596,11 +7632,16 @@ def _run_plan_stages(
             "exclusions": scoped.config.inputs.exclusions or None,
         }
         try:
-            supports_on_milestone = "on_milestone" in inspect.signature(mvd_api.plan).parameters
+            plan_params = inspect.signature(mvd_api.plan).parameters
+            supports_on_milestone = "on_milestone" in plan_params
+            supports_phase = "phase" in plan_params
         except (TypeError, ValueError):
             supports_on_milestone = False
+            supports_phase = False
         if supports_on_milestone:
             plan_base_kwargs["on_milestone"] = _forward_mvd_milestone
+        if supports_phase and phase != "full":
+            plan_base_kwargs["phase"] = phase
 
         plan_kwargs = resolve_stage_kwargs(
             "plan",
@@ -7610,7 +7651,8 @@ def _run_plan_stages(
             target=mvd_api.plan,
         )
         if (
-            not force
+            phase == "full"
+            and not force
             and not apply_tuning
             and _reusable_plan(
                 scoped,
@@ -7648,13 +7690,27 @@ def _run_plan_stages(
                 percent=100.0,
             )
         else:
-            _set_live_progress_stage(
-                project_id,
-                label=(
+            if phase == "treatment":
+                stage_label = (
+                    "Drafting your story arc & visual world with the AI director"
+                    if scoped.config.llm.enabled
+                    else "Drafting your story arc & visual world"
+                )
+            elif phase == "shots":
+                stage_label = (
+                    "Directing beat-locked shots from your approved story"
+                    if scoped.config.llm.enabled
+                    else "Building shots from your approved story"
+                )
+            else:
+                stage_label = (
                     "Writing the shot list with the AI director"
                     if scoped.config.llm.enabled
                     else "Writing the shot list"
-                ),
+                )
+            _set_live_progress_stage(
+                project_id,
+                label=stage_label,
                 completed_items=1,
             )
             scoped, manifest = mvd_api.plan(scoped, **plan_kwargs)
@@ -7677,7 +7733,7 @@ def _run_plan_stages(
                         "treatment_cast",
                         {"interpretation": interp_payload},
                     )
-            if "shot_planning" not in emitted_milestones:
+            if phase != "treatment" and "shot_planning" not in emitted_milestones:
                 _emit_plan_milestone(
                     project_id,
                     "shot_planning",
@@ -7706,24 +7762,30 @@ def _run_plan_stages(
                         meta["music_style"],
                         effective_guidance,
                         video_style=effective_style,
+                        preserve_bible=(phase == "shots"),
                     )
                     manifest = editable
 
             if apply_staged_portraits_to_manifest(project_id, scoped) > 0:
                 manifest = scoped.load_manifest()
 
-            _record_plan_fingerprint(
-                scoped,
-                effective_style=effective_style,
-                demo_mode=demo_mode_flag,
-                plan_kwargs=plan_kwargs,
-                style_ref_notes=style_ref_notes,
-            )
+            if phase != "treatment":
+                _record_plan_fingerprint(
+                    scoped,
+                    effective_style=effective_style,
+                    demo_mode=demo_mode_flag,
+                    plan_kwargs=plan_kwargs,
+                    style_ref_notes=style_ref_notes,
+                )
             scoped.storage.push()
 
             _set_live_progress_stage(
                 project_id,
-                label=f"Composing prompts for {len(manifest.shots)} shots",
+                label=(
+                    "Story treatment ready for your review"
+                    if phase == "treatment"
+                    else f"Composing prompts for {len(manifest.shots)} shots"
+                ),
                 completed_items=2,
             )
     still_approvals = {shot.id: "pending" for shot in manifest.shots}
@@ -8449,6 +8511,11 @@ def approve_still_prompts(project_id: str) -> ProjectDetail:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Generate prompts first before approving them.",
+        )
+    if not project.load_manifest().shots:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Generate the shot list from your story treatment before approving prompts.",
         )
     next_stage = "stills_review" if meta["stage"] in ("inputs", "prompts_review") else meta["stage"]
     _save_project_meta(
@@ -14069,12 +14136,51 @@ def _run_checkpoint_autopilot_job(
         return
 
     project = open_project(project_id, read_only=True)
-    needs_plan = (
-        not project.state.has_manifest()
-        or (video_style is not None and project.config.planning.video_style != video_style)
-        or (mode is not None and project.config.mode != mode)
+    effective_mode = mode if mode is not None else project.config.mode
+    has_existing_manifest = project.state.has_manifest()
+    existing_manifest = project.load_manifest() if has_existing_manifest else None
+    style_or_mode_changed = (
+        video_style is not None and project.config.planning.video_style != video_style
+    ) or (mode is not None and project.config.mode != mode)
+    needs_full_or_treatment = not has_existing_manifest or style_or_mode_changed
+    has_treatment_without_shots = (
+        existing_manifest is not None
+        and not style_or_mode_changed
+        and effective_mode is not ProjectMode.MIX
+        and len(existing_manifest.shots) == 0
     )
-    if needs_plan:
+
+    if (
+        "treatment" in job.checkpoints
+        and effective_mode is not ProjectMode.MIX
+        and (needs_full_or_treatment or has_treatment_without_shots)
+    ):
+        if needs_full_or_treatment:
+            job.current_step = "treatment"
+            save_fn()
+            detail = analyze_and_plan_prompts(
+                project_id,
+                force=True,
+                phase="treatment",
+                mode=mode,
+                video_style=video_style,
+            )
+        else:
+            detail = build_project_detail(project_id)
+        if check_paused_fn():
+            return
+        _pause_at_checkpoint("treatment", step_name="treatment", stage_name=detail.stage)
+        return
+
+    if has_treatment_without_shots:
+        detail = analyze_and_plan_prompts(
+            project_id,
+            force=True,
+            phase="shots",
+            mode=mode,
+            video_style=video_style,
+        )
+    elif needs_full_or_treatment:
         detail = analyze_and_plan_prompts(
             project_id,
             force=True,
@@ -14725,8 +14831,13 @@ def start_autopilot(
         already_at_checkpoint = (
             isinstance(existing_ap, dict) and existing_ap.get("status") == "paused_at_checkpoint"
         )
+        prev_checkpoint = (
+            existing_ap.get("active_checkpoint") if isinstance(existing_ap, dict) else None
+        )
         skip_casting_prepare = bool(
-            already_at_checkpoint and "casting" not in normalized_checkpoints
+            already_at_checkpoint
+            and prev_checkpoint != "treatment"
+            and "casting" not in normalized_checkpoints
         )
         pause_event = _get_pause_event(project_id, reset=True)
         total_shots = len(project.load_manifest().shots) if project.state.has_manifest() else 0
@@ -14810,12 +14921,14 @@ def resume_project_autopilot(
 
         completed_checkpoints: set[AutopilotCheckpoint] = set()
         if prev_job.status == "paused_at_checkpoint":
-            if prev_job.active_checkpoint == "casting":
-                completed_checkpoints = {"casting"}
+            if prev_job.active_checkpoint == "treatment":
+                completed_checkpoints = {"treatment"}
+            elif prev_job.active_checkpoint == "casting":
+                completed_checkpoints = {"treatment", "casting"}
             elif prev_job.active_checkpoint == "hero_section":
-                completed_checkpoints = {"casting", "hero_section"}
+                completed_checkpoints = {"treatment", "casting", "hero_section"}
             elif prev_job.active_checkpoint == "stills":
-                completed_checkpoints = {"casting", "hero_section", "stills"}
+                completed_checkpoints = {"treatment", "casting", "hero_section", "stills"}
 
         requested_checkpoints = (
             _normalize_checkpoints(req.checkpoints)
@@ -14860,7 +14973,10 @@ def resume_project_autopilot(
             project_id,
             job,
             pause_event=pause_event,
-            skip_casting_prepare=prev_job.status == "paused_at_checkpoint",
+            skip_casting_prepare=(
+                prev_job.status == "paused_at_checkpoint"
+                and prev_job.active_checkpoint != "treatment"
+            ),
             skip_stills_qc_pause=(
                 prev_job.status == "paused_at_checkpoint" and prev_job.active_checkpoint == "stills"
             ),

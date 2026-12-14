@@ -398,6 +398,7 @@ def enrich_demo_manifest(
     director_guidance: str,
     *,
     video_style: VideoStyle = VideoStyle.LIPSYNC,
+    preserve_bible: bool = False,
 ) -> None:
     """Populate a rich VisualBible and descriptive shot prompts when running without an LLM."""
     if manifest.mode is ProjectMode.MIX:
@@ -549,20 +550,29 @@ def enrich_demo_manifest(
         concept_text = f"{manifest.title}: {guidance_clean} set to {style_clean}."
 
     existing_exclusions = list(manifest.visual_bible.exclusions)
-    manifest.visual_bible = VisualBible(
-        interpretation=interpretation,
-        concept=concept_text,
-        style=f"35mm anamorphic film photograph, {guidance_clean}",
-        palette="Deep midnight cyan, sodium-vapor amber, obsidian black, soft silver highlights",
-        lighting="High-contrast chiaroscuro key light with volumetric rain-mist rim light",
-        negative_prompt=(
-            "watermark, subtitles, text overlay, cartoon, CGI plastic skin, extra limbs, blurry"
-        ),
-        settings=settings,
-        props=manifest.visual_bible.props,
-        exclusions=existing_exclusions,
-        rules=rules,
-    )
+    if preserve_bible and (manifest.visual_bible.concept or manifest.visual_bible.settings):
+        if not manifest.visual_bible.settings:
+            manifest.visual_bible.settings = settings
+        if manifest.visual_bible.interpretation is None:
+            manifest.visual_bible.interpretation = interpretation
+        settings = manifest.visual_bible.settings
+    else:
+        manifest.visual_bible = VisualBible(
+            interpretation=interpretation,
+            concept=concept_text,
+            style=f"35mm anamorphic film photograph, {guidance_clean}",
+            palette=(
+                "Deep midnight cyan, sodium-vapor amber, obsidian black, soft silver highlights"
+            ),
+            lighting="High-contrast chiaroscuro key light with volumetric rain-mist rim light",
+            negative_prompt=(
+                "watermark, subtitles, text overlay, cartoon, CGI plastic skin, extra limbs, blurry"
+            ),
+            settings=settings,
+            props=manifest.visual_bible.props,
+            exclusions=existing_exclusions,
+            rules=rules,
+        )
     mvd_prompts.sync_bible_exclusions(manifest.visual_bible)
 
     framing_labels = {
