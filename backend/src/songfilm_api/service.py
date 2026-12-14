@@ -2450,6 +2450,13 @@ def create_project(
             config.inputs.tracklist = None
             config.video.max_clip_seconds = max(STUDIO_MAX_CLIP_SECONDS, config.mix.clip_seconds)
         else:
+            # Clear the CLI starter lyrics placeholder so untouched web projects never leak
+            # scaffold instructions into audio analysis or LLM direction.
+            starter_lyrics = root / "inputs" / "lyrics.txt"
+            if starter_lyrics.is_file() and _is_placeholder_lyrics(
+                _read_optional_text(starter_lyrics) or ""
+            ):
+                starter_lyrics.write_text("", encoding="utf-8")
             config.video.max_clip_seconds = STUDIO_MAX_CLIP_SECONDS
         if demo_mode:
             config.comfy.workflows = demo_workflows
@@ -3751,6 +3758,11 @@ def _collect_turnaround_qc(
 
 def _is_placeholder_lyrics(text: str) -> bool:
     """Return True if ``text`` is the unmodified mvdirector scaffold lyrics template."""
+    if not text:
+        return False
+    is_starter_fn = getattr(mvd_tuning, "is_starter_input_text", None)
+    if callable(is_starter_fn) and is_starter_fn(text, "lyrics.txt"):
+        return True
     return (
         "Replace this file with your lyrics, one line per sung line" in text
         and "Paste the same lyrics you gave Suno" in text
