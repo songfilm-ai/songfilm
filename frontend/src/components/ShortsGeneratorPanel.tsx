@@ -22,6 +22,7 @@ import {
   Layers,
 } from "lucide-react";
 import { api, projectFileUrl } from "../api";
+import { resolveClipLyrics } from "../lib/shotLyrics";
 import type {
   ProjectDetail,
   ShortsAspectRatio,
@@ -403,7 +404,9 @@ export const ShortsGeneratorPanel: React.FC<ShortsGeneratorPanelProps> = ({ proj
             </span>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {plan.clips.map((clip) => (
+            {plan.clips.map((clip) => {
+              const clipLyrics = resolveClipLyrics(clip, project.analysis);
+              return (
               <div
                 key={clip.id}
                 className="p-3 rounded-xl bg-[#1D1B18] border border-[#2E2B26] space-y-1.5"
@@ -434,6 +437,11 @@ export const ShortsGeneratorPanel: React.FC<ShortsGeneratorPanelProps> = ({ proj
                   </span>
                 </div>
                 <div className="text-xs font-bold text-[#F4EFE6]">{clip.title}</div>
+                {clipLyrics && (
+                  <div className="text-[11px] italic text-[#93C5FD] bg-[#3B82F6]/12 border border-[#3B82F6]/30 rounded-lg px-2 py-1 line-clamp-2">
+                    &ldquo;{clipLyrics}&rdquo;
+                  </div>
+                )}
                 <div className="text-[11px] text-[#A8A095]">{clip.reason}</div>
                 {clip.hook_text && (
                   <div className="text-[11px] text-[#6CE5D7] font-mono truncate">
@@ -441,7 +449,8 @@ export const ShortsGeneratorPanel: React.FC<ShortsGeneratorPanelProps> = ({ proj
                   </div>
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -482,6 +491,7 @@ export const ShortsGeneratorPanel: React.FC<ShortsGeneratorPanelProps> = ({ proj
                 : undefined;
               const safeTitle = `${project.title}_${clip.id}_${clip.category}`.replace(/\s+/g, "_");
               const isMedley = Boolean(clip.segments && clip.segments.length >= 2);
+              const clipLyrics = resolveClipLyrics(clip, project.analysis);
               return (
                 <div
                   key={clip.id}
@@ -549,6 +559,11 @@ export const ShortsGeneratorPanel: React.FC<ShortsGeneratorPanelProps> = ({ proj
                       <div className="text-xs font-bold text-[#F4EFE6] line-clamp-2">
                         {clip.title}
                       </div>
+                      {clipLyrics && (
+                        <div className="text-[11px] italic text-[#93C5FD] bg-[#3B82F6]/12 border border-[#3B82F6]/30 rounded-lg px-2 py-1 line-clamp-2">
+                          &ldquo;{clipLyrics}&rdquo;
+                        </div>
+                      )}
                       <div className="text-[11px] text-[#A8A095] line-clamp-2">{clip.reason}</div>
 
                       {clip.hook_text && (
