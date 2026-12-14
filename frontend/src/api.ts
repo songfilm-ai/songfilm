@@ -952,6 +952,25 @@ export const api = {
     );
   },
 
+  editPlate(
+    projectId: string,
+    setName: string,
+    data: {
+      instruction: string;
+      angle?: "wide" | "reverse" | "side" | "detail" | null;
+      count?: number;
+      lock?: boolean;
+    }
+  ): Promise<ProjectDetail> {
+    return request<ProjectDetail>(
+      `/api/projects/${encodeURIComponent(projectId)}/plates/${encodeURIComponent(setName)}/edit`,
+      {
+        method: "POST",
+        body: JSON.stringify(data),
+      }
+    );
+  },
+
   generateProps(
     projectId: string,
     data: { prop?: string; count?: number } = {}

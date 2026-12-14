@@ -323,6 +323,9 @@ export interface Shot {
   props: string[];
   previz_video?: string | null;
   previz_depth_video?: string | null;
+  previz_frame?: string | null;
+  look_direction?: "" | "screen_left" | "screen_right" | "camera";
+  ots_shoulder?: "" | "left" | "right";
   continuity?: ContinuityMode;
   plate_angle?: PlateAngle | null;
   sketch_image?: string | null;
@@ -436,6 +439,7 @@ export interface SetDesign {
   name: string;
   sections: string[];
   description: string;
+  set_dressing?: string[];
   movement: string;
   parent_set?: string | null;
   plate?: string | null;

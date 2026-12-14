@@ -144,6 +144,8 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
   const [stagedPhotos, setStagedPhotos] = useState<StagedSeedPhoto[]>([]);
   const [seedMode, setSeedMode] = useState<ReferenceSeedMode>("direct");
   const [seedIncludeBack, setSeedIncludeBack] = useState(true);
+  const [editingPlateSet, setEditingPlateSet] = useState<string | null>(null);
+  const [plateEditInstruction, setPlateEditInstruction] = useState("");
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const multiUploadInputRef = useRef<HTMLInputElement | null>(null);
   const bandUploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -625,6 +627,29 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
         err instanceof Error
           ? err.message
           : `Failed to generate 4-view turnaround for ${setName}`
+      );
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleEditPlateInPlace = async (setName: string) => {
+    const instruction = plateEditInstruction.trim();
+    if (!instruction) return;
+    setError(null);
+    setBusy(`edit-plate:${setName}`);
+    try {
+      const updated = await api.editPlate(project.id, setName, {
+        instruction,
+        count: 1,
+        lock: true,
+      });
+      onUpdated(updated, false);
+      setEditingPlateSet(null);
+      setPlateEditInstruction("");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : `Failed to edit plate in place for ${setName}`
       );
     } finally {
       setBusy(null);
@@ -1432,21 +1457,74 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
                         </span>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      disabled={Boolean(busy) || !s.plate}
-                      onClick={() => void handleGeneratePlateTurnaround(s.name)}
-                      title={
-                        !s.plate
-                          ? "Lock a primary set plate first"
-                          : "Generate 4-angle location turnaround sheet (wide, reverse, side, detail)"
-                      }
-                      className="px-3 py-1.5 rounded-xl bg-[#26231F] hover:bg-[#332F29] border border-[#3A3630] text-[#E6DFD3] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
-                    >
-                      <Layers className="w-3.5 h-3.5 text-[#2DD4BF]" />
-                      {isTurning ? "Making 4 angles..." : "Show this place from 4 angles"}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={Boolean(busy) || !s.plate}
+                        onClick={() => {
+                          setEditingPlateSet(editingPlateSet === s.name ? null : s.name);
+                          setPlateEditInstruction("");
+                        }}
+                        title={
+                          !s.plate
+                            ? "Lock a primary set plate first"
+                            : "Edit this locked plate in place without regenerating the whole set"
+                        }
+                        className="px-3 py-1.5 rounded-xl bg-[#26231F] hover:bg-[#332F29] border border-[#3A3630] text-[#E6DFD3] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                      >
+                        {busy === `edit-plate:${s.name}` ? "Editing..." : "Edit Plate (In-Place)"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(busy) || !s.plate}
+                        onClick={() => void handleGeneratePlateTurnaround(s.name)}
+                        title={
+                          !s.plate
+                            ? "Lock a primary set plate first"
+                            : "Generate 4-angle location turnaround sheet (wide, reverse, side, detail)"
+                        }
+                        className="px-3 py-1.5 rounded-xl bg-[#26231F] hover:bg-[#332F29] border border-[#3A3630] text-[#E6DFD3] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                      >
+                        <Layers className="w-3.5 h-3.5 text-[#2DD4BF]" />
+                        {isTurning ? "Making 4 angles..." : "Show this place from 4 angles"}
+                      </button>
+                    </div>
                   </div>
+
+                  {s.set_dressing && s.set_dressing.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[#A8A095]">
+                      <span className="font-semibold text-[#C8C0B4]">Set dressing:</span>
+                      {s.set_dressing.map((item) => (
+                        <span
+                          key={item}
+                          className="px-2 py-0.5 rounded-full bg-[#1E1C18] border border-[#2E2B26]"
+                        >
+                          {item}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {editingPlateSet === s.name && (
+                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={plateEditInstruction}
+                        onChange={(e) => setPlateEditInstruction(e.target.value)}
+                        placeholder="e.g. Move the tabletop lamps closer to the foreground edge"
+                        maxLength={800}
+                        className="flex-1 px-3 py-1.5 rounded-lg bg-[#191714] border border-[#3A3630] text-xs text-[#F4EFE6] placeholder-[#7C756B]"
+                      />
+                      <button
+                        type="button"
+                        disabled={Boolean(busy) || !plateEditInstruction.trim()}
+                        onClick={() => void handleEditPlateInPlace(s.name)}
+                        className="px-3 py-1.5 rounded-lg bg-[#1FB6A6] hover:bg-[#17A293] text-[#0E0D0B] text-xs font-semibold cursor-pointer disabled:opacity-45"
+                      >
+                        Apply In-Place Edit
+                      </button>
+                    </div>
+                  )}
 
                   {(s.plate || s.sheet || panels.length > 0) && (
                     <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">

@@ -112,6 +112,7 @@ PipelineStage = Literal[
     "plates",
     "props",
     "turnaround",
+    "plate_edit",
     "draft_grid",
     "stills",
     "repair_still",
