@@ -90,7 +90,7 @@ def test_real_lyrics_below_template_are_not_treated_as_placeholder() -> None:
 
 
 def test_placeholder_fallback_without_upstream_helper(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delattr(service.mvd_tuning, "is_starter_input_text")
+    monkeypatch.delattr(service.mvd_tuning, "is_starter_input_text", raising=False)
     assert service._is_placeholder_lyrics(_STARTER) is True
     assert service._is_placeholder_lyrics("﻿" + _STARTER.replace("\n", "\r\n")) is True
     assert service._is_placeholder_lyrics(_STARTER + "[Bridge]\nA real sung line\n") is False
