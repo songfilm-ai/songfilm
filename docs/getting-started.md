@@ -360,6 +360,7 @@ flowchart TD
 3. **Characters & Places (`CastAndWorldView`)** *(Standard Song `lipsync`/`narrative` modes)*:
    - Lock 4-panel character reference sheets (`mvd reference`), upload a real lead portrait, or use the **Band Photo Splitter** (MediaPipe face detection + role tagging).
    - Generate and lock empty **Places** (set plates, `mvd plates`) and recurring **Key objects** (hero props, `mvd props`).
+   - To change one detail of a locked place (move a lamp, add a chair) without regenerating it, click **Edit Plate (In-Place)** on the set card, type the change, and click **Apply In-Place Edit** (`POST /api/projects/{id}/plates/{set_name}/edit`, `mvd plates edit`). Set cards also show the set's **Set dressing** items, the static objects that are baked into every plate of that place.
    - Click **Continue to Storyboard**, or **Let the AI pick & continue** to skip locking.
 4. **Storyboard (`CinemaReviewDesk`, Stills phase)**:
    - Click **Make all pictures** (or **Make this picture only**) with live per-node progress (`LiveGenerationBar`).
