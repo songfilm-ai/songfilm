@@ -53,6 +53,7 @@ from mvdirector import setup as mvd_setup
 from mvdirector import tuning as mvd_tuning
 from mvdirector.audio import analysis as mvd_audio_analysis
 from mvdirector.audio import lyrics as mvd_audio_lyrics
+from mvdirector.audio import prepare as mvd_prepare
 from mvdirector.audio import stem_pack as mvd_stem_pack
 from mvdirector.audio import stems as mvd_stems
 from mvdirector.audio import tracklist as mvd_tracklist
@@ -84,6 +85,7 @@ from mvdirector.generation import plates as mvd_plates
 from mvdirector.generation import reference as mvd_reference
 from mvdirector.generation.runner import RunBudget, RunEvent, load_templates
 from mvdirector.llm import audio_block as mvd_audio_block
+from mvdirector.llm import factory as mvd_llm_factory
 from mvdirector.llm.http import redact_url
 from mvdirector.models import (
     Analysis,
@@ -4570,14 +4572,12 @@ def upload_project_inputs(
             wt_path.write_text("[]\n", encoding="utf-8")
         project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
         config_dirty = True
-    elif (
-        mix_updated or vocals_uploaded or lyrics_changed
-    ) and project.config.inputs.word_timestamps:
-        wt_path = project.path(project.config.inputs.word_timestamps)
-        if meta["demo_mode"]:
-            wt_path.write_text("[]\n", encoding="utf-8")
-        else:
-            wt_path.unlink(missing_ok=True)
+    elif (mix_updated or vocals_uploaded or lyrics_changed) and _clear_stale_word_timestamps(
+        project, demo_mode=meta["demo_mode"]
+    ):
+        config_dirty = True
+    if mix_updated or vocals_uploaded:
+        _clear_auto_transcribe_marker(project)
 
     exclusions_updated = False
     if exclusions is not None:
@@ -4672,12 +4672,9 @@ def import_local_mix_into_project(
             wt_path.write_text("[]\n", encoding="utf-8")
         project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
         config_dirty = True
-    elif project.config.inputs.word_timestamps:
-        wt_path = project.path(project.config.inputs.word_timestamps)
-        if meta["demo_mode"]:
-            wt_path.write_text("[]\n", encoding="utf-8")
-        else:
-            wt_path.unlink(missing_ok=True)
+    elif _clear_stale_word_timestamps(project, demo_mode=meta["demo_mode"]):
+        config_dirty = True
+    _clear_auto_transcribe_marker(project)
 
     if tracklist_entries:
         tl_path = inputs_dir / "tracklist.json"
@@ -5013,14 +5010,10 @@ def upload_stem_pack(
             mix_from_stems_marker.write_text("1\n", encoding="utf-8")
             audio_polish.clear_polish_backup(project)
 
-        if (prepared_vocals is not None or prepared_mix is not None) and (
-            project.config.inputs.word_timestamps
-        ):
-            wt_path = project.path(project.config.inputs.word_timestamps)
-            if meta["demo_mode"]:
-                wt_path.write_text("[]\n", encoding="utf-8")
-            else:
-                wt_path.unlink(missing_ok=True)
+        if prepared_vocals is not None or prepared_mix is not None:
+            if _clear_stale_word_timestamps(project, demo_mode=meta["demo_mode"]):
+                config_changed = True
+            _clear_auto_transcribe_marker(project)
 
         if config_changed:
             _write_project_config(root, project.config)
@@ -5059,14 +5052,15 @@ def clear_stem_pack(project_id: str) -> ProjectDetail:
                 cleared_audio = True
             if marker_name == ".mix_from_stems":
                 audio_polish.clear_polish_backup(project)
-    if cleared_audio and project.config.inputs.word_timestamps:
-        wt_path = project.path(project.config.inputs.word_timestamps)
-        if meta["demo_mode"]:
-            wt_path.write_text("[]\n", encoding="utf-8")
-        else:
-            wt_path.unlink(missing_ok=True)
+    config_dirty = False
+    if cleared_audio:
+        if _clear_stale_word_timestamps(project, demo_mode=meta["demo_mode"]):
+            config_dirty = True
+        _clear_auto_transcribe_marker(project)
     if project.config.inputs.drums and not project.path(project.config.inputs.drums).is_file():
         project.config.inputs.drums = None
+        config_dirty = True
+    if config_dirty:
         _write_project_config(root, project.config)
     project.storage.push()
     _save_project_meta(project_id)
@@ -7384,6 +7378,263 @@ def _ensure_isolated_vocals_for_lipsync(
     return True
 
 
+_AUTO_TRANSCRIBE_MARKER = ".auto_transcribe_attempted.json"
+
+
+def _clear_stale_word_timestamps(project: Project, *, demo_mode: bool) -> bool:
+    """Reset or remove ``inputs.word_timestamps`` when source audio or lyrics change.
+
+    Returns True when ``project.config.inputs.word_timestamps`` was modified and must be saved.
+    """
+    wt_rel = (project.config.inputs.word_timestamps or "").strip()
+    if not wt_rel:
+        return False
+    wt_path = project.path(wt_rel)
+    if demo_mode:
+        if not wt_path.is_symlink():
+            wt_path.write_text("[]\n", encoding="utf-8")
+        return False
+    with suppress(OSError):
+        wt_path.unlink(missing_ok=True)
+    project.config.inputs.word_timestamps = None
+    return True
+
+
+def _clear_auto_transcribe_marker(project: Project) -> None:
+    """Remove the auto-transcription attempt cache when source audio changes."""
+    marker = project.root / "inputs" / _AUTO_TRANSCRIBE_MARKER
+    if not marker.is_symlink():
+        with suppress(OSError):
+            marker.unlink(missing_ok=True)
+
+
+def _sha256_file_streaming(path: Path) -> str:
+    """Compute a streaming SHA-256 hex digest without loading large audio files into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_contained_file(path: Path, resolved_root: Path) -> Path | None:
+    """Return ``path`` only when it is an existing non-symlink file inside ``resolved_root``."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return None
+    return path if resolved.is_relative_to(resolved_root) else None
+
+
+def _ensure_transcribed_lyrics_for_vocal_track(
+    project: Project,
+    *,
+    demo_mode: bool,
+    effective_style: VideoStyle,
+    project_id: str,
+) -> bool:
+    """Auto-transcribe missing lyrics locally before analysis/planning on live vocal tracks.
+
+    Runs local ``faster-whisper`` transcription and text-only section structuring (strictly
+    ``audio_path=None`` so raw audio never leaves the host), persisting ``inputs/lyrics.txt``,
+    its inferred-tags marker, and ``inputs/word_timestamps.json`` so ``analyze`` aligns immediately
+    without running transcription twice. Never overwrites user-supplied lyrics or style guidance.
+    """
+    if demo_mode or project.config.mode is ProjectMode.MIX or effective_style is VideoStyle.VISUAL:
+        return False
+
+    resolved_root = project.root.resolve()
+    lyrics_rel = _lyrics_rel(project.config)
+    raw_lyrics_path = project.root / lyrics_rel
+    if raw_lyrics_path.is_symlink():
+        return False
+    try:
+        lyrics_path = project.path(lyrics_rel)
+        if lyrics_path.is_symlink() or not lyrics_path.resolve().is_relative_to(resolved_root):
+            return False
+    except (ConfigError, OSError):
+        return False
+
+    existing_lyrics = _read_optional_text(lyrics_path) or ""
+    if existing_lyrics.strip() and not _is_placeholder_lyrics(existing_lyrics):
+        return False
+
+    vocals_path: Path | None = None
+    mix_path: Path | None = None
+    with suppress(ConfigError, OSError):
+        vocals_path = _safe_contained_file(project.path(_vocals_rel(project.config)), resolved_root)
+    with suppress(ConfigError, OSError):
+        mix_path = _safe_contained_file(project.path(project.config.inputs.mix), resolved_root)
+    audio_path = vocals_path or mix_path
+    if audio_path is None:
+        return False
+
+    marker_path = project.root / "inputs" / _AUTO_TRANSCRIBE_MARKER
+    audio_sha = _sha256_file_streaming(audio_path)
+    if _safe_contained_file(marker_path, resolved_root) is not None:
+        with suppress(OSError, json.JSONDecodeError, TypeError):
+            prev = json.loads(marker_path.read_text(encoding="utf-8"))
+            if isinstance(prev, dict) and prev.get("audio_sha256") == audio_sha:
+                return False
+
+    if importlib_util.find_spec("faster_whisper") is None:
+        logger.warning(
+            "Project %s has no lyrics and faster-whisper is not installed; "
+            "skipping automatic lyric transcription.",
+            _sanitize_log_value(project_id),
+        )
+        return False
+
+    _set_live_progress_stage(
+        project_id, label="Transcribing lyrics from the audio", completed_items=0
+    )
+
+    settings = get_settings()
+    stored_studio = studio_settings.load_studio_settings()
+    prep_cfg = project.config.model_copy(deep=True)
+    prep_cfg.prepare.whisper_model = (
+        stored_studio.active_transcription_model()
+        or settings.whisper_model
+        or _default_transcription_model()
+    )
+    _, style_hint = mvd_tuning.read_optional_project_inputs(project)
+    effective_prepare, _ = mvd_tuning.tune_prepare_config(
+        prep_cfg,
+        lyrics_text="",
+        style_text=style_hint,
+        title_hint=project.config.title,
+    )
+    transcriber = mvd_audio_lyrics.WhisperTranscriber(
+        model_size=effective_prepare.whisper_model,
+        language=effective_prepare.whisper_language,
+        multilingual=effective_prepare.whisper_multilingual,
+        stall_timeout_seconds=effective_prepare.whisper_stall_timeout_seconds,
+    )
+    try:
+        transcript = transcriber.transcribe(audio_path)
+    except (MVDError, OSError, RuntimeError) as exc:
+        logger.warning(
+            "Automatic lyric transcription failed for project %s (%s); "
+            "continuing without transcribed lyrics.",
+            _sanitize_log_value(project_id),
+            _sanitize_log_value(exc),
+        )
+        return False
+
+    if not marker_path.is_symlink():
+        atomic_write(
+            marker_path,
+            json.dumps(
+                {"audio_sha256": audio_sha, "transcribed_words": len(transcript.words)},
+                indent=2,
+            )
+            + "\n",
+        )
+
+    if not transcript.words:
+        logger.info(
+            "Automatic transcription found no sung words for project %s; "
+            "treating track as instrumental.",
+            _sanitize_log_value(project_id),
+        )
+        return False
+
+    # Build a lightweight summary and structure the text transcript into [Section] blocks.
+    # Strictly pass audio_path=None so raw audio never leaves the host for third-party LLMs.
+    used_llm = False
+    formatted_lyrics = ""
+    try:
+        vocal_samples = mvd_audio_analysis.load_mono(audio_path)
+        mix_samples = (
+            vocal_samples
+            if (mix_path is None or mix_path.resolve() == audio_path.resolve())
+            else mvd_audio_analysis.load_mono(mix_path)
+        )
+        summary = mvd_prepare.summarize_audio(
+            mix_samples,
+            vocal_samples,
+            project.config.video.beats_per_bar,
+            project_root=project.root,
+            words=transcript.words,
+        )
+        llm_client = None
+        if project.config.llm.enabled:
+            with suppress(MVDError, OSError, RuntimeError):
+                llm_client = mvd_llm_factory.build_llm(
+                    project.config.llm, environ=project.environ()
+                )
+        try:
+            if llm_client is not None:
+                try:
+                    inferred, used_llm = mvd_prepare.infer_inputs_from_transcript(
+                        transcript, summary, llm=llm_client, audio_path=None
+                    )
+                    formatted_lyrics = inferred.lyrics.strip()
+                except (MVDError, OSError, RuntimeError) as exc:
+                    logger.warning(
+                        "LLM lyric sectioning failed for project %s (%s); "
+                        "falling back to heuristic transcript formatting.",
+                        _sanitize_log_value(project_id),
+                        _sanitize_log_value(exc),
+                    )
+        finally:
+            closer = getattr(llm_client, "close", None)
+            if callable(closer):
+                with suppress(Exception):
+                    closer()
+        if not formatted_lyrics or formatted_lyrics.casefold() == "[instrumental]":
+            inferred_fallback, _ = mvd_prepare.infer_inputs_from_transcript(
+                transcript, summary, llm=None, audio_path=None
+            )
+            formatted_lyrics = inferred_fallback.lyrics.strip()
+    except (MVDError, OSError, RuntimeError) as exc:
+        logger.warning(
+            "Audio summary/formatting fallback triggered for project %s (%s).",
+            _sanitize_log_value(project_id),
+            _sanitize_log_value(exc),
+        )
+        formatted_lyrics = mvd_prepare.format_transcript_as_lyrics(transcript.segments).strip()
+
+    if not formatted_lyrics or formatted_lyrics.casefold() == "[instrumental]":
+        return False
+
+    lyrics_payload = formatted_lyrics + "\n"
+    written_lyrics = project.write_text(lyrics_rel, lyrics_payload)
+    project.write_text(
+        project.rel(mvd_prepare.inferred_lyrics_marker(written_lyrics)),
+        mvd_prepare.inferred_lyrics_marker_text(
+            lyrics_payload, source="llm" if used_llm else "heuristic"
+        ),
+    )
+
+    wt_rel = (project.config.inputs.word_timestamps or "").strip() or "inputs/word_timestamps.json"
+    wt_payload = (
+        json.dumps([w.model_dump() for w in transcript.words], indent=2, ensure_ascii=False) + "\n"
+    )
+    project.write_text(wt_rel, wt_payload)
+
+    config_dirty = False
+    if not (project.config.inputs.lyrics or "").strip():
+        project.config.inputs.lyrics = lyrics_rel
+        config_dirty = True
+    if project.config.inputs.word_timestamps != wt_rel:
+        project.config.inputs.word_timestamps = wt_rel
+        config_dirty = True
+    if config_dirty:
+        _write_project_config(project.root, project.config)
+
+    logger.info(
+        "Auto-transcribed %d word(s) into %s for project %s (sectioned via %s)",
+        len(transcript.words),
+        lyrics_rel,
+        _sanitize_log_value(project_id),
+        "llm" if used_llm else "heuristic",
+    )
+    return True
+
+
 def _apply_mode_input_defaults(project: Project, meta: dict[str, Any]) -> bool:
     """Apply the MIX-mode and demo-mode input defaults that analysis reads.
 
@@ -7571,6 +7822,15 @@ def _run_plan_stages(
         # 0b. If the user uploaded only a full mix (no vocals stem) for a live lip-sync project,
         # isolate vocals via Demucs before analysis so vocal detection & lip-sync get clean vocals.
         _ensure_isolated_vocals_for_lipsync(
+            scoped,
+            demo_mode=meta["demo_mode"],
+            effective_style=effective_style,
+            project_id=project_id,
+        )
+
+        # 0c. If a live vocal project has no lyrics yet, transcribe locally and structure section
+        # tags (text-only; raw audio never leaves the host) so planning uses the real lyrics.
+        _ensure_transcribed_lyrics_for_vocal_track(
             scoped,
             demo_mode=meta["demo_mode"],
             effective_style=effective_style,
