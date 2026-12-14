@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from songfilm_api import service
@@ -60,3 +61,37 @@ def test_burst_project_creation_never_leaks_placeholder_lyrics(client: TestClien
         assert detail["inputs"]["lyrics_text"] == ""
         project = service.open_project(detail["id"], read_only=True)
         assert (project.root / "inputs" / "lyrics.txt").read_text(encoding="utf-8") == ""
+
+
+_STARTER = (
+    "[Verse 1]\n"
+    "Replace this file with your lyrics, one line per sung line\n"
+    "Section tags in square brackets are kept as labels, not sung\n\n"
+    "[Chorus]\n"
+    "Paste the same lyrics you gave Suno\n"
+)
+
+
+def test_mix_project_creation_also_clears_placeholder_lyrics(client: TestClient) -> None:
+    resp = client.post(
+        "/api/projects",
+        json={"title": "Mix Placeholder Guard", "demo_mode": True, "mode": "mix"},
+    )
+    assert resp.status_code == 201, resp.text
+    project = service.open_project(resp.json()["id"], read_only=True)
+    assert (project.root / "inputs" / "lyrics.txt").read_text(encoding="utf-8") == ""
+
+
+def test_real_lyrics_below_template_are_not_treated_as_placeholder() -> None:
+    # Users who type their lyrics under the template must not have them hidden or overwritten.
+    edited = _STARTER + "\n[Verse 2]\nMy own line about the harbor lights\n"
+    assert service._is_placeholder_lyrics(edited) is False
+    assert service._is_placeholder_lyrics("﻿" + _STARTER.replace("\n", "\r\n")) is True
+
+
+def test_placeholder_fallback_without_upstream_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(service.mvd_tuning, "is_starter_input_text")
+    assert service._is_placeholder_lyrics(_STARTER) is True
+    assert service._is_placeholder_lyrics("﻿" + _STARTER.replace("\n", "\r\n")) is True
+    assert service._is_placeholder_lyrics(_STARTER + "[Bridge]\nA real sung line\n") is False
+    assert service._is_placeholder_lyrics("[Verse 1]\nJust my song\n") is False

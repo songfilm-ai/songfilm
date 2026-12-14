@@ -2450,14 +2450,16 @@ def create_project(
             config.inputs.tracklist = None
             config.video.max_clip_seconds = max(STUDIO_MAX_CLIP_SECONDS, config.mix.clip_seconds)
         else:
-            # Clear the CLI starter lyrics placeholder so untouched web projects never leak
-            # scaffold instructions into audio analysis or LLM direction.
-            starter_lyrics = root / "inputs" / "lyrics.txt"
-            if starter_lyrics.is_file() and _is_placeholder_lyrics(
-                _read_optional_text(starter_lyrics) or ""
-            ):
-                starter_lyrics.write_text("", encoding="utf-8")
             config.video.max_clip_seconds = STUDIO_MAX_CLIP_SECONDS
+        # Clear the CLI starter lyrics placeholder (every mode) so untouched web projects never
+        # leak scaffold instructions into audio analysis or LLM direction.
+        starter_lyrics = root / "inputs" / "lyrics.txt"
+        if (
+            starter_lyrics.is_file()
+            and not starter_lyrics.is_symlink()
+            and _is_placeholder_lyrics(_read_optional_text(starter_lyrics) or "")
+        ):
+            starter_lyrics.write_text("", encoding="utf-8")
         if demo_mode:
             config.comfy.workflows = demo_workflows
             config.qc.on_missing_dependency = "skip"
@@ -3756,17 +3758,35 @@ def _collect_turnaround_qc(
     return results
 
 
+_STARTER_LYRICS_LINES = frozenset(
+    {
+        "Replace this file with your lyrics, one line per sung line",
+        "Section tags in square brackets are kept as labels, not sung",
+        "Paste the same lyrics you gave Suno",
+    }
+)
+
+
 def _is_placeholder_lyrics(text: str) -> bool:
-    """Return True if ``text`` is the unmodified mvdirector scaffold lyrics template."""
+    """Return True if ``text`` is the unmodified mvdirector scaffold lyrics template.
+
+    Lyrics that merely *contain* the template lines (e.g. real lyrics typed below it) are not a
+    placeholder: treating them as one would hide them from the UI and let ``prepare`` overwrite
+    them with a transcription.
+    """
     if not text:
         return False
     is_starter_fn = getattr(mvd_tuning, "is_starter_input_text", None)
-    if callable(is_starter_fn) and is_starter_fn(text, "lyrics.txt"):
-        return True
-    return (
-        "Replace this file with your lyrics, one line per sung line" in text
-        and "Paste the same lyrics you gave Suno" in text
-    )
+    if callable(is_starter_fn):
+        return bool(is_starter_fn(text, "lyrics.txt"))
+    # Fallback for mvdirector builds without the exact-match helper: every sung line must be a
+    # template line (section tags and blank lines are ignored).
+    sung = {
+        line.strip()
+        for line in text.lstrip("\ufeff").splitlines()
+        if line.strip() and not (line.strip().startswith("[") and line.strip().endswith("]"))
+    }
+    return sung == _STARTER_LYRICS_LINES
 
 
 def _open_project_for_read(root: Path) -> Project:
