@@ -67,6 +67,13 @@ fallbacks in `songfilm_api/compat_legacy.py`, except for the local Mac adapter (
 - Model-specific workflow measurements and recipes from `docs/hardware.md`; hardware guidance is
   now workflow-agnostic.
 
+### Fixed
+
+- **Starter lyrics placeholder:** new projects (every mode, including Mix) no longer keep the CLI
+  scaffold text in `inputs/lyrics.txt`; it is cleared on creation. Placeholder detection now uses
+  mvdirector's exact template match, so real lyrics typed below the template are no longer hidden
+  from the UI or overwritten by `prepare`.
+
 ## [1.0.0] - 2026-12-01
 
 First stable `1.0.0` release of SongFilm Studio, pinning the engine dependency to **`mvdirector>=1.1.0,<2.0`**.
