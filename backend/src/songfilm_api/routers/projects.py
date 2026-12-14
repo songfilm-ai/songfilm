@@ -62,6 +62,7 @@ from songfilm_api.schemas import (
     CostEstimateOut,
     CreateProjectRequest,
     DetectBandMembersResponse,
+    EditPlateRequest,
     GenerateDraftGridRequest,
     GeneratePlatesRequest,
     GeneratePlateTurnaroundRequest,
@@ -923,6 +924,26 @@ def generate_plate_turnaround(
         count=body.count,
         lock=body.lock,
         inset=body.inset,
+    )
+
+
+@router.post(
+    "/{project_id}/plates/{set_name}/edit",
+    response_model=ProjectDetail,
+    dependencies=[Depends(require_compatible_ffmpeg)],
+)
+def edit_plate_in_place(
+    project_id: str,
+    set_name: str,
+    req: EditPlateRequest,
+) -> ProjectDetail:
+    return service.edit_set_plate(
+        project_id=project_id,
+        set_name=set_name,
+        instruction=req.instruction,
+        angle=req.angle,
+        count=req.count,
+        lock=req.lock,
     )
 
 

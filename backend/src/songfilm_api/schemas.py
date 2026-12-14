@@ -759,6 +759,21 @@ class GeneratePlateTurnaroundRequest(StrictSchema):
     inset: float = Field(default=0.012, ge=0.0, lt=0.2, allow_inf_nan=False)
 
 
+class EditPlateRequest(StrictSchema):
+    instruction: str = Field(..., min_length=1, max_length=800)
+    angle: Literal["wide", "reverse", "side", "detail"] | None = None
+    count: int = Field(default=1, ge=1, le=4)
+    lock: bool = True
+
+    @field_validator("instruction")
+    @classmethod
+    def _clean_instruction(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("instruction must not be empty.")
+        return cleaned
+
+
 class GenerateDraftGridRequest(StrictSchema):
     section: str | None = Field(default=None, max_length=120)
     shots: list[str] | None = Field(default=None, max_length=100)

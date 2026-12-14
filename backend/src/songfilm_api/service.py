@@ -10828,6 +10828,107 @@ def generate_set_plate_turnaround(
     return build_project_detail(project_id)
 
 
+@serialized
+def edit_set_plate(
+    project_id: str,
+    set_name: str,
+    instruction: str,
+    *,
+    angle: str | None = None,
+    count: int = 1,
+    lock: bool = True,
+) -> ProjectDetail:
+    """Edit a locked set plate (or turnaround angle panel) in place via image-edit."""
+    clean_set_name = _validate_set_name(set_name)
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    clean_instruction = instruction.strip()
+    if not clean_instruction:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Edit instruction is required.",
+        )
+    project = open_project(project_id)
+    if not project.state.has_manifest():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before editing a set plate.",
+        )
+    manifest = project.load_manifest()
+    scene = manifest.visual_bible.find_set(clean_set_name)
+    if scene is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Set '{clean_set_name}' not found in visual bible.",
+        )
+    if angle is not None:
+        source_rel = scene.panels.get(angle)
+        if not source_rel or not project.path(source_rel).is_file():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"No locked '{angle}' turnaround panel exists for set '{scene.name}'.",
+            )
+    elif not scene.plate or not project.path(scene.plate).is_file():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Lock a primary set plate for '{scene.name}' before editing it in place.",
+        )
+
+    op = OperationContext(
+        operation="plates",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        metadata={
+            "set_name": scene.name,
+            "in_place_edit": True,
+            "angle": angle,
+            "count": count,
+            "lock": lock,
+        },
+    )
+    with (
+        _track_live_progress(
+            project_id,
+            operation="plates",
+            label=f"Editing plate in place for {scene.name}",
+            total_items=count,
+        ),
+        _register_active_run_cancel(project_id) as cancel_event,
+        scoped_project(project, op) as scoped,
+        _fresh_candidate_seeds(scoped),
+    ):
+        provider = _comfy_provider(
+            project_id,
+            scoped,
+            demo_mode=meta["demo_mode"],
+            workload="plates",
+        )
+        with _demo_qc_context(meta["demo_mode"]):
+            edit_kwargs = resolve_stage_kwargs(
+                "plate_edit",
+                scoped,
+                op,
+                {
+                    "angle": angle,
+                    "count": count,
+                    "lock": lock,
+                    "comfy_provider": provider,
+                    **_mvd_run_guardrail_kwargs(
+                        mvd_api.edit_plate,
+                        scoped,
+                        cancel_event=cancel_event,
+                    ),
+                },
+                target=mvd_api.edit_plate,
+                positional_count=3,
+            )
+            mvd_api.edit_plate(scoped, scene.name, clean_instruction, **edit_kwargs)
+        scoped.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
 _MAX_AUTO_WARDROBE_SHEETS = 6
 
 
