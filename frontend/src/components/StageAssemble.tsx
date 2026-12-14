@@ -23,6 +23,7 @@ import {
   Activity,
 } from "lucide-react";
 import { api, projectFileUrl } from "../api";
+import { resolveShotLyrics } from "../lib/shotLyrics";
 import {
   getBrowserNotificationPermission,
   requestBrowserNotificationPermission,
@@ -1123,25 +1124,39 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
               point:
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-2">
-              {shots.map((shot) => (
-                <button
-                  key={shot.id}
-                  type="button"
-                  onClick={() => seekTo(shot.start)}
-                  className="p-2.5 rounded-xl bg-[#12110F] hover:bg-[#26231F] border border-[#2E2B26] hover:border-[#F26430]/70 text-left transition cursor-pointer group"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-[#60A5FA]">{shotLabel(shot.id)}</span>
-                    <Play className="w-3 h-3 text-[#7D766D] group-hover:text-[#F26430]" />
-                  </div>
-                  <div className="text-[11px] text-[#E6DFD3] mt-1">
-                    {shot.start.toFixed(1)}s – {shot.end.toFixed(1)}s
-                  </div>
-                  <div className="text-[10px] text-[#8E877D] truncate">
-                    {shot.type} · {shot.framing}
-                  </div>
-                </button>
-              ))}
+              {shots.map((shot) => {
+                const shotLyrics = resolveShotLyrics(shot, project.analysis);
+                return (
+                  <button
+                    key={shot.id}
+                    type="button"
+                    title={shotLyrics ? `"${shotLyrics}"` : undefined}
+                    onClick={() => seekTo(shot.start)}
+                    className="p-2.5 rounded-xl bg-[#12110F] hover:bg-[#26231F] border border-[#2E2B26] hover:border-[#F26430]/70 text-left transition cursor-pointer group"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-[#60A5FA]">{shotLabel(shot.id)}</span>
+                      <Play className="w-3 h-3 text-[#7D766D] group-hover:text-[#F26430]" />
+                    </div>
+                    <div className="text-[11px] text-[#E6DFD3] mt-1 flex items-center justify-between gap-1">
+                      <span>
+                        {shot.start.toFixed(1)}s – {shot.end.toFixed(1)}s
+                      </span>
+                      {shot.section && (
+                        <span className="text-[10px] text-[#A8A095] truncate">{shot.section}</span>
+                      )}
+                    </div>
+                    {shotLyrics && (
+                      <div className="text-[10px] italic text-[#93C5FD] line-clamp-2 mt-1 leading-snug">
+                        &ldquo;{shotLyrics}&rdquo;
+                      </div>
+                    )}
+                    <div className="text-[10px] text-[#8E877D] truncate mt-0.5">
+                      {shot.type} · {shot.framing}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>

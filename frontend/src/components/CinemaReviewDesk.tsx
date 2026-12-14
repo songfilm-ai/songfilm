@@ -41,6 +41,7 @@ import {
 } from "../lib/renderSelection";
 import { extractStoryElements, type ShotBindingState } from "../lib/storyMentions";
 import { isOpeningShot, orderShotsForReview } from "../lib/reviewQueue";
+import { resolveShotLyrics } from "../lib/shotLyrics";
 import {
   getActiveAttempt,
   type ContinuityMode,
@@ -1097,6 +1098,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                 <span className="px-2.5 py-1 rounded-lg bg-[#0D0C0A]/85 text-[#F4EFE6] text-xs font-mono font-semibold">
                   <span className="text-[#60A5FA] font-sans">{shotLabel(selectedShot.id)}</span> ·{" "}
                   {selectedShot.start.toFixed(1)}s–{selectedShot.end.toFixed(1)}s
+                  {selectedShot.section ? ` · ${selectedShot.section}` : ""}
                 </span>
                 {isOpeningShot(selectedShot, openingSeconds) && (
                   <span className="px-2.5 py-1 rounded-lg bg-[#F26430]/20 border border-[#F26430]/45 text-[#FFB394] text-xs font-semibold">
@@ -1151,6 +1153,20 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                 )}
               </div>
             </div>
+
+            {/* Lyrics Strip */}
+            {(() => {
+              const selectedLyrics = resolveShotLyrics(selectedShot, project.analysis);
+              if (!selectedLyrics) return null;
+              return (
+                <div
+                  data-testid="cinema-review-shot-lyrics"
+                  className="px-4 py-2 border-t border-[#2E2B26] bg-[#141720] text-xs italic text-[#93C5FD]"
+                >
+                  &ldquo;{selectedLyrics}&rdquo;
+                </div>
+              );
+            })()}
 
             {/* QC Strip */}
             {activeAttempt?.qc && (
@@ -1790,13 +1806,15 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
             const attn = shotNeedsAttention(shot, approvals[shot.id], phase);
             const isSel = shot.id === selectedShot.id;
             const isPicked = picked.has(shot.id);
+            const shotLyrics = resolveShotLyrics(shot, project.analysis);
             return (
               <button
                 key={shot.id}
                 type="button"
                 aria-pressed={chooseMode ? isPicked : undefined}
+                title={shotLyrics ? `"${shotLyrics}"` : undefined}
                 onClick={() => (chooseMode ? togglePick(shot.id) : setSelectedId(shot.id))}
-                className={`w-[132px] p-2 rounded-xl border text-left transition cursor-pointer flex flex-col gap-1.5 shrink-0 ${
+                className={`w-[144px] p-2 rounded-xl border text-left transition cursor-pointer flex flex-col gap-1.5 shrink-0 ${
                   chooseMode && isPicked
                     ? "bg-[#F26430]/20 border-[#F26430]"
                     : isSel && !chooseMode
@@ -1848,6 +1866,13 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                   </span>
                   {shot.continuity === "continue" && <Link2 className="w-3 h-3 text-[#60A5FA]" />}
                 </div>
+                {shotLyrics ? (
+                  <div className="text-[10px] italic text-[#93C5FD] truncate">
+                    &ldquo;{shotLyrics}&rdquo;
+                  </div>
+                ) : shot.section ? (
+                  <div className="text-[10px] text-[#7D766D] truncate">{shot.section}</div>
+                ) : null}
               </button>
             );
           })}

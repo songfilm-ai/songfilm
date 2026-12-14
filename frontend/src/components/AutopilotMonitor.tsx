@@ -17,6 +17,7 @@ import { api, projectFileUrl } from "../api";
 import { getActiveAttempt, type ProjectDetail } from "../types";
 import { LiveGenerationBar } from "./LiveGenerationBar";
 import { friendlyName, shotLabel } from "../lib/friendlyLabels";
+import { resolveShotLyrics } from "../lib/shotLyrics";
 
 interface AutopilotMonitorProps {
   project: ProjectDetail;
@@ -257,10 +258,12 @@ export const AutopilotMonitor: React.FC<AutopilotMonitorProps> = ({
               {shots.map((shot) => {
                 const still = getActiveAttempt(shot.still);
                 const video = getActiveAttempt(shot.video);
+                const shotLyrics = resolveShotLyrics(shot, project.analysis);
                 return (
                   <button
                     key={shot.id}
                     type="button"
+                    title={shotLyrics ? `"${shotLyrics}"` : undefined}
                     onClick={isRunning ? handlePause : onTakeControl}
                     className="rounded-xl overflow-hidden border border-[#2E2B26] hover:border-[#F26430]/70 bg-[#12110F] text-left transition cursor-pointer"
                   >
@@ -284,9 +287,22 @@ export const AutopilotMonitor: React.FC<AutopilotMonitorProps> = ({
                         </span>
                       )}
                     </div>
-                    <div className="p-2 flex items-center justify-between text-[11px]">
-                      <span className="font-semibold text-[#60A5FA]">{shotLabel(shot.id)}</span>
-                      <span className="text-[#A8A095] truncate ml-2">{friendlyName(shot.type)}</span>
+                    <div className="p-2 space-y-0.5">
+                      <div className="flex items-center justify-between text-[11px] gap-1.5">
+                        <span className="font-semibold text-[#60A5FA] shrink-0">
+                          {shotLabel(shot.id)}
+                        </span>
+                        <span className="text-[10px] text-[#A8A095] tabular-nums truncate">
+                          {shot.start.toFixed(1)}s–{shot.end.toFixed(1)}s · {friendlyName(shot.type)}
+                        </span>
+                      </div>
+                      {shotLyrics ? (
+                        <div className="text-[10px] italic text-[#93C5FD] truncate">
+                          &ldquo;{shotLyrics}&rdquo;
+                        </div>
+                      ) : shot.section ? (
+                        <div className="text-[10px] text-[#7D766D] truncate">{shot.section}</div>
+                      ) : null}
                     </div>
                   </button>
                 );
