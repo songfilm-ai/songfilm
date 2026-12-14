@@ -43,3 +43,16 @@ def test_is_placeholder_lyrics_detects_template_and_preserves_real_lyrics() -> N
         service._is_placeholder_lyrics("[Verse 1]\nReplace this silence with a brighter chord\n")
         is False
     )
+
+
+def test_burst_project_creation_never_leaks_placeholder_lyrics(client: TestClient) -> None:
+    for idx in range(10):
+        resp = client.post(
+            "/api/projects",
+            json={"title": f"Burst Track {idx}", "demo_mode": True},
+        )
+        assert resp.status_code == 201, resp.text
+        detail = resp.json()
+        assert detail["inputs"]["lyrics_text"] == ""
+        project = service.open_project(detail["id"], read_only=True)
+        assert (project.root / "inputs" / "lyrics.txt").read_text(encoding="utf-8") == ""
