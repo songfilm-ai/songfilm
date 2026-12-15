@@ -774,6 +774,11 @@ def test_is_project_busy_and_format_job_exception_resilience(
 
     from fastapi import HTTPException
 
+    # Hide any installed songfilm-enterprise sanitizer so the default formatting below is
+    # deterministic: a ``None`` entry in sys.modules makes the optional import raise ImportError
+    # (otherwise the result depends on the environment and on test order within a worker).
+    monkeypatch.setitem(sys.modules, "songfilm_enterprise.support_errors", None)
+
     pid = "proj_busy_check"
     assert service.is_project_busy(pid) is False
     with (
