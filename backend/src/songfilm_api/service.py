@@ -630,6 +630,25 @@ def _push_storage_files_best_effort(project: Project, rel_paths: Sequence[str]) 
                 push_file(cleaned)
 
 
+def _delete_storage_files_best_effort(project: Project, rel_paths: Sequence[str]) -> None:
+    """Remove obsolete workspace markers from remote storage so subsequent pulls skip stale work."""
+    delete_obj = getattr(project.storage, "delete_object", None)
+    if not callable(delete_obj):
+        return
+    for rel in rel_paths:
+        cleaned = (rel or "").strip()
+        if not cleaned:
+            continue
+        with suppress(Exception):
+            delete_obj(cleaned)
+
+
+def _clear_vocals_from_mix_marker(project: Project) -> None:
+    """Remove ``inputs/.vocals_from_mix`` locally and remotely so later pulls do not re-separate."""
+    (project.root / "inputs" / ".vocals_from_mix").unlink(missing_ok=True)
+    _delete_storage_files_best_effort(project, ["inputs/.vocals_from_mix"])
+
+
 def _raise_if_plan_paused(project_id: str) -> None:
     """Abort cooperative planning sub-steps promptly when Autopilot pause was requested."""
     with _AUTOPILOT_LOCK:
@@ -4584,7 +4603,7 @@ def upload_project_inputs(
             mix_updated = True
         if staged_vocals is not None:
             _atomic_replace(staged_vocals, vocals_target)
-            vocals_marker.unlink(missing_ok=True)
+            _clear_vocals_from_mix_marker(project)
             (inputs_dir / ".vocals_from_stems").unlink(missing_ok=True)
             if not (project.config.inputs.vocals or "").strip():
                 project.config.inputs.vocals = vocals_rel
@@ -5044,7 +5063,7 @@ def upload_stem_pack(
         config_changed = False
         if prepared_vocals is not None:
             _atomic_replace(prepared_vocals, vocals_target)
-            (inputs_dir / ".vocals_from_mix").unlink(missing_ok=True)
+            _clear_vocals_from_mix_marker(project)
             (inputs_dir / ".vocals_from_stems").write_text("1\n", encoding="utf-8")
             if not (inp.vocals or "").strip():
                 project.config.inputs.vocals = vocals_rel
@@ -5235,7 +5254,7 @@ def populate_demo_sample_inputs(project_id: str) -> ProjectDetail:
             "cyan and amber contrast, dramatic rim lighting."
         )
         synthesize_demo_inputs(root, meta["title"], style_val, guidance_val)
-        (root / "inputs" / ".vocals_from_mix").unlink(missing_ok=True)
+        _clear_vocals_from_mix_marker(project)
         project.config.inputs.drums = "inputs/drums.wav"
         project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
 
@@ -5484,7 +5503,7 @@ def prepare_project_audio(
                     prep_res = mvd_api.prepare(scoped, clean_mix_tmp, **prep_kwargs)
                 finally:
                     _restore_preserved_prepare_inputs(scoped, prep_plan)
-                (inputs_dir / ".vocals_from_mix").unlink(missing_ok=True)
+                _clear_vocals_from_mix_marker(scoped)
                 if not (
                     prep_plan.preserve_style
                     and prep_plan.style_rel
@@ -5858,7 +5877,7 @@ def prepare_project_from_audio(
         finally:
             _restore_preserved_prepare_inputs(scoped, prep_plan)
 
-    (root / "inputs" / ".vocals_from_mix").unlink(missing_ok=True)
+    _clear_vocals_from_mix_marker(project)
     if prep_plan.preserve_style and prep_plan.style_rel and prep_plan.existing_style is not None:
         new_music_style = meta["music_style"]
         new_guidance = meta["director_guidance"]
@@ -7542,7 +7561,7 @@ def _ensure_isolated_vocals_for_lipsync(
                 _sanitize_log_value(exc),
             )
             return False
-    marker.unlink(missing_ok=True)
+    _clear_vocals_from_mix_marker(project)
     _push_storage_files_best_effort(project, [vocals_rel])
     logger.info(
         "Separated isolated vocals.wav (%s) for project %s",
@@ -7981,8 +8000,101 @@ def _run_analysis_stage(
             },
             target=mvd_api.analyze,
         )
-        analyzed_project, analysis_obj = mvd_api.analyze(scoped, **analyze_kwargs)
+        analyzed_project = scoped
+        handled_remotely = False
+        remote_analyze = (
+            getattr(get_extensions().execution_hook, "analyze_audio", None)
+            if not meta["demo_mode"]
+            else None
+        )
+        if callable(remote_analyze):
+            try:
+                remote_result = remote_analyze(
+                    project_id=project_id,
+                    project=scoped,
+                    apply_tuning=apply_tuning,
+                    mode=scoped.config.mode,
+                    analyze_kwargs=dict(analyze_kwargs),
+                )
+            except ComfyCancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Remote audio analysis hook failed for project %s (%s); "
+                    "falling back to local analysis.",
+                    _sanitize_log_value(project_id),
+                    _sanitize_log_value(exc),
+                )
+                remote_result = None
+            if isinstance(remote_result, tuple) and len(remote_result) == 2:
+                cand_proj, cand_analysis = remote_result
+                if isinstance(cand_proj, Project) and isinstance(cand_analysis, Analysis):
+                    analyzed_project, analysis_obj = cand_proj, cand_analysis
+                    handled_remotely = True
+            elif isinstance(remote_result, Analysis):
+                analysis_obj = remote_result
+                handled_remotely = True
+                # The hook returned only the in-memory result: persist it so later stages,
+                # the fingerprint and the storage push below see a real analysis.json.
+                atomic_write(scoped.root / "analysis.json", analysis_obj.model_dump_json(indent=2))
+
+        if not handled_remotely:
+            remote_transcribe = (
+                getattr(get_extensions().execution_hook, "transcribe_audio", None)
+                if not meta["demo_mode"]
+                else None
+            )
+            if (
+                callable(remote_transcribe)
+                and "transcriber" not in analyze_kwargs
+                and "transcriber" in inspect.signature(mvd_api.analyze).parameters
+            ):
+                prep_cfg = scoped.config.prepare
+                remote_transcribe_fn = remote_transcribe
+
+                class _HookTranscriber:
+                    def transcribe(self, audio_path: Path) -> Any:
+                        try:
+                            remote_tr = remote_transcribe_fn(
+                                project_id=project_id,
+                                project=scoped,
+                                audio_path=audio_path,
+                                model_size=prep_cfg.whisper_model,
+                                language=prep_cfg.whisper_language,
+                                multilingual=prep_cfg.whisper_multilingual,
+                            )
+                            if remote_tr is not None:
+                                return remote_tr
+                        except ComfyCancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "Remote transcription hook failed during analysis for project %s "
+                                "(%s); falling back to local transcription.",
+                                _sanitize_log_value(project_id),
+                                _sanitize_log_value(exc),
+                            )
+                        fallback = mvd_audio_lyrics.WhisperTranscriber(
+                            model_size=prep_cfg.whisper_model,
+                            language=prep_cfg.whisper_language,
+                            multilingual=prep_cfg.whisper_multilingual,
+                            stall_timeout_seconds=prep_cfg.whisper_stall_timeout_seconds,
+                        )
+                        return fallback.transcribe(audio_path)
+
+                analyze_kwargs = {**analyze_kwargs, "transcriber": _HookTranscriber()}
+            analyzed_project, analysis_obj = mvd_api.analyze(scoped, **analyze_kwargs)
+
         _record_analysis_fingerprint(analyzed_project)
+        _push_storage_files_best_effort(
+            analyzed_project,
+            [
+                "analysis.json",
+                "stem_autopsy_events.json",
+                "blind_gut_profile.json",
+                ".analysis_fingerprint.json",
+            ],
+        )
         if analyzed_project is not scoped:
             # Re-sync tuned fields onto the active scoped project without dropping runtime
             # credentials, project_scoper overrides, or demo-mode suppression.
@@ -13631,6 +13743,45 @@ def _ensure_all_videos_approved(
         mvd_api.approve(project, to_approve)
 
 
+def _run_assemble_with_remote_hook(
+    project_id: str,
+    project: Project,
+    assemble_kwargs: Mapping[str, Any],
+    *,
+    demo_mode: bool,
+) -> Path:
+    """Invoke optional remote assembly hook, falling back cleanly to local ``mvd_api.assemble``."""
+    remote_assemble = (
+        getattr(get_extensions().execution_hook, "assemble_video", None) if not demo_mode else None
+    )
+    if callable(remote_assemble):
+        try:
+            remote_out = remote_assemble(
+                project_id=project_id,
+                project=project,
+                assemble_kwargs=dict(assemble_kwargs),
+            )
+        except ComfyCancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Remote assembly hook failed for project %s (%s); falling back to local assembly.",
+                _sanitize_log_value(project_id),
+                _sanitize_log_value(exc),
+            )
+            remote_out = None
+        if isinstance(remote_out, (Path, str)):
+            cand = Path(remote_out)
+            root_resolved = project.root.resolve()
+            if (
+                not cand.is_symlink()
+                and cand.is_file()
+                and cand.resolve().is_relative_to(root_resolved)
+            ):
+                return cand
+    return mvd_api.assemble(project, **assemble_kwargs)
+
+
 @serialized
 def assemble_project_video(
     project_id: str,
@@ -13675,7 +13826,9 @@ def assemble_project_video(
             },
             target=mvd_api.assemble,
         )
-        output_path = mvd_api.assemble(scoped, **assemble_kwargs)
+        output_path = _run_assemble_with_remote_hook(
+            project_id, scoped, assemble_kwargs, demo_mode=bool(meta["demo_mode"])
+        )
     rel_output = project.rel(output_path)
 
     _save_project_meta(
@@ -13908,7 +14061,9 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
                     },
                     target=mvd_api.assemble,
                 )
-                assembled = mvd_api.assemble(scoped, **assemble_kwargs)
+                assembled = _run_assemble_with_remote_hook(
+                    project_id, scoped, assemble_kwargs, demo_mode=bool(meta["demo_mode"])
+                )
             elif job.mode == "upscale":
                 provider = _comfy_provider(
                     project_id,
@@ -13969,7 +14124,9 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
                     },
                     target=mvd_api.assemble,
                 )
-                assembled = mvd_api.assemble(scoped, **assemble_kwargs)
+                assembled = _run_assemble_with_remote_hook(
+                    project_id, scoped, assemble_kwargs, demo_mode=bool(meta["demo_mode"])
+                )
             else:
                 final_shot_class = _classify_video_shot_class(
                     manifest,
@@ -14081,7 +14238,12 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
                     },
                     target=mvd_api.assemble,
                 )
-                assembled = mvd_api.assemble(fullres_project, **fullres_assemble_kwargs)
+                assembled = _run_assemble_with_remote_hook(
+                    project_id,
+                    fullres_project,
+                    fullres_assemble_kwargs,
+                    demo_mode=bool(meta["demo_mode"]),
+                )
 
         with _FINAL_RENDER_LOCK:
             owns_job, is_cancelled = _final_render_matches_run(project_id, run_id)
