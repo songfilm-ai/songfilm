@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-15
+
+Patch release; still requires **`mvdirector>=1.11.0,<2.0`**.
+
+- **Phase 2 reuses cached audio analysis (#51):** shot planning (`phase="shots"`) no longer re-runs DSP and stem analysis (about 2m 26s per track) when the treatment phase already wrote a reusable `analysis.json` and its fingerprint still matches the inputs and audio settings. Changed inputs or a missing `analysis.json` still trigger a full analysis with tuning; `treatment` and `full` plans are unchanged.
+
 ## [1.5.0] - 2026-12-14
 
 Backwards-compatible release; still requires **`mvdirector>=1.11.0,<2.0`**. The new `ExecutionHook` methods are optional and duck-typed, so existing hosts and the OSS `NoOpExecutionHook` are unaffected. Forwarding `transcribe_audio` into `analyze()` takes effect with **`mvdirector>=1.13.0`** (it is skipped automatically on older releases).
