@@ -493,6 +493,13 @@ def test_analysis_fingerprint_ignores_video_dimensions_but_tracks_fps(tmp_path: 
     assert service._reusable_analysis(proj) is True
     assert service._reusable_analysis(proj, ignore_style=True) is True
 
+    # fps feeds the scored cutter's frame snapping, so it MUST still invalidate the cache.
+    original_fps = proj.config.video.fps
+    proj.config.video.fps = original_fps + 6
+    assert service._reusable_analysis(proj, ignore_style=True) is False
+    proj.config.video.fps = original_fps
+    assert service._reusable_analysis(proj, ignore_style=True) is True
+
     # Changing beats_per_bar MUST still invalidate the cached analysis.
     proj.config.video.beats_per_bar = 3
     assert service._reusable_analysis(proj, ignore_style=True) is False
