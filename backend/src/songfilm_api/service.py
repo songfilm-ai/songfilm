@@ -5752,6 +5752,8 @@ def prepare_project_from_audio(
                                         device=prep_cfg.prepare.stem_device,
                                     )
                                 )
+                            except ComfyCancelledError:
+                                raise  # user paused: never fall back to slow local CPU work
                             except Exception as exc:  # noqa: BLE001
                                 logger.warning(
                                     "Remote stem separation hook failed for project %s (%s); "
@@ -5789,6 +5791,8 @@ def prepare_project_from_audio(
                                 )
                                 if remote_res is not None:
                                     return remote_res
+                            except ComfyCancelledError:
+                                raise  # user paused: never fall back to slow local CPU work
                             except Exception as exc:  # noqa: BLE001
                                 logger.warning(
                                     "Remote transcription hook failed for project %s (%s); "
@@ -7506,6 +7510,8 @@ def _ensure_isolated_vocals_for_lipsync(
                     device=project.config.prepare.stem_device,
                 )
             )
+        except ComfyCancelledError:
+            raise  # user paused: never fall back to slow local CPU work
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Remote vocal separation hook failed for project %s (%s); "
@@ -7678,6 +7684,8 @@ def _ensure_transcribed_lyrics_for_vocal_track(
                 language=effective_prepare.whisper_language,
                 multilingual=effective_prepare.whisper_multilingual,
             )
+        except ComfyCancelledError:
+            raise  # user paused: never fall back to slow local CPU work
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Remote lyric transcription hook failed for project %s (%s); "

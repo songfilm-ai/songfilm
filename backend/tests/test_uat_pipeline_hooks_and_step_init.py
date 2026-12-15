@@ -176,3 +176,55 @@ def test_checkpoint_autopilot_sets_initial_step_to_treatment_not_plan(
     assert saved_steps == ["treatment"]
     assert job.status == "paused_at_checkpoint"
     assert job.active_checkpoint == "treatment"
+
+
+def test_remote_separate_stems_pause_cancellation_is_not_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A user pause raised by the GPU hook must abort, not fall back to slow local Demucs."""
+    inputs_dir = tmp_path / "inputs"
+    inputs_dir.mkdir(parents=True)
+    (inputs_dir / "mix.wav").write_bytes(b"RIFFmix")
+    (inputs_dir / "vocals.wav").write_bytes(b"RIFFmix")
+    (inputs_dir / ".vocals_from_mix").write_text("1", encoding="utf-8")
+
+    fake_project = SimpleNamespace(
+        root=tmp_path,
+        storage=None,
+        config=SimpleNamespace(
+            mode=ProjectMode.STANDARD,
+            inputs=SimpleNamespace(mix="inputs/mix.wav", vocals="inputs/vocals.wav"),
+            prepare=SimpleNamespace(stem_model="htdemucs", stem_device="auto"),
+        ),
+        path=lambda rel: tmp_path / rel,
+    )
+
+    class _Hook(NoOpExecutionHook):
+        def separate_stems(self, **_kwargs: Any) -> bool:
+            raise oss_service.ComfyCancelledError("Audio preprocessing paused by user.")
+
+    local_demucs_used: list[bool] = []
+
+    class _ForbiddenDemucs:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            local_demucs_used.append(True)
+
+        def separate(self, *_a: Any, **_kw: Any) -> None:
+            local_demucs_used.append(True)
+
+    monkeypatch.setattr(oss_service.mvd_stems, "DemucsSeparator", _ForbiddenDemucs)
+    prev = oss_service.get_extensions()
+    set_extensions(SongFilmExtensions(execution_hook=_Hook()))
+    try:
+        with pytest.raises(oss_service.ComfyCancelledError):
+            oss_service._ensure_isolated_vocals_for_lipsync(
+                fake_project,  # type: ignore[arg-type]
+                demo_mode=False,
+                effective_style=VideoStyle.LIPSYNC,
+                project_id="proj_pause_gpu",
+            )
+    finally:
+        set_extensions(prev)
+
+    assert local_demucs_used == []
+    assert (inputs_dir / ".vocals_from_mix").exists()
