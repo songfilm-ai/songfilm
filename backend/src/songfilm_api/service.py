@@ -8047,11 +8047,12 @@ def _run_analysis_stage(
                 and "transcriber" in inspect.signature(mvd_api.analyze).parameters
             ):
                 prep_cfg = scoped.config.prepare
+                remote_transcribe_fn = remote_transcribe
 
                 class _HookTranscriber:
                     def transcribe(self, audio_path: Path) -> Any:
                         try:
-                            remote_tr = remote_transcribe(
+                            remote_tr = remote_transcribe_fn(
                                 project_id=project_id,
                                 project=scoped,
                                 audio_path=audio_path,

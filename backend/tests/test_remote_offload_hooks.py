@@ -59,11 +59,12 @@ def test_run_assemble_with_remote_hook_delegates_and_guards_paths(
 
     fake_proj = SimpleNamespace(root=proj_root)
     local_calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        service.mvd_api,
-        "assemble",
-        lambda _p, **kw: local_calls.append(kw) or inside_mp4,
-    )
+
+    def _fake_local_assemble(_p: Any, **kw: Any) -> Path:
+        local_calls.append(kw)
+        return inside_mp4
+
+    monkeypatch.setattr(service.mvd_api, "assemble", _fake_local_assemble)
 
     class _Hook:
         def __init__(self, result: Any) -> None:
@@ -82,9 +83,9 @@ def test_run_assemble_with_remote_hook_delegates_and_guards_paths(
     )
     got = service._run_assemble_with_remote_hook(
         "proj_1",
-        fake_proj,
+        fake_proj,  # type: ignore[arg-type]
         {"draft": True},
-        demo_mode=False,  # type: ignore[arg-type]
+        demo_mode=False,
     )
     assert got == inside_mp4
     assert local_calls == []
@@ -99,9 +100,9 @@ def test_run_assemble_with_remote_hook_delegates_and_guards_paths(
         )
         got = service._run_assemble_with_remote_hook(
             "proj_1",
-            fake_proj,
+            fake_proj,  # type: ignore[arg-type]
             {"draft": True},
-            demo_mode=False,  # type: ignore[arg-type]
+            demo_mode=False,
         )
         assert got == inside_mp4
         assert len(local_calls) == 1
@@ -116,9 +117,9 @@ def test_run_assemble_with_remote_hook_delegates_and_guards_paths(
     with pytest.raises(ComfyCancelledError):
         service._run_assemble_with_remote_hook(
             "proj_1",
-            fake_proj,
+            fake_proj,  # type: ignore[arg-type]
             {"draft": True},
-            demo_mode=False,  # type: ignore[arg-type]
+            demo_mode=False,
         )
     assert local_calls == []
 
