@@ -584,6 +584,60 @@ _EVENT_COUNTED_OPERATIONS = frozenset(
 )
 
 
+def _emit_live_progress_hook(project_id: str, entry: Mapping[str, Any] | None) -> None:
+    """Publish live progress transitions to an optional host ``ExecutionHook.on_live_progress``."""
+    hook_fn = getattr(get_extensions().execution_hook, "on_live_progress", None)
+    if not callable(hook_fn):
+        return
+    if entry is None:
+        with suppress(Exception):
+            hook_fn(project_id, None)
+        return
+    started = float(entry.get("started_at") or time.monotonic())
+    snapshot: dict[str, Any] = {
+        "active": bool(entry.get("active", True)),
+        "operation": entry.get("operation"),
+        "label": entry.get("label"),
+        "shot_id": entry.get("shot_id"),
+        "attempt": entry.get("attempt"),
+        "completed_items": int(entry.get("completed_items") or 0),
+        "total_items": int(entry.get("total_items") or 1),
+        "comfy_state": entry.get("comfy_state"),
+        "step": entry.get("step"),
+        "total_steps": entry.get("total_steps"),
+        "percent": entry.get("percent"),
+        "node": entry.get("node"),
+        "queue_position": entry.get("queue_position"),
+        "elapsed_seconds": round(max(0.0, time.monotonic() - started), 1),
+        "started_epoch": time.time() - max(0.0, time.monotonic() - started),
+    }
+    with suppress(Exception):
+        hook_fn(project_id, snapshot)
+
+
+def _push_storage_files_best_effort(project: Project, rel_paths: Sequence[str]) -> None:
+    """Persist intermediate workspace artifacts immediately so retries skip heavy audio work."""
+    push_file = getattr(project.storage, "push_file", None)
+    if not callable(push_file):
+        return
+    for rel in rel_paths:
+        cleaned = (rel or "").strip()
+        if not cleaned:
+            continue
+        with suppress(Exception):
+            candidate = project.root / cleaned
+            if not candidate.is_symlink() and candidate.is_file():
+                push_file(cleaned)
+
+
+def _raise_if_plan_paused(project_id: str) -> None:
+    """Abort cooperative planning sub-steps promptly when Autopilot pause was requested."""
+    with _AUTOPILOT_LOCK:
+        ev = _AUTOPILOT_PAUSE_EVENTS.get(project_id)
+    if ev is not None and ev.is_set():
+        raise ComfyCancelledError("Planning paused by user.")
+
+
 @contextmanager
 def _track_live_progress(
     project_id: str,
@@ -606,7 +660,7 @@ def _track_live_progress(
         else (operation not in _EVENT_COUNTED_OPERATIONS and comfy_state is not None)
     )
     with _LIVE_PROGRESS_LOCK:
-        _LIVE_PROGRESS[project_id] = {
+        entry = {
             "active": True,
             "operation": operation,
             "label": label,
@@ -625,11 +679,15 @@ def _track_live_progress(
             "started_at": time.monotonic(),
             "milestones": [],
         }
+        _LIVE_PROGRESS[project_id] = entry
+        snapshot = dict(entry)
+    _emit_live_progress_hook(project_id, snapshot)
     try:
         yield
     finally:
         with _LIVE_PROGRESS_LOCK:
             _LIVE_PROGRESS.pop(project_id, None)
+        _emit_live_progress_hook(project_id, None)
 
 
 def _set_live_progress_stage(
@@ -640,6 +698,7 @@ def _set_live_progress_stage(
     percent: float | None = None,
 ) -> None:
     """Move a tracked multi-stage operation (see ``_track_live_progress``) to its next stage."""
+    snapshot: dict[str, Any] | None = None
     with _LIVE_PROGRESS_LOCK:
         entry = _LIVE_PROGRESS.get(project_id)
         if entry is None:
@@ -649,6 +708,8 @@ def _set_live_progress_stage(
         entry["completed_items"] = max(0, min(completed_items, total))
         if percent is not None:
             entry["percent"] = percent
+        snapshot = dict(entry)
+    _emit_live_progress_hook(project_id, snapshot)
 
 
 #: Stages reported while planning, in order (``completed_items`` = index of the current one).
@@ -5664,6 +5725,86 @@ def prepare_project_from_audio(
                     {"overwrite": prep_plan.effective_overwrite},
                     target=mvd_api.prepare,
                 )
+                hook = get_extensions().execution_hook
+                remote_separate = getattr(hook, "separate_stems", None)
+                remote_transcribe = getattr(hook, "transcribe_audio", None)
+                if "separator" not in live_prep_kwargs and callable(remote_separate):
+                    _remote_sep_fn = remote_separate
+
+                    class _HookedStemSeparator:
+                        def separate(
+                            self,
+                            src_mix: Path,
+                            vocals_out: Path,
+                            *,
+                            drums_out: Path | None = None,
+                        ) -> mvd_stems.StemResult:
+                            handled = False
+                            try:
+                                handled = bool(
+                                    _remote_sep_fn(
+                                        project_id=project_id,
+                                        project=prep_project,
+                                        mix_path=src_mix,
+                                        vocals_out=vocals_out,
+                                        drums_out=drums_out,
+                                        model=prep_cfg.prepare.stem_model,
+                                        device=prep_cfg.prepare.stem_device,
+                                    )
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Remote stem separation hook failed for project %s (%s); "
+                                    "falling back to local separator.",
+                                    _sanitize_log_value(project_id),
+                                    _sanitize_log_value(exc),
+                                )
+                            if handled and vocals_out.is_file():
+                                return mvd_stems.StemResult(
+                                    vocals=vocals_out,
+                                    drums=drums_out
+                                    if (drums_out and drums_out.is_file())
+                                    else None,
+                                )
+                            fallback = mvd_stems.DemucsSeparator(
+                                model=prep_cfg.prepare.stem_model,
+                                device=prep_cfg.prepare.stem_device,
+                            )
+                            return fallback.separate(src_mix, vocals_out, drums_out=drums_out)
+
+                    live_prep_kwargs["separator"] = _HookedStemSeparator()
+                if "transcriber" not in live_prep_kwargs and callable(remote_transcribe):
+                    _remote_tr_fn = remote_transcribe
+
+                    class _HookedTranscriber:
+                        def transcribe(self, src_audio: Path) -> mvd_audio_lyrics.Transcript:
+                            try:
+                                remote_res = _remote_tr_fn(
+                                    project_id=project_id,
+                                    project=prep_project,
+                                    audio_path=src_audio,
+                                    model_size=prep_cfg.prepare.whisper_model,
+                                    language=prep_cfg.prepare.whisper_language,
+                                    multilingual=prep_cfg.prepare.whisper_multilingual,
+                                )
+                                if remote_res is not None:
+                                    return remote_res
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Remote transcription hook failed for project %s (%s); "
+                                    "falling back to local transcriber.",
+                                    _sanitize_log_value(project_id),
+                                    _sanitize_log_value(exc),
+                                )
+                            fallback = mvd_audio_lyrics.WhisperTranscriber(
+                                model_size=prep_cfg.prepare.whisper_model,
+                                language=prep_cfg.prepare.whisper_language,
+                                multilingual=prep_cfg.prepare.whisper_multilingual,
+                                stall_timeout_seconds=prep_cfg.prepare.whisper_stall_timeout_seconds,
+                            )
+                            return fallback.transcribe(src_audio)
+
+                    live_prep_kwargs["transcriber"] = _HookedTranscriber()
                 if prep_plan.preserve_vocals:
                     live_prep_kwargs["separator"] = _PreservingStemSeparator(
                         live_prep_kwargs.get("separator"),
@@ -7336,13 +7477,6 @@ def _ensure_isolated_vocals_for_lipsync(
         or not marker.resolve().is_relative_to(resolved_root)
     ):
         return False
-    if importlib_util.find_spec("demucs") is None:
-        logger.warning(
-            "Project %s is using an unseparated mix copy as vocals.wav (demucs not installed); "
-            "lip-sync and vocal window detection may be degraded.",
-            _sanitize_log_value(project_id),
-        )
-        return False
     mix_path = project.path(project.config.inputs.mix)
     if (
         mix_path.is_symlink()
@@ -7350,29 +7484,63 @@ def _ensure_isolated_vocals_for_lipsync(
         or not mix_path.resolve().is_relative_to(resolved_root)
     ):
         return False
-    vocals_target = project.path(_vocals_rel(project.config))
+    vocals_rel = _vocals_rel(project.config)
+    vocals_target = project.path(vocals_rel)
     if vocals_target.is_symlink():
         return False
     _set_live_progress_stage(
         project_id, label="Separating lead vocals from the mix", completed_items=0
     )
-    try:
-        separator = mvd_stems.DemucsSeparator(
-            model=project.config.prepare.stem_model,
-            device=project.config.prepare.stem_device,
-        )
-        separator.separate(mix_path, vocals_target)
-    except (MVDError, OSError, RuntimeError) as exc:
-        logger.warning(
-            "Automatic Demucs vocal separation failed for project %s (%s); "
-            "continuing with existing vocals.wav.",
-            _sanitize_log_value(project_id),
-            _sanitize_log_value(exc),
-        )
-        return False
+    handled_remotely = False
+    remote_separate = getattr(get_extensions().execution_hook, "separate_stems", None)
+    if callable(remote_separate):
+        try:
+            handled_remotely = bool(
+                remote_separate(
+                    project_id=project_id,
+                    project=project,
+                    mix_path=mix_path,
+                    vocals_out=vocals_target,
+                    drums_out=None,
+                    model=project.config.prepare.stem_model,
+                    device=project.config.prepare.stem_device,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Remote vocal separation hook failed for project %s (%s); "
+                "falling back to local separation.",
+                _sanitize_log_value(project_id),
+                _sanitize_log_value(exc),
+            )
+            handled_remotely = False
+    if not (handled_remotely and vocals_target.is_file()):
+        if importlib_util.find_spec("demucs") is None:
+            logger.warning(
+                "Project %s is using an unseparated mix copy as vocals.wav (demucs not installed); "
+                "lip-sync and vocal window detection may be degraded.",
+                _sanitize_log_value(project_id),
+            )
+            return False
+        try:
+            separator = mvd_stems.DemucsSeparator(
+                model=project.config.prepare.stem_model,
+                device=project.config.prepare.stem_device,
+            )
+            separator.separate(mix_path, vocals_target)
+        except (MVDError, OSError, RuntimeError) as exc:
+            logger.warning(
+                "Automatic Demucs vocal separation failed for project %s (%s); "
+                "continuing with existing vocals.wav.",
+                _sanitize_log_value(project_id),
+                _sanitize_log_value(exc),
+            )
+            return False
     marker.unlink(missing_ok=True)
+    _push_storage_files_best_effort(project, [vocals_rel])
     logger.info(
-        "Separated isolated vocals.wav via Demucs for project %s",
+        "Separated isolated vocals.wav (%s) for project %s",
+        "remote" if handled_remotely else "local",
         _sanitize_log_value(project_id),
     )
     return True
@@ -7479,14 +7647,6 @@ def _ensure_transcribed_lyrics_for_vocal_track(
             if isinstance(prev, dict) and prev.get("audio_sha256") == audio_sha:
                 return False
 
-    if importlib_util.find_spec("faster_whisper") is None:
-        logger.warning(
-            "Project %s has no lyrics and faster-whisper is not installed; "
-            "skipping automatic lyric transcription.",
-            _sanitize_log_value(project_id),
-        )
-        return False
-
     _set_live_progress_stage(
         project_id, label="Transcribing lyrics from the audio", completed_items=0
     )
@@ -7506,22 +7666,51 @@ def _ensure_transcribed_lyrics_for_vocal_track(
         style_text=style_hint,
         title_hint=project.config.title,
     )
-    transcriber = mvd_audio_lyrics.WhisperTranscriber(
-        model_size=effective_prepare.whisper_model,
-        language=effective_prepare.whisper_language,
-        multilingual=effective_prepare.whisper_multilingual,
-        stall_timeout_seconds=effective_prepare.whisper_stall_timeout_seconds,
-    )
-    try:
-        transcript = transcriber.transcribe(audio_path)
-    except (MVDError, OSError, RuntimeError) as exc:
-        logger.warning(
-            "Automatic lyric transcription failed for project %s (%s); "
-            "continuing without transcribed lyrics.",
-            _sanitize_log_value(project_id),
-            _sanitize_log_value(exc),
+    transcript = None
+    remote_transcribe = getattr(get_extensions().execution_hook, "transcribe_audio", None)
+    if callable(remote_transcribe):
+        try:
+            transcript = remote_transcribe(
+                project_id=project_id,
+                project=project,
+                audio_path=audio_path,
+                model_size=effective_prepare.whisper_model,
+                language=effective_prepare.whisper_language,
+                multilingual=effective_prepare.whisper_multilingual,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Remote lyric transcription hook failed for project %s (%s); "
+                "falling back to local transcription.",
+                _sanitize_log_value(project_id),
+                _sanitize_log_value(exc),
+            )
+            transcript = None
+
+    if transcript is None:
+        if importlib_util.find_spec("faster_whisper") is None:
+            logger.warning(
+                "Project %s has no lyrics and faster-whisper is not installed; "
+                "skipping automatic lyric transcription.",
+                _sanitize_log_value(project_id),
+            )
+            return False
+        transcriber = mvd_audio_lyrics.WhisperTranscriber(
+            model_size=effective_prepare.whisper_model,
+            language=effective_prepare.whisper_language,
+            multilingual=effective_prepare.whisper_multilingual,
+            stall_timeout_seconds=effective_prepare.whisper_stall_timeout_seconds,
         )
-        return False
+        try:
+            transcript = transcriber.transcribe(audio_path)
+        except (MVDError, OSError, RuntimeError) as exc:
+            logger.warning(
+                "Automatic lyric transcription failed for project %s (%s); "
+                "continuing without transcribed lyrics.",
+                _sanitize_log_value(project_id),
+                _sanitize_log_value(exc),
+            )
+            return False
 
     if not marker_path.is_symlink():
         atomic_write(
@@ -7624,6 +7813,17 @@ def _ensure_transcribed_lyrics_for_vocal_track(
         config_dirty = True
     if config_dirty:
         _write_project_config(project.root, project.config)
+
+    _push_storage_files_best_effort(
+        project,
+        [
+            lyrics_rel,
+            project.rel(mvd_prepare.inferred_lyrics_marker(written_lyrics)),
+            wt_rel,
+            f"inputs/{_AUTO_TRANSCRIBE_MARKER}",
+            CONFIG_FILENAME,
+        ],
+    )
 
     logger.info(
         "Auto-transcribed %d word(s) into %s for project %s (sectioned via %s)",
@@ -7820,7 +8020,8 @@ def _run_plan_stages(
         )
 
         # 0b. If the user uploaded only a full mix (no vocals stem) for a live lip-sync project,
-        # isolate vocals via Demucs before analysis so vocal detection & lip-sync get clean vocals.
+        # isolate vocals before analysis so vocal detection & lip-sync get clean vocals.
+        _raise_if_plan_paused(project_id)
         _ensure_isolated_vocals_for_lipsync(
             scoped,
             demo_mode=meta["demo_mode"],
@@ -7830,6 +8031,7 @@ def _run_plan_stages(
 
         # 0c. If a live vocal project has no lyrics yet, transcribe locally and structure section
         # tags (text-only; raw audio never leaves the host) so planning uses the real lyrics.
+        _raise_if_plan_paused(project_id)
         _ensure_transcribed_lyrics_for_vocal_track(
             scoped,
             demo_mode=meta["demo_mode"],
@@ -7838,6 +8040,7 @@ def _run_plan_stages(
         )
 
         # 1. Analyze audio track (& stems or mix chapters) via mvdirector.api.analyze.
+        _raise_if_plan_paused(project_id)
         analysis_obj = _run_analysis_stage(project_id, scoped, op, meta, apply_tuning=apply_tuning)
 
         if analysis_obj is not None:
@@ -14385,13 +14588,7 @@ def _run_checkpoint_autopilot_job(
             stage_payload["assembled_video_path"] = output_path
         _publish_project_event(project_id, "stage_changed", stage_payload, ctx)
 
-    # --- Wave 1: Plan & Prepare Cast/Sets ---
-    job.status = "running"
-    job.active_checkpoint = None
-    job.step_index = 1
-    job.current_step = "plan"
-    save_fn()
-
+    # --- Wave 1: Story Treatment / Plan & Prepare Cast/Sets ---
     if check_paused_fn():
         return
 
@@ -14409,15 +14606,23 @@ def _run_checkpoint_autopilot_job(
         and effective_mode is not ProjectMode.MIX
         and len(existing_manifest.shots) == 0
     )
-
-    if (
+    will_pause_at_treatment = (
         "treatment" in job.checkpoints
         and effective_mode is not ProjectMode.MIX
         and (needs_full_or_treatment or has_treatment_without_shots)
-    ):
+    )
+
+    job.status = "running"
+    job.active_checkpoint = None
+    job.step_index = 1
+    job.current_step = "treatment" if will_pause_at_treatment else "plan"
+    save_fn()
+
+    if check_paused_fn():
+        return
+
+    if will_pause_at_treatment:
         if needs_full_or_treatment:
-            job.current_step = "treatment"
-            save_fn()
             detail = analyze_and_plan_prompts(
                 project_id,
                 force=True,
