@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-14
+
+Backwards-compatible release; still requires **`mvdirector>=1.11.0,<2.0`**. The new `ExecutionHook` methods are optional and duck-typed, so existing hosts and the OSS `NoOpExecutionHook` are unaffected. Forwarding `transcribe_audio` into `analyze()` takes effect with **`mvdirector>=1.13.0`** (it is skipped automatically on older releases).
+
+- **Remote analysis and assembly hooks (#49):** host `ExecutionHook`s can now implement optional `analyze_audio(...)` and `assemble_video(...)` to offload beat/harmony/Stem Autopsy analysis and FFmpeg assembly to a CPU worker. Analysis offload accepts either a `(Project, Analysis)` tuple or a bare `Analysis` (persisted to `analysis.json` locally), pushes `analysis.json`, `stem_autopsy_events.json`, `blind_gut_profile.json` and `.analysis_fingerprint.json` to workspace storage, and falls back to local `mvdirector.api.analyze()` on any failure. All four `mvdirector.api.assemble()` call sites share one helper that only accepts a returned path that is a regular, non-symlink file inside the project root.
+- **Remote transcription during analysis (#49):** an installed `transcribe_audio` hook is now forwarded to `mvdirector.api.analyze(..., transcriber=...)`, so stem-pack projects offload Whisper instead of falling back to local CPU. A failing hook falls back to local `faster-whisper`.
+- **Stale vocals marker no longer resurrects (#49):** `inputs/.vocals_from_mix` is deleted from both local disk and remote storage (via `storage.delete_object`, when available) once isolated vocals are persisted, so a later pull cannot bring the marker back, re-run Demucs and invalidate `analysis.json`.
+
 ## [1.4.0] - 2026-12-14
 
 Backwards-compatible release; still requires **`mvdirector>=1.11.0,<2.0`**. The new `ExecutionHook` methods are optional and duck-typed, so existing hosts and the OSS `NoOpExecutionHook` are unaffected.
