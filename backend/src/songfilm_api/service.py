@@ -8160,8 +8160,16 @@ def _run_plan_stages(
         )
 
         # 1. Analyze audio track (& stems or mix chapters) via mvdirector.api.analyze.
+        # Phase 2 ("shots") follows Phase 1 ("treatment"), which already analyzed and tuned the
+        # track; reuse the cached analysis when inputs/settings are unchanged so shot planning
+        # does not redundantly re-run DSP and stem analysis.
         _raise_if_plan_paused(project_id)
-        analysis_obj = _run_analysis_stage(project_id, scoped, op, meta, apply_tuning=apply_tuning)
+        analysis_apply_tuning = apply_tuning and not (
+            phase == "shots" and _reusable_analysis(scoped)
+        )
+        analysis_obj = _run_analysis_stage(
+            project_id, scoped, op, meta, apply_tuning=analysis_apply_tuning
+        )
 
         if analysis_obj is not None:
             _emit_plan_milestone(
