@@ -8034,6 +8034,9 @@ def _run_analysis_stage(
             elif isinstance(remote_result, Analysis):
                 analysis_obj = remote_result
                 handled_remotely = True
+                # The hook returned only the in-memory result: persist it so later stages,
+                # the fingerprint and the storage push below see a real analysis.json.
+                atomic_write(scoped.root / "analysis.json", analysis_obj.model_dump_json(indent=2))
 
         if not handled_remotely:
             remote_transcribe = (

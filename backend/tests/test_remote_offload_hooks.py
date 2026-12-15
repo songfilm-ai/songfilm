@@ -128,7 +128,6 @@ def test_analyze_project_for_plan_uses_remote_analyze_hook_and_persists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     storage = _StubStorage()
-    (tmp_path / "analysis.json").write_text("{}", encoding="utf-8")
     (tmp_path / ".analysis_fingerprint.json").write_text("{}", encoding="utf-8")
     fake_analysis = Analysis(
         duration=120.0,
@@ -193,6 +192,10 @@ def test_analyze_project_for_plan_uses_remote_analyze_hook_and_persists(
     assert res is fake_analysis
     assert len(remote_calls) == 1
     assert "analysis.json" in storage.pushed
+    # A hook that returns only the in-memory Analysis must still leave analysis.json on disk.
+    assert Analysis.model_validate_json((tmp_path / "analysis.json").read_text("utf-8")) == (
+        fake_analysis
+    )
 
 
 def test_analyze_project_for_plan_forwards_remote_transcribe_hook_locally(
