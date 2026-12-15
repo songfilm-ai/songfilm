@@ -6,7 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-- **Version display in Settings & health endpoint:** `GET /api/health` now returns `version`, and the Settings modal footer shows the SongFilm version number.
+## [1.4.0] - 2026-12-14
+
+Backwards-compatible release; still requires **`mvdirector>=1.11.0,<2.0`**. The new `ExecutionHook` methods are optional and duck-typed, so existing hosts and the OSS `NoOpExecutionHook` are unaffected.
+
+- **Remote audio preparation hooks (#47):** host `ExecutionHook`s can now implement optional `separate_stems(...)` and `transcribe_audio(...)` to offload Demucs vocal/drum separation and Whisper lyric transcription (for example to a GPU worker). Both are tried before the local CPU path in `prepare_project_from_audio`, in the lip-sync vocal isolation step and in automatic lyric transcription, and any hook failure or `None` result falls back to local processing. A user pause raised by a hook (`ComfyCancelledError`) is propagated rather than silently falling back to slow local CPU work. The local `demucs` / `faster-whisper` availability checks now only apply when the hook did not handle the step.
+- **Live progress hook (#47):** an optional `on_live_progress(project_id, snapshot | None)` hook receives progress snapshots when a tracked operation starts, changes stage and ends (`None`), so a host can mirror worker-local progress to shared storage for `GET /progress`.
+- **Early persistence (#47):** the isolated `vocals.wav`, transcribed lyrics, inferred-lyrics marker, word timestamps, auto-transcribe marker and project config are pushed to workspace storage as soon as they are produced (best-effort, via `storage.push_file` when available), so a retried or re-queued plan skips the heavy audio work.
+- **Cooperative pause during planning (#47):** an Autopilot pause is now honoured between the vocal-isolation, transcription and analysis sub-steps of planning instead of only after the whole plan finishes.
+- **Story treatment step initialisation (#47):** Checkpoint Autopilot now reports `current_step="treatment"` from the start when it will pause at the treatment checkpoint, instead of briefly showing `plan`.
+- **Lyrics on clip cards (#44):** lyrics are displayed on clip cards, the review desk, the timeline and shorts.
+- **Version display in Settings & health endpoint (#46):** `GET /api/health` now returns `version`, and the Settings modal footer shows the SongFilm version number.
 
 ## [1.3.0] - 2026-12-14
 

@@ -60,6 +60,18 @@ app = create_app(
 
 `extra_routers` and `configure_app` run **before** the optional static SPA catch-all route (`/{full_path:path}`), so enterprise endpoints are never shadowed.
 
+### Optional `ExecutionHook` Methods (duck-typed)
+
+SongFilm looks these up with `getattr` on the installed `ExecutionHook`, so they are **not** part of `NoOpExecutionHook` and a host only implements the ones it needs. Every hook failure or `None`/falsy result falls back to the built-in local behaviour.
+
+| Method | Called when | Contract |
+|---|---|---|
+| `separate_stems(*, project_id, project, mix_path, vocals_out, drums_out=None, model, device) -> bool` | Preparing a project from a full mix, and when a live lip-sync project has only a mix (isolating `vocals.wav`). | Write the isolated vocals (and optionally drums) to the given paths and return `True`. Returning `False` (or raising) falls back to local Demucs. |
+| `transcribe_audio(*, project_id, project, audio_path, model_size, language, multilingual) -> Transcript \| None` | Auto-transcribing lyrics for a live vocal track with no lyrics, and in `prepare`. | Return an `mvdirector` `Transcript`, or `None` to use local `faster-whisper`. Hosts that run Whisper elsewhere should apply `mvdirector.audio.lyrics.filter_hallucinated_segments` (mvdirector `>=1.12.0`) to their raw segments. |
+| `on_live_progress(project_id, snapshot \| None) -> None` | A tracked operation starts, changes stage (`snapshot` dict with `operation`, `label`, `completed_items`, `total_items`, `percent`, `elapsed_seconds`, ...) and ends (`None`). | Mirror worker-local progress to shared storage so `GET /api/projects/{id}/progress` stays live across processes. Exceptions are swallowed. |
+
+Raise `ComfyCancelledError` from `separate_stems` / `transcribe_audio` when the user pauses Autopilot (check `_AUTOPILOT_PAUSE_EVENTS` or your own cancel signal): SongFilm propagates it instead of falling back to slow local CPU processing. Intermediate artifacts (isolated `vocals.wav`, transcribed lyrics, word timestamps, config) are pushed to the project's `AssetStorage.push_file` as soon as they are produced, when the storage implements it.
+
 ### Security Invariants
 
 - **`RequestContext.tenant_id`** is validated on construction with `mvdirector.models.validate_safe_id` (rejecting path traversal, slashes, whitespace, and dotfiles).
