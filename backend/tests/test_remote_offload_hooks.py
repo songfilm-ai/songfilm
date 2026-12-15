@@ -433,7 +433,7 @@ def test_analysis_fingerprint_reusable_across_style_md_update_but_invalidated_by
     (proj.root / "inputs" / "lyrics.txt").write_text("[Verse 1]\nLine one\n", encoding="utf-8")
     proj.config.inputs.mix = "inputs/mix.wav"
     proj.config.inputs.lyrics = "inputs/lyrics.txt"
-    proj.config.inputs.style = None
+    proj.config.inputs.style = "inputs/style.md"
 
     fake_analysis = Analysis(
         duration=120.0,
@@ -449,12 +449,11 @@ def test_analysis_fingerprint_reusable_across_style_md_update_but_invalidated_by
     assert service._reusable_analysis(proj) is True
     assert service._reusable_analysis(proj, ignore_style=True) is True
 
-    # Creating inputs/style.md and linking it in project.yaml invalidates full fingerprint
+    # Creating inputs/style.md between Phase 1 and Phase 2 invalidates full fingerprint
     # (for explicit tuning) but keeps audio_fingerprint reusable for Phase 2 ("shots").
     (proj.root / "inputs" / "style.md").write_text(
         "# Music Style\ncinematic contemporary\n", encoding="utf-8"
     )
-    proj.config.inputs.style = "inputs/style.md"
     assert service._reusable_analysis(proj, ignore_style=False) is False
     assert service._reusable_analysis(proj, ignore_style=True) is True
 
