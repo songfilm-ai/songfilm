@@ -513,3 +513,61 @@ def test_live_progress_concurrent_stress_emits_monotonically_without_lock_deadlo
     assert emitted[-1] is None
     completed_values = [s["completed_items"] for s in emitted if s is not None]
     assert max(completed_values) == 40
+    # Snapshots must reach the host hook in order: a concurrent emitter may never publish
+    # an older completed_items count after a newer one.
+    assert completed_values == sorted(completed_values)
+
+
+def test_live_progress_emit_racing_teardown_never_overwrites_cleared_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ComfyUI-thread emit racing the end of an operation must not resurrect ``active``."""
+    import threading
+
+    emitted: list[dict[str, Any] | None] = []
+    in_hook = threading.Event()
+    release = threading.Event()
+
+    class _Hook:
+        def on_live_progress(self, _project_id: str, snapshot: dict[str, Any] | None) -> None:
+            if (
+                snapshot is not None
+                and snapshot.get("comfy_state") == "running"
+                and threading.current_thread().name == "comfy-poll"
+            ):
+                in_hook.set()
+                assert release.wait(timeout=5.0)
+            emitted.append(snapshot)
+
+    monkeypatch.setattr(
+        service,
+        "get_extensions",
+        lambda: SimpleNamespace(execution_hook=_Hook()),
+    )
+
+    tracker = service._track_live_progress(
+        "proj_race", operation="videos", label="Generating clips", total_items=2
+    )
+    tracker.__enter__()
+
+    comfy = threading.Thread(
+        name="comfy-poll",
+        target=service._update_comfy_progress,
+        args=(
+            "proj_race",
+            service.ComfyProgress(prompt_id="p1", state="running", step=8, total_steps=16),
+        ),
+    )
+    comfy.start()
+    assert in_hook.wait(timeout=5.0)
+
+    closer = threading.Thread(target=tracker.__exit__, args=(None, None, None))
+    closer.start()
+    closer.join(timeout=0.2)  # teardown runs while the ComfyUI emit is still in flight
+    release.set()
+    comfy.join(timeout=5.0)
+    closer.join(timeout=5.0)
+    assert not comfy.is_alive() and not closer.is_alive()
+
+    assert emitted[-1] is None, "stale active snapshot overwrote the cleared progress entry"
+    assert "proj_race" not in service._LIVE_PROGRESS

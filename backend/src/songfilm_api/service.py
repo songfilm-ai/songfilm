@@ -310,6 +310,32 @@ def serialized(fn: Callable[_P, _R]) -> Callable[_P, _R]:
 
 _LIVE_PROGRESS_LOCK = threading.Lock()
 _LIVE_PROGRESS: dict[str, dict[str, Any]] = {}
+# Striped per-project locks that serialize host ``on_live_progress`` delivery. Always taken
+# BEFORE (never inside) ``_LIVE_PROGRESS_LOCK`` so a slow hook never blocks progress updates,
+# while snapshots still reach the hook in order and none lands after the clearing ``None``.
+_LIVE_PROGRESS_EMIT_LOCKS: tuple[threading.RLock, ...] = tuple(threading.RLock() for _ in range(64))
+
+
+def _live_progress_emit_lock(project_id: str) -> threading.RLock:
+    digest = hashlib.blake2b(project_id.encode("utf-8"), digest_size=2).digest()
+    return _LIVE_PROGRESS_EMIT_LOCKS[int.from_bytes(digest, "big") % len(_LIVE_PROGRESS_EMIT_LOCKS)]
+
+
+def _emit_current_live_progress(project_id: str, entry: dict[str, Any]) -> None:
+    """Emit the latest state of ``entry`` if it is still the project's live progress entry.
+
+    Re-snapshotting under the emit lock (instead of emitting a copy taken earlier) keeps
+    concurrent emitters from publishing out-of-order snapshots, and the identity check drops
+    emits racing with ``_track_live_progress`` teardown so a stale ``active`` snapshot can't
+    overwrite the cleared remote entry.
+    """
+    with _live_progress_emit_lock(project_id):
+        with _LIVE_PROGRESS_LOCK:
+            if _LIVE_PROGRESS.get(project_id) is not entry:
+                return
+            snapshot = dict(entry)
+        _emit_live_progress_hook(project_id, snapshot)
+
 
 _ACTIVE_RUN_LOCK = threading.Lock()
 _CURRENT_RUN_CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
@@ -486,7 +512,7 @@ def _format_progress_message(state: dict[str, Any]) -> str | None:
 
 
 def _update_comfy_progress(project_id: str, progress: ComfyProgress) -> None:
-    snapshot: dict[str, Any] | None = None
+    emit_entry: dict[str, Any] | None = None
     now = time.monotonic()
     with _LIVE_PROGRESS_LOCK:
         entry = _LIVE_PROGRESS.get(project_id)
@@ -545,13 +571,13 @@ def _update_comfy_progress(project_id: str, progress: ComfyProgress) -> None:
         )
         if state_changed or (now - last_emit) >= 2.0:
             entry["_last_hook_emit"] = now
-            snapshot = dict(entry)
-    if snapshot is not None:
-        _emit_live_progress_hook(project_id, snapshot)
+            emit_entry = entry
+    if emit_entry is not None:
+        _emit_current_live_progress(project_id, emit_entry)
 
 
 def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> None:
-    snapshot: dict[str, Any] | None = None
+    emit_entry: dict[str, Any] | None = None
     with _LIVE_PROGRESS_LOCK:
         entry = _LIVE_PROGRESS.get(project_id)
         if entry is None:
@@ -575,7 +601,7 @@ def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> 
             entry["comfy_state"] = "restarting"
             entry["percent"] = 0.0
             entry["_last_hook_emit"] = time.monotonic()
-            snapshot = dict(entry)
+            emit_entry = entry
         else:
             if entry.get("comfy_state") == "restarting":
                 entry["comfy_state"] = "running"
@@ -592,9 +618,9 @@ def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> 
                     entry["completed_items"] = min(done, total) if total > 0 else done
                     entry["percent"] = 0.0
             entry["_last_hook_emit"] = time.monotonic()
-            snapshot = dict(entry)
-    if snapshot is not None:
-        _emit_live_progress_hook(project_id, snapshot)
+            emit_entry = entry
+    if emit_entry is not None:
+        _emit_current_live_progress(project_id, emit_entry)
 
 
 _FINISHED_EVENT_KINDS = frozenset(
@@ -720,14 +746,14 @@ def _track_live_progress(
             "milestones": [],
         }
         _LIVE_PROGRESS[project_id] = entry
-        snapshot = dict(entry)
-    _emit_live_progress_hook(project_id, snapshot)
+    _emit_current_live_progress(project_id, entry)
     try:
         yield
     finally:
-        with _LIVE_PROGRESS_LOCK:
-            _LIVE_PROGRESS.pop(project_id, None)
-        _emit_live_progress_hook(project_id, None)
+        with _live_progress_emit_lock(project_id):
+            with _LIVE_PROGRESS_LOCK:
+                _LIVE_PROGRESS.pop(project_id, None)
+            _emit_live_progress_hook(project_id, None)
 
 
 def _set_live_progress_stage(
@@ -738,7 +764,6 @@ def _set_live_progress_stage(
     percent: float | None = None,
 ) -> None:
     """Move a tracked multi-stage operation (see ``_track_live_progress``) to its next stage."""
-    snapshot: dict[str, Any] | None = None
     with _LIVE_PROGRESS_LOCK:
         entry = _LIVE_PROGRESS.get(project_id)
         if entry is None:
@@ -748,8 +773,7 @@ def _set_live_progress_stage(
         entry["completed_items"] = max(0, min(completed_items, total))
         if percent is not None:
             entry["percent"] = percent
-        snapshot = dict(entry)
-    _emit_live_progress_hook(project_id, snapshot)
+    _emit_current_live_progress(project_id, entry)
 
 
 #: Stages reported while planning, in order (``completed_items`` = index of the current one).
