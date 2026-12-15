@@ -329,6 +329,7 @@ def test_run_plan_stages_reuses_cached_analysis_in_shots_phase(
         _meta: dict[str, Any],
         *,
         apply_tuning: bool,
+        ignore_style_for_reuse: bool = False,
     ) -> Analysis:
         seen_apply_tuning.append(apply_tuning)
         raise _StopAfterAnalysis()
@@ -340,7 +341,7 @@ def test_run_plan_stages_reuses_cached_analysis_in_shots_phase(
     monkeypatch.setattr(
         service, "_ensure_transcribed_lyrics_for_vocal_track", lambda *a, **kw: None
     )
-    monkeypatch.setattr(service, "_reusable_analysis", lambda _p: reusable)
+    monkeypatch.setattr(service, "_reusable_analysis", lambda _p, **_kw: reusable)
     monkeypatch.setattr(service, "_run_analysis_stage", _capture_analysis_stage)
 
     op = extensions.OperationContext(
@@ -366,3 +367,150 @@ def test_run_plan_stages_reuses_cached_analysis_in_shots_phase(
         )
 
     assert seen_apply_tuning == [expected_apply_tuning]
+
+
+def test_live_progress_updates_emit_host_hook_on_shot_and_comfy_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    emitted: list[tuple[str, dict[str, Any] | None]] = []
+
+    class _Hook:
+        def on_live_progress(self, project_id: str, snapshot: dict[str, Any] | None) -> None:
+            emitted.append((project_id, snapshot))
+
+    monkeypatch.setattr(
+        service,
+        "get_extensions",
+        lambda: SimpleNamespace(
+            execution_hook=_Hook(),
+            metadata_store=SimpleNamespace(get_project=lambda *_a, **_kw: {"id": "proj_stress"}),
+        ),
+    )
+
+    with service._track_live_progress(
+        "proj_lp", operation="videos", label="Generating clips", total_items=19
+    ):
+        assert emitted[-1][1] is not None
+        assert emitted[-1][1]["completed_items"] == 0
+
+        service._update_comfy_progress(
+            "proj_lp",
+            service.ComfyProgress(
+                prompt_id="prompt_1", state="running", step=4, total_steps=16, percent=25.0
+            ),
+        )
+        assert emitted[-1][1] is not None
+        assert emitted[-1][1]["comfy_state"] == "running"
+        assert emitted[-1][1]["percent"] == 25.0
+
+        service._update_live_progress_from_event(
+            "proj_lp", {"shot_id": "s01", "attempt": 1, "kind": "asset_passed"}
+        )
+        assert emitted[-1][1] is not None
+        assert emitted[-1][1]["completed_items"] == 1
+        assert emitted[-1][1]["shot_id"] == "s01"
+
+        service._update_live_progress_from_event(
+            "proj_lp", {"shot_id": "s02", "attempt": 1, "kind": "asset_passed"}
+        )
+        assert emitted[-1][1] is not None
+        assert emitted[-1][1]["completed_items"] == 2
+
+    # Exiting _track_live_progress clears the remote progress entry.
+    assert emitted[-1] == ("proj_lp", None)
+
+
+def test_analysis_fingerprint_reusable_across_style_md_update_but_invalidated_by_lyrics(
+    tmp_path: Path,
+) -> None:
+    from mvdirector.config import ProjectConfig
+    from mvdirector.project import Project
+
+    proj_dir = tmp_path / "proj_fp"
+    (proj_dir / "inputs").mkdir(parents=True, exist_ok=True)
+    proj = Project(root=proj_dir, config=ProjectConfig(title="Fingerprint Track"))
+    (proj.root / "inputs" / "mix.wav").write_bytes(b"RIFF-audio-bytes")
+    (proj.root / "inputs" / "lyrics.txt").write_text("[Verse 1]\nLine one\n", encoding="utf-8")
+    proj.config.inputs.mix = "inputs/mix.wav"
+    proj.config.inputs.lyrics = "inputs/lyrics.txt"
+    proj.config.inputs.style = None
+
+    fake_analysis = Analysis(
+        duration=120.0,
+        tempo_bpm=100.0,
+        beats=[0.0, 0.6],
+        bars=[0.0],
+        bar_intensity=[0.5],
+        vocal_windows=[],
+    )
+    proj.save_analysis(fake_analysis)
+    service._record_analysis_fingerprint(proj)
+
+    assert service._reusable_analysis(proj) is True
+    assert service._reusable_analysis(proj, ignore_style=True) is True
+
+    # Creating inputs/style.md and linking it in project.yaml invalidates full fingerprint
+    # (for explicit tuning) but keeps audio_fingerprint reusable for Phase 2 ("shots").
+    (proj.root / "inputs" / "style.md").write_text(
+        "# Music Style\ncinematic contemporary\n", encoding="utf-8"
+    )
+    proj.config.inputs.style = "inputs/style.md"
+    assert service._reusable_analysis(proj, ignore_style=False) is False
+    assert service._reusable_analysis(proj, ignore_style=True) is True
+
+    # Changing lyrics MUST invalidate both fingerprints.
+    (proj.root / "inputs" / "lyrics.txt").write_text(
+        "[Verse 1]\nChanged lyrics\n", encoding="utf-8"
+    )
+    assert service._reusable_analysis(proj, ignore_style=True) is False
+
+
+def test_live_progress_concurrent_stress_emits_monotonically_without_lock_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import concurrent.futures
+
+    emitted: list[dict[str, Any] | None] = []
+    emit_lock = service.threading.Lock()
+
+    class _Hook:
+        def on_live_progress(self, _project_id: str, snapshot: dict[str, Any] | None) -> None:
+            # Re-entering get_project_progress inside the hook must never deadlock.
+            _ = service.get_project_progress("proj_stress")
+            with emit_lock:
+                emitted.append(snapshot)
+
+    monkeypatch.setattr(
+        service,
+        "get_extensions",
+        lambda: SimpleNamespace(
+            execution_hook=_Hook(),
+            metadata_store=SimpleNamespace(get_project=lambda *_a, **_kw: {"id": "proj_stress"}),
+        ),
+    )
+
+    with service._track_live_progress(
+        "proj_stress", operation="videos", label="Generating clips", total_items=40
+    ):
+
+        def _worker(i: int) -> None:
+            service._update_comfy_progress(
+                "proj_stress",
+                service.ComfyProgress(
+                    prompt_id=f"p_{i}", state="running", step=i % 16, total_steps=16, percent=50.0
+                ),
+            )
+            service._update_live_progress_from_event(
+                "proj_stress", {"shot_id": f"s{i:02d}", "attempt": 1, "kind": "asset_passed"}
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(_worker, range(40)))
+
+        snap = service.get_project_progress("proj_stress")
+        assert snap.active is True
+        assert snap.completed_items == 40
+
+    assert emitted[-1] is None
+    completed_values = [s["completed_items"] for s in emitted if s is not None]
+    assert max(completed_values) == 40

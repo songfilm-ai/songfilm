@@ -486,6 +486,8 @@ def _format_progress_message(state: dict[str, Any]) -> str | None:
 
 
 def _update_comfy_progress(project_id: str, progress: ComfyProgress) -> None:
+    snapshot: dict[str, Any] | None = None
+    now = time.monotonic()
     with _LIVE_PROGRESS_LOCK:
         entry = _LIVE_PROGRESS.get(project_id)
         if entry is None:
@@ -497,9 +499,11 @@ def _update_comfy_progress(project_id: str, progress: ComfyProgress) -> None:
                 "attempt": None,
                 "completed_items": 0,
                 "total_items": 1,
-                "started_at": time.monotonic(),
+                "started_at": now,
             }
             _LIVE_PROGRESS[project_id] = entry
+        prev_state = entry.get("comfy_state")
+        prev_done = int(entry.get("completed_items") or 0)
         # Batches without per-shot run events (reference sheets, set plates) advance one item
         # each time a ComfyUI job finishes; shot runs count via _update_live_progress_from_event.
         if (
@@ -508,7 +512,7 @@ def _update_comfy_progress(project_id: str, progress: ComfyProgress) -> None:
             and not entry.get("job_counted")
         ):
             total = int(entry.get("total_items") or 0)
-            done = int(entry.get("completed_items") or 0) + 1
+            done = prev_done + 1
             entry["completed_items"] = min(done, total) if total > 0 else done
         entry["comfy_state"] = progress.state
         if progress.step is not None:
@@ -534,9 +538,20 @@ def _update_comfy_progress(project_id: str, progress: ComfyProgress) -> None:
             and math.isfinite(float(progress.elapsed_seconds))
         ):
             entry["elapsed_seconds"] = max(0.0, float(progress.elapsed_seconds))
+        last_emit = float(entry.get("_last_hook_emit") or 0.0)
+        state_changed = (
+            entry.get("comfy_state") != prev_state
+            or int(entry.get("completed_items") or 0) != prev_done
+        )
+        if state_changed or (now - last_emit) >= 2.0:
+            entry["_last_hook_emit"] = now
+            snapshot = dict(entry)
+    if snapshot is not None:
+        _emit_live_progress_hook(project_id, snapshot)
 
 
 def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> None:
+    snapshot: dict[str, Any] | None = None
     with _LIVE_PROGRESS_LOCK:
         entry = _LIVE_PROGRESS.get(project_id)
         if entry is None:
@@ -559,21 +574,27 @@ def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> 
         if kind == "asset_restarted":
             entry["comfy_state"] = "restarting"
             entry["percent"] = 0.0
-            return
-        if entry.get("comfy_state") == "restarting":
-            entry["comfy_state"] = "running"
-        # mvdirector's RunEvent kinds: a shot's asset is finished when it passes QC or runs out
-        # of attempts (``asset_passed`` / ``asset_exhausted``). The short names are kept for
-        # other runners. Each shot counts once, so a later retry can't double-count it.
-        if kind in _FINISHED_EVENT_KINDS:
-            finished: set[str] = entry.setdefault("finished_shots", set())
-            key = shot_id if isinstance(shot_id, str) and shot_id else f"#{len(finished)}"
-            if key not in finished:
-                finished.add(key)
-                total = int(entry.get("total_items") or 0)
-                done = len(finished)
-                entry["completed_items"] = min(done, total) if total > 0 else done
-                entry["percent"] = 0.0
+            entry["_last_hook_emit"] = time.monotonic()
+            snapshot = dict(entry)
+        else:
+            if entry.get("comfy_state") == "restarting":
+                entry["comfy_state"] = "running"
+            # mvdirector's RunEvent kinds: a shot's asset is finished when it passes QC or runs out
+            # of attempts (``asset_passed`` / ``asset_exhausted``). The short names are kept for
+            # other runners. Each shot counts once, so a later retry can't double-count it.
+            if kind in _FINISHED_EVENT_KINDS:
+                finished: set[str] = entry.setdefault("finished_shots", set())
+                key = shot_id if isinstance(shot_id, str) and shot_id else f"#{len(finished)}"
+                if key not in finished:
+                    finished.add(key)
+                    total = int(entry.get("total_items") or 0)
+                    done = len(finished)
+                    entry["completed_items"] = min(done, total) if total > 0 else done
+                    entry["percent"] = 0.0
+            entry["_last_hook_emit"] = time.monotonic()
+            snapshot = dict(entry)
+    if snapshot is not None:
+        _emit_live_progress_hook(project_id, snapshot)
 
 
 _FINISHED_EVENT_KINDS = frozenset(
@@ -6721,7 +6742,7 @@ def _engine_ignores_director_guidance() -> bool:
     return bool(getattr(mvd_tuning, "ANALYSIS_IGNORES_DIRECTOR_GUIDANCE", False))
 
 
-def _analysis_fingerprint(project: Project) -> str:
+def _analysis_fingerprint(project: Project, *, include_style: bool = True) -> str:
     """Hash everything ``mvdirector.api.analyze`` reads, so an unchanged re-plan can skip it.
 
     Covers every regular file under the inputs folder and each configured input path (skipping
@@ -6738,6 +6759,8 @@ def _analysis_fingerprint(project: Project) -> str:
     cfg = project.config
     inputs_cfg = cfg.inputs.model_dump(mode="json")
     inputs_cfg.pop("exclusions", None)  # hashed via inputs/style.md written by _sync_style_document
+    if not include_style:
+        inputs_cfg.pop("style", None)
     video_cfg = cfg.video.model_dump(mode="json")
     for planning_only in _PLANNING_ONLY_VIDEO_FIELDS:
         video_cfg.pop(planning_only, None)
@@ -6798,12 +6821,17 @@ def _analysis_fingerprint(project: Project) -> str:
                 for p in stems.rglob("*"):
                     _collect_if_contained(p)
     style_path: Path | None = None
-    if cfg.inputs.style and _engine_ignores_director_guidance():
+    if cfg.inputs.style:
         with suppress(MVDError, OSError, ValueError):
             style_path = project.path(cfg.inputs.style).resolve()
+    default_style_path = (resolved_root / "inputs" / "style.md").resolve()
     files: dict[str, Any] = {}
     for path in sorted(paths):
         if path.is_symlink() or not path.is_relative_to(resolved_root):
+            continue
+        if not include_style and (
+            (style_path is not None and path == style_path) or path == default_style_path
+        ):
             continue
         try:
             st = path.stat()
@@ -6811,6 +6839,7 @@ def _analysis_fingerprint(project: Project) -> str:
             if (
                 style_path is not None
                 and path == style_path
+                and _engine_ignores_director_guidance()
                 and st.st_size <= _ANALYSIS_HASH_MAX_BYTES
             ):
                 # Analysis reads only the musical portion of style.md (and whether it is still
@@ -6847,7 +6876,7 @@ def _mvdirector_version() -> str:
         return "unknown"
 
 
-def _reusable_analysis(project: Project) -> bool:
+def _reusable_analysis(project: Project, *, ignore_style: bool = False) -> bool:
     """True when ``analysis.json`` was produced from exactly the current inputs and settings."""
     marker = project.root / _ANALYSIS_FINGERPRINT_FILE
     if not marker.is_file() or marker.is_symlink():
@@ -6855,8 +6884,19 @@ def _reusable_analysis(project: Project) -> bool:
     try:
         if project.load_analysis() is None:
             return False
-        stored = json.loads(marker.read_text(encoding="utf-8")).get("fingerprint")
-        return isinstance(stored, str) and stored == _analysis_fingerprint(project)
+        doc = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(doc, Mapping):
+            return False
+        stored = doc.get("fingerprint")
+        if isinstance(stored, str) and stored == _analysis_fingerprint(project):
+            return True
+        if ignore_style:
+            stored_audio = doc.get("audio_fingerprint")
+            if isinstance(stored_audio, str) and stored_audio == _analysis_fingerprint(
+                project, include_style=False
+            ):
+                return True
+        return False
     except (MVDError, OSError, ValueError, AttributeError):
         return False
 
@@ -6865,7 +6905,13 @@ def _record_analysis_fingerprint(project: Project) -> None:
     try:
         atomic_write(
             project.root / _ANALYSIS_FINGERPRINT_FILE,
-            json.dumps({"fingerprint": _analysis_fingerprint(project)}, indent=2),
+            json.dumps(
+                {
+                    "fingerprint": _analysis_fingerprint(project),
+                    "audio_fingerprint": _analysis_fingerprint(project, include_style=False),
+                },
+                indent=2,
+            ),
         )
     except (MVDError, OSError, ValueError) as exc:
         logger.debug("Could not record analysis fingerprint: %s", exc)
@@ -7965,6 +8011,7 @@ def _run_analysis_stage(
     meta: dict[str, Any],
     *,
     apply_tuning: bool,
+    ignore_style_for_reuse: bool = False,
 ) -> Analysis | None:
     """Run (or reuse) ``mvdirector.api.analyze`` on an already-scoped project.
 
@@ -7977,7 +8024,12 @@ def _run_analysis_stage(
     # planning and depends only on the audio, lyrics and audio settings, so a re-plan that
     # changed none of them reuses analysis.json. An explicit tuning request always re-runs.
     analysis_obj: Analysis | None = None
-    if not apply_tuning and _reusable_analysis(scoped):
+    reusable = (
+        _reusable_analysis(scoped, ignore_style=True)
+        if ignore_style_for_reuse
+        else _reusable_analysis(scoped)
+    )
+    if not apply_tuning and reusable:
         logger.info("Inputs unchanged since last analysis; reusing analysis.json")
         _set_live_progress_stage(
             project_id, label="Reusing your earlier audio analysis", completed_items=0
@@ -8092,7 +8144,7 @@ def _run_analysis_stage(
                 "analysis.json",
                 "stem_autopsy_events.json",
                 "blind_gut_profile.json",
-                ".analysis_fingerprint.json",
+                _ANALYSIS_FINGERPRINT_FILE,
             ],
         )
         if analyzed_project is not scoped:
@@ -8161,14 +8213,18 @@ def _run_plan_stages(
 
         # 1. Analyze audio track (& stems or mix chapters) via mvdirector.api.analyze.
         # Phase 2 ("shots") follows Phase 1 ("treatment"), which already analyzed and tuned the
-        # track; reuse the cached analysis when inputs/settings are unchanged so shot planning
-        # does not redundantly re-run DSP and stem analysis.
+        # track; reuse the cached analysis when audio/lyrics/DSP inputs are unchanged (even if
+        # zero-prompt direction or visual notes updated inputs/style.md between phases).
         _raise_if_plan_paused(project_id)
-        analysis_apply_tuning = apply_tuning and not (
-            phase == "shots" and _reusable_analysis(scoped)
-        )
+        reuse_shots_phase = phase == "shots" and _reusable_analysis(scoped, ignore_style=True)
+        analysis_apply_tuning = apply_tuning and not reuse_shots_phase
         analysis_obj = _run_analysis_stage(
-            project_id, scoped, op, meta, apply_tuning=analysis_apply_tuning
+            project_id,
+            scoped,
+            op,
+            meta,
+            apply_tuning=analysis_apply_tuning,
+            ignore_style_for_reuse=reuse_shots_phase,
         )
 
         if analysis_obj is not None:
