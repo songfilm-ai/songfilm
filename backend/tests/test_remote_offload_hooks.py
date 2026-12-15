@@ -270,3 +270,99 @@ def test_analyze_project_for_plan_forwards_remote_transcribe_hook_locally(
     assert res is fake_analysis
     assert captured_kwargs["transcriber"] is not None
     assert transcribe_calls == [tmp_path / "inputs" / "vocals.wav"]
+
+
+@pytest.mark.parametrize(
+    ("phase", "reusable", "expected_apply_tuning"),
+    [
+        ("shots", True, False),
+        ("shots", False, True),
+        ("treatment", True, True),
+        ("full", True, True),
+    ],
+)
+def test_run_plan_stages_reuses_cached_analysis_in_shots_phase(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    reusable: bool,
+    expected_apply_tuning: bool,
+) -> None:
+    from contextlib import contextmanager
+
+    fake_analysis = Analysis(
+        duration=180.0,
+        tempo_bpm=108.0,
+        beats=[0.0, 0.55],
+        bars=[0.0],
+        bar_intensity=[0.6],
+        vocal_windows=[],
+    )
+    fake_proj = SimpleNamespace(
+        root=tmp_path,
+        storage=_StubStorage(),
+        config=SimpleNamespace(
+            mode=ProjectMode.STANDARD,
+            llm=SimpleNamespace(enabled=False),
+            inputs=SimpleNamespace(exclusions=[]),
+            planning=SimpleNamespace(audio_listen="auto", audio_llm=None),
+            music=SimpleNamespace(),
+            video=SimpleNamespace(),
+            mix=SimpleNamespace(),
+        ),
+        load_analysis=lambda: fake_analysis,
+    )
+
+    @contextmanager
+    def _fake_scoped(proj: Any, _op: Any) -> Any:
+        yield proj
+
+    seen_apply_tuning: list[bool] = []
+
+    class _StopAfterAnalysis(RuntimeError):
+        pass
+
+    def _capture_analysis_stage(
+        _pid: str,
+        _scoped: Any,
+        _op: Any,
+        _meta: dict[str, Any],
+        *,
+        apply_tuning: bool,
+    ) -> Analysis:
+        seen_apply_tuning.append(apply_tuning)
+        raise _StopAfterAnalysis()
+
+    monkeypatch.setattr(service, "scoped_project", _fake_scoped)
+    monkeypatch.setattr(service, "_sync_style_document", lambda *a, **kw: None)
+    monkeypatch.setattr(service, "_raise_if_plan_paused", lambda *a, **kw: None)
+    monkeypatch.setattr(service, "_ensure_isolated_vocals_for_lipsync", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        service, "_ensure_transcribed_lyrics_for_vocal_track", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(service, "_reusable_analysis", lambda _p: reusable)
+    monkeypatch.setattr(service, "_run_analysis_stage", _capture_analysis_stage)
+
+    op = extensions.OperationContext(
+        operation="plan",
+        project_id="proj_phase2",
+        ctx=extensions.RequestContext(),
+        demo_mode=False,
+    )
+    meta = {
+        "demo_mode": False,
+        "music_style": "indie rock",
+        "director_guidance": "",
+    }
+    with pytest.raises(_StopAfterAnalysis):
+        service._run_plan_stages(
+            "proj_phase2",
+            fake_proj,  # type: ignore[arg-type]
+            op,
+            meta,
+            apply_tuning=True,
+            effective_style=next(iter(service.VideoStyle)),
+            phase=phase,  # type: ignore[arg-type]
+        )
+
+    assert seen_apply_tuning == [expected_apply_tuning]
