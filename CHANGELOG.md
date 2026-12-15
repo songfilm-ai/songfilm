@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-15
+
+Patch release; requires **`mvdirector>=1.13.1,<2.0`** (raised in #53).
+
+- **Live progress keeps publishing during long renders (#54):** host `ExecutionHook.on_live_progress` now receives snapshots on every shot completion/restart and on ComfyUI state or item changes (throttled to every 2s while running), so cross-process `/progress` no longer freezes at `0/N` or lets its Redis entry expire mid-render. Hook delivery is serialized per project, so snapshots arrive in order and none can land after an operation's clearing `None`.
+- **Phase 2 analysis reuse survives `style.md` edits (#54):** the analysis fingerprint marker also stores an audio-only fingerprint (excluding `inputs/style.md` and `inputs.style`), so `phase="shots"` reuses `analysis.json` when zero-prompt direction rewrote `inputs/style.md` between phases; any audio, stem, lyric, timestamp or DSP change still re-runs analysis. Remote storage now receives the correct `.songfilm_analysis_fingerprint.json` marker (previously `.analysis_fingerprint.json`).
+
 ## [1.5.1] - 2026-12-15
 
 Patch release; still requires **`mvdirector>=1.11.0,<2.0`**.
