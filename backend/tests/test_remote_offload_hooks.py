@@ -464,6 +464,47 @@ def test_analysis_fingerprint_reusable_across_style_md_update_but_invalidated_by
     assert service._reusable_analysis(proj, ignore_style=True) is False
 
 
+def test_analysis_fingerprint_ignores_video_dimensions_but_tracks_fps(tmp_path: Path) -> None:
+    from mvdirector.config import ProjectConfig
+    from mvdirector.project import Project
+
+    proj_dir = tmp_path / "proj_dims"
+    (proj_dir / "inputs").mkdir(parents=True, exist_ok=True)
+    proj = Project(root=proj_dir, config=ProjectConfig(title="Dims Track"))
+    (proj.root / "inputs" / "mix.wav").write_bytes(b"RIFF-audio-bytes")
+    proj.config.inputs.mix = "inputs/mix.wav"
+
+    fake_analysis = Analysis(
+        duration=120.0,
+        tempo_bpm=100.0,
+        beats=[0.0, 0.6],
+        bars=[0.0],
+        bar_intensity=[0.5],
+        vocal_windows=[],
+    )
+    proj.save_analysis(fake_analysis)
+    service._record_analysis_fingerprint(proj)
+
+    # Cloud scoper or user overrides to pixel dimensions never affect audio DSP analysis.
+    proj.config.video.draft_width = 960
+    proj.config.video.draft_height = 544
+    proj.config.video.width = 1920
+    proj.config.video.height = 1080
+    assert service._reusable_analysis(proj) is True
+    assert service._reusable_analysis(proj, ignore_style=True) is True
+
+    # fps feeds the scored cutter's frame snapping, so it MUST still invalidate the cache.
+    original_fps = proj.config.video.fps
+    proj.config.video.fps = original_fps + 6
+    assert service._reusable_analysis(proj, ignore_style=True) is False
+    proj.config.video.fps = original_fps
+    assert service._reusable_analysis(proj, ignore_style=True) is True
+
+    # Changing beats_per_bar MUST still invalidate the cached analysis.
+    proj.config.video.beats_per_bar = 3
+    assert service._reusable_analysis(proj, ignore_style=True) is False
+
+
 def test_live_progress_concurrent_stress_emits_monotonically_without_lock_deadlock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
