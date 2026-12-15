@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-15
+
+Patch release; requires **`mvdirector>=1.14.0,<2.0`** (raised in #56). There are no SongFilm API, schema or project-layout changes.
+
+- **Picks up mvdirector v1.14.0 (#56):**
+  - Vision QC fails shots that miss or reverse an explicit direction beat, such as a static camera on a requested dolly or an opposite action.
+  - 2-4 s single takes are planned with one camera move and one primary action.
+  - Moving lip-sync shots no longer get a frozen-background lock.
+  - Fewer non-eye-level angle false positives.
+  - Planning-only learned rules are kept out of per-shot diffusion prompts.
+
 ## [1.5.2] - 2026-12-15
 
 Patch release; requires **`mvdirector>=1.13.1,<2.0`** (raised in #53).
