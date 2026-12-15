@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.4] - 2026-12-15
+
+Patch release; still requires **`mvdirector>=1.14.0,<2.0`**. There are no SongFilm API, schema or project-layout changes.
+
+- **Analysis cache survives resolution changes (#58):** video pixel dimensions (`width`, `height`, `draft_width`, `draft_height`) no longer feed the analysis fingerprint, so changing draft or final resolution between the treatment and shots phases (for example, by cloud scoping) reuses `analysis.json` instead of re-running about 80 s of audio analysis. Settings analysis does read, such as `fps` and `beats_per_bar`, still invalidate the cache.
+
 ## [1.5.3] - 2026-12-15
 
 Patch release; requires **`mvdirector>=1.14.0,<2.0`** (raised in #56). There are no SongFilm API, schema or project-layout changes.
