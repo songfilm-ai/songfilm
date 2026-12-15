@@ -6734,6 +6734,10 @@ _ANALYSIS_HASH_MAX_BYTES = 1_000_000
 #: Shot-slicing, generation, and assembly toggles under ``video`` that mvdirector does not read
 #: during ``analyze``. Keeping them out of the fingerprint prevents needless audio re-analysis.
 _PLANNING_ONLY_VIDEO_FIELDS = (
+    "width",
+    "height",
+    "draft_width",
+    "draft_height",
     "phrase_dp_slicing",
     "prefer_vocal_onset",
     "broll_min_clip_seconds",
