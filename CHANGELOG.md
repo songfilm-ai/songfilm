@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-16
+
+Patch release; still requires **`mvdirector>=1.14.0,<2.0`** and also runs on mvdirector `v1.16.0`. There are no SongFilm API, schema or project-layout changes.
+
+- **Worker-portable analysis fingerprint (#60):** fingerprint keys use project-relative paths, and large media files hash their size plus 64 KiB samples from the start, middle and end instead of `mtime`, so the same audio pulled by another worker or from object storage reuses `analysis.json`. Existing projects re-analyze once after upgrading because the fingerprint format changed. Planning-only video settings (`cut_mode`, `transition_typing`, `motion_include_lyrics`, `lipsync_min_vocal_fraction`, `auto_generate_end_frames`, `max_clip_seconds`) no longer invalidate the cached analysis.
+- **Derived-set casting resilience (#60):** `prepare_all_casting` no longer skips a derived set whose parent has only panel references (it falls back to the parent's `wide` or first panel), and a derived set whose parent no longer exists is cast as a standalone set instead of being dropped.
+
 ## [1.5.4] - 2026-12-15
 
 Patch release; still requires **`mvdirector>=1.14.0,<2.0`**. There are no SongFilm API, schema or project-layout changes.
