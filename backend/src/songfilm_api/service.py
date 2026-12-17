@@ -6733,7 +6733,7 @@ _ANALYSIS_FINGERPRINT_FILE = ".songfilm_analysis_fingerprint.json"
 _ANALYSIS_HASH_MAX_BYTES = 1_000_000
 #: Shot-slicing, generation, and assembly toggles under ``video`` that mvdirector does not read
 #: during ``analyze``. Keeping them out of the fingerprint prevents needless audio re-analysis.
-_PLANNING_ONLY_VIDEO_FIELDS = (
+_LEGACY_V154_PLANNING_ONLY_VIDEO_FIELDS = (
     "width",
     "height",
     "draft_width",
@@ -6758,6 +6758,10 @@ _PLANNING_ONLY_VIDEO_FIELDS = (
     "assembly_intercut",
     "assembly_intercut_min_intensity",
     "assembly_intercut_anticipation_frames",
+)
+
+_LEGACY_V155_PLANNING_ONLY_VIDEO_FIELDS = (
+    *_LEGACY_V154_PLANNING_ONLY_VIDEO_FIELDS,
     "cut_mode",
     "transition_typing",
     "motion_include_lyrics",
@@ -6766,16 +6770,26 @@ _PLANNING_ONLY_VIDEO_FIELDS = (
     "max_clip_seconds",
 )
 
+_PLANNING_ONLY_VIDEO_FIELDS = (
+    *_LEGACY_V155_PLANNING_ONLY_VIDEO_FIELDS,
+    "multi_take_coverage",
+    "multi_take_max_seconds",
+    "multi_take_burst_threshold_seconds",
+    "multi_take_solo_floor_seconds",
+)
+
+_ANALYSIS_FINGERPRINT_FORMAT = "full_sha256_v1"
 _LARGE_FILE_SAMPLE_BYTES = 65_536
 
 
-def _sampled_file_fingerprint(path: Path, size: int) -> list[Any]:
-    """Return a fast, mtime-independent ``[size, sha256_sample]`` for large media files.
+def _streaming_file_sha256(path: Path) -> str:
+    """Compute full SHA-256 digest of ``path`` using constant streaming memory."""
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
-    Hashes the file size plus 64 KiB windows at start, middle, and end so identical audio
-    downloaded across workers or object-storage pulls always hashes identically without
-    depending on filesystem ``mtime`` or absolute paths.
-    """
+
+def _sampled_file_fingerprint(path: Path, size: int) -> list[Any]:
+    """Legacy v1.5.5 sampled ``[size, sha256_sample]`` fingerprint for transparent migration."""
     h = hashlib.sha256()
     h.update(f"{size}:".encode())
     with path.open("rb") as fh:
@@ -6799,7 +6813,12 @@ def _engine_ignores_director_guidance() -> bool:
     return bool(getattr(mvd_tuning, "ANALYSIS_IGNORES_DIRECTOR_GUIDANCE", False))
 
 
-def _analysis_fingerprint(project: Project, *, include_style: bool = True) -> str:
+def _analysis_fingerprint(
+    project: Project,
+    *,
+    include_style: bool = True,
+    _mode: Literal["full", "legacy_v155", "legacy_v154"] = "full",
+) -> str:
     """Hash everything ``mvdirector.api.analyze`` reads, so an unchanged re-plan can skip it.
 
     Covers every regular file under the inputs folder and each configured input path (skipping
@@ -6819,7 +6838,16 @@ def _analysis_fingerprint(project: Project, *, include_style: bool = True) -> st
     if not include_style:
         inputs_cfg.pop("style", None)
     video_cfg = cfg.video.model_dump(mode="json")
-    for planning_only in _PLANNING_ONLY_VIDEO_FIELDS:
+    planning_only_fields = (
+        _LEGACY_V154_PLANNING_ONLY_VIDEO_FIELDS
+        if _mode == "legacy_v154"
+        else (
+            _LEGACY_V155_PLANNING_ONLY_VIDEO_FIELDS
+            if _mode == "legacy_v155"
+            else _PLANNING_ONLY_VIDEO_FIELDS
+        )
+    )
+    for planning_only in planning_only_fields:
         video_cfg.pop(planning_only, None)
     payload: dict[str, Any] = {
         "mvdirector": _mvdirector_version(),
@@ -6892,7 +6920,9 @@ def _analysis_fingerprint(project: Project, *, include_style: bool = True) -> st
             continue
         try:
             st = path.stat()
-            key = path.relative_to(resolved_root).as_posix()
+            key = (
+                str(path) if _mode == "legacy_v154" else path.relative_to(resolved_root).as_posix()
+            )
             if (
                 style_path is not None
                 and path == style_path
@@ -6915,10 +6945,14 @@ def _analysis_fingerprint(project: Project, *, include_style: bool = True) -> st
                         ).hexdigest(),
                         "prepare_written": mvd_audio_lyrics.input_inferred(path, text),
                     }
+            elif _mode == "full":
+                files[key] = _streaming_file_sha256(path)
             elif st.st_size <= _ANALYSIS_HASH_MAX_BYTES:
                 files[key] = hashlib.sha256(path.read_bytes()).hexdigest()
-            else:
+            elif _mode == "legacy_v155":
                 files[key] = _sampled_file_fingerprint(path, st.st_size)
+            else:
+                files[key] = [st.st_size, st.st_mtime_ns]
         except OSError:
             continue
     payload["files"] = files
@@ -6934,7 +6968,11 @@ def _mvdirector_version() -> str:
 
 
 def _reusable_analysis(project: Project, *, ignore_style: bool = False) -> bool:
-    """True when ``analysis.json`` was produced from exactly the current inputs and settings."""
+    """True when ``analysis.json`` was produced from exactly the current inputs and settings.
+
+    Transparently recognizes and migrates legacy pre-v1.5.5 and v1.5.5 markers onto
+    ``full_sha256_v1`` so existing projects never pay a one-time re-analysis penalty.
+    """
     marker = project.root / _ANALYSIS_FINGERPRINT_FILE
     if not marker.is_file() or marker.is_symlink():
         return False
@@ -6947,24 +6985,45 @@ def _reusable_analysis(project: Project, *, ignore_style: bool = False) -> bool:
         stored = doc.get("fingerprint")
         if isinstance(stored, str) and stored == _analysis_fingerprint(project):
             return True
-        if ignore_style:
-            stored_audio = doc.get("audio_fingerprint")
-            if isinstance(stored_audio, str) and stored_audio == _analysis_fingerprint(
-                project, include_style=False
-            ):
-                return True
+        stored_audio = doc.get("audio_fingerprint")
+        if (
+            ignore_style
+            and isinstance(stored_audio, str)
+            and stored_audio == _analysis_fingerprint(project, include_style=False)
+        ):
+            return True
+        # Legacy fallback applies ONLY to markers written before full_sha256_v1.
+        if doc.get("format") != _ANALYSIS_FINGERPRINT_FORMAT:
+            for legacy_mode in ("legacy_v155", "legacy_v154"):
+                if isinstance(stored, str) and stored == _analysis_fingerprint(
+                    project, _mode=legacy_mode
+                ):
+                    _record_analysis_fingerprint(project)
+                    return True
+                if (
+                    ignore_style
+                    and isinstance(stored_audio, str)
+                    and stored_audio
+                    == _analysis_fingerprint(project, include_style=False, _mode=legacy_mode)
+                ):
+                    # Style changed while audio stayed identical: migrate only audio_fingerprint
+                    # so a later style-sensitive check (ignore_style=False) does not falsely match.
+                    _record_analysis_fingerprint(project, include_style=False)
+                    return True
         return False
-    except (MVDError, OSError, ValueError, AttributeError):
+    except (MVDError, OSError, ValueError, AttributeError, RecursionError):
+        # A corrupt marker (including pathologically nested JSON) means "re-analyze", never a crash.
         return False
 
 
-def _record_analysis_fingerprint(project: Project) -> None:
+def _record_analysis_fingerprint(project: Project, *, include_style: bool = True) -> None:
     try:
         atomic_write(
             project.root / _ANALYSIS_FINGERPRINT_FILE,
             json.dumps(
                 {
-                    "fingerprint": _analysis_fingerprint(project),
+                    "format": _ANALYSIS_FINGERPRINT_FORMAT,
+                    "fingerprint": _analysis_fingerprint(project) if include_style else None,
                     "audio_fingerprint": _analysis_fingerprint(project, include_style=False),
                 },
                 indent=2,
