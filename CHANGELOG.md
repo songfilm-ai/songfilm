@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.6] - 2026-12-16
+
+Patch release; still requires **`mvdirector>=1.14.0,<2.0`** and runs on mvdirector `v1.16.0`. There are no SongFilm API, schema or project-layout changes.
+
+- **Full-file analysis fingerprint (#62):** media files are now fingerprinted with a full streaming SHA-256 (constant memory) instead of size plus three 64 KiB samples, so an in-place edit anywhere in an audio file, even one that keeps the file size, re-runs analysis. Fingerprints stay project-relative and portable across workers and object storage. New markers are stamped `"format": "full_sha256_v1"`, and the multi-take coverage settings are now treated as planning-only.
+- **No re-analysis on upgrade (#62):** a v1.5.4 (absolute-path/mtime) or v1.5.5 (sampled) marker is verified with its original rules and, if it still matches, upgraded in place to `full_sha256_v1`, so existing projects keep their `analysis.json`. Once upgraded, the legacy rules are never used again.
+- **Corrupt-marker hardening (#62):** an unreadable, truncated, wrong-typed or pathologically nested `.analysis_fingerprint.json` is treated as a cache miss (re-analyze) instead of raising.
+
 ## [1.5.5] - 2026-12-16
 
 Patch release; still requires **`mvdirector>=1.14.0,<2.0`** and also runs on mvdirector `v1.16.0`. There are no SongFilm API, schema or project-layout changes.
