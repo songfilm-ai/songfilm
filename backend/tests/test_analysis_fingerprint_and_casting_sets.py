@@ -93,6 +93,50 @@ def test_reusable_analysis_migrates_legacy_v154_and_v155_markers_without_reanaly
         assert service._reusable_analysis(proj) is False
 
 
+def test_reusable_analysis_ignore_style_legacy_migration_does_not_stamp_new_style(
+    tmp_path: Path,
+) -> None:
+    """When only audio_fingerprint matches a legacy marker under ignore_style=True,
+    migration must upgrade audio_fingerprint without falsely validating the changed style."""
+    payload = b"RIFF" + bytes(range(256)) * 6000  # ~1.5 MiB
+    analysis = Analysis(
+        duration=10.0, tempo_bpm=120.0, beats=[], bars=[], bar_intensity=[], vocal_windows=[]
+    )
+    proj = _make_project(tmp_path / "proj_style_changed")
+    (proj.root / "inputs" / "mix.wav").write_bytes(payload)
+    style_path = proj.root / "inputs" / "style.md"
+    style_path.write_text("Genre: indie rock\nTempo: 120 BPM\n", encoding="utf-8")
+    proj.save_analysis(analysis)
+
+    marker_path = proj.root / service._ANALYSIS_FINGERPRINT_FILE
+    marker_path.write_text(
+        json.dumps(
+            {
+                "fingerprint": service._analysis_fingerprint(proj, _mode="legacy_v155"),
+                "audio_fingerprint": service._analysis_fingerprint(
+                    proj, include_style=False, _mode="legacy_v155"
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Mutate style.md while leaving audio untouched.
+    style_path.write_text("Genre: ambient jazz\nTempo: 80 BPM\n", encoding="utf-8")
+
+    # Style-ignoring check reuses audio analysis and migrates only audio_fingerprint.
+    assert service._reusable_analysis(proj, ignore_style=True) is True
+    upgraded = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert upgraded["format"] == service._ANALYSIS_FINGERPRINT_FORMAT
+    assert upgraded["fingerprint"] is None
+    assert upgraded["audio_fingerprint"] == service._analysis_fingerprint(proj, include_style=False)
+
+    # A subsequent style-sensitive check must NOT falsely treat the new style as analyzed.
+    assert service._reusable_analysis(proj, ignore_style=False) is False
+    # Audio-only reuse still succeeds until audio actually changes.
+    assert service._reusable_analysis(proj, ignore_style=True) is True
+
+
 def test_analysis_fingerprint_ignores_planning_only_video_fields(tmp_path: Path) -> None:
     """Planning-only video toggles must not invalidate a cached audio analysis."""
     proj = _make_project(tmp_path / "proj_plan_only")

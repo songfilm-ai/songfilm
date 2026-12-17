@@ -6995,31 +6995,34 @@ def _reusable_analysis(project: Project, *, ignore_style: bool = False) -> bool:
         # Legacy fallback applies ONLY to markers written before full_sha256_v1.
         if doc.get("format") != _ANALYSIS_FINGERPRINT_FORMAT:
             for legacy_mode in ("legacy_v155", "legacy_v154"):
-                matched = (
-                    isinstance(stored, str)
-                    and stored == _analysis_fingerprint(project, _mode=legacy_mode)
-                ) or (
+                if isinstance(stored, str) and stored == _analysis_fingerprint(
+                    project, _mode=legacy_mode
+                ):
+                    _record_analysis_fingerprint(project)
+                    return True
+                if (
                     ignore_style
                     and isinstance(stored_audio, str)
                     and stored_audio
                     == _analysis_fingerprint(project, include_style=False, _mode=legacy_mode)
-                )
-                if matched:
-                    _record_analysis_fingerprint(project)
+                ):
+                    # Style changed while audio stayed identical: migrate only audio_fingerprint
+                    # so a later style-sensitive check (ignore_style=False) does not falsely match.
+                    _record_analysis_fingerprint(project, include_style=False)
                     return True
         return False
     except (MVDError, OSError, ValueError, AttributeError):
         return False
 
 
-def _record_analysis_fingerprint(project: Project) -> None:
+def _record_analysis_fingerprint(project: Project, *, include_style: bool = True) -> None:
     try:
         atomic_write(
             project.root / _ANALYSIS_FINGERPRINT_FILE,
             json.dumps(
                 {
                     "format": _ANALYSIS_FINGERPRINT_FORMAT,
-                    "fingerprint": _analysis_fingerprint(project),
+                    "fingerprint": _analysis_fingerprint(project) if include_style else None,
                     "audio_fingerprint": _analysis_fingerprint(project, include_style=False),
                 },
                 indent=2,
