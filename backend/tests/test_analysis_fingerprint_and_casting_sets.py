@@ -6,11 +6,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 from mvdirector.config import ProjectConfig
-from mvdirector.models import Manifest, SetDesign, VisualBible
+from mvdirector.models import Analysis, Manifest, SetDesign, VisualBible
 from mvdirector.project import Project
 
 from songfilm_api import service
@@ -42,11 +43,54 @@ def test_analysis_fingerprint_stable_across_workspace_paths_and_mtimes(tmp_path:
     fp_b = service._analysis_fingerprint(proj_b)
     assert fp_a == fp_b
 
-    # Mutating middle bytes of the audio file must invalidate the fingerprint.
+    # Mutating a single byte at 25% offset (outside old start/mid/end 64 KiB sample windows)
+    # without changing file size must still invalidate the full streaming SHA-256 fingerprint.
     mutated = bytearray(payload)
-    mutated[len(mutated) // 2] ^= 0xFF
+    mutated[len(mutated) // 4] ^= 0xFF
+    assert len(mutated) == len(payload)
     mix_b.write_bytes(bytes(mutated))
     assert service._analysis_fingerprint(proj_b) != fp_a
+
+
+def test_reusable_analysis_migrates_legacy_v154_and_v155_markers_without_reanalysis(
+    tmp_path: Path,
+) -> None:
+    """Legacy pre-v1.5.5 and v1.5.5 markers pass once, upgrade in place, and catch later edits."""
+    payload = b"RIFF" + bytes(range(256)) * 6000  # ~1.5 MiB
+    analysis = Analysis(
+        duration=10.0, tempo_bpm=120.0, beats=[], bars=[], bar_intensity=[], vocal_windows=[]
+    )
+
+    for legacy_mode in ("legacy_v154", "legacy_v155"):
+        proj = _make_project(tmp_path / f"proj_{legacy_mode}")
+        mix_path = proj.root / "inputs" / "mix.wav"
+        mix_path.write_bytes(payload)
+        proj.save_analysis(analysis)
+
+        marker_path = proj.root / service._ANALYSIS_FINGERPRINT_FILE
+        marker_path.write_text(
+            json.dumps(
+                {
+                    "fingerprint": service._analysis_fingerprint(proj, _mode=legacy_mode),
+                    "audio_fingerprint": service._analysis_fingerprint(
+                        proj, include_style=False, _mode=legacy_mode
+                    ),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Existing project reuses cached analysis without re-analyzing AND migrates marker format.
+        assert service._reusable_analysis(proj) is True
+        upgraded = json.loads(marker_path.read_text(encoding="utf-8"))
+        assert upgraded["format"] == service._ANALYSIS_FINGERPRINT_FORMAT
+        assert upgraded["fingerprint"] == service._analysis_fingerprint(proj)
+
+        # After migration, an in-place same-size edit outside old sampled windows busts the cache.
+        mutated = bytearray(payload)
+        mutated[len(mutated) // 4] ^= 0xFF
+        mix_path.write_bytes(bytes(mutated))
+        assert service._reusable_analysis(proj) is False
 
 
 def test_analysis_fingerprint_ignores_planning_only_video_fields(tmp_path: Path) -> None:
