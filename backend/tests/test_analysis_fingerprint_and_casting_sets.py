@@ -211,3 +211,27 @@ def test_collect_missing_casting_tasks_handles_dangling_parent_and_panel_fallbac
     # Unlocked base is scheduled; its child waits until base is locked.
     assert "Unlocked Base" in by_name
     assert "Derived Waiting" not in by_name
+
+
+def test_reusable_analysis_treats_corrupt_or_hostile_markers_as_cache_miss(tmp_path: Path) -> None:
+    """Malformed markers (wrong types, bad bytes, deeply nested JSON) fall back to re-analysis."""
+    proj = _make_project(tmp_path / "proj_hostile")
+    (proj.root / "inputs" / "mix.wav").write_bytes(b"RIFF" + bytes(range(256)) * 6000)
+    proj.save_analysis(
+        Analysis(
+            duration=10.0, tempo_bpm=120.0, beats=[], bars=[], bar_intensity=[], vocal_windows=[]
+        )
+    )
+    marker_path = proj.root / service._ANALYSIS_FINGERPRINT_FILE
+    hostile = [
+        b"[]",
+        b"null",
+        b'{"format": 5, "fingerprint": 1}',
+        b"\xff\xfe\x00not-json",
+        b'{"fingerprint": "ab',
+        b"[" * 200_000 + b"]" * 200_000,
+    ]
+    for payload in hostile:
+        marker_path.write_bytes(payload)
+        assert service._reusable_analysis(proj) is False
+        assert service._reusable_analysis(proj, ignore_style=True) is False

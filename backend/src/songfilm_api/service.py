@@ -7011,7 +7011,8 @@ def _reusable_analysis(project: Project, *, ignore_style: bool = False) -> bool:
                     _record_analysis_fingerprint(project, include_style=False)
                     return True
         return False
-    except (MVDError, OSError, ValueError, AttributeError):
+    except (MVDError, OSError, ValueError, AttributeError, RecursionError):
+        # A corrupt marker (including pathologically nested JSON) means "re-analyze", never a crash.
         return False
 
 
