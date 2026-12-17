@@ -6758,7 +6758,36 @@ _PLANNING_ONLY_VIDEO_FIELDS = (
     "assembly_intercut",
     "assembly_intercut_min_intensity",
     "assembly_intercut_anticipation_frames",
+    "cut_mode",
+    "transition_typing",
+    "motion_include_lyrics",
+    "lipsync_min_vocal_fraction",
+    "auto_generate_end_frames",
+    "max_clip_seconds",
 )
+
+_LARGE_FILE_SAMPLE_BYTES = 65_536
+
+
+def _sampled_file_fingerprint(path: Path, size: int) -> list[Any]:
+    """Return a fast, mtime-independent ``[size, sha256_sample]`` for large media files.
+
+    Hashes the file size plus 64 KiB windows at start, middle, and end so identical audio
+    downloaded across workers or object-storage pulls always hashes identically without
+    depending on filesystem ``mtime`` or absolute paths.
+    """
+    h = hashlib.sha256()
+    h.update(f"{size}:".encode())
+    with path.open("rb") as fh:
+        h.update(fh.read(_LARGE_FILE_SAMPLE_BYTES))
+        if size > _LARGE_FILE_SAMPLE_BYTES * 2:
+            mid = max(0, (size // 2) - (_LARGE_FILE_SAMPLE_BYTES // 2))
+            fh.seek(mid)
+            h.update(fh.read(_LARGE_FILE_SAMPLE_BYTES))
+        if size > _LARGE_FILE_SAMPLE_BYTES:
+            fh.seek(max(0, size - _LARGE_FILE_SAMPLE_BYTES))
+            h.update(fh.read(_LARGE_FILE_SAMPLE_BYTES))
+    return [size, h.hexdigest()]
 
 
 def _engine_ignores_director_guidance() -> bool:
@@ -6863,7 +6892,7 @@ def _analysis_fingerprint(project: Project, *, include_style: bool = True) -> st
             continue
         try:
             st = path.stat()
-            key = str(path)
+            key = path.relative_to(resolved_root).as_posix()
             if (
                 style_path is not None
                 and path == style_path
@@ -6889,7 +6918,7 @@ def _analysis_fingerprint(project: Project, *, include_style: bool = True) -> st
             elif st.st_size <= _ANALYSIS_HASH_MAX_BYTES:
                 files[key] = hashlib.sha256(path.read_bytes()).hexdigest()
             else:
-                files[key] = [st.st_size, st.st_mtime_ns]
+                files[key] = _sampled_file_fingerprint(path, st.st_size)
         except OSError:
             continue
     payload["files"] = files
@@ -10934,10 +10963,22 @@ def _collect_missing_casting_tasks(
             slug = mvd_plates.plate_slug(scene.name)
             if any(stem.startswith(f"{slug}_candidate_") for stem in existing_plate_stems):
                 continue
+            has_valid_parent = False
             if scene.parent_set:
                 parent = manifest.visual_bible.find_set(scene.parent_set)
-                if parent is None or not parent.plate or not project.path(parent.plate).is_file():
-                    continue
+                if parent is not None:
+                    has_valid_parent = True
+                    parent_ref = parent.plate or (
+                        parent.panels.get("wide") if parent.panels else None
+                    )
+                    if not parent_ref and parent.panels:
+                        parent_ref = next(iter(parent.panels.values()), None)
+                    parent_exists = False
+                    if parent_ref:
+                        with suppress(MVDError, OSError, ValueError):
+                            parent_exists = project.path(parent_ref).is_file()
+                    if not parent_exists:
+                        continue
             seed_idx += 1
             tasks.append(
                 _CastingTask(
@@ -10946,7 +10987,7 @@ def _collect_missing_casting_tasks(
                     seed_offset=seed_idx * 1000,
                     set_name=scene.name,
                     style_ref=resolved_style_ref,
-                    has_parent_set=bool(scene.parent_set),
+                    has_parent_set=has_valid_parent,
                     label=f"Set plate: {scene.name}",
                 )
             )
