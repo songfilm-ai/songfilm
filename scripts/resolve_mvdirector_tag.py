@@ -33,9 +33,7 @@ MAX_EXCLUSIVE: tuple[int, int, int] = (2, 0, 0)
 
 # Strictly ASCII numeric stable release tags (excludes prerelease/dev/post/build suffixes
 # and non-ASCII Unicode digits).
-_STABLE_TAG_RE = re.compile(
-    r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$", re.ASCII
-)
+_STABLE_TAG_RE = re.compile(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$", re.ASCII)
 _PKT_LEN_RE = re.compile(rb"^[0-9a-fA-F]{4}$")
 # SHA-1 (40 hex) or SHA-256 (64 hex) Git object IDs.
 _OID_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$", re.ASCII)
@@ -46,9 +44,7 @@ TRACK_MODES: tuple[str, ...] = ("latest", "release")
 _SHA1_HEX_RE = re.compile(r"^[0-9a-f]{40}$", re.ASCII)
 _ALLOWED_SCHEMES = frozenset({"https", "http", "file", "ssh", "git"})
 _GIT_TIMEOUT_SECONDS = 30
-_MAX_INFO_REFS_BYTES = (
-    16 * 1024 * 1024
-)  # 16 MiB cap against oversized/malicious payloads
+_MAX_INFO_REFS_BYTES = 16 * 1024 * 1024  # 16 MiB cap against oversized/malicious payloads
 
 
 def parse_tag_version(tag: str) -> tuple[int, int, int] | None:
@@ -80,9 +76,7 @@ def select_latest_tag(
     if best is None:
         lo = ".".join(str(x) for x in min_exclusive)
         hi = ".".join(str(x) for x in max_exclusive)
-        raise ValueError(
-            f"No stable mvdirector release tag found matching >{lo} and <{hi}."
-        )
+        raise ValueError(f"No stable mvdirector release tag found matching >{lo} and <{hi}.")
     return best[3]
 
 
@@ -105,9 +99,7 @@ def _extract_tag_from_ref_line(line: str) -> str | None:
     return pair[1].removeprefix(_REF_PREFIX)
 
 
-def select_tag_commit(
-    refs: Iterable[tuple[str, str]], tag: str = LATEST_TAG
-) -> str | None:
+def select_tag_commit(refs: Iterable[tuple[str, str]], tag: str = LATEST_TAG) -> str | None:
     """Return the lowercase 40-char commit SHA ``tag`` points at, or ``None`` if absent.
 
     Prefers the peeled ``refs/tags/<tag>^{}`` entry (an annotated tag's target commit).
@@ -144,9 +136,7 @@ def parse_info_refs_pairs(data: bytes) -> list[tuple[str, str]]:
     if not data:
         raise ValueError("Empty git info/refs payload.")
     if len(data) > _MAX_INFO_REFS_BYTES:
-        raise ValueError(
-            f"git info/refs payload exceeds {_MAX_INFO_REFS_BYTES} byte limit."
-        )
+        raise ValueError(f"git info/refs payload exceeds {_MAX_INFO_REFS_BYTES} byte limit.")
     pairs: list[tuple[str, str]] = []
     pos = 0
     total = len(data)
@@ -175,11 +165,7 @@ def parse_info_refs_pairs(data: bytes) -> list[tuple[str, str]]:
 
 def parse_ls_remote_pairs(output: str) -> list[tuple[str, str]]:
     """Extract ``(oid, refs/tags/...)`` pairs, peeled entries included, from ls-remote stdout."""
-    return [
-        pair
-        for line in output.splitlines()
-        if (pair := _split_ref_line(line)) is not None
-    ]
+    return [pair for line in output.splitlines() if (pair := _split_ref_line(line)) is not None]
 
 
 def parse_ls_remote(output: str) -> list[str]:
@@ -199,14 +185,8 @@ def _has_control_chars(value: str) -> bool:
 def validate_repo_url(repo_url: str) -> str:
     """Validate and normalize a git repository URL."""
     normalized = repo_url.strip().rstrip("/")
-    if (
-        not normalized
-        or _has_control_chars(normalized)
-        or any(ch.isspace() for ch in normalized)
-    ):
-        raise ValueError(
-            "Repository URL must be a non-empty single token without control chars."
-        )
+    if not normalized or _has_control_chars(normalized) or any(ch.isspace() for ch in normalized):
+        raise ValueError("Repository URL must be a non-empty single token without control chars.")
     parsed = urlsplit(normalized)
     if parsed.scheme not in _ALLOWED_SCHEMES:
         allowed = ", ".join(sorted(_ALLOWED_SCHEMES))
@@ -320,9 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     track = str(args.track).strip().lower() or "latest"
     try:
         if track not in TRACK_MODES:
-            raise ValueError(
-                f"Invalid --track {args.track!r}: expected one of {TRACK_MODES}."
-            )
+            raise ValueError(f"Invalid --track {args.track!r}: expected one of {TRACK_MODES}.")
         override = validate_override_spec(args.override)
         if override is not None:
             print(override)
@@ -348,9 +326,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         tags = [
-            ref.removeprefix(_REF_PREFIX)
-            for _, ref in refs
-            if not ref.endswith(_PEELED_SUFFIX)
+            ref.removeprefix(_REF_PREFIX) for _, ref in refs if not ref.endswith(_PEELED_SUFFIX)
         ]
         tag = select_latest_tag(tags)
         print(format_output(tag, repo_url=args.repo, output_format=args.format))
