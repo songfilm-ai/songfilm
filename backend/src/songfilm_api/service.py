@@ -15113,11 +15113,7 @@ def _run_checkpoint_autopilot_job(
         stills_only = uses_stills_only(manifest, project.config)
         hero_approved_ids: list[str] = []
         for shot in hero_shots:
-            if (
-                shot.id not in hero_failed_set
-                and shot.still.status is AssetStatus.PASSED
-                and shot.still.selected is not None
-            ):
+            if shot.id not in hero_failed_set and shot.still.selected is not None:
                 still_approvals[shot.id] = "approved"
                 hero_approved_ids.append(shot.id)
                 if stills_only:
@@ -15144,7 +15140,7 @@ def _run_checkpoint_autopilot_job(
                 sid
                 for sid in (hero_shot_ids or [])
                 if sid not in hero_failed_set
-                and manifest.shot(sid).still.status is AssetStatus.PASSED
+                and manifest.shot(sid).still.selected is not None
                 and manifest.shot(sid).video.status is AssetStatus.PENDING
             ]
             if pending_hero_videos:
@@ -15161,12 +15157,21 @@ def _run_checkpoint_autopilot_job(
         if check_paused_fn():
             return
 
-        detail = assemble_project_video(
-            project_id,
-            force=True,
-            draft=True,
-            chapters=hero_chapters,
+        project_after_hero = open_project(project_id, read_only=True)
+        manifest_after_hero = project_after_hero.load_manifest()
+        has_hero_media = bool(hero_approved_ids and stills_only) or any(
+            manifest_after_hero.shot(sid).video.selected is not None
+            for sid in (hero_shot_ids or [])
         )
+        if has_hero_media:
+            detail = assemble_project_video(
+                project_id,
+                force=True,
+                draft=True,
+                chapters=hero_chapters,
+            )
+        else:
+            detail = build_project_detail(project_id)
         if detail.manifest:
             job.total_shots = len(detail.manifest.shots)
             job.completed_shots = sum(
