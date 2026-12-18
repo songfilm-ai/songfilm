@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.5.7"
+__version__ = "1.5.8"
 
 from songfilm_api.config import Settings, get_settings, set_settings
 from songfilm_api.extensions import (

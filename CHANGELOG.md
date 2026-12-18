@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.8] - 2026-12-18
+
+Autopilot QC and progress patch; now requires **`mvdirector>=1.17.1,<2.0`** and runs on mvdirector `v1.17.1`. There are no SongFilm API, schema or project-layout changes.
+
+### Fixed
+
+- **Wave 2 hero stills are QC-gated (#66):** checkpoint autopilot no longer force-approves `EXHAUSTED` hero stills. It records the real `stills_qc_pass_rate` and `failed_shot_ids`, honors explicit reviewer approvals/rejections, renders hero videos only for QC-passed or approved stills, and pauses at `hero_section` without assembling a blank preview when every hero still fails QC.
+- **Retry ETA and progress bar (#66):** `EtaTracker` drops a stale "less than a minute" estimate when the last remaining shot runs well past normal pace, and `LiveGenerationBar` uses the server's `completed_items` with a per-batch reset, so parallel jobs no longer inflate or rewind the bar.
+
+### Changed
+
+- **mvdirector v1.17.1 floor:** picks up plan-time workflow capability hydration (stationary lip-sync `supports_camera_motion: false` from `.bindings.json`), stationary lip-sync motion and framing variety, narrative and continuity fidelity fixes, and cached SyncNet visual features for faster CPU video QC.
+
 ## [1.5.7] - 2026-12-17
 
 Dependency release; now requires **`mvdirector>=1.17.0,<2.0`** and runs on mvdirector `v1.17.0`. There are no SongFilm API, schema or project-layout changes.
