@@ -186,7 +186,7 @@ stateDiagram-v2
     inputs --> inputs: POST /inputs, /inputs/stems, /inputs/polish,\n/prepare, /tune, /inputs/sample, /brief
     inputs --> prompts_review: POST /plan (mvd_api.analyze + mvd_api.plan)
 
-    prompts_review --> prompts_review: PUT /prompts, PATCH /bible,\nGET /assets/lint, GET /cost-estimate
+    prompts_review --> prompts_review: PUT /prompts, PATCH /bible,\nGET /assets/lint
     prompts_review --> stills_review: POST /prompts/approve
 
     stills_review --> stills_review: References / Band Photo / Plates / Props\nPOST /stills/generate, /draft-grid, /stills/{shot_id}/review
@@ -207,7 +207,7 @@ stateDiagram-v2
   - `generate_project_stills` requires `prompts_approved == True`.
   - `approve_video_prompts` requires all stills approved; `generate_project_videos` requires `video_prompts_approved == True`.
   - `assemble_project_video(force=False)` requires all video clips approved and calls `mvd_api.approve(...)` beforehand so `mvdirector`'s internal `review.is_ready(shot)` passes cleanly.
-- **Pre-spend lint & cost comparison**: `GET /api/projects/{id}/assets/lint` exposes `mvdirector.api.lint_assets` findings (`CoverageLintCard.tsx` with one-click Hero Prop creation), and `GET /api/projects/{id}/cost-estimate` combines `mvdirector.api.attempt_stats` with studio USD pricing rates (`CostComparisonCard.tsx`).
+- **Asset coverage lint**: `GET /api/projects/{id}/assets/lint` exposes `mvdirector.api.lint_assets` findings (`CoverageLintCard.tsx` with one-click Hero Prop creation). Pricing and billing UI/endpoints live outside open-source SongFilm (injectable via `StudioSlots.stageSummary` and `extra_routers`).
 - **Opening-hook priority**: Shots within `planning.opening_seconds` (`shot.is_opening == True`) get extra retry budget, optional QC threshold margin, an `Opening` badge, and sort first in the review queue (`frontend/src/lib/reviewQueue.ts`).
 
 ---

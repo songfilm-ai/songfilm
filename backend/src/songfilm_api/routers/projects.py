@@ -59,7 +59,6 @@ from songfilm_api.schemas import (
     CleanupPlanOut,
     ComfyWiringReportOut,
     CommitBandMembersRequest,
-    CostEstimateOut,
     CreateProjectRequest,
     DetectBandMembersResponse,
     EditPlateRequest,
@@ -986,11 +985,6 @@ def lint_assets(
         min_shots=min_shots,
         min_sections=min_sections,
     )
-
-
-@router.get("/{project_id}/cost-estimate", response_model=CostEstimateOut)
-def get_cost_estimate(project_id: str) -> CostEstimateOut:
-    return service.get_project_cost_estimate(project_id)
 
 
 @router.post(

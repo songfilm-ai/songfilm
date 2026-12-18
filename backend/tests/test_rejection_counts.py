@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Tests for total_rejections in cost estimates and durable per-shot rejection_count."""
+"""Tests for durable per-shot rejection_count persistence in the manifest."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from songfilm_api import service
 
 
-def test_cost_estimate_and_manifest_expose_rejection_counts(client: TestClient) -> None:
+def test_manifest_exposes_rejection_counts(client: TestClient) -> None:
     created = client.post(
         "/api/projects", json={"title": "Rejection Count Test", "demo_mode": True}
     )
@@ -30,10 +30,6 @@ def test_cost_estimate_and_manifest_expose_rejection_counts(client: TestClient) 
     shots = proj_res.json()["manifest"]["shots"]
     assert shots[0]["rejection_count"] == 2
     assert shots[1]["rejection_count"] == 1
-
-    cost_res = client.get(f"/api/projects/{pid}/cost-estimate")
-    assert cost_res.status_code == 200
-    assert cost_res.json()["total_rejections"] == 3
 
 
 def test_real_still_reject_increments_and_persists_across_regeneration(
@@ -58,7 +54,3 @@ def test_real_still_reject_increments_and_persists_across_regeneration(
     assert rej.status_code == 200, rej.text
     shot_after = next(s for s in rej.json()["manifest"]["shots"] if s["id"] == shot_id)
     assert shot_after["rejection_count"] == 1
-
-    cost_res = client.get(f"/api/projects/{pid}/cost-estimate")
-    assert cost_res.status_code == 200
-    assert cost_res.json()["total_rejections"] == 1

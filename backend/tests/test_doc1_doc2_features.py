@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import io
 import json
-import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -26,7 +25,6 @@ from mvdirector.models import (
     Manifest,
     QCReport,
     RetryStrategy,
-    ReviewDecision,
 )
 from PIL import Image
 
@@ -399,136 +397,36 @@ def test_f9_opening_settings_serialization_and_review_reason(client: TestClient)
 
 
 # ---------------------------------------------------------------------------
-# F10: Studio pricing settings & /cost-estimate
+# F10: Open-source SongFilm does not store or expose pricing
 # ---------------------------------------------------------------------------
 
 
-def test_f10_pricing_settings_and_cost_estimate(client: TestClient) -> None:
-    # Unconfigured by default.
+def test_f10_no_pricing_fields_or_cost_estimate_endpoint(client: TestClient) -> None:
     initial = client.get("/api/settings").json()
-    assert initial["still_price_usd"] is None
-    assert initial["video_price_per_second_usd"] is None
+    assert "still_price_usd" not in initial
+    assert "video_price_per_second_usd" not in initial
 
-    # Reject invalid prices (negative, boolean, and extreme overflow values).
-    for bad in (
-        {"still_price_usd": -0.01},
-        {"still_price_usd": True},
-        {"still_price_usd": 10_001.0},
-        {"still_price_usd": 1e308},
-        {"video_price_per_second_usd": -1.0},
-        {"video_price_per_second_usd": False},
-        {"video_price_per_second_usd": 10_001.0},
-    ):
-        assert client.patch("/api/settings", json=bad).status_code == 422
+    # Unknown pricing fields are rejected on settings updates.
+    for payload in ({"still_price_usd": 0.05}, {"video_price_per_second_usd": 0.10}):
+        assert client.patch("/api/settings", json=payload).status_code == 422
 
-    # Non-standard JSON NaN/Infinity must return HTTP 422 rather than crashing with 500.
-    for raw_payload in (b'{"still_price_usd": NaN}', b'{"still_price_usd": Infinity}'):
-        nan_resp = client.patch(
-            "/api/settings",
-            content=raw_payload,
-            headers={"Content-Type": "application/json"},
-        )
-        assert nan_resp.status_code == 422
+    # Legacy studio_settings.json files containing old pricing keys still load cleanly.
+    from songfilm_api import studio_settings
 
-    detail = _create_planned_demo_project(client, "Cost Estimate Test", approve_prompts=True)
+    settings_path = studio_settings._settings_path()
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(
+        json.dumps({"still_price_usd": 0.05, "video_price_per_second_usd": 0.10}),
+        encoding="utf-8",
+    )
+    reloaded = client.get("/api/settings")
+    assert reloaded.status_code == 200
+    assert "still_price_usd" not in reloaded.json()
+
+    # The /cost-estimate endpoint is not exposed in open-source SongFilm.
+    detail = _create_planned_demo_project(client, "No Pricing Endpoint Test", approve_prompts=True)
     pid = detail["id"]
-
-    # Cost estimate when unconfigured returns pricing_configured=False and zero USD.
-    unconf = client.get(f"/api/projects/{pid}/cost-estimate")
-    assert unconf.status_code == 200, unconf.text
-    unconf_body = unconf.json()
-    assert unconf_body["pricing_configured"] is False
-    assert unconf_body["base_usd"] == 0.0
-    assert unconf_body["expected_usd"] == 0.0
-    assert unconf_body["p90_usd"] == 0.0
-
-    # Configure studio pricing.
-    priced = client.patch(
-        "/api/settings",
-        json={"still_price_usd": 0.05, "video_price_per_second_usd": 0.10},
-    )
-    assert priced.status_code == 200
-    assert priced.json()["still_price_usd"] == 0.05
-    assert priced.json()["video_price_per_second_usd"] == 0.10
-
-    # < 20 settled takes uses default retry_overhead=1.35 and p90_multiplier=1.75.
-    est_default = client.get(f"/api/projects/{pid}/cost-estimate").json()
-    assert est_default["pricing_configured"] is True
-    assert est_default["retry_overhead_source"] == "default"
-    assert est_default["retry_overhead"] == 1.35
-    assert est_default["p90_multiplier"] == 1.75
-    assert est_default["settled_count"] == 0
-    assert est_default["shot_count"] == len(detail["manifest"]["shots"])
-    assert est_default["expected_usd"] == round(est_default["base_usd"] * 1.35, 4)
-    assert est_default["p90_usd"] == round(est_default["base_usd"] * 1.75, 4)
-    assert est_default["remaining_base_usd"] == est_default["base_usd"]
-
-    # Populate >= 20 settled assets across shots to switch to project history overhead.
-    project = service.open_project(pid)
-    with project.edit_manifest() as manifest:
-        # Ensure at least 10 shots * 2 assets (still + video) = 20 settled assets.
-        base_shots = list(manifest.shots)
-        while len(manifest.shots) < 12:
-            cloned = base_shots[len(manifest.shots) % len(base_shots)].model_copy(deep=True)
-            idx = len(manifest.shots) + 1
-            cloned.id = f"shot_{idx:03d}"
-            cloned.index = idx - 1
-            cloned.start = float(idx - 1) * 2.0
-            cloned.end = cloned.start + 2.0
-            manifest.shots.append(cloned)
-        for idx, shot in enumerate(manifest.shots[:12]):
-            shot.still.status = AssetStatus.PASSED
-            shot.still.attempts = [
-                Attempt(
-                    number=1,
-                    strategy=RetryStrategy.INITIAL,
-                    seed=100 + idx,
-                    prompt="p",
-                    qc=QCReport(passed=False, score=0.4),
-                ),
-                Attempt(
-                    number=2,
-                    strategy=RetryStrategy.NEW_SEED,
-                    seed=200 + idx,
-                    prompt="p",
-                    qc=QCReport(passed=True, score=0.9),
-                ),
-            ]
-            shot.still.selected_attempt = 2
-            shot.video.status = AssetStatus.PASSED
-            shot.video.attempts = [
-                Attempt(
-                    number=1,
-                    strategy=RetryStrategy.INITIAL,
-                    seed=300 + idx,
-                    prompt="m",
-                    qc=QCReport(passed=True, score=0.9),
-                )
-            ]
-            shot.video.selected_attempt = 1
-            if idx < 2:
-                shot.review.decision = ReviewDecision.REJECTED
-
-    est_hist = client.get(f"/api/projects/{pid}/cost-estimate").json()
-    expected_stats = mvd_api.attempt_stats(project.load_manifest())
-    assert est_hist["settled_count"] >= 20
-    assert est_hist["retry_overhead_source"] == "project"
-    assert math.isclose(
-        est_hist["mean_attempts_per_passed"],
-        round(expected_stats.mean_attempts_per_passed, 4),
-    )
-    assert est_hist["retry_overhead"] > 1.0
-    assert est_hist["p90_multiplier"] >= est_hist["retry_overhead"]
-
-    # Clearing pricing via null disables cost estimates again.
-    cleared = client.patch(
-        "/api/settings",
-        json={"still_price_usd": None, "video_price_per_second_usd": None},
-    )
-    assert cleared.status_code == 200
-    assert cleared.json()["still_price_usd"] is None
-    assert cleared.json()["video_price_per_second_usd"] is None
-    assert client.get(f"/api/projects/{pid}/cost-estimate").json()["pricing_configured"] is False
+    assert client.get(f"/api/projects/{pid}/cost-estimate").status_code == 404
 
 
 # ---------------------------------------------------------------------------

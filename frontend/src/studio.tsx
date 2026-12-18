@@ -26,6 +26,8 @@ export interface StudioSlots {
   topBanner?: React.ReactNode;
   /** Rendered above the active stage when a project is open (e.g. live GPU queue status / cancel). */
   projectBanner?: (project: ProjectDetail) => React.ReactNode;
+  /** Optional stage-level summary card (e.g. external cost/credits breakdown in an enterprise shell). */
+  stageSummary?: (project: ProjectDetail, step: StudioStep) => React.ReactNode;
 }
 
 export interface ProjectSubscriptionCallbacks {

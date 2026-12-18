@@ -1854,9 +1854,6 @@ class StudioSettingsOut(BaseModel):
     audio_llm_base_url: str | None = None
     audio_llm_stream: bool = False
 
-    still_price_usd: float | None = None
-    video_price_per_second_usd: float | None = None
-
 
 class UpdateStudioSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -1885,11 +1882,6 @@ class UpdateStudioSettingsRequest(BaseModel):
     audio_llm_base_url: str | None = Field(default=None, max_length=500)
     audio_llm_stream: bool | None = None
 
-    still_price_usd: float | None = Field(default=None, ge=0.0, le=10_000.0, allow_inf_nan=False)
-    video_price_per_second_usd: float | None = Field(
-        default=None, ge=0.0, le=10_000.0, allow_inf_nan=False
-    )
-
     @field_validator("llm_provider", mode="after")
     @classmethod
     def _validate_primary_llm(cls, value: str | None) -> str | None:
@@ -1899,11 +1891,6 @@ class UpdateStudioSettingsRequest(BaseModel):
     @classmethod
     def _validate_aux_llm(cls, value: str | None) -> str | None:
         return _validate_registered_llm_provider(value, allow_empty=True)
-
-    @field_validator("still_price_usd", "video_price_per_second_usd", mode="before")
-    @classmethod
-    def _no_bool_prices(cls, value: Any, info: ValidationInfo) -> Any:
-        return _reject_bool_for_number(value, info)
 
     @model_validator(mode="after")
     def _reject_unknown_extra_fields(self) -> UpdateStudioSettingsRequest:
@@ -1980,30 +1967,6 @@ class UpdateStudioSettingsRequest(BaseModel):
             elif not isinstance(val, str) or len(val) > 500:
                 raise ValueError(f"{key} must be a string of at most 500 characters.")
         return self
-
-
-class CostEstimateOut(BaseModel):
-    pricing_configured: bool = False
-    still_price_usd: float | None = None
-    video_price_per_second_usd: float | None = None
-    base_usd: float = 0.0
-    expected_usd: float = 0.0
-    p90_usd: float = 0.0
-    remaining_base_usd: float = 0.0
-    remaining_expected_usd: float = 0.0
-    remaining_p90_usd: float = 0.0
-    retry_overhead: float = 1.35
-    p90_multiplier: float = 1.75
-    settled_count: int = 0
-    retry_overhead_source: Literal["project", "default"] = "default"
-    shot_count: int = 0
-    total_video_seconds: float = 0.0
-    pending_stills: int = 0
-    pending_videos: int = 0
-    pending_video_seconds: float = 0.0
-    mean_attempts_per_passed: float = 0.0
-    human_reject_rate: float = 0.0
-    total_rejections: int = 0
 
 
 class TestLlmRequest(StrictSchema):

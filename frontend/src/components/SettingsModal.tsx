@@ -275,8 +275,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [studioAudioLlmModel, setStudioAudioLlmModel] = useState("");
   const [studioAudioLlmBaseUrl, setStudioAudioLlmBaseUrl] = useState("");
   const [studioAudioLlmStream, setStudioAudioLlmStream] = useState(false);
-  const [studioStillPriceUsd, setStudioStillPriceUsd] = useState("");
-  const [studioVideoPricePerSecUsd, setStudioVideoPricePerSecUsd] = useState("");
 
   // Per-project engine & pipeline state
   const [draftDemoMode, setDraftDemoMode] = useState(true);
@@ -408,10 +406,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setStudioAudioLlmModel(data.audio_llm_model ?? "");
     setStudioAudioLlmBaseUrl(data.audio_llm_base_url ?? "");
     setStudioAudioLlmStream(Boolean(data.audio_llm_stream));
-    setStudioStillPriceUsd(data.still_price_usd != null ? String(data.still_price_usd) : "");
-    setStudioVideoPricePerSecUsd(
-      data.video_price_per_second_usd != null ? String(data.video_price_per_second_usd) : ""
-    );
   };
 
   const hydrateProjectDraft = (proj: ProjectDetail) => {
@@ -677,20 +671,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           }
         : {}),
     };
-
-    const parsedStillPrice = parseOptionalNumber(studioStillPriceUsd, "Cost per still (USD)");
-    if (parsedStillPrice !== null && parsedStillPrice < 0) {
-      throw new Error("Cost per still (USD) must be >= 0.");
-    }
-    const parsedVideoPrice = parseOptionalNumber(
-      studioVideoPricePerSecUsd,
-      "Cost per video second (USD)"
-    );
-    if (parsedVideoPrice !== null && parsedVideoPrice < 0) {
-      throw new Error("Cost per video second (USD) must be >= 0.");
-    }
-    payload.still_price_usd = parsedStillPrice;
-    payload.video_price_per_second_usd = parsedVideoPrice;
 
     return payload;
   };
@@ -1790,44 +1770,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </div>
                 ))}
-
-                <div className="p-3.5 rounded-xl bg-[#161412] border border-[#2E2B26] space-y-2.5">
-                  <div className="text-[10px] uppercase tracking-wider text-[#2DD4BF] font-semibold">
-                    Generation Pricing (Optional Cost Estimates)
-                  </div>
-                  <p className="text-[11px] text-[#A8A095]">
-                    Optional unit pricing for first-pass vs. retry-adjusted cost comparisons in the
-                    studio review desk. Leave blank to hide cost cards.
-                  </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <label className="space-y-1">
-                      <span className="text-[11px] text-[#A8A095]">Cost per Still (USD)</span>
-                      <input
-                        type="number"
-                        step="0.001"
-                        min="0"
-                        placeholder="unset (e.g. 0.02)"
-                        value={studioStillPriceUsd}
-                        onChange={(e) => setStudioStillPriceUsd(e.target.value)}
-                        className="w-full px-2.5 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-lg text-xs text-[#F4EFE6] font-mono"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[11px] text-[#A8A095]">
-                        Cost per Video Second (USD)
-                      </span>
-                      <input
-                        type="number"
-                        step="0.001"
-                        min="0"
-                        placeholder="unset (e.g. 0.05)"
-                        value={studioVideoPricePerSecUsd}
-                        onChange={(e) => setStudioVideoPricePerSecUsd(e.target.value)}
-                        className="w-full px-2.5 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-lg text-xs text-[#F4EFE6] font-mono"
-                      />
-                    </label>
-                  </div>
-                </div>
 
                 {renderDiagnosticsPanel()}
               </>

@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import math
 import os
 import re
 import socket
@@ -216,8 +215,6 @@ _CORE_STUDIO_FIELDS = frozenset(
         "audio_llm_model",
         "audio_llm_base_url",
         "audio_llm_stream",
-        "still_price_usd",
-        "video_price_per_second_usd",
     }
 )
 
@@ -244,8 +241,6 @@ class StudioSettings:
     audio_llm_model: str | None = None
     audio_llm_base_url: str | None = None
     audio_llm_stream: bool = False
-    still_price_usd: float | None = None
-    video_price_per_second_usd: float | None = None
 
     def get_config(self, provider_id: str, key: str, default: Any = None) -> Any:
         return self.provider_configs.get(provider_id, {}).get(key, default)
@@ -337,8 +332,6 @@ class StudioSettings:
             "audio_llm_model": self.audio_llm_model,
             "audio_llm_base_url": self.audio_llm_base_url,
             "audio_llm_stream": self.audio_llm_stream,
-            "still_price_usd": self.still_price_usd,
-            "video_price_per_second_usd": self.video_price_per_second_usd,
         }
 
 
@@ -369,9 +362,6 @@ def validate_llm_model_name(raw: str, field_name: str = "llm_model") -> str:
     return _reject_control_chars(raw, field_name).strip()
 
 
-MAX_PRICE_USD = 10_000.0
-
-
 def validate_optional_transcription_model(value: str | None) -> str | None:
     """Validate an optional transcription model against registered transcription providers."""
     if value is None:
@@ -391,24 +381,6 @@ def validate_optional_transcription_model(value: str | None) -> str | None:
 
 # Backwards-compatible alias.
 validate_optional_whisper_model = validate_optional_transcription_model
-
-
-def validate_optional_price_usd(value: Any, field_name: str) -> float | None:
-    """Validate an optional non-negative finite USD price (rejecting booleans and huge values)."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"{field_name} must be a non-negative number.",
-        )
-    numeric = float(value)
-    if not math.isfinite(numeric) or numeric < 0.0 or numeric > MAX_PRICE_USD:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"{field_name} must be a finite number between 0 and {MAX_PRICE_USD:g}.",
-        )
-    return numeric
 
 
 def validate_header_name(name: str) -> str:
@@ -573,13 +545,6 @@ def _from_dict(raw: dict[str, Any]) -> StudioSettings:
         else "auto"
     )
 
-    def _opt_price(key: str) -> float | None:
-        val = raw.get(key)
-        if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
-            return None
-        numeric = float(val)
-        return numeric if math.isfinite(numeric) and 0.0 <= numeric <= MAX_PRICE_USD else None
-
     def _opt_max_tokens(key: str) -> int | None:
         val = raw.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and 256 <= val <= 200000:
@@ -657,8 +622,6 @@ def _from_dict(raw: dict[str, Any]) -> StudioSettings:
         audio_llm_model=_opt_str("audio_llm_model"),
         audio_llm_base_url=_opt_str("audio_llm_base_url"),
         audio_llm_stream=bool(raw.get("audio_llm_stream", False)),
-        still_price_usd=_opt_price("still_price_usd"),
-        video_price_per_second_usd=_opt_price("video_price_per_second_usd"),
     )
 
 

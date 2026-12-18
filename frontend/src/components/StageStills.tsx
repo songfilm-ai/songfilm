@@ -37,7 +37,7 @@ import {
   type Shot,
 } from "../types";
 import { BandPhotoModal } from "./BandPhotoModal";
-import { CostComparisonCard } from "./CostComparisonCard";
+import { useStudioConfig } from "../studio";
 import { CoverageLintCard } from "./CoverageLintCard";
 import { MentionTextarea } from "./MentionTextarea";
 import { QCBadges, RunEventsDrawer } from "./QCBadges";
@@ -88,6 +88,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
   onUpdated,
   onAskCoDirector,
 }) => {
+  const { slots } = useStudioConfig();
   const manifest = project.manifest;
   const [showRefsDrawer, setShowRefsDrawer] = useState(false);
   const [skipPreflight, setSkipPreflight] = useState(true);
@@ -589,11 +590,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
         disabled={generatingStills}
       />
 
-      <CostComparisonCard
-        projectId={project.id}
-        dependencyKey={`${project.updated_at}:${project.stage}:stills`}
-        compact
-      />
+      {slots.stageSummary?.(project, "stills")}
 
       <RunEventsDrawer events={project.last_events} />
 

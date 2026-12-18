@@ -47,7 +47,7 @@ import { ExclusionsInput } from "./ExclusionsInput";
 import { MentionTextarea } from "./MentionTextarea";
 import { PlanningProgress } from "./PlanningProgress";
 import { ShotCastPicker } from "./ShotCastPicker";
-import { CostComparisonCard } from "./CostComparisonCard";
+import { useStudioConfig } from "../studio";
 import { isOpeningShot } from "../lib/reviewQueue";
 import { applyOutfitFrom, outfitUsage, showsCharacter } from "../lib/wardrobePlan";
 import { friendlyName, shotLabel } from "../lib/friendlyLabels";
@@ -107,6 +107,7 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
   onUpdated,
   onAskCoDirector,
 }) => {
+  const { slots } = useStudioConfig();
   const manifest = project.manifest;
   const analysis = project.analysis;
   const isMix = project.mode === "mix";
@@ -607,11 +608,7 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
         </div>
       )}
 
-      <CostComparisonCard
-        projectId={project.id}
-        dependencyKey={`${project.updated_at}:${project.stage}`}
-        compact
-      />
+      {slots.stageSummary?.(project, "prompts")}
 
       {/* 1-Page Director's Treatment Card */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">

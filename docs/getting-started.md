@@ -292,8 +292,7 @@ Open **Settings → Studio & Keys** in SongFilm:
    - **Comfy.org API Key** *(optional)*: Set this if your ComfyUI workflows invoke paid ComfyUI Cloud / Partner API nodes.
 2. **Primary LLM & API Keys**:
    - Choose `Anthropic (Claude)`, `OpenAI`, `Google Gemini`, or `OpenAI-Compatible`, pick a model (e.g., `claude-sonnet-4-20250514`, `gpt-4o`, `gemini-2.5-flash`), and paste your API key.
-   - *(Optional, recommended for speed & cost)* Configure a **Split Vision QC LLM** (e.g., `gemini-2.5-flash` for fast, low-cost Vision QC while Claude/GPT handles creative planning) and **Audio Listen** (`auto` reuses an audio-capable Gemini model to actually listen to your MP3 before planning).
-   - *(Optional)* Enter your estimated **Still Price (USD)** and **Video Price / sec (USD)** to enable pre-spend first-pass vs. rejection-adjusted cost cards.
+   - *(Optional)* Configure a **Split Vision QC LLM** (e.g., `gemini-2.5-flash` for Vision QC while Claude/GPT handles creative planning) and **Audio Listen** (`auto` reuses an audio-capable Gemini model to actually listen to your MP3 before planning).
 3. Click **Test Connection** and **Save Studio Settings**.
 
 Secrets saved in the UI are stored atomically in `<SONGFILM_DATA_DIR>/studio_settings.json` with `0600` (owner-only) permissions on POSIX systems, are never returned over HTTP (only `has_*` booleans), and are never written into `project.yaml`.

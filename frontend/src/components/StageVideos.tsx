@@ -22,7 +22,7 @@ import { mergeField } from "../lib/mergeDraft";
 import { isOpeningShot } from "../lib/reviewQueue";
 import { resolveShotLyrics } from "../lib/shotLyrics";
 import { getActiveAttempt, type Manifest, type ProjectDetail, type Shot } from "../types";
-import { CostComparisonCard } from "./CostComparisonCard";
+import { useStudioConfig } from "../studio";
 import { QCBadges, RunEventsDrawer } from "./QCBadges";
 
 interface StageVideosProps {
@@ -44,6 +44,7 @@ export const StageVideos: React.FC<StageVideosProps> = ({
   onUpdated,
   onAskCoDirector,
 }) => {
+  const { slots } = useStudioConfig();
   const manifest = project.manifest;
   const serverMotionRef = useRef<Record<string, string>>(motionPromptMap(manifest));
   const [motionPrompts, setMotionPrompts] = useState<Record<string, string>>(
@@ -417,11 +418,7 @@ export const StageVideos: React.FC<StageVideosProps> = ({
         </div>
       )}
 
-      <CostComparisonCard
-        projectId={project.id}
-        dependencyKey={`${project.updated_at}:${project.stage}:videos`}
-        compact
-      />
+      {slots.stageSummary?.(project, "videos")}
 
       <RunEventsDrawer events={project.last_events} />
 

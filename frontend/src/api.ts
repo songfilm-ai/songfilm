@@ -32,7 +32,6 @@ import type {
   CleanupPlan,
   ComfyWiringReport,
   ContinuityMode,
-  CostEstimate,
   DetectBandMembersResponse,
   DraftGridLayout,
   DraftGridMode,
@@ -1004,12 +1003,6 @@ export const api = {
     const qs = query.toString();
     return request<AssetsLintResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/assets/lint${qs ? `?${qs}` : ""}`
-    );
-  },
-
-  fetchCostEstimate(projectId: string): Promise<CostEstimate> {
-    return request<CostEstimate>(
-      `/api/projects/${encodeURIComponent(projectId)}/cost-estimate`
     );
   },
 
