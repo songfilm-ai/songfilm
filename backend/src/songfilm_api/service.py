@@ -15095,23 +15095,29 @@ def _run_checkpoint_autopilot_job(
         project = open_project(project_id, read_only=False)
         manifest = project.load_manifest()
         hero_set = set(hero_shot_ids or [])
-        hero_exhausted = [
-            s.id
-            for s in manifest.shots
-            if s.id in hero_set
-            and s.still.status is AssetStatus.EXHAUSTED
-            and s.still.selected is not None
-        ]
-        if hero_exhausted:
-            mvd_api.approve(project, hero_exhausted, still=True)
-            manifest = project.load_manifest()
-
         still_approvals = dict(meta["still_approvals"])
         video_approvals = dict(meta["video_approvals"])
+        hero_shots = [s for s in manifest.shots if s.id in hero_set]
+        hero_failed_ids = [s.id for s in hero_shots if not _still_passed_qc(s, still_approvals)]
+        hero_failed_set = set(hero_failed_ids)
+        hero_qc_pass_rate = (
+            round((len(hero_shots) - len(hero_failed_ids)) / len(hero_shots), 4)
+            if hero_shots
+            else 1.0
+        )
+        job.qc_pass_rate = hero_qc_pass_rate
+        job.stills_qc_pass_rate = hero_qc_pass_rate
+        job.failed_shot_ids = hero_failed_ids
+        save_fn()
+
         stills_only = uses_stills_only(manifest, project.config)
         hero_approved_ids: list[str] = []
-        for shot in manifest.shots:
-            if shot.id in hero_set and shot.still.selected is not None:
+        for shot in hero_shots:
+            if (
+                shot.id not in hero_failed_set
+                and shot.still.status is AssetStatus.PASSED
+                and shot.still.selected is not None
+            ):
                 still_approvals[shot.id] = "approved"
                 hero_approved_ids.append(shot.id)
                 if stills_only:
@@ -15137,7 +15143,9 @@ def _run_checkpoint_autopilot_job(
             pending_hero_videos = [
                 sid
                 for sid in (hero_shot_ids or [])
-                if manifest.shot(sid).video.status is AssetStatus.PENDING
+                if sid not in hero_failed_set
+                and manifest.shot(sid).still.status is AssetStatus.PASSED
+                and manifest.shot(sid).video.status is AssetStatus.PENDING
             ]
             if pending_hero_videos:
                 video_kwargs: dict[str, Any] = {

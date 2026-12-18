@@ -45,12 +45,14 @@ export const LiveGenerationBar: React.FC<LiveGenerationBarProps> = ({
   // under the server's count, in case it lags.
   const seenShotsRef = useRef<string[]>([]);
   const maxPercentRef = useRef(0);
+  const batchKeyRef = useRef<string | null>(null);
   // Time-left estimate from recent pace; see lib/etaEstimate.ts.
   const etaRef = useRef(new EtaTracker());
 
   useEffect(() => {
     seenShotsRef.current = [];
     maxPercentRef.current = 0;
+    batchKeyRef.current = null;
     etaRef.current.reset();
     if (!active) {
       setProgress(null);
@@ -83,11 +85,19 @@ export const LiveGenerationBar: React.FC<LiveGenerationBarProps> = ({
           );
         }
         if (latest.active) {
+          const nextBatchKey = `${latest.operation ?? ""}:${latest.total_items ?? 0}`;
+          if (batchKeyRef.current !== null && batchKeyRef.current !== nextBatchKey) {
+            seenShotsRef.current = shot ? [shot] : [];
+            maxPercentRef.current = 0;
+            etaRef.current.reset();
+          }
+          batchKeyRef.current = nextBatchKey;
+          const authoritativeCompleted =
+            typeof latest.completed_items === "number"
+              ? latest.completed_items
+              : Math.max(0, seenShotsRef.current.length - 1);
           etaRef.current.observe({
-            completed: Math.max(
-              latest.completed_items ?? 0,
-              Math.max(0, seenShotsRef.current.length - 1)
-            ),
+            completed: authoritativeCompleted,
             total: latest.total_items ?? 0,
             now: Date.now() / 1000,
             runElapsed: latest.elapsed_seconds,
@@ -128,10 +138,15 @@ export const LiveGenerationBar: React.FC<LiveGenerationBarProps> = ({
       ? Math.floor(progress.elapsed_seconds)
       : 0
   );
-  const clientFloor = Math.max(0, seenShotsRef.current.length - 1);
+  const clientFloor =
+    typeof progress?.completed_items === "number"
+      ? 0
+      : Math.max(0, seenShotsRef.current.length - 1);
   // Estimate time left from a matching pair: the server's count with the server's run time,
   // or (if the server undercounts) what this page saw with how long this page has watched.
-  const serverCountsRun = (progress?.completed_items ?? 0) >= clientFloor;
+  const serverCountsRun =
+    typeof progress?.completed_items === "number" ||
+    (progress?.completed_items ?? 0) >= clientFloor;
   const summary = summarizeProgress(
     progress,
     clientFloor,

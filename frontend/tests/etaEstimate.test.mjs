@@ -158,3 +158,16 @@ test("formatEtaRange rounds honestly and shows a range when the spread is real",
   assert.equal(formatEtaRange(Number.NaN, 100), null);
   assert.equal(formatEtaRange(0, -1), null);
 });
+
+test("final-item retry overrun drops stale sub-minute estimate instead of freezing", () => {
+  const tracker = new EtaTracker();
+  tracker.observe({ completed: 0, total: 5, now: 0, runElapsed: 0 });
+  tracker.observe({ completed: 1, total: 5, now: 45, runElapsed: 45 });
+  tracker.observe({ completed: 2, total: 5, now: 90, runElapsed: 90 });
+  tracker.observe({ completed: 3, total: 5, now: 135, runElapsed: 135 });
+  tracker.observe({ completed: 4, total: 5, now: 180, runElapsed: 180 });
+  // Within normal pace: still estimates cleanly.
+  assert.ok(tracker.estimate(200) !== null);
+  // Final shot stuck retrying for 10+ minutes past normal ~45s pace -> returns null.
+  assert.equal(tracker.estimate(800), null);
+});
