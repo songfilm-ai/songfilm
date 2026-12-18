@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **mvdirector now comes from its `latest` tag instead of the newest release tag.** CI, the nightly real-audio workflow and the Dockerfile install the commit mvdirector's `latest` tag points at; mvdirector moves that tag only to `main` commits whose CI passed. `scripts/resolve_mvdirector_tag.py` gains `--track latest|release` (default `latest`, falling back to release mode when no `latest` tag exists), and `--format pip-spec` pins the tag's commit SHA so the Docker install layer rebuilds exactly when it moves. `--build-arg MVDIRECTOR_TRACK=release` restores the previous behavior; `MVDIRECTOR_SPEC` still pins an explicit ref.
+- **`latest` is now CI-gated.** The "Update latest tag" workflow runs when CI completes for a push to `main` and moves `latest` only if that run passed, and only forward, so songfilm-enterprise (which follows songfilm's `latest`) only installs green builds.
+
 ## [1.5.8] - 2026-12-18
 
 Autopilot QC and progress patch; now requires **`mvdirector>=1.17.1,<2.0`** and runs on mvdirector `v1.17.1`. There are no SongFilm API, schema or project-layout changes.

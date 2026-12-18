@@ -9,13 +9,16 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-# --- Stage 2: Resolve latest compatible mvdirector release tag (>1.0,<2.0) ---
+# --- Stage 2: Resolve the mvdirector commit to install (its CI-gated `latest` tag) ---
 FROM python:3.12-slim AS mvdirector-resolver
 
 ARG MVDIRECTOR_REPO="https://github.com/songfilm-ai/mvdirector.git"
-# Leave empty to automatically install the latest mvdirector tag matching >1.0 and <2.0.
-# Pass --build-arg MVDIRECTOR_SPEC="git+https://...@<ref>" to pin an explicit ref or fork.
+# Leave MVDIRECTOR_SPEC empty to install the commit mvdirector's `latest` tag points at (moved
+# to each main commit whose CI passed). MVDIRECTOR_TRACK=release instead picks the newest stable
+# release tag matching >1.0 and <2.0. Pass --build-arg MVDIRECTOR_SPEC="git+https://...@<ref>"
+# to pin an explicit ref or fork.
 ARG MVDIRECTOR_SPEC=""
+ARG MVDIRECTOR_TRACK="latest"
 
 ADD "${MVDIRECTOR_REPO}/info/refs?service=git-upload-pack" /tmp/mvdirector-refs
 COPY scripts/resolve_mvdirector_tag.py /tmp/resolve_mvdirector_tag.py
@@ -23,6 +26,7 @@ RUN python3 /tmp/resolve_mvdirector_tag.py \
       --from-info-refs /tmp/mvdirector-refs \
       --repo="${MVDIRECTOR_REPO}" \
       --override="${MVDIRECTOR_SPEC}" \
+      --track="${MVDIRECTOR_TRACK}" \
       --format pip-spec \
     > /mvdirector.spec
 
@@ -51,7 +55,8 @@ RUN pip install --upgrade pip \
         pip install "torch>=2.1,<3" --index-url https://download.pytorch.org/whl/cpu; \
     fi
 
-# Cache busts automatically whenever a newer >1.0,<2.0 mvdirector tag is published.
+# Cache busts automatically whenever mvdirector's `latest` tag moves (the resolver pins its
+# commit SHA), or a newer release tag is published in release mode.
 COPY --from=mvdirector-resolver /mvdirector.spec /tmp/mvdirector.spec
 COPY backend/pyproject.toml backend/README.md ./backend/
 COPY backend/src ./backend/src
