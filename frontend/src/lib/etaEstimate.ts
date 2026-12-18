@@ -175,6 +175,11 @@ export class EtaTracker {
     const pace = this.pace();
     if (pace === null) return null;
     const running = this.lastCompletionAt === null ? null : Math.max(0, now - this.lastCompletionAt);
+    // When the final item is retrying or escalating well past normal pace, drop the stale
+    // "less than a minute left" estimate instead of repeating it indefinitely.
+    if (remaining === 1 && running !== null && running > Math.max(pace.hi * 1.5, 60)) {
+      return null;
+    }
     const left = (per: number): number => {
       // The item in progress: what is typical minus how long it has already run, never nothing.
       const current = running === null ? per * 0.5 : Math.max(per * 0.2, per - running);

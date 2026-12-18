@@ -257,3 +257,100 @@ def test_oss_autopilot_legacy_empty_checkpoints_and_invalid_resume_guards(
     assert done["autopilot"]["status"] == "completed"
     assert done["autopilot"]["checkpoints"] == []
     assert done["assembled_video_path"] is not None
+
+
+def test_hero_section_autopilot_never_auto_approves_failed_exhausted_still(
+    client: TestClient,
+) -> None:
+    pid = _create_prepared_demo_project(client, "Hero Still QC Guard")
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
+    assert client.post(f"/api/projects/{pid}/prompts/approve", json={}).status_code == 200
+    assert (
+        client.post(
+            f"/api/projects/{pid}/stills/generate", json={"skip_preflight": True}
+        ).status_code
+        == 200
+    )
+
+    proj = service.open_project(pid)
+    manifest = proj.load_manifest()
+    assert len(manifest.shots) >= 2
+    hero_section = manifest.shots[0].section or "Intro"
+    hero_ids = [s.id for s in manifest.shots if (s.section or "Intro") == hero_section]
+    failed_id = hero_ids[0]
+
+    with proj.edit_manifest() as ed:
+        for shot in ed.shots:
+            if shot.id == failed_id:
+                shot.still.status = AssetStatus.EXHAUSTED
+                shot.still.accepted_by_reviewer = False
+                if shot.still.attempts and shot.still.attempts[0].qc is not None:
+                    shot.still.attempts[0].qc.passed = False
+                    shot.still.attempts[0].qc.score = 0.55
+
+    start_res = client.post(
+        f"/api/projects/{pid}/autopilot",
+        json={
+            "draft": True,
+            "checkpoints": ["hero_section", "screening_room"],
+            "hero_section_name": hero_section,
+        },
+    )
+    assert start_res.status_code == 202, start_res.text
+    paused = _wait_for_autopilot(client, pid, ("paused_at_checkpoint", "completed", "failed"))
+    ap = paused["autopilot"]
+    assert ap["status"] == "paused_at_checkpoint"
+    assert ap["active_checkpoint"] == "hero_section"
+    assert failed_id in ap["failed_shot_ids"]
+    assert paused["still_approvals"].get(failed_id) != "approved"
+
+    refreshed = service.open_project(pid).load_manifest()
+    failed_shot = refreshed.shot(failed_id)
+    assert failed_shot.still.status is AssetStatus.EXHAUSTED
+    assert failed_shot.still.accepted_by_reviewer is False
+    assert failed_shot.video.status is AssetStatus.PENDING
+
+
+def test_hero_section_autopilot_pauses_cleanly_when_all_hero_stills_fail_qc(
+    client: TestClient,
+) -> None:
+    pid = _create_prepared_demo_project(client, "All Hero Stills Failed")
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
+    assert client.post(f"/api/projects/{pid}/prompts/approve", json={}).status_code == 200
+    assert (
+        client.post(
+            f"/api/projects/{pid}/stills/generate", json={"skip_preflight": True}
+        ).status_code
+        == 200
+    )
+
+    proj = service.open_project(pid)
+    manifest = proj.load_manifest()
+    hero_section = manifest.shots[0].section or "Intro"
+    hero_ids = [s.id for s in manifest.shots if (s.section or "Intro") == hero_section]
+
+    with proj.edit_manifest() as ed:
+        for shot in ed.shots:
+            if shot.id in hero_ids:
+                shot.still.status = AssetStatus.EXHAUSTED
+                shot.still.accepted_by_reviewer = False
+                if shot.still.attempts and shot.still.attempts[0].qc is not None:
+                    shot.still.attempts[0].qc.passed = False
+                    shot.still.attempts[0].qc.score = 0.40
+
+    start_res = client.post(
+        f"/api/projects/{pid}/autopilot",
+        json={
+            "draft": True,
+            "checkpoints": ["hero_section", "screening_room"],
+            "hero_section_name": hero_section,
+        },
+    )
+    assert start_res.status_code == 202, start_res.text
+    paused = _wait_for_autopilot(client, pid, ("paused_at_checkpoint", "completed", "failed"))
+    ap = paused["autopilot"]
+    assert ap["status"] == "paused_at_checkpoint"
+    assert ap["active_checkpoint"] == "hero_section"
+    assert ap["stills_qc_pass_rate"] == 0.0
+    assert set(ap["failed_shot_ids"]) == set(hero_ids)
+    assert not paused["assembled_video_path"]
