@@ -271,3 +271,111 @@ def test_stress_large_tag_catalog_parses_quickly() -> None:
     assert len(tags) == 20_001
     assert winner == "v1.200.99"
     assert elapsed < 2.0
+
+
+def _refs_body(*lines: bytes) -> bytes:
+    return b"".join(
+        [_pkt_line(b"# service=git-upload-pack\n"), b"0000", *map(_pkt_line, lines), b"0000"]
+    )
+
+
+_LATEST_SHA = "e" * 40
+_RELEASE_REFS = (
+    b"a" * 40 + b" refs/tags/v1.1.0\n",
+    b"b" * 40 + b" refs/tags/v1.2.0\n",
+    b"c" * 40 + b" refs/tags/v2.0.0\n",
+)
+_MVD = "https://github.com/songfilm-ai/mvdirector.git"
+
+
+def test_select_tag_commit_handles_lightweight_annotated_missing_and_invalid_tags() -> None:
+    assert resolver.select_tag_commit([(_LATEST_SHA, "refs/tags/latest")]) == _LATEST_SHA
+    annotated = [("f" * 40, "refs/tags/latest^{}"), ("1" * 40, "refs/tags/latest")]
+    assert resolver.select_tag_commit(annotated) == "f" * 40
+    assert resolver.select_tag_commit(list(reversed(annotated))) == "f" * 40
+    assert resolver.select_tag_commit([("ABCDEF" + "0" * 34, "refs/tags/latest")]) == (
+        "abcdef" + "0" * 34
+    )
+    assert resolver.select_tag_commit([(_LATEST_SHA, "refs/tags/latest-old")]) is None
+    assert resolver.select_tag_commit([]) is None
+    with pytest.raises(ValueError, match="SHA-1"):
+        resolver.select_tag_commit([("6" * 64, "refs/tags/latest")])
+
+
+def test_cli_default_track_follows_latest_tag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    refs_file = tmp_path / "refs"
+    refs_file.write_bytes(_refs_body(*_RELEASE_REFS, _LATEST_SHA.encode() + b" refs/tags/latest\n"))
+
+    # Tag format prints the tag name for `git clone --branch latest`.
+    assert resolver.main(["--from-info-refs", str(refs_file)]) == 0
+    assert capsys.readouterr().out.strip() == "latest"
+    # pip-spec pins the immutable commit SHA so Docker caches bust when `latest` moves.
+    args = ["--from-info-refs", str(refs_file), "--repo", _MVD, "--format", "pip-spec"]
+    assert resolver.main(args) == 0
+    assert capsys.readouterr().out.strip() == f"git+{_MVD}@{_LATEST_SHA}"
+    # An empty --track (unset build arg) still means latest.
+    assert resolver.main([*args, "--track", ""]) == 0
+    assert capsys.readouterr().out.strip() == f"git+{_MVD}@{_LATEST_SHA}"
+    # Release mode opts back into the newest stable 1.x tag.
+    assert resolver.main([*args, "--track", "release"]) == 0
+    assert capsys.readouterr().out.strip() == f"git+{_MVD}@v1.2.0"
+    # An explicit override still wins.
+    assert resolver.main([*args, "--override", f"git+{_MVD}@v1.1.0"]) == 0
+    assert capsys.readouterr().out.strip() == f"git+{_MVD}@v1.1.0"
+
+
+def test_cli_latest_track_falls_back_to_release_tag_with_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    refs_file = tmp_path / "refs"
+    refs_file.write_bytes(_refs_body(*_RELEASE_REFS))
+
+    assert resolver.main(["--from-info-refs", str(refs_file)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "v1.2.0"
+    assert "no 'latest' tag found" in captured.err
+
+
+@pytest.mark.parametrize("bad_track", ["main", "LATEST; rm -rf /", "releases"])
+def test_cli_rejects_unknown_track(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bad_track: str
+) -> None:
+    refs_file = tmp_path / "refs"
+    refs_file.write_bytes(_refs_body(*_RELEASE_REFS))
+
+    assert resolver.main(["--from-info-refs", str(refs_file), "--track", bad_track]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Invalid --track" in captured.err
+
+
+def test_cli_latest_track_rejects_sha256_latest_tag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    refs_file = tmp_path / "refs"
+    refs_file.write_bytes(_refs_body(*_RELEASE_REFS, b"6" * 64 + b" refs/tags/latest\n"))
+
+    assert resolver.main(["--from-info-refs", str(refs_file)]) == 1
+    assert "SHA-1" in capsys.readouterr().err
+
+
+def test_fetch_tag_refs_via_git_resolves_annotated_latest_tag(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "ci@test.local"],
+        ["config", "user.name", "CI"],
+        ["commit", "-q", "--allow-empty", "-m", "one"],
+        ["tag", "v1.2.0"],
+        ["commit", "-q", "--allow-empty", "-m", "two"],
+        ["tag", "-a", "latest", "-m", "latest"],
+    ):
+        subprocess.run(["git", *args], cwd=repo, check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    refs = resolver.fetch_tag_refs_via_git(repo.as_uri())
+    assert resolver.select_tag_commit(refs) == head
+    assert sorted(resolver.fetch_tags_via_git(repo.as_uri())) == ["latest", "v1.2.0"]
