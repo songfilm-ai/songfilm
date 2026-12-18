@@ -306,3 +306,30 @@ def test_shot_spec_update_rejects_unknown_axis_values_instead_of_ignoring_them()
     )
     assert ok.face_visibility is not None and ok.face_visibility.value == "rear"
     assert RawOverrideUpdate.model_validate({"still": "x"}).bypass_structured_render is True
+
+
+def test_preview_overlay_factory_receives_project_analysis_when_supported(
+    tmp_path, monkeypatch
+) -> None:
+    from mvdirector.models import Analysis
+
+    proj_dir = tmp_path / "an_proj"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project = Project(proj_dir, ProjectConfig())
+    sentinel = Analysis.model_construct()
+    monkeypatch.setattr(Project, "load_analysis", lambda self: sentinel)
+
+    seen: dict[str, object] = {}
+
+    def factory_with_analysis(project_id: str, *, analysis=None):  # type: ignore[no-untyped-def]
+        seen["with"] = (project_id, analysis)
+        return "hook"
+
+    def legacy_factory(project_id: str):  # type: ignore[no-untyped-def]
+        seen["legacy"] = project_id
+        return "legacy-hook"
+
+    assert service._build_preview_overlay_hook(factory_with_analysis, "p1", project) == "hook"
+    assert seen["with"] == ("p1", sentinel)
+    assert service._build_preview_overlay_hook(legacy_factory, "p2", project) == "legacy-hook"
+    assert seen["legacy"] == "p2"

@@ -3364,6 +3364,26 @@ def _preview_bind_props(
     return bound_pairs, bound_names
 
 
+def _build_preview_overlay_hook(
+    factory: Callable[..., Any], project_id: str, project: Project
+) -> Any:
+    """Build the preview overlay hook with the same song analysis generation stages receive.
+
+    Analysis-driven overlays (drop cues, vocal-window motion) would otherwise be missing from
+    Studio previews while still being applied at generation time.
+    """
+    try:
+        accepts_analysis = "analysis" in inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        accepts_analysis = False
+    if not accepts_analysis:
+        return factory(project_id)
+    analysis: Analysis | None = None
+    with suppress(MVDError, OSError, ValueError):
+        analysis = project.load_analysis()
+    return factory(project_id, analysis=analysis)
+
+
 def _compose_prompts_for_manifest(
     project: Project,
     manifest: Manifest,
@@ -3380,7 +3400,7 @@ def _compose_prompts_for_manifest(
     if active_hook is None and project_id:
         factory = get_extensions().prompt_overlay_hook_factory
         if factory is not None:
-            active_hook = factory(project_id)
+            active_hook = _build_preview_overlay_hook(factory, project_id, project)
     templates: dict[str, WorkflowTemplate] = {}
     for wf_name in ("still", "t2i", "lipsync", "i2v"):
         if wf_name in project.config.comfy.workflows:
