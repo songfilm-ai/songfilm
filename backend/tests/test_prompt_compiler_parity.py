@@ -213,3 +213,96 @@ def test_update_prompts_syncs_legacy_fields_and_shot_spec(client) -> None:
     assert detail3.manifest is not None
     s_cleared = next(s for s in detail3.manifest.shots if s.id == sid)
     assert s_cleared.raw_override is None
+
+
+def test_preview_matches_generation_compose_including_project_prompt_cues(tmp_path) -> None:
+    """Studio preview must use the same compose path as the generation runner (cues included)."""
+    from mvdirector.planning import prompts as mvd_prompts
+
+    proj_dir = tmp_path / "cue_proj"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    config = ProjectConfig.model_validate(
+        {
+            "comfy": {
+                "still_prompt_cue": "Rendered with crisp detail.",
+                "motion_prompt_cue": "Smooth natural motion.",
+            }
+        }
+    )
+    project = Project(proj_dir, config)
+    lead = Character(name="Lead", appearance="vocalist", wardrobe=[])
+    shot = Shot(
+        id="s01",
+        index=0,
+        start=0.0,
+        end=4.0,
+        type=ShotType.BROLL,
+        framing=Framing.WIDE,
+        section="verse",
+        setting="Pier",
+        still_prompt="Gulls wheel above the empty pier at dusk.",
+        motion_prompt="Gulls drift across the sky.",
+        audio_slice=AudioSlice(path="song.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=96,
+    )
+    manifest = Manifest(
+        title="Cue Parity",
+        duration=4.0,
+        fps=24,
+        character=lead,
+        characters={"lead": lead},
+        visual_bible=VisualBible(
+            style="35mm",
+            palette="teal",
+            lighting="dusk",
+            settings=[SetDesign(name="Pier", description="Wooden pier.", is_exterior=True)],
+        ),
+        shots=[shot],
+    )
+    preview = _compose_prompts_for_manifest(project, manifest)["s01"]
+    notation = project.config.comfy.reference_notation
+    expected_still = mvd_prompts.compose_still_prompt(
+        manifest,
+        shot,
+        reference_notation=notation,
+        pin_character_details=project.config.planning.pin_character_details,
+        prompt_cue=project.config.comfy.still_prompt_cue,
+        extra_learned_rules=project.config.planning.learned_rules,
+    )
+    expected_motion = mvd_prompts.compose_motion_prompt(
+        manifest,
+        shot,
+        video_config=project.config.video,
+        reference_notation=notation,
+        pin_character_details=project.config.planning.pin_character_details,
+        prompt_cue=project.config.comfy.motion_prompt_cue,
+        extra_learned_rules=project.config.planning.learned_rules,
+    )
+    assert preview.composed_still_prompt == expected_still
+    assert preview.composed_motion_prompt == expected_motion
+    assert "Rendered with crisp detail." in preview.composed_still_prompt
+    assert "Smooth natural motion." in preview.composed_motion_prompt
+
+
+def test_shot_spec_update_rejects_unknown_axis_values_instead_of_ignoring_them() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    for bad in (
+        {"face_visibility": "sideways"},
+        {"mouth_state": "yelling"},
+        {"lighting_override": "purple"},
+        {"identity_anchor_mode": "maximum"},
+        {"camera_move": "barrel roll"},
+        {"camera_angle": "upside down"},
+    ):
+        with pytest.raises(ValidationError):
+            ShotSpecUpdate.model_validate(bad)
+    with pytest.raises(ValidationError):
+        ShotPromptUpdate.model_validate({"id": "s01", "camera_move": "barrel roll"})
+
+    ok = ShotSpecUpdate.model_validate(
+        {"face_visibility": "rear", "camera_move": "slow_push_in", "camera_angle": "low_angle"}
+    )
+    assert ok.face_visibility is not None and ok.face_visibility.value == "rear"
+    assert RawOverrideUpdate.model_validate({"still": "x"}).bypass_structured_render is True

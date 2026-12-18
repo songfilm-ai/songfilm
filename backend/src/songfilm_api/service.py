@@ -3371,7 +3371,6 @@ def _compose_prompts_for_manifest(
     project_id: str | None = None,
     overlay_hook: Any | None = None,
 ) -> dict[str, ComposedShotPrompts]:
-    from mvdirector.planning.renderer import render_motion_prompt, render_still_prompt
     from mvdirector.planning.resolver import ResolveContext, resolve_shot_intent
 
     composed: dict[str, ComposedShotPrompts] = {}
@@ -3431,20 +3430,22 @@ def _compose_prompts_for_manifest(
         still_resolved = resolve_shot_intent(
             manifest, shot, overlay_hook=active_hook, context=still_ctx
         )
-        lead_char = manifest.shot_character(shot)
-        fallback_w = (
-            mvd_prompts.uses_fallback_wardrobe_sheet(lead_char, shot.wardrobe)
-            if lead_char is not None
-            else False
-        )
-        still_text = render_still_prompt(
-            still_resolved,
-            dialect=still_dialect,
+        # Text comes from the exact compose call the generation runner makes (same cue,
+        # prop-name humanization and sketch handling); ``still_resolved`` only feeds clamps.
+        still_text = mvd_prompts.compose_still_prompt(
+            manifest,
+            shot,
+            plate_attached=plate_attached,
+            props_attached=props_attached,
+            reference_notation=notation,
             bound_references=bound_refs or None,
             bound_prop_names=bound_still_prop_names or None,
-            reference_notation=notation,
-            fallback_wardrobe=fallback_w,
-            sketch_guidance=shot.sketch_guidance.strip() or "",
+            pin_character_details=pin_character_details,
+            prompt_cue=project.config.comfy.still_prompt_cue,
+            extra_learned_rules=project.config.planning.learned_rules,
+            dialect=still_dialect,
+            capabilities=still_caps,
+            overlay_hook=active_hook,
         )
 
         video_tpl = templates.get("lipsync" if shot.type is ShotType.LIPSYNC else "i2v")
@@ -3516,13 +3517,21 @@ def _compose_prompts_for_manifest(
         video_resolved = resolve_shot_intent(
             manifest, shot, overlay_hook=active_hook, context=video_ctx
         )
-        motion_text = render_motion_prompt(
-            video_resolved,
-            dialect=video_dialect,
-            bound_references=video_bound_refs or None,
-            bound_prop_names=bound_video_prop_names or None,
+        motion_text = mvd_prompts.compose_motion_prompt(
+            manifest,
+            shot,
+            video_config=project.config.video,
             reference_notation=notation,
             has_audio_video=has_audio_video,
+            previz_attached=previz_attached,
+            bound_references=video_bound_refs or None,
+            bound_prop_names=bound_video_prop_names or None,
+            pin_character_details=pin_character_details,
+            prompt_cue=project.config.comfy.motion_prompt_cue,
+            extra_learned_rules=project.config.planning.learned_rules,
+            dialect=video_dialect,
+            capabilities=video_caps,
+            overlay_hook=active_hook,
         )
         seen_clamps: set[tuple[str, str, str]] = set()
         clamp_outs: list[PromptClampOut] = []
@@ -9158,13 +9167,7 @@ def update_prompts(
                         )
                 still_dirty_shots.add(target.id)
             if item.spec is not None or item.camera_move is not None:
-                from mvdirector.models import (
-                    FaceVisibilityMode,
-                    IdentityAnchorMode,
-                    LightingPolarity,
-                    MouthStateMode,
-                    ShotSpec,
-                )
+                from mvdirector.models import ShotSpec
                 from mvdirector.planning.resolver import (
                     parse_camera_angle_preset,
                     parse_camera_move,
@@ -9194,23 +9197,13 @@ def update_prompts(
                         if parsed_mv2 is not None:
                             spec_updates["camera_move"] = parsed_mv2
                     if item.spec.face_visibility is not None:
-                        with suppress(ValueError):
-                            spec_updates["face_visibility"] = FaceVisibilityMode(
-                                item.spec.face_visibility
-                            )
+                        spec_updates["face_visibility"] = item.spec.face_visibility
                     if item.spec.mouth_state is not None:
-                        with suppress(ValueError):
-                            spec_updates["mouth_state"] = MouthStateMode(item.spec.mouth_state)
+                        spec_updates["mouth_state"] = item.spec.mouth_state
                     if item.spec.lighting_override is not None:
-                        with suppress(ValueError):
-                            spec_updates["lighting_override"] = LightingPolarity(
-                                item.spec.lighting_override
-                            )
+                        spec_updates["lighting_override"] = item.spec.lighting_override
                     if item.spec.identity_anchor_mode is not None:
-                        with suppress(ValueError):
-                            spec_updates["identity_anchor_mode"] = IdentityAnchorMode(
-                                item.spec.identity_anchor_mode
-                            )
+                        spec_updates["identity_anchor_mode"] = item.spec.identity_anchor_mode
                     if item.spec.still_scene is not None:
                         spec_updates["still_scene"] = item.spec.still_scene
                         target.still_prompt = item.spec.still_scene

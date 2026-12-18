@@ -19,9 +19,13 @@ from mvdirector.config import (
 from mvdirector.models import (
     Analysis,
     ContinuityMode,
+    FaceVisibilityMode,
     Framing,
+    IdentityAnchorMode,
     ImageRole,
+    LightingPolarity,
     Manifest,
+    MouthStateMode,
     PaletteMode,
     PlateAngle,
     ProjectMode,
@@ -377,21 +381,43 @@ class PlanProjectRequest(StrictSchema):
         return _reject_bool_for_number(value, info)
 
 
+def _validate_camera_axis(value: str | None, *, kind: str) -> str | None:
+    """Reject camera angle/move strings the v2 resolver cannot parse (instead of ignoring them)."""
+    if value is None:
+        return None
+    from mvdirector.planning.resolver import parse_camera_angle_preset, parse_camera_move
+
+    parser = parse_camera_move if kind == "camera_move" else parse_camera_angle_preset
+    if parser(value) is None:
+        raise ValueError(f"unsupported {kind}: {value!r}")
+    return value
+
+
 class ShotSpecUpdate(StrictSchema):
     """Typed v2.0 ShotSpec edits submitted from Studio UI or API clients."""
 
     framing: Framing | None = None
     camera_angle: str | None = Field(default=None, max_length=64)
     camera_move: str | None = Field(default=None, max_length=64)
-    face_visibility: str | None = Field(default=None, max_length=64)
-    mouth_state: str | None = Field(default=None, max_length=64)
-    lighting_override: str | None = Field(default=None, max_length=64)
-    identity_anchor_mode: str | None = Field(default=None, max_length=32)
+    face_visibility: FaceVisibilityMode | None = None
+    mouth_state: MouthStateMode | None = None
+    lighting_override: LightingPolarity | None = None
+    identity_anchor_mode: IdentityAnchorMode | None = None
     still_scene: str | None = Field(default=None, max_length=480)
     motion_action: str | None = Field(default=None, max_length=360)
     diegetic_text: str | None = Field(default=None, max_length=160)
     atmosphere_cue: str | None = Field(default=None, max_length=240)
     negative_additions: list[str] | None = Field(default=None, max_length=16)
+
+    @field_validator("camera_angle")
+    @classmethod
+    def _check_camera_angle(cls, value: str | None) -> str | None:
+        return _validate_camera_axis(value, kind="camera_angle")
+
+    @field_validator("camera_move")
+    @classmethod
+    def _check_camera_move(cls, value: str | None) -> str | None:
+        return _validate_camera_axis(value, kind="camera_move")
 
 
 class RawOverrideUpdate(StrictSchema):
@@ -434,6 +460,11 @@ class ShotPromptUpdate(StrictSchema):
     image_profile_override: str | None = Field(default=None, max_length=64)
     video_profile_override: str | None = Field(default=None, max_length=64)
     post_recolor_hex: str | None = Field(default=None, max_length=16)
+
+    @field_validator("camera_move")
+    @classmethod
+    def _check_shot_camera_move(cls, value: str | None) -> str | None:
+        return _validate_camera_axis(value, kind="camera_move")
 
     @field_validator("palette_mode", mode="before")
     @classmethod
