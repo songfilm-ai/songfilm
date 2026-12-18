@@ -1058,6 +1058,7 @@ class SongFilmExtensions:
     event_publisher: EventPublisher = field(default_factory=NoOpEventPublisher)
     execution_hook: ExecutionHook = field(default_factory=NoOpExecutionHook)
     pipeline_stage_hook: PipelineStageHook | None = None
+    prompt_overlay_hook_factory: Callable[[str], Any] | None = None
 
 
 _PROTECTED_STAGE_KWARGS: frozenset[str] = frozenset({"project", "self", "cls"})

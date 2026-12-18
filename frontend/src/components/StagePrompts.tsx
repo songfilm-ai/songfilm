@@ -1482,8 +1482,20 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
                         : "Preview full composed mvdirector still prompt (with bible, character & set)"}
                     </button>
                     {isExpanded && (
-                      <div className="mt-2 p-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-slate-300 font-mono leading-relaxed">
-                        {composed.composed_still_prompt}
+                      <div className="mt-2 p-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-slate-300 font-mono leading-relaxed space-y-2">
+                        <div>{composed.composed_still_prompt}</div>
+                        {composed.clamps && composed.clamps.length > 0 && (
+                          <div className="pt-2 border-t border-amber-500/30 text-amber-300 font-sans space-y-1">
+                            {composed.clamps.map((clamp, idx) => (
+                              <div key={`${clamp.axis}-${idx}`}>
+                                <span className="font-semibold uppercase tracking-wide text-[10px] mr-1.5">
+                                  Constraint ({clamp.axis}):
+                                </span>
+                                {clamp.reason}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

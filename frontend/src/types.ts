@@ -572,10 +572,42 @@ export function getPrimaryCharacter(manifest?: Manifest | null): Character | nul
   return entries.length > 0 ? entries[0] : null;
 }
 
+export interface PromptClampRecord {
+  axis: string;
+  requested: string;
+  clamped_to: string;
+  constraint: "content_safety" | "model_capabilities" | "lipsync_framing_floor" | string;
+  reason: string;
+}
+
+export interface ShotSpec {
+  framing?: string | null;
+  camera_angle?: string;
+  camera_move?: string;
+  face_visibility?: string;
+  mouth_state?: string | null;
+  lighting_override?: string | null;
+  identity_anchor_mode?: string | null;
+  still_scene?: string;
+  motion_action?: string;
+  diegetic_text?: string | null;
+  atmosphere_cue?: string;
+  negative_additions?: string[];
+}
+
+export interface RawPromptOverride {
+  still?: string | null;
+  motion?: string | null;
+  bypass_structured_render?: boolean;
+}
+
 export interface ComposedShotPrompts {
   shot_id: string;
   composed_still_prompt: string;
   composed_motion_prompt: string;
+  resolved_framing?: string | null;
+  resolved_camera_move?: string | null;
+  clamps?: PromptClampRecord[];
 }
 
 export interface RunEventItem {

@@ -377,6 +377,31 @@ class PlanProjectRequest(StrictSchema):
         return _reject_bool_for_number(value, info)
 
 
+class ShotSpecUpdate(StrictSchema):
+    """Typed v2.0 ShotSpec edits submitted from Studio UI or API clients."""
+
+    framing: Framing | None = None
+    camera_angle: str | None = Field(default=None, max_length=64)
+    camera_move: str | None = Field(default=None, max_length=64)
+    face_visibility: str | None = Field(default=None, max_length=64)
+    mouth_state: str | None = Field(default=None, max_length=64)
+    lighting_override: str | None = Field(default=None, max_length=64)
+    identity_anchor_mode: str | None = Field(default=None, max_length=32)
+    still_scene: str | None = Field(default=None, max_length=480)
+    motion_action: str | None = Field(default=None, max_length=360)
+    diegetic_text: str | None = Field(default=None, max_length=160)
+    atmosphere_cue: str | None = Field(default=None, max_length=240)
+    negative_additions: list[str] | None = Field(default=None, max_length=16)
+
+
+class RawOverrideUpdate(StrictSchema):
+    """Explicit raw-prompt escape hatch; Tier 0 Hard Constraints remain enforced."""
+
+    still: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    motion: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    bypass_structured_render: StrictBool = True
+
+
 class ShotPromptUpdate(StrictSchema):
     id: str = Field(min_length=1, max_length=64)
     type: ShotType | None = None
@@ -387,6 +412,10 @@ class ShotPromptUpdate(StrictSchema):
     props: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     still_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
     motion_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    camera_angle: str | None = Field(default=None, max_length=120)
+    camera_move: str | None = Field(default=None, max_length=64)
+    spec: ShotSpecUpdate | None = None
+    raw_override: RawOverrideUpdate | None = None
     allow_cuts: bool | None = None
     continuity: ContinuityMode | None = None
     plate_angle: PlateAngle | None = None
@@ -1171,10 +1200,23 @@ class InputsStatus(BaseModel):
     audio_polished_at: str | None = None
 
 
+class PromptClampOut(BaseModel):
+    """Explains when a Tier 0 Hard Constraint clamped a shot edit."""
+
+    axis: str
+    requested: str
+    clamped_to: str
+    constraint: str
+    reason: str
+
+
 class ComposedShotPrompts(BaseModel):
     shot_id: str
     composed_still_prompt: str
     composed_motion_prompt: str
+    resolved_framing: str | None = None
+    resolved_camera_move: str | None = None
+    clamps: list[PromptClampOut] = Field(default_factory=list)
 
 
 class ProjectSummary(BaseModel):
