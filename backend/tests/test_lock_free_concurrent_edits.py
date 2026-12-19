@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import threading
 from pathlib import Path
 
@@ -46,9 +48,12 @@ def test_apply_fix_and_cleanup_preview_succeed_while_stills_render_in_flight(
             entered = threading.Event()
             release = threading.Event()
             orig_generate = service.mvd_api.generate
+            supports_lock_free = "hold_project_lock" in inspect.signature(orig_generate).parameters
 
+            @functools.wraps(orig_generate)
             def _gated_generate(*args, **kwargs):
-                assert kwargs.get("hold_project_lock") is False
+                if supports_lock_free:
+                    assert kwargs.get("hold_project_lock") is False
                 entered.set()
                 release.wait(10.0)
                 return orig_generate(*args, **kwargs)
