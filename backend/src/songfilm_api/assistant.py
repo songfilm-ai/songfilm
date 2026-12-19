@@ -1488,7 +1488,6 @@ def _persist_chat_message(
     )
 
 
-@service.serialized
 def apply_shot_fix(
     project_id: str,
     req: ApplySuggestedFixRequest,
@@ -1501,141 +1500,147 @@ def apply_shot_fix(
             detail=str(exc),
         ) from exc
 
-    meta = service.get_project_row(project_id)
-    project = service.open_project(project_id)
-    if not project.state.has_manifest():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Project has no manifest yet. Generate prompts first.",
-        )
-
+    ctx = current_request_context()
     cleaned_repair = _sanitize_repair_instruction(req.repair_instruction)
     cleaned_bible_rule = _sanitize_bible_rule(req.suggested_bible_rule)
     will_repair_still = (
         req.regenerate_now and req.target_asset == "still" and cleaned_repair is not None
     )
 
-    still_changed = False
-    video_changed = False
-    with project.edit_manifest() as manifest:
-        try:
-            shot = manifest.shot(req.shot_id)
-        except KeyError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Shot '{req.shot_id}' not found in manifest.",
-            ) from exc
-
-        if req.shot_type is not None:
-            service.validate_shot_type_for_style(req.shot_type, project.config.planning.video_style)
-        if will_repair_still and shot.still.active_attempt() is None:
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        meta = service.get_project_row(project_id)
+        project = service.open_project(project_id)
+        if not project.state.has_manifest():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Shot '{req.shot_id}' does not have a generated still to repair.",
+                detail="Project has no manifest yet. Generate prompts first.",
             )
 
-        if req.still_prompt is not None and req.still_prompt.strip():
-            cleaned_still = req.still_prompt.strip()
-            if cleaned_still != shot.still_prompt or shot.still.prompt_override is not None:
+        still_changed = False
+        video_changed = False
+        with project.edit_manifest() as manifest:
+            try:
+                shot = manifest.shot(req.shot_id)
+            except KeyError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Shot '{req.shot_id}' not found in manifest.",
+                ) from exc
+
+            if req.shot_type is not None:
+                service.validate_shot_type_for_style(
+                    req.shot_type, project.config.planning.video_style
+                )
+            if will_repair_still and shot.still.active_attempt() is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Shot '{req.shot_id}' does not have a generated still to repair.",
+                )
+
+            if req.still_prompt is not None and req.still_prompt.strip():
+                cleaned_still = req.still_prompt.strip()
+                if cleaned_still != shot.still_prompt or shot.still.prompt_override is not None:
+                    still_changed = True
+                    video_changed = True
+                shot.still_prompt = cleaned_still
+                shot.still.prompt_override = None
+            if req.motion_prompt is not None and req.motion_prompt.strip():
+                cleaned_motion = req.motion_prompt.strip()
+                if cleaned_motion != shot.motion_prompt or shot.video.prompt_override is not None:
+                    video_changed = True
+                shot.motion_prompt = cleaned_motion
+                shot.video.prompt_override = None
+            if req.framing is not None and req.framing != shot.framing:
+                shot.framing = req.framing
                 still_changed = True
                 video_changed = True
-            shot.still_prompt = cleaned_still
-            shot.still.prompt_override = None
-        if req.motion_prompt is not None and req.motion_prompt.strip():
-            cleaned_motion = req.motion_prompt.strip()
-            if cleaned_motion != shot.motion_prompt or shot.video.prompt_override is not None:
-                video_changed = True
-            shot.motion_prompt = cleaned_motion
-            shot.video.prompt_override = None
-        if req.framing is not None and req.framing != shot.framing:
-            shot.framing = req.framing
-            still_changed = True
-            video_changed = True
-        if req.shot_type is not None and req.shot_type != shot.type:
-            shot.type = req.shot_type
-            if req.shot_type is ShotType.BROLL:
-                shot.wardrobe = None
-            still_changed = True
-            video_changed = True
-        if req.setting is not None and req.setting.strip():
-            cleaned_setting = req.setting.strip()
-            if cleaned_setting != shot.setting:
+            if req.shot_type is not None and req.shot_type != shot.type:
+                shot.type = req.shot_type
+                if req.shot_type is ShotType.BROLL:
+                    shot.wardrobe = None
                 still_changed = True
                 video_changed = True
-            shot.setting = cleaned_setting
-        if (
-            cleaned_bible_rule is not None
-            and not _rule_exists_in_bible(manifest, cleaned_bible_rule)
-            and len(manifest.visual_bible.rules) < MAX_LIST_ITEMS
-        ):
-            manifest.visual_bible.rules.append(cleaned_bible_rule)
+            if req.setting is not None and req.setting.strip():
+                cleaned_setting = req.setting.strip()
+                if cleaned_setting != shot.setting:
+                    still_changed = True
+                    video_changed = True
+                shot.setting = cleaned_setting
+            if (
+                cleaned_bible_rule is not None
+                and not _rule_exists_in_bible(manifest, cleaned_bible_rule)
+                and len(manifest.visual_bible.rules) < MAX_LIST_ITEMS
+            ):
+                manifest.visual_bible.rules.append(cleaned_bible_rule)
 
-        has_any_stills = any(s.still.attempts for s in manifest.shots)
-        stills_only = service.uses_stills_only(manifest, project.config)
+            has_any_stills = any(s.still.attempts for s in manifest.shots)
+            stills_only = service.uses_stills_only(manifest, project.config)
 
-    if req.regenerate_now:
-        note = req.rationale.strip() or "Updated prompt via AI Co-Director."
-        if req.target_asset == "video" and not stills_only:
-            return service.review_project_video(
-                project_id=project_id,
-                shot_id=req.shot_id,
-                decision="reject",
-                note=note,
-                prompt_override=req.motion_prompt,
-                regenerate_now=True,
-                clear_director_note=True,
+        will_trigger_regen = bool(req.regenerate_now and req.target_asset in ("still", "video"))
+        if not will_trigger_regen:
+            still_approvals = dict(meta["still_approvals"])
+            video_approvals = dict(meta["video_approvals"])
+            prompts_approved: bool = meta["prompts_approved"]
+            video_prompts_approved: bool = meta["video_prompts_approved"]
+            next_stage: str = meta["stage"]
+
+            if still_changed:
+                still_approvals[req.shot_id] = "pending"
+                video_approvals[req.shot_id] = "pending"
+                video_prompts_approved = False
+                if not has_any_stills:
+                    prompts_approved = False
+                    next_stage = "prompts_review"
+                elif next_stage in ("video_prompts_review", "videos_review", "assembled"):
+                    next_stage = "stills_review"
+            elif video_changed:
+                if stills_only:
+                    if next_stage == "assembled":
+                        next_stage = "videos_review"
+                else:
+                    video_approvals[req.shot_id] = "pending"
+                    video_prompts_approved = False
+                    if next_stage in ("videos_review", "assembled"):
+                        next_stage = "video_prompts_review"
+
+            service._save_project_meta(
+                project_id,
+                stage=next_stage,
+                prompts_approved=prompts_approved,
+                video_prompts_approved=video_prompts_approved,
+                still_approvals=still_approvals,
+                video_approvals=video_approvals,
             )
-        if will_repair_still and cleaned_repair is not None:
-            return service.repair_project_still(
-                project_id=project_id,
-                shot_id=req.shot_id,
-                instruction=cleaned_repair,
-                prompt_override=req.still_prompt,
-            )
-        if req.target_asset == "still" or (req.target_asset == "video" and stills_only):
-            return service.review_project_still(
-                project_id=project_id,
-                shot_id=req.shot_id,
-                decision="reject",
-                note=note,
-                prompt_override=req.still_prompt,
-                regenerate_now=True,
-                clear_director_note=True,
-            )
+            return service.build_project_detail(project_id)
 
-    still_approvals = dict(meta["still_approvals"])
-    video_approvals = dict(meta["video_approvals"])
-    prompts_approved: bool = meta["prompts_approved"]
-    video_prompts_approved: bool = meta["video_prompts_approved"]
-    next_stage: str = meta["stage"]
-
-    if still_changed:
-        still_approvals[req.shot_id] = "pending"
-        video_approvals[req.shot_id] = "pending"
-        video_prompts_approved = False
-        if not has_any_stills:
-            prompts_approved = False
-            next_stage = "prompts_review"
-        elif next_stage in ("video_prompts_review", "videos_review", "assembled"):
-            next_stage = "stills_review"
-    elif video_changed:
-        if stills_only:
-            if next_stage == "assembled":
-                next_stage = "videos_review"
-        else:
-            video_approvals[req.shot_id] = "pending"
-            video_prompts_approved = False
-            if next_stage in ("videos_review", "assembled"):
-                next_stage = "video_prompts_review"
-
-    service._save_project_meta(
-        project_id,
-        stage=next_stage,
-        prompts_approved=prompts_approved,
-        video_prompts_approved=video_prompts_approved,
-        still_approvals=still_approvals,
-        video_approvals=video_approvals,
-    )
+    note = req.rationale.strip() or "Updated prompt via AI Co-Director."
+    if req.target_asset == "video" and not stills_only:
+        return service.review_project_video(
+            project_id=project_id,
+            shot_id=req.shot_id,
+            decision="reject",
+            note=note,
+            prompt_override=req.motion_prompt,
+            regenerate_now=True,
+            clear_director_note=True,
+        )
+    if will_repair_still and cleaned_repair is not None:
+        return service.repair_project_still(
+            project_id=project_id,
+            shot_id=req.shot_id,
+            instruction=cleaned_repair,
+            prompt_override=req.still_prompt,
+        )
+    if req.target_asset == "still" or (req.target_asset == "video" and stills_only):
+        return service.review_project_still(
+            project_id=project_id,
+            shot_id=req.shot_id,
+            decision="reject",
+            note=note,
+            prompt_override=req.still_prompt,
+            regenerate_now=True,
+            clear_director_note=True,
+        )
     return service.build_project_detail(project_id)
 
 
