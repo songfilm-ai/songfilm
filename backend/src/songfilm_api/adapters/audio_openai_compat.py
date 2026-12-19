@@ -26,7 +26,7 @@ from songfilm_api.core.providers import AudioAnalysisResult, ConfigFieldSchema, 
 
 logger = logging.getLogger(__name__)
 
-_MAX_AUDIO_SECONDS = 300
+_MAX_AUDIO_SECONDS = 360
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 _AUDIO_ANALYSIS_PROMPT = (

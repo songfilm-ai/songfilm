@@ -424,6 +424,8 @@ def enrich_demo_manifest(
 
     if video_style is VideoStyle.VISUAL:
         manifest.characters = {}
+        if hasattr(manifest, "primary_character"):
+            manifest.primary_character = None
         manifest.character = Character()
     else:
         named_singer_keys: list[str] = []
@@ -449,6 +451,8 @@ def enrich_demo_manifest(
                 )
                 for slug in named_singer_keys
             }
+            if hasattr(manifest, "primary_character"):
+                manifest.primary_character = named_singer_keys[0]
         elif not manifest.character.appearance:
             char_name = "Protagonist" if video_style is VideoStyle.NARRATIVE else "Lead Vocalist"
             manifest.character = Character(

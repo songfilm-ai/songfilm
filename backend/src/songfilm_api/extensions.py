@@ -303,7 +303,7 @@ class LLMProviderResolver(Protocol):
 class ProjectScoper(Protocol):
     """Optionally wraps a ``Project`` with ephemeral runtime config for a billable operation.
 
-    Useful for leasing on-demand LLM endpoints (e.g. RunPod vLLM) or injecting per-tenant
+    Useful for leasing on-demand LLM endpoints (e.g. cloud GPU vLLM) or injecting per-tenant
     provider overrides during ``brief``, ``plan``, ``stills``, ``videos``, ``final_render``,
     or ``assistant_chat`` without mutating persisted ``project.yaml``.
     """
@@ -1078,6 +1078,10 @@ class SongFilmExtensions:
     pipeline_stage_hook: PipelineStageHook | None = None
     # Called as ``factory(project_id)``, or ``factory(project_id, analysis=...)`` if accepted.
     prompt_overlay_hook_factory: Callable[..., Any] | None = None
+    # Called as ``factory(project_id)`` for Studio ``update_prompts`` typed-axis diff telemetry;
+    # pipeline stages (plan/stills/videos/repair_still) inject ``prompt_event_sink`` via
+    # ``pipeline_stage_hook`` / ``resolve_stage_kwargs``.
+    prompt_event_sink_factory: Callable[..., Any] | None = None
     profile_filter_resolver: ProfileFilterResolver | None = None
 
 
