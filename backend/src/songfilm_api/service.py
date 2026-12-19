@@ -9511,13 +9511,15 @@ def _snapshot_shot_typed_axes(shot: Any) -> dict[str, str]:
     }
 
 
-def _emit_user_edit_prompt_events(
-    project_id: str,
-    edits: list[tuple[str, str, str, str, str]],
-) -> None:
-    """Emit fail-open typed-axis ``user_edit`` telemetry events after manifest persistence."""
+def _emit_prompt_events(project_id: str, specs: Sequence[Mapping[str, Any]]) -> None:
+    """Emit fail-open prompt-quality telemetry through the host ``prompt_event_sink_factory``.
+
+    Each spec holds ``PromptQualityEvent`` keyword arguments; identifier and value fields are
+    coerced to bounded tokens so no prose can leak. Invalid specs are skipped and sink or
+    factory failures never disrupt the calling workflow.
+    """
     factory = get_extensions().prompt_event_sink_factory
-    if factory is None:
+    if factory is None or not specs:
         return
     try:
         from mvdirector.planning.telemetry import (
@@ -9527,27 +9529,76 @@ def _emit_user_edit_prompt_events(
         )
 
         sink = factory(project_id)
-        if sink is None:
-            return
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Prompt event sink unavailable (%s); skipping telemetry.", exc)
         return
-    for shot_id, shot_type, axis, before_val, after_val in edits:
-        modality = _USER_EDIT_AXIS_MODALITY.get(axis, "both")
+    if sink is None:
+        return
+    token_fields = ("shot_type", "before_value", "after_value")
+    for spec in specs:
+        kwargs = dict(spec)
+        kwargs["shot_id"] = sanitize_enum_token(kwargs.get("shot_id")) or "shot"
+        for name in token_fields:
+            if name in kwargs:
+                kwargs[name] = sanitize_enum_token(kwargs[name])
         try:
-            ev = PromptQualityEvent(
-                stage="user_edit",
-                modality=modality,
-                shot_id=sanitize_enum_token(shot_id) or "shot",
-                shot_type=sanitize_enum_token(shot_type),
-                rule_or_check=f"user_edit:{axis}",
-                severity="info",
-                action_taken="user_overridden",
-                before_value=sanitize_enum_token(before_val),
-                after_value=sanitize_enum_token(after_val),
-            )
-        except ValueError:
+            ev = PromptQualityEvent(**kwargs)
+        except (TypeError, ValueError):
             continue
         emit_prompt_event(sink, ev)
+
+
+def _emit_user_edit_prompt_events(
+    project_id: str,
+    edits: list[tuple[str, str, str, str, str]],
+) -> None:
+    """Emit typed-axis ``user_edit`` telemetry events after manifest persistence."""
+    _emit_prompt_events(
+        project_id,
+        [
+            {
+                "stage": "user_edit",
+                "modality": _USER_EDIT_AXIS_MODALITY.get(axis, "both"),
+                "shot_id": shot_id,
+                "shot_type": shot_type,
+                "rule_or_check": f"user_edit:{axis}",
+                "severity": "info",
+                "action_taken": "user_overridden",
+                "before_value": before_val,
+                "after_value": after_val,
+            }
+            for shot_id, shot_type, axis, before_val, after_val in edits
+        ],
+    )
+
+
+def _emit_shot_rejection_prompt_events(
+    project_id: str,
+    manifest: Manifest,
+    *,
+    target: Literal["still", "video"],
+    reasons_by_shot: Mapping[str, str],
+) -> None:
+    """Emit ``shot_review`` telemetry for reviewer-selected allowlisted rejection reasons."""
+    specs: list[dict[str, Any]] = []
+    for shot_id, reason in reasons_by_shot.items():
+        try:
+            shot_type = manifest.shot(shot_id).type.value
+        except KeyError:
+            continue
+        specs.append(
+            {
+                "stage": "shot_review",
+                "modality": "still" if target == "still" else "motion",
+                "shot_id": shot_id,
+                "shot_type": shot_type,
+                "rule_or_check": "shot_review:rejection_reason",
+                "severity": "warning",
+                "action_taken": "rejected",
+                "after_value": reason,
+            }
+        )
+    _emit_prompt_events(project_id, specs)
 
 
 def update_bible(project_id: str, req: VisualBibleUpdate) -> ProjectDetail:
@@ -12340,6 +12391,7 @@ def review_project_still(
     prompt_override: str | None = None,
     regenerate_now: bool = True,
     clear_director_note: bool = False,
+    rejection_reason: str | None = None,
 ) -> ProjectDetail:
     _require_safe_id(shot_id, "shot id")
     ctx = current_request_context()
@@ -12419,6 +12471,13 @@ def review_project_still(
             still_approvals=still_approvals,
             video_approvals=video_approvals,
         )
+        if rejection_reason:
+            _emit_shot_rejection_prompt_events(
+                project_id,
+                manifest,
+                target="still",
+                reasons_by_shot={shot_id: rejection_reason},
+            )
         if regenerate_now:
             before_redo_attempts = len(project.load_manifest().shot(shot_id).still.attempts)
             new_events: list[dict[str, Any]] = []
@@ -13297,6 +13356,7 @@ def review_project_video(
     regenerate_now: bool = True,
     clear_director_note: bool = False,
     draft: bool = True,
+    rejection_reason: str | None = None,
 ) -> ProjectDetail:
     _require_safe_id(shot_id, "shot id")
     ctx = current_request_context()
@@ -13371,6 +13431,13 @@ def review_project_video(
             still_approvals=still_approvals,
             video_approvals=video_approvals,
         )
+        if rejection_reason:
+            _emit_shot_rejection_prompt_events(
+                project_id,
+                manifest,
+                target="video",
+                reasons_by_shot={shot_id: rejection_reason},
+            )
         if regenerate_now:
             pre_redo_shot = project.load_manifest().shot(shot_id)
             before_redo_still_attempts = len(pre_redo_shot.still.attempts)
@@ -13670,6 +13737,7 @@ def regenerate_project_shots_batch(
     notes_by_shot: Mapping[str, str] | None = None,
     prompt_overrides_by_shot: Mapping[str, str] | None = None,
     auto_draft_assemble: bool = True,
+    rejection_reasons_by_shot: Mapping[str, str] | None = None,
 ) -> ProjectDetail:
     """Regenerate multiple stills or video clips concurrently in a single parallel GPU batch."""
     ctx = current_request_context()
@@ -13682,6 +13750,11 @@ def regenerate_project_shots_batch(
             prompt_overrides_by_shot=prompt_overrides_by_shot,
         )
     )
+    batch_reasons = {
+        sid: reason
+        for sid, reason in (rejection_reasons_by_shot or {}).items()
+        if sid in deduped_ids
+    }
 
     still_approvals = dict(meta["still_approvals"])
     video_approvals = dict(meta["video_approvals"])
@@ -13746,6 +13819,9 @@ def regenerate_project_shots_batch(
             video_prompts_approved=video_prompts_approved,
             still_approvals=still_approvals,
             video_approvals=video_approvals,
+        )
+        _emit_shot_rejection_prompt_events(
+            project_id, manifest, target="still", reasons_by_shot=batch_reasons
         )
         new_events: list[dict[str, Any]] = []
 
@@ -13909,6 +13985,9 @@ def regenerate_project_shots_batch(
         video_prompts_approved=video_prompts_approved,
         still_approvals=still_approvals,
         video_approvals=video_approvals,
+    )
+    _emit_shot_rejection_prompt_events(
+        project_id, manifest, target="video", reasons_by_shot=batch_reasons
     )
     video_events: list[dict[str, Any]] = []
 

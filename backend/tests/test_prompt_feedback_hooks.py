@@ -11,7 +11,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast, get_args
 
 import pytest
 from mvdirector import api as mvd_api
@@ -30,7 +30,7 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
 )
-from mvdirector.planning.telemetry import PromptQualityEvent
+from mvdirector.planning.telemetry import ALLOWED_REJECTION_REASONS, PromptQualityEvent
 from pydantic import ValidationError
 
 from songfilm_api import service
@@ -47,6 +47,7 @@ from songfilm_api.schemas import (
     RawOverrideUpdate,
     ShotDecisionRequest,
     ShotPromptUpdate,
+    ShotRejectionReason,
     ShotSpecUpdate,
     UpdatePromptsRequest,
 )
@@ -303,3 +304,218 @@ def test_songfilm_oss_boundary_gate_passes() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def _run_boundary_gate(*args: str) -> subprocess.CompletedProcess[str]:
+    repo_root = Path(__file__).resolve().parents[2]
+    return subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "check_oss_model_agnostic.py"), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_oss_boundary_gate_flags_vendor_tokens_and_missing_targets(tmp_path: Path) -> None:
+    (tmp_path / "clean.py").write_text("# Generic provider registry.\n", encoding="utf-8")
+    # Assemble the vendor token at runtime so this test file itself passes the gate.
+    vendor_token = "run" + "pod"
+    (tmp_path / "leaky.py").write_text(f"DEFAULT = '{vendor_token}'\n", encoding="utf-8")
+
+    assert _run_boundary_gate("--root", str(tmp_path), "clean.py").returncode == 0
+
+    leaky = _run_boundary_gate("--root", str(tmp_path), "clean.py", "leaky.py")
+    assert leaky.returncode == 1
+    assert "leaky.py:1" in leaky.stderr
+
+    # A renamed/deleted target must fail instead of silently passing.
+    missing = _run_boundary_gate("--root", str(tmp_path), "renamed.py")
+    assert missing.returncode == 1
+    assert "target file not found" in missing.stderr
+
+
+def test_shot_rejection_reason_literal_matches_telemetry_allowlist() -> None:
+    assert set(get_args(ShotRejectionReason)) == set(ALLOWED_REJECTION_REASONS)
+
+
+def test_rejection_reason_schemas_reject_inconsistent_combinations() -> None:
+    with pytest.raises(ValidationError, match="only allowed when decision is 'reject'"):
+        ShotDecisionRequest(decision="approve", rejection_reason="wrong_framing")
+
+    with pytest.raises(ValidationError, match="must be listed in shot_ids"):
+        BatchRegenerateShotsRequest(
+            target="video",
+            shot_ids=["s001"],
+            rejection_reasons_by_shot={"s002": "camera_motion"},
+        )
+
+    # Padded keys normalize before the subset check.
+    ok = BatchRegenerateShotsRequest(
+        target="video",
+        shot_ids=[" s001 "],
+        rejection_reasons_by_shot={" s001": "camera_motion"},
+    )
+    assert ok.rejection_reasons_by_shot == {"s001": "camera_motion"}
+
+
+@pytest.mark.parametrize(("target", "modality"), [("still", "still"), ("video", "motion")])
+def test_shot_rejection_events_are_typed_and_skip_unknown_shots(
+    target: Literal["still", "video"], modality: str
+) -> None:
+    manifest = Manifest(title="Test", duration=4.0, fps=24, shots=[_make_shot()])
+    events: list[PromptQualityEvent] = []
+    set_extensions(SongFilmExtensions(prompt_event_sink_factory=lambda _pid: events.append))
+    try:
+        service._emit_shot_rejection_prompt_events(
+            "proj_1",
+            manifest,
+            target=target,
+            reasons_by_shot={"s001": "identity_drift", "ghost": "other"},
+        )
+    finally:
+        set_extensions(None)
+
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.stage == "shot_review"
+    assert ev.modality == modality
+    assert ev.shot_id == "s001"
+    assert ev.shot_type == "lipsync"
+    assert ev.action_taken == "rejected"
+    assert ev.after_value == "identity_drift"
+
+
+def test_prompt_event_emission_skips_invalid_specs_and_none_sink() -> None:
+    events: list[PromptQualityEvent] = []
+    set_extensions(SongFilmExtensions(prompt_event_sink_factory=lambda _pid: events.append))
+    try:
+        service._emit_prompt_events(
+            "proj_1",
+            [
+                {"stage": "not_a_stage", "modality": "still", "shot_id": "s1"},
+                {
+                    "stage": "shot_review",
+                    "modality": "still",
+                    "shot_id": "s1",
+                    "rule_or_check": "shot_review:rejection_reason",
+                    "action_taken": "rejected",
+                    "after_value": "multi word prose",
+                },
+            ],
+        )
+    finally:
+        set_extensions(None)
+    assert len(events) == 1
+    assert events[0].after_value == ""
+
+    set_extensions(SongFilmExtensions(prompt_event_sink_factory=lambda _pid: None))
+    try:
+        service._emit_shot_rejection_prompt_events(
+            "proj_1",
+            Manifest(title="T", duration=4.0, fps=24, shots=[_make_shot()]),
+            target="still",
+            reasons_by_shot={"s001": "other"},
+        )
+    finally:
+        set_extensions(None)
+
+
+def _fake_review_project(manifest: Manifest) -> SimpleNamespace:
+    class _EditCtx:
+        def __enter__(self) -> Manifest:
+            return manifest
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            return None
+
+    return SimpleNamespace(
+        config=SimpleNamespace(
+            retry=SimpleNamespace(interactive_redo_attempts=2, keep_still_on_video_fail=True),
+        ),
+        load_manifest=lambda: manifest,
+        edit_manifest=lambda: _EditCtx(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("review_fn", "modality"),
+    [("review_project_still", "still"), ("review_project_video", "motion")],
+)
+def test_single_shot_review_emits_rejection_reason_after_persisting(
+    monkeypatch: pytest.MonkeyPatch, review_fn: str, modality: str
+) -> None:
+    manifest = Manifest(title="Test", duration=4.0, fps=24, shots=[_make_shot()])
+    meta = {
+        "still_approvals": {"s001": "approved"},
+        "video_approvals": {"s001": "approved"},
+        "video_prompts_approved": True,
+        "last_events": [],
+        "stage": "videos_review",
+        "demo_mode": False,
+    }
+    order: list[str] = []
+    monkeypatch.setattr(service, "get_project_row", lambda _pid: meta)
+    monkeypatch.setattr(service, "open_project", lambda _pid: _fake_review_project(manifest))
+    monkeypatch.setattr(service, "uses_stills_only", lambda _m, _c: False)
+    monkeypatch.setattr(service, "_save_project_meta", lambda *_a, **_kw: order.append("persist"))
+    monkeypatch.setattr(service, "build_project_detail", lambda pid: SimpleNamespace(id=pid))
+    monkeypatch.setattr(service.mvd_api, "reject", lambda *_a, **_kw: None)
+
+    def _sink(event: PromptQualityEvent) -> None:
+        order.append(f"event:{event.modality}:{event.after_value}")
+
+    set_extensions(SongFilmExtensions(prompt_event_sink_factory=lambda _pid: _sink))
+    try:
+        fn = getattr(service, review_fn)
+        fn(
+            "proj_1",
+            "s001",
+            decision="reject",
+            note="Private reviewer prose",
+            regenerate_now=False,
+            rejection_reason="wrong_framing",
+        )
+        assert order[0] == "persist"
+        assert order.count(f"event:{modality}:wrong_framing") == 1
+
+        # No reason selected -> no rejection telemetry.
+        order.clear()
+        fn("proj_1", "s001", decision="reject", regenerate_now=False)
+        assert all(not entry.startswith("event:") for entry in order)
+    finally:
+        set_extensions(None)
+
+
+def test_review_routes_forward_rejection_reasons(monkeypatch: pytest.MonkeyPatch) -> None:
+    from songfilm_api.routers import projects as projects_router
+
+    captured: dict[str, dict[str, Any]] = {}
+
+    def _capture(name: str) -> Any:
+        def _fn(**kwargs: Any) -> Any:
+            captured[name] = kwargs
+            return SimpleNamespace()
+
+        return _fn
+
+    for name in ("review_project_still", "review_project_video", "regenerate_project_shots_batch"):
+        monkeypatch.setattr(service, name, _capture(name))
+
+    reject = ShotDecisionRequest(decision="reject", rejection_reason="bad_lipsync")
+    projects_router.review_still("proj_1", "s001", reject)
+    projects_router.review_video("proj_1", "s001", reject)
+    projects_router.regenerate_shots_batch(
+        "proj_1",
+        BatchRegenerateShotsRequest(
+            target="still",
+            shot_ids=["s001", "s002"],
+            rejection_reasons_by_shot={"s002": "style_mismatch"},
+        ),
+        async_mode=False,
+    )
+
+    assert captured["review_project_still"]["rejection_reason"] == "bad_lipsync"
+    assert captured["review_project_video"]["rejection_reason"] == "bad_lipsync"
+    assert captured["regenerate_project_shots_batch"]["rejection_reasons_by_shot"] == {
+        "s002": "style_mismatch"
+    }

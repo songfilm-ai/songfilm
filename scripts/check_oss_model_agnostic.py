@@ -24,6 +24,10 @@ VENDOR_AND_MODEL_RE = re.compile(
 DEFAULT_TARGET_PATHS: tuple[str, ...] = (
     "backend/tests/test_prompt_feedback_hooks.py",
     "backend/src/songfilm_api/extensions.py",
+    "backend/src/songfilm_api/schemas.py",
+    "backend/src/songfilm_api/service.py",
+    "backend/src/songfilm_api/demo.py",
+    "backend/src/songfilm_api/routers/projects.py",
 )
 
 
@@ -32,6 +36,8 @@ def scan_paths(repo_root: Path, rel_paths: list[str]) -> list[tuple[str, int, st
     for rel in rel_paths:
         path = repo_root / rel
         if not path.is_file():
+            # A renamed or deleted target must fail loudly instead of silently passing.
+            violations.append((rel, 0, "<missing file>"))
             continue
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
             for match in VENDOR_AND_MODEL_RE.finditer(line):
@@ -53,10 +59,8 @@ def main(argv: list[str] | None = None) -> int:
     violations = scan_paths(args.root, targets)
     if violations:
         for rel, lineno, token in violations:
-            print(
-                f"FAIL: OSS boundary violation in {rel}:{lineno}: forbidden token {token!r}",
-                file=sys.stderr,
-            )
+            detail = "target file not found" if lineno == 0 else f"forbidden token {token!r}"
+            print(f"FAIL: OSS boundary violation in {rel}:{lineno}: {detail}", file=sys.stderr)
         return 1
     print(f"OK: checked {len(targets)} OSS file(s); zero vendor/model references found.")
     return 0

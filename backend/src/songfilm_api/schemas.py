@@ -926,6 +926,12 @@ class ShotDecisionRequest(StrictSchema):
             raise ValueError("Review note must not contain NUL bytes.")
         return value
 
+    @model_validator(mode="after")
+    def _rejection_reason_requires_reject(self) -> ShotDecisionRequest:
+        if self.rejection_reason is not None and self.decision != "reject":
+            raise ValueError("rejection_reason is only allowed when decision is 'reject'.")
+        return self
+
 
 class RepairStillRequest(StrictSchema):
     instruction: str = Field(default="", max_length=2000)
@@ -1012,6 +1018,17 @@ class BatchRegenerateShotsRequest(StrictSchema):
                 )
             cleaned[key] = raw_text
         return cleaned
+
+    @model_validator(mode="after")
+    def _rejection_reasons_target_batch_shots(self) -> BatchRegenerateShotsRequest:
+        if self.rejection_reasons_by_shot:
+            unknown = sorted(set(self.rejection_reasons_by_shot) - set(self.shot_ids))
+            if unknown:
+                raise ValueError(
+                    "rejection_reasons_by_shot keys must be listed in shot_ids: "
+                    + ", ".join(unknown[:10])
+                )
+        return self
 
 
 class AssembleRequest(StrictSchema):

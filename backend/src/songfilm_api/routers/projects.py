@@ -1045,6 +1045,7 @@ def review_still(project_id: str, shot_id: str, req: ShotDecisionRequest) -> Pro
         note=req.note,
         prompt_override=req.prompt_override,
         regenerate_now=req.regenerate_now,
+        rejection_reason=req.rejection_reason,
     )
 
 
@@ -1067,6 +1068,7 @@ def regenerate_shots_batch(
         draft=req.draft,
         notes_by_shot=req.notes_by_shot,
         prompt_overrides_by_shot=req.prompt_overrides_by_shot,
+        rejection_reasons_by_shot=req.rejection_reasons_by_shot,
     )
     if effective_async:
         service.validate_batch_regenerate_inputs(
@@ -1177,6 +1179,7 @@ def review_video(project_id: str, shot_id: str, req: ShotDecisionRequest) -> Pro
         prompt_override=req.prompt_override,
         regenerate_now=req.regenerate_now,
         draft=req.draft,
+        rejection_reason=req.rejection_reason,
     )
 
 
