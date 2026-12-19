@@ -12,7 +12,7 @@ Two tracking modes (``--track``):
   cutting release tags. ``--format tag`` prints ``latest`` (for ``git clone --branch``);
   ``--format pip-spec`` pins the tag's 40-char commit SHA so Docker caches bust exactly when
   it moves. Falls back to ``release`` mode (with a warning) when there is no ``latest`` tag.
-* ``release``: the newest stable 1.x release tag (``>1.0`` and ``<2.0``).
+* ``release``: the newest stable 2.x release tag (``>=2.0`` and ``<3.0``).
 
 An explicit ``--override`` (``MVDIRECTOR_SPEC``) wins over both modes.
 """
@@ -28,8 +28,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 DEFAULT_REPO_URL = "https://github.com/songfilm-ai/mvdirector.git"
-MIN_EXCLUSIVE: tuple[int, int, int] = (1, 0, 0)
-MAX_EXCLUSIVE: tuple[int, int, int] = (2, 0, 0)
+MIN_INCLUSIVE: tuple[int, int, int] = (2, 0, 0)
+MAX_EXCLUSIVE: tuple[int, int, int] = (3, 0, 0)
 
 # Strictly ASCII numeric stable release tags (excludes prerelease/dev/post/build suffixes
 # and non-ASCII Unicode digits).
@@ -58,25 +58,25 @@ def parse_tag_version(tag: str) -> tuple[int, int, int] | None:
 def select_latest_tag(
     tags: Iterable[str],
     *,
-    min_exclusive: tuple[int, int, int] = MIN_EXCLUSIVE,
+    min_inclusive: tuple[int, int, int] = MIN_INCLUSIVE,
     max_exclusive: tuple[int, int, int] = MAX_EXCLUSIVE,
 ) -> str:
-    """Select the highest stable tag satisfying ``min_exclusive < version < max_exclusive``."""
+    """Select the highest stable tag satisfying ``min_inclusive <= version < max_exclusive``."""
     best: tuple[tuple[int, int, int], int, int, str] | None = None
     for tag in tags:
         version = parse_tag_version(tag)
         if version is None:
             continue
-        if not (min_exclusive < version < max_exclusive):
+        if not (min_inclusive <= version < max_exclusive):
             continue
-        # Deterministic tie-breakers if equivalent tags coexist (e.g. v1.2.0 vs v1.2 vs 1.2.0).
+        # Deterministic tie-breakers if equivalent tags coexist (e.g. v2.2.0 vs v2.2 vs 2.2.0).
         candidate = (version, tag.count("."), int(tag.startswith("v")), tag)
         if best is None or candidate > best:
             best = candidate
     if best is None:
-        lo = ".".join(str(x) for x in min_exclusive)
+        lo = ".".join(str(x) for x in min_inclusive)
         hi = ".".join(str(x) for x in max_exclusive)
-        raise ValueError(f"No stable mvdirector release tag found matching >{lo} and <{hi}.")
+        raise ValueError(f"No stable mvdirector release tag found matching >={lo} and <{hi}.")
     return best[3]
 
 
@@ -262,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Resolve the mvdirector ref to install: its CI-gated 'latest' tag (default) or the "
-            "newest stable release tag (>1.0 and <2.0)."
+            "newest stable release tag (>=2.0 and <3.0)."
         )
     )
     parser.add_argument(
@@ -286,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         default="latest",
         help=(
             "'latest' (default): mvdirector's 'latest' tag, falling back to release mode when "
-            "absent; 'release': newest stable 1.x tag. An empty value means 'latest'."
+            "absent; 'release': newest stable 2.x tag. An empty value means 'latest'."
         ),
     )
     parser.add_argument(

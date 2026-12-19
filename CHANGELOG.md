@@ -6,9 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-18
+
+Major release migrating SongFilm Studio onto **`mvdirector>=2.0.0,<3.0`** (`v2.0.0`, Prompt Pipeline v2.0 compiler) and removing OSS pricing comparison and commercial gating UI/fields in favor of host extension hooks.
+
+### Breaking Changes
+
+- **Requires `mvdirector>=2.0.0,<3.0` (`backend/pyproject.toml`, `scripts/resolve_mvdirector_tag.py`):** updated the engine dependency pin and `--track release` semver bounds (`>=2.0.0,<3.0.0`) for `mvdirector` `v2.0.0`.
+- **Removed OSS pricing comparison UI and commercial gating fields (`#70`):** removed `CostComparisonCard`, `costFormatting`, and commercial pricing/gating fields from Studio REST schemas, service settings, and frontend types/components. Host applications now inject profile eligibility policies through `SongFilmExtensions.profile_filter_resolver`.
+
+### Added
+
+- **Prompt Pipeline v2.0 Studio integration (`#69`):** extended `ShotPromptUpdate` and `ComposedShotPrompts` with typed `ShotSpecUpdate` (strictly validated enum axes), `RawOverrideUpdate`, resolved framing/camera move, and Tier 0 `ClampRecord` banners in `StagePrompts.tsx`. Added `SongFilmExtensions.prompt_overlay_hook_factory` (receiving project `analysis` when supported) so host overlays match generation-time prompts in Studio preview.
+- **Host profile filter hook (`#70`):** exposed `profile_filter_resolver` on `SongFilmExtensions` to bind host-provided profile filters into `mvdirector.comfy.router.use_profile_filter`.
+
 ### Changed
-- **mvdirector now comes from its `latest` tag instead of the newest release tag.** CI, the nightly real-audio workflow and the Dockerfile install the commit mvdirector's `latest` tag points at; mvdirector moves that tag only to `main` commits whose CI passed. `scripts/resolve_mvdirector_tag.py` gains `--track latest|release` (default `latest`, falling back to release mode when no `latest` tag exists), and `--format pip-spec` pins the tag's commit SHA so the Docker install layer rebuilds exactly when it moves. `--build-arg MVDIRECTOR_TRACK=release` restores the previous behavior; `MVDIRECTOR_SPEC` still pins an explicit ref.
-- **`latest` is now CI-gated.** The "Update latest tag" workflow runs when CI completes for a push to `main` and moves `latest` only if that run passed, and only forward, so songfilm-enterprise (which follows songfilm's `latest`) only installs green builds.
+
+- **Unified Studio prompt preview and bidirectional edit sync (`#69`):** routed Studio prompt preview through the same `mvdirector` `compose_still_prompt`/`compose_motion_prompt` path used by the generation runner, while computing resolved intents for Tier 0 clamp banners and syncing legacy prompt/framing/camera-angle edits bidirectionally with `shot.spec`.
+- **mvdirector now comes from its `latest` tag instead of the newest release tag (`#68`):** CI, the nightly real-audio workflow and the Dockerfile install the commit mvdirector's `latest` tag points at; mvdirector moves that tag only to `main` commits whose CI passed. `scripts/resolve_mvdirector_tag.py` gains `--track latest|release` (default `latest`, falling back to release mode when no `latest` tag exists), and `--format pip-spec` pins the tag's commit SHA so the Docker install layer rebuilds exactly when it moves. `--build-arg MVDIRECTOR_TRACK=release` restores the previous behavior; `MVDIRECTOR_SPEC` still pins an explicit ref.
+- **`latest` is now CI-gated (`#68`):** the "Update latest tag" workflow runs when CI completes for a push to `main` and moves `latest` only if that run passed, and only forward, so `songfilm-enterprise` (which follows `songfilm`'s `latest`) only installs green builds.
 
 ## [1.5.8] - 2026-12-18
 
