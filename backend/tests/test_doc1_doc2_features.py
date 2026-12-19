@@ -27,9 +27,11 @@ from mvdirector.models import (
     RetryStrategy,
 )
 from PIL import Image
+from pydantic import ValidationError
 
 from songfilm_api import mix_service, service
 from songfilm_api.config import get_settings
+from songfilm_api.schemas import PrepareResultOut, ProjectDetail, TurnaroundQCOut
 
 
 def _create_planned_demo_project(
@@ -394,6 +396,66 @@ def test_f9_opening_settings_serialization_and_review_reason(client: TestClient)
         manifest.shots[0].video.selected_attempt = 1
     refreshed = client.get(f"/api/projects/{pid}").json()
     assert "opening" in refreshed["manifest"]["shots"][0]["review"]["reasons"]
+
+
+def test_f9_project_detail_and_prepare_result_json_roundtrip(client: TestClient) -> None:
+    """JSON-dumped ProjectDetail/PrepareResultOut with serializer-injected fields round-trip."""
+    detail = _create_planned_demo_project(client, "Roundtrip Test")
+    pid = detail["id"]
+
+    # Attach turnaround_qc onto a character reference so both serializer injections run.
+    py_detail = service.build_project_detail(pid)
+    assert py_detail.manifest is not None
+    assert len(py_detail.manifest.shots) > 0
+    first_char_key = next(iter(py_detail.manifest.characters), None)
+    if first_char_key is not None:
+        char_obj = py_detail.manifest.characters[first_char_key]
+        if char_obj.references:
+            first_ref = next(iter(char_obj.references.values()))
+            first_ref.video = "assets/cast/turnaround.mp4"
+            py_detail.turnaround_qc["assets/cast/turnaround.mp4"] = TurnaroundQCOut(
+                passed=True,
+                score=0.92,
+            )
+
+    dumped = py_detail.model_dump(mode="json")
+    assert all("is_opening" in s for s in dumped["manifest"]["shots"])
+    if first_char_key is not None and py_detail.manifest.characters[first_char_key].references:
+        first_ref_key = next(iter(py_detail.manifest.characters[first_char_key].references))
+        assert (
+            "turnaround_qc"
+            in dumped["manifest"]["characters"][first_char_key]["references"][first_ref_key]
+        )
+
+    # Round-trip ProjectDetail without mutating the caller's dict.
+    reloaded = ProjectDetail.model_validate(dumped)
+    assert isinstance(reloaded.manifest, Manifest)
+    assert len(reloaded.manifest.shots) == len(py_detail.manifest.shots)
+    assert all("is_opening" in s for s in dumped["manifest"]["shots"])
+    re_dumped = reloaded.model_dump(mode="json")
+    assert [s["is_opening"] for s in re_dumped["manifest"]["shots"]] == [
+        s["is_opening"] for s in dumped["manifest"]["shots"]
+    ]
+
+    # Round-trip PrepareResultOut (which wraps ProjectDetail).
+    prep = PrepareResultOut(
+        tempo_bpm=120.0,
+        duration=float(py_detail.manifest.duration),
+        vocal_windows=2,
+        transcribed_words=10,
+        inferred_with_llm=False,
+        project=py_detail,
+    )
+    prep_dumped = prep.model_dump(mode="json")
+    prep_reloaded = PrepareResultOut.model_validate(prep_dumped)
+    assert isinstance(prep_reloaded.project.manifest, Manifest)
+    assert len(prep_reloaded.project.manifest.shots) == len(py_detail.manifest.shots)
+
+    # Strict extra='forbid' must still reject genuinely unknown keys on shots.
+    bad_dumped = json.loads(json.dumps(dumped))
+    bad_dumped["manifest"]["shots"][0]["unexpected_extra_key"] = True
+    with pytest.raises(ValidationError, match="unexpected_extra_key"):
+        ProjectDetail.model_validate(bad_dumped)
 
 
 # ---------------------------------------------------------------------------

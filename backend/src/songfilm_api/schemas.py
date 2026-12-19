@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from mvdirector import models as _mvd_models
@@ -2096,6 +2097,74 @@ class TurnaroundQCOut(BaseModel):
     issues: list[str] = Field(default_factory=list)
 
 
+def strip_project_detail_manifest_decorations(value: Any) -> Any:
+    """Strip read-only view fields injected by ``ProjectDetail._serialize_manifest``.
+
+    ``Manifest`` uses ``extra="forbid"``; stripping only the serializer-added
+    ``is_opening`` and ``turnaround_qc`` presentation keys makes JSON payloads
+    produced by ``ProjectDetail.model_dump(mode="json")`` round-trip cleanly
+    through ``ProjectDetail.model_validate`` without relaxing strict validation
+    for unknown fields or mutating the caller's mapping.
+    """
+    if not isinstance(value, Mapping):
+        return value
+
+    def _clean_character(char_obj: Any) -> tuple[Any, bool]:
+        if not isinstance(char_obj, Mapping):
+            return char_obj, False
+        refs = char_obj.get("references")
+        if not isinstance(refs, Mapping):
+            return char_obj, False
+        new_refs: dict[Any, Any] | None = None
+        for ref_key, ref_val in refs.items():
+            if isinstance(ref_val, Mapping) and "turnaround_qc" in ref_val:
+                if new_refs is None:
+                    new_refs = dict(refs)
+                new_refs[ref_key] = {k: v for k, v in ref_val.items() if k != "turnaround_qc"}
+        if new_refs is None:
+            return char_obj, False
+        cleaned_char = dict(char_obj)
+        cleaned_char["references"] = new_refs
+        return cleaned_char, True
+
+    out: dict[Any, Any] | None = None
+
+    raw_shots = value.get("shots")
+    if isinstance(raw_shots, list):
+        new_shots: list[Any] | None = None
+        for idx, shot_item in enumerate(raw_shots):
+            if isinstance(shot_item, Mapping) and "is_opening" in shot_item:
+                if new_shots is None:
+                    new_shots = list(raw_shots)
+                new_shots[idx] = {k: v for k, v in shot_item.items() if k != "is_opening"}
+        if new_shots is not None:
+            out = dict(value)
+            out["shots"] = new_shots
+
+    if "character" in value:
+        cleaned_char, changed = _clean_character(value["character"])
+        if changed:
+            if out is None:
+                out = dict(value)
+            out["character"] = cleaned_char
+
+    raw_chars = value.get("characters")
+    if isinstance(raw_chars, Mapping):
+        new_chars: dict[Any, Any] | None = None
+        for char_id, char_val in raw_chars.items():
+            cleaned_char, changed = _clean_character(char_val)
+            if changed:
+                if new_chars is None:
+                    new_chars = dict(raw_chars)
+                new_chars[char_id] = cleaned_char
+        if new_chars is not None:
+            if out is None:
+                out = dict(value)
+            out["characters"] = new_chars
+
+    return out if out is not None else value
+
+
 class ProjectDetail(BaseModel):
     id: str
     title: str
@@ -2149,6 +2218,11 @@ class ProjectDetail(BaseModel):
     prop_candidates: list[str] = Field(default_factory=list)
     opening_shot_ids: list[str] = Field(default_factory=list)
     qc_report_markdown: str | None = None
+
+    @field_validator("manifest", mode="before")
+    @classmethod
+    def _strip_manifest_view_fields(cls, value: Any) -> Any:
+        return strip_project_detail_manifest_decorations(value)
 
     @field_serializer("manifest", when_used="json")
     def _serialize_manifest(
