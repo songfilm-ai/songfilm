@@ -19,9 +19,13 @@ from mvdirector.config import (
 from mvdirector.models import (
     Analysis,
     ContinuityMode,
+    FaceVisibilityMode,
     Framing,
+    IdentityAnchorMode,
     ImageRole,
+    LightingPolarity,
     Manifest,
+    MouthStateMode,
     PaletteMode,
     PlateAngle,
     ProjectMode,
@@ -377,6 +381,53 @@ class PlanProjectRequest(StrictSchema):
         return _reject_bool_for_number(value, info)
 
 
+def _validate_camera_axis(value: str | None, *, kind: str) -> str | None:
+    """Reject camera angle/move strings the v2 resolver cannot parse (instead of ignoring them)."""
+    if value is None:
+        return None
+    from mvdirector.planning.resolver import parse_camera_angle_preset, parse_camera_move
+
+    parser = parse_camera_move if kind == "camera_move" else parse_camera_angle_preset
+    if parser(value) is None:
+        raise ValueError(f"unsupported {kind}: {value!r}")
+    return value
+
+
+class ShotSpecUpdate(StrictSchema):
+    """Typed v2.0 ShotSpec edits submitted from Studio UI or API clients."""
+
+    framing: Framing | None = None
+    camera_angle: str | None = Field(default=None, max_length=64)
+    camera_move: str | None = Field(default=None, max_length=64)
+    face_visibility: FaceVisibilityMode | None = None
+    mouth_state: MouthStateMode | None = None
+    lighting_override: LightingPolarity | None = None
+    identity_anchor_mode: IdentityAnchorMode | None = None
+    still_scene: str | None = Field(default=None, max_length=480)
+    motion_action: str | None = Field(default=None, max_length=360)
+    diegetic_text: str | None = Field(default=None, max_length=160)
+    atmosphere_cue: str | None = Field(default=None, max_length=240)
+    negative_additions: list[str] | None = Field(default=None, max_length=16)
+
+    @field_validator("camera_angle")
+    @classmethod
+    def _check_camera_angle(cls, value: str | None) -> str | None:
+        return _validate_camera_axis(value, kind="camera_angle")
+
+    @field_validator("camera_move")
+    @classmethod
+    def _check_camera_move(cls, value: str | None) -> str | None:
+        return _validate_camera_axis(value, kind="camera_move")
+
+
+class RawOverrideUpdate(StrictSchema):
+    """Explicit raw-prompt escape hatch; Tier 0 Hard Constraints remain enforced."""
+
+    still: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    motion: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    bypass_structured_render: StrictBool = True
+
+
 class ShotPromptUpdate(StrictSchema):
     id: str = Field(min_length=1, max_length=64)
     type: ShotType | None = None
@@ -387,6 +438,10 @@ class ShotPromptUpdate(StrictSchema):
     props: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     still_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
     motion_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
+    camera_angle: str | None = Field(default=None, max_length=120)
+    camera_move: str | None = Field(default=None, max_length=64)
+    spec: ShotSpecUpdate | None = None
+    raw_override: RawOverrideUpdate | None = None
     allow_cuts: bool | None = None
     continuity: ContinuityMode | None = None
     plate_angle: PlateAngle | None = None
@@ -405,6 +460,11 @@ class ShotPromptUpdate(StrictSchema):
     image_profile_override: str | None = Field(default=None, max_length=64)
     video_profile_override: str | None = Field(default=None, max_length=64)
     post_recolor_hex: str | None = Field(default=None, max_length=16)
+
+    @field_validator("camera_move")
+    @classmethod
+    def _check_shot_camera_move(cls, value: str | None) -> str | None:
+        return _validate_camera_axis(value, kind="camera_move")
 
     @field_validator("palette_mode", mode="before")
     @classmethod
@@ -1171,10 +1231,23 @@ class InputsStatus(BaseModel):
     audio_polished_at: str | None = None
 
 
+class PromptClampOut(BaseModel):
+    """Explains when a Tier 0 Hard Constraint clamped a shot edit."""
+
+    axis: str
+    requested: str
+    clamped_to: str
+    constraint: str
+    reason: str
+
+
 class ComposedShotPrompts(BaseModel):
     shot_id: str
     composed_still_prompt: str
     composed_motion_prompt: str
+    resolved_framing: str | None = None
+    resolved_camera_move: str | None = None
+    clamps: list[PromptClampOut] = Field(default_factory=list)
 
 
 class ProjectSummary(BaseModel):

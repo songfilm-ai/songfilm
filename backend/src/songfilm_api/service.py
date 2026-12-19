@@ -198,6 +198,7 @@ from songfilm_api.schemas import (
     ProjectProfilesOut,
     ProjectRoutingConfigOut,
     ProjectSummary,
+    PromptClampOut,
     ProviderActionRequest,
     ProviderActionResponse,
     ProviderMetadataOut,
@@ -3363,12 +3364,43 @@ def _preview_bind_props(
     return bound_pairs, bound_names
 
 
+def _build_preview_overlay_hook(
+    factory: Callable[..., Any], project_id: str, project: Project
+) -> Any:
+    """Build the preview overlay hook with the same song analysis generation stages receive.
+
+    Analysis-driven overlays (drop cues, vocal-window motion) would otherwise be missing from
+    Studio previews while still being applied at generation time.
+    """
+    try:
+        accepts_analysis = "analysis" in inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        accepts_analysis = False
+    if not accepts_analysis:
+        return factory(project_id)
+    analysis: Analysis | None = None
+    with suppress(MVDError, OSError, ValueError):
+        analysis = project.load_analysis()
+    return factory(project_id, analysis=analysis)
+
+
 def _compose_prompts_for_manifest(
-    project: Project, manifest: Manifest
+    project: Project,
+    manifest: Manifest,
+    *,
+    project_id: str | None = None,
+    overlay_hook: Any | None = None,
 ) -> dict[str, ComposedShotPrompts]:
+    from mvdirector.planning.resolver import ResolveContext, resolve_shot_intent
+
     composed: dict[str, ComposedShotPrompts] = {}
     notation = project.config.comfy.reference_notation
     pin_character_details = project.config.planning.pin_character_details
+    active_hook = overlay_hook
+    if active_hook is None and project_id:
+        factory = get_extensions().prompt_overlay_hook_factory
+        if factory is not None:
+            active_hook = _build_preview_overlay_hook(factory, project_id, project)
     templates: dict[str, WorkflowTemplate] = {}
     for wf_name in ("still", "t2i", "lipsync", "i2v"):
         if wf_name in project.config.comfy.workflows:
@@ -3394,17 +3426,32 @@ def _compose_prompts_for_manifest(
             still_pairs = [*still_pairs, *bound_still_props]
         props_attached = bool(bound_still_props)
         sketch_on_disk = bool(shot.sketch_image and project.path(shot.sketch_image).is_file())
-        sketch_attached = False
         if sketch_on_disk:
             if still_tpl is None:
-                sketch_attached = True
+                still_pairs = [*still_pairs, ("sketch_image", "sketch_image")]
             else:
                 sketch_param = _preview_sketch_binding_param(shot, still_tpl, still_pairs)
                 if sketch_param is not None:
                     still_pairs = [*still_pairs, (sketch_param, "sketch_image")]
-                    sketch_attached = True
 
         bound_refs = [role for _, role in still_pairs]
+        still_profile = still_tpl.bindings.profile if still_tpl is not None else None
+        still_dialect = still_profile.prompt_dialect if still_profile is not None else None
+        still_caps = still_profile.capabilities if still_profile is not None else None
+        still_ctx = ResolveContext(
+            dialect=still_dialect,
+            capabilities=still_caps,
+            plate_attached=plate_attached,
+            props_attached=props_attached,
+            reference_attached=bool(bound_refs),
+            pin_character_details=pin_character_details,
+            extra_learned_rules=tuple(project.config.planning.learned_rules),
+        )
+        still_resolved = resolve_shot_intent(
+            manifest, shot, overlay_hook=active_hook, context=still_ctx
+        )
+        # Text comes from the exact compose call the generation runner makes (same cue,
+        # prop-name humanization and sketch handling); ``still_resolved`` only feeds clamps.
         still_text = mvd_prompts.compose_still_prompt(
             manifest,
             shot,
@@ -3413,9 +3460,12 @@ def _compose_prompts_for_manifest(
             reference_notation=notation,
             bound_references=bound_refs or None,
             bound_prop_names=bound_still_prop_names or None,
-            sketch_attached=sketch_attached,
-            sketch_guidance=shot.sketch_guidance.strip() or None,
             pin_character_details=pin_character_details,
+            prompt_cue=project.config.comfy.still_prompt_cue,
+            extra_learned_rules=project.config.planning.learned_rules,
+            dialect=still_dialect,
+            capabilities=still_caps,
+            overlay_hook=active_hook,
         )
 
         video_tpl = templates.get("lipsync" if shot.type is ShotType.LIPSYNC else "i2v")
@@ -3472,6 +3522,21 @@ def _compose_prompts_for_manifest(
                         video_pairs = [*video_pairs, (slot, "draft_grid_image")]
                         break
         video_bound_refs = [role for _, role in video_pairs]
+        if previz_attached and "previz_video" not in video_bound_refs:
+            video_bound_refs.append("previz_video")
+        video_profile = video_tpl.bindings.profile if video_tpl is not None else None
+        video_dialect = video_profile.prompt_dialect if video_profile is not None else None
+        video_caps = video_profile.capabilities if video_profile is not None else None
+        video_ctx = ResolveContext(
+            dialect=video_dialect,
+            capabilities=video_caps,
+            reference_attached=bool(video_bound_refs),
+            pin_character_details=pin_character_details,
+            extra_learned_rules=tuple(project.config.planning.learned_rules),
+        )
+        video_resolved = resolve_shot_intent(
+            manifest, shot, overlay_hook=active_hook, context=video_ctx
+        )
         motion_text = mvd_prompts.compose_motion_prompt(
             manifest,
             shot,
@@ -3482,11 +3547,34 @@ def _compose_prompts_for_manifest(
             bound_references=video_bound_refs or None,
             bound_prop_names=bound_video_prop_names or None,
             pin_character_details=pin_character_details,
+            prompt_cue=project.config.comfy.motion_prompt_cue,
+            extra_learned_rules=project.config.planning.learned_rules,
+            dialect=video_dialect,
+            capabilities=video_caps,
+            overlay_hook=active_hook,
         )
+        seen_clamps: set[tuple[str, str, str]] = set()
+        clamp_outs: list[PromptClampOut] = []
+        for clamp in (*still_resolved.clamps, *video_resolved.clamps):
+            key = (clamp.axis, clamp.clamped_to, clamp.constraint)
+            if key not in seen_clamps:
+                seen_clamps.add(key)
+                clamp_outs.append(
+                    PromptClampOut(
+                        axis=clamp.axis,
+                        requested=clamp.requested,
+                        clamped_to=clamp.clamped_to,
+                        constraint=clamp.constraint,
+                        reason=clamp.reason,
+                    )
+                )
         composed[shot.id] = ComposedShotPrompts(
             shot_id=shot.id,
             composed_still_prompt=still_text,
             composed_motion_prompt=motion_text,
+            resolved_framing=still_resolved.framing.value,
+            resolved_camera_move=video_resolved.camera_move.value,
+            clamps=clamp_outs,
         )
     return composed
 
@@ -4059,7 +4147,9 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     if project.state.has_manifest():
         try:
             _, manifest = mvd_api.load_status(project)
-            composed_prompts = _compose_prompts_for_manifest(project, manifest)
+            composed_prompts = _compose_prompts_for_manifest(
+                project, manifest, project_id=project_id
+            )
             qc_markdown = mvd_api.qc_report(project, markdown=True, by_profile=True)
             if manifest.mode is ProjectMode.MIX and manifest.chapters:
                 assembled_rel = meta.get("assembled_video_path") or ""
@@ -9002,6 +9092,10 @@ def update_prompts(
                         if not sh.motion_prompt or sh.motion_prompt == old_motion:
                             sh.motion_prompt = ch_item.motion_style
                             sh.video.prompt_override = None
+                            if sh.spec is not None:
+                                sh.spec = sh.spec.model_copy(
+                                    update={"motion_action": ch_item.motion_style}
+                                )
 
         for item in req.shots:
             if item.id not in shot_map:
@@ -9020,6 +9114,8 @@ def update_prompts(
                 video_dirty_shots.add(target.id)
             if item.framing is not None and item.framing != target.framing:
                 target.framing = item.framing
+                if target.spec is not None:
+                    target.spec = target.spec.model_copy(update={"framing": item.framing})
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if item.setting is not None and item.setting != target.setting:
@@ -9067,11 +9163,101 @@ def update_prompts(
             if item.still_prompt is not None and item.still_prompt != target.still_prompt:
                 target.still_prompt = item.still_prompt
                 target.still.prompt_override = None
+                if target.spec is not None:
+                    target.spec = target.spec.model_copy(update={"still_scene": item.still_prompt})
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if item.motion_prompt is not None and item.motion_prompt != target.motion_prompt:
                 target.motion_prompt = item.motion_prompt
                 target.video.prompt_override = None
+                if target.spec is not None:
+                    target.spec = target.spec.model_copy(
+                        update={"motion_action": item.motion_prompt}
+                    )
+                video_dirty_shots.add(target.id)
+            if item.camera_angle is not None and item.camera_angle != target.camera_angle:
+                target.camera_angle = item.camera_angle
+                if target.spec is not None:
+                    from mvdirector.planning.resolver import parse_camera_angle_preset
+
+                    parsed_cam_ang = parse_camera_angle_preset(item.camera_angle)
+                    if parsed_cam_ang is not None:
+                        target.spec = target.spec.model_copy(
+                            update={"camera_angle": parsed_cam_ang}
+                        )
+                still_dirty_shots.add(target.id)
+            if item.spec is not None or item.camera_move is not None:
+                from mvdirector.models import ShotSpec
+                from mvdirector.planning.resolver import (
+                    parse_camera_angle_preset,
+                    parse_camera_move,
+                )
+
+                cur_spec = target.spec or ShotSpec(
+                    framing=target.framing,
+                    still_scene=target.still_prompt,
+                    motion_action=target.motion_prompt,
+                )
+                spec_updates: dict[str, Any] = {}
+                if item.camera_move is not None:
+                    parsed_mv = parse_camera_move(item.camera_move)
+                    if parsed_mv is not None:
+                        spec_updates["camera_move"] = parsed_mv
+                if item.spec is not None:
+                    if item.spec.framing is not None:
+                        spec_updates["framing"] = item.spec.framing
+                        target.framing = item.spec.framing
+                    if item.spec.camera_angle is not None:
+                        parsed_ang = parse_camera_angle_preset(item.spec.camera_angle)
+                        if parsed_ang is not None:
+                            spec_updates["camera_angle"] = parsed_ang
+                        target.camera_angle = item.spec.camera_angle
+                    if item.spec.camera_move is not None:
+                        parsed_mv2 = parse_camera_move(item.spec.camera_move)
+                        if parsed_mv2 is not None:
+                            spec_updates["camera_move"] = parsed_mv2
+                    if item.spec.face_visibility is not None:
+                        spec_updates["face_visibility"] = item.spec.face_visibility
+                    if item.spec.mouth_state is not None:
+                        spec_updates["mouth_state"] = item.spec.mouth_state
+                    if item.spec.lighting_override is not None:
+                        spec_updates["lighting_override"] = item.spec.lighting_override
+                    if item.spec.identity_anchor_mode is not None:
+                        spec_updates["identity_anchor_mode"] = item.spec.identity_anchor_mode
+                    if item.spec.still_scene is not None:
+                        spec_updates["still_scene"] = item.spec.still_scene
+                        target.still_prompt = item.spec.still_scene
+                        target.still.prompt_override = None
+                    if item.spec.motion_action is not None:
+                        spec_updates["motion_action"] = item.spec.motion_action
+                        target.motion_prompt = item.spec.motion_action
+                        target.video.prompt_override = None
+                    if item.spec.diegetic_text is not None:
+                        spec_updates["diegetic_text"] = item.spec.diegetic_text
+                    if item.spec.atmosphere_cue is not None:
+                        spec_updates["atmosphere_cue"] = item.spec.atmosphere_cue
+                    if item.spec.negative_additions is not None:
+                        spec_updates["negative_additions"] = list(item.spec.negative_additions)
+                if spec_updates:
+                    target.spec = cur_spec.model_copy(update=spec_updates)
+                    still_dirty_shots.add(target.id)
+                    video_dirty_shots.add(target.id)
+            if item.raw_override is not None:
+                from mvdirector.models import RawPromptOverride
+
+                if (
+                    not item.raw_override.still
+                    and not item.raw_override.motion
+                    and not item.raw_override.bypass_structured_render
+                ):
+                    target.raw_override = None
+                else:
+                    target.raw_override = RawPromptOverride(
+                        still=item.raw_override.still,
+                        motion=item.raw_override.motion,
+                        bypass_structured_render=item.raw_override.bypass_structured_render,
+                    )
+                still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if item.allow_cuts is not None and item.allow_cuts != target.allow_cuts:
                 target.allow_cuts = item.allow_cuts
