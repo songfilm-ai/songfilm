@@ -11,6 +11,8 @@ import inspect
 import threading
 from pathlib import Path
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from songfilm_api import service
@@ -92,6 +94,23 @@ def test_apply_fix_and_cleanup_preview_succeed_while_stills_render_in_flight(
                 # 2. Dry-run GET /cleanup succeeds without acquiring the write lock.
                 clean_res = client.get(f"/api/projects/{pid}/cleanup")
                 assert clean_res.status_code == 200, clean_res.text
+
+                # 3. Deleting assets mid-render could remove files the render has written but
+                # not recorded yet, so it is refused.
+                delete_res = client.post(f"/api/projects/{pid}/cleanup")
+                assert delete_res.status_code == 409, delete_res.text
+
+                # 4. A second render of the shot already rendering is refused before any edit.
+                clash_res = client.post(
+                    f"/api/projects/{pid}/assistant/apply-fix",
+                    json={
+                        "shot_id": s0,
+                        "still_prompt": "Clashing prompt that must not be saved",
+                        "target_asset": "still",
+                        "regenerate_now": True,
+                    },
+                )
+                assert clash_res.status_code == 409, clash_res.text
             finally:
                 release.set()
                 worker.join(15.0)
@@ -100,6 +119,9 @@ def test_apply_fix_and_cleanup_preview_succeed_while_stills_render_in_flight(
             after = client.get(f"/api/projects/{pid}").json()
             shots_by_id = {s["id"]: s for s in after["manifest"]["shots"]}
             assert shots_by_id[s1]["still_prompt"] == "Warm sunset silhouette across rooftop stage"
+            assert shots_by_id[s0]["still_prompt"] != "Clashing prompt that must not be saved"
+            # Once the render finishes, deletion is allowed again.
+            assert client.post(f"/api/projects/{pid}/cleanup").status_code == 200
     finally:
         set_settings(None)
 
@@ -117,3 +139,46 @@ def test_live_progress_stack_preserves_parallel_runs() -> None:
         assert pid in service._LIVE_PROGRESS
         assert service._LIVE_PROGRESS[pid]["shot_id"] == "s001"
     assert pid not in service._LIVE_PROGRESS
+
+
+def _claim_in_thread(project_id: str, shot_ids, *, exclusive: bool = False) -> int | None:
+    """Try a claim from a fresh thread (separate context); return the HTTP status on refusal."""
+    outcome: list[int | None] = []
+
+    def _attempt() -> None:
+        try:
+            with service._claim_render_targets(project_id, shot_ids, exclusive=exclusive):
+                outcome.append(None)
+        except HTTPException as exc:
+            outcome.append(exc.status_code)
+
+    worker = threading.Thread(target=_attempt)
+    worker.start()
+    worker.join(5.0)
+    return outcome[0]
+
+
+def test_render_claims_allow_disjoint_shots_and_refuse_overlaps() -> None:
+    pid = "proj_render_claims"
+    with service._claim_render_targets(pid, ["s001", "s002"]):
+        assert _claim_in_thread(pid, ["s003"]) is None
+        assert _claim_in_thread(pid, ["s002", "s004"]) == 409
+        assert _claim_in_thread(pid, None) == 409
+        # An assemble-style claim reserves no shots but still blocks deletion.
+        assert _claim_in_thread(pid, []) is None
+        assert _claim_in_thread(pid, None, exclusive=True) == 409
+        # Nested work in the same context reuses the outer claim instead of deadlocking.
+        with service._claim_render_targets(pid, ["s001"]):
+            service._ensure_no_render_conflict(pid, ["s001"])
+    assert pid not in service._RENDER_CLAIMS
+    assert _claim_in_thread(pid, None, exclusive=True) is None
+
+
+def test_whole_project_claim_blocks_everything_and_releases_on_error() -> None:
+    pid = "proj_render_claims_whole"
+    with pytest.raises(RuntimeError), service._claim_render_targets(pid, None):
+        assert _claim_in_thread(pid, ["s001"]) == 409
+        assert _claim_in_thread(pid, []) is None
+        raise RuntimeError("render failed")
+    assert pid not in service._RENDER_CLAIMS
+    assert _claim_in_thread(pid, ["s001"]) is None

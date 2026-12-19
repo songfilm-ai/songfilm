@@ -403,6 +403,88 @@ def _register_active_run_cancel(
                         _ACTIVE_RUN_CANCELS.pop(run_key, None)
 
 
+_RENDER_CLAIMS_LOCK = threading.Lock()
+# Shots reserved by in-flight lock-free renders, per (tenant, project). ``None`` reserves the
+# whole project; an empty set reserves nothing but still marks the project as rendering.
+_RENDER_CLAIMS: dict[tuple[str, str], dict[int, frozenset[str] | None]] = {}
+_CURRENT_RENDER_CLAIM_KEYS: contextvars.ContextVar[frozenset[tuple[str, str]]] = (
+    contextvars.ContextVar("_CURRENT_RENDER_CLAIM_KEYS", default=frozenset())
+)
+_RENDER_CONFLICT_DETAIL = (
+    "Another generation or render job is already working on these shots. "
+    "Please wait for it to finish, or cancel it first."
+)
+
+
+def _claims_overlap(a: frozenset[str] | None, b: frozenset[str] | None) -> bool:
+    if (a is not None and not a) or (b is not None and not b):
+        return False
+    if a is None or b is None:
+        return True
+    return not a.isdisjoint(b)
+
+
+def _raise_if_render_conflict(
+    run_key: tuple[str, str],
+    targets: frozenset[str] | None,
+    *,
+    any_claim: bool = False,
+) -> None:
+    """Raise 409 when ``targets`` overlap a claim held by another context (caller holds lock)."""
+    if run_key in _CURRENT_RENDER_CLAIM_KEYS.get():
+        return
+    for held in _RENDER_CLAIMS.get(run_key, {}).values():
+        if any_claim or _claims_overlap(held, targets):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=_RENDER_CONFLICT_DETAIL
+            )
+
+
+def _ensure_no_render_conflict(project_id: str, shot_ids: Sequence[str] | None) -> None:
+    """Fail fast (before any manifest edit) when a render already owns these shots."""
+    targets = None if shot_ids is None else frozenset(shot_ids)
+    with _RENDER_CLAIMS_LOCK:
+        _raise_if_render_conflict(_active_run_key(project_id), targets)
+
+
+@contextmanager
+def _claim_render_targets(
+    project_id: str,
+    shot_ids: Sequence[str] | None,
+    *,
+    exclusive: bool = False,
+) -> Iterator[None]:
+    """Reserve shots for a lock-free render so overlapping renders and deletes get a 409.
+
+    Renders no longer hold the project lock across GPU work, so this registry is what keeps
+    two renders from writing the same shot and keeps asset deletion away from files a render
+    has produced but not yet recorded. ``shot_ids=None`` reserves the whole project and
+    ``exclusive=True`` additionally refuses to start while any claim is held. Nested calls in
+    the same context reuse the outer claim.
+    """
+    run_key = _active_run_key(project_id)
+    held_keys = _CURRENT_RENDER_CLAIM_KEYS.get()
+    if run_key in held_keys:
+        yield
+        return
+    targets = None if shot_ids is None else frozenset(shot_ids)
+    token = object()
+    with _RENDER_CLAIMS_LOCK:
+        _raise_if_render_conflict(run_key, targets, any_claim=exclusive)
+        _RENDER_CLAIMS.setdefault(run_key, {})[id(token)] = targets
+    ctx_token = _CURRENT_RENDER_CLAIM_KEYS.set(held_keys | {run_key})
+    try:
+        yield
+    finally:
+        _CURRENT_RENDER_CLAIM_KEYS.reset(ctx_token)
+        with _RENDER_CLAIMS_LOCK:
+            claims = _RENDER_CLAIMS.get(run_key)
+            if claims is not None:
+                claims.pop(id(token), None)
+                if not claims:
+                    _RENDER_CLAIMS.pop(run_key, None)
+
+
 @contextmanager
 def _track_leased_comfy_client(
     project_id: str,
@@ -12311,7 +12393,13 @@ def generate_project_stills(
     total_target_stills = (
         len(effective_shot_ids) if effective_shot_ids else len(before_still_attempts)
     )
+    claimed_still_ids = (
+        effective_shot_ids
+        if effective_shot_ids is not None
+        else (manifest.shots_for_chapters(effective_chapters) if effective_chapters else None)
+    )
     with (
+        _claim_render_targets(project_id, claimed_still_ids),
         _track_live_progress(
             project_id,
             operation="stills",
@@ -12435,6 +12523,8 @@ def review_project_still(
 ) -> ProjectDetail:
     _require_safe_id(shot_id, "shot id")
     ctx = current_request_context()
+    if decision != "approve" and regenerate_now:
+        _ensure_no_render_conflict(project_id, [shot_id])
     with get_extensions().lock_provider.acquire(project_id, ctx):
         meta = get_project_row(project_id)
         project = open_project(project_id)
@@ -12562,6 +12652,7 @@ def review_project_still(
         metadata={"redo": True},
     )
     with (
+        _claim_render_targets(project_id, [shot_id]),
         _track_live_progress(
             project_id,
             operation="review_still",
@@ -12774,6 +12865,7 @@ def repair_project_still(
     draft: bool = False,
 ) -> ProjectDetail:
     _require_safe_id(shot_id, "shot id")
+    _ensure_no_render_conflict(project_id, [shot_id])
     ctx = current_request_context()
     meta = get_project_row(project_id)
     project = open_project(project_id)
@@ -12818,6 +12910,7 @@ def repair_project_still(
         prompt_override.strip() if prompt_override is not None and prompt_override.strip() else None
     )
     with (
+        _claim_render_targets(project_id, [shot_id]),
         _track_live_progress(
             project_id,
             operation="repair_still",
@@ -13321,7 +13414,13 @@ def generate_project_videos(
     progress_label = ("Generating canary video clip" if canary else "Generating video clips") + (
         " (Fast Draft)" if draft else ""
     )
+    claimed_video_ids = (
+        effective_shot_ids
+        if effective_shot_ids is not None
+        else (manifest.shots_for_chapters(chapter_scope) if chapter_scope else None)
+    )
     with (
+        _claim_render_targets(project_id, claimed_video_ids),
         _track_live_progress(
             project_id,
             operation="videos",
@@ -13430,6 +13529,8 @@ def review_project_video(
 ) -> ProjectDetail:
     _require_safe_id(shot_id, "shot id")
     ctx = current_request_context()
+    if decision != "approve" and regenerate_now:
+        _ensure_no_render_conflict(project_id, [shot_id])
     with get_extensions().lock_provider.acquire(project_id, ctx):
         meta = get_project_row(project_id)
         project = open_project(project_id)
@@ -13539,6 +13640,7 @@ def review_project_video(
         metadata={"redo": True},
     )
     with (
+        _claim_render_targets(project_id, [shot_id]),
         _track_live_progress(
             project_id,
             operation="review_video",
@@ -13822,6 +13924,7 @@ def regenerate_project_shots_batch(
                 prompt_overrides_by_shot=prompt_overrides_by_shot,
             )
         )
+        _ensure_no_render_conflict(project_id, deduped_ids)
         batch_reasons = {
             sid: reason
             for sid, reason in (rejection_reasons_by_shot or {}).items()
@@ -13984,6 +14087,7 @@ def regenerate_project_shots_batch(
             metadata={"redo": True, "batch": True},
         )
         with (
+            _claim_render_targets(project_id, deduped_ids),
             _track_live_progress(
                 project_id,
                 operation="batch_regenerate_stills",
@@ -14088,6 +14192,7 @@ def regenerate_project_shots_batch(
         metadata={"redo": True, "batch": True},
     )
     with (
+        _claim_render_targets(project_id, deduped_ids),
         _track_live_progress(
             project_id,
             operation="batch_regenerate_videos",
@@ -14367,7 +14472,10 @@ def assemble_project_video(
         draft=draft,
         metadata={"force": force},
     )
-    with scoped_project(project, op) as scoped:
+    with (
+        _claim_render_targets(project_id, []),
+        scoped_project(project, op) as scoped,
+    ):
         assemble_kwargs = resolve_stage_kwargs(
             "assemble",
             scoped,
@@ -18385,7 +18493,9 @@ def cleanup_project_assets(
         )
     ctx = current_request_context()
     lock_cm = get_extensions().lock_provider.acquire(project_id, ctx) if delete else nullcontext()
-    with lock_cm:
+    # Deleting must never race a render that has written files it has not recorded yet.
+    claim_cm = _claim_render_targets(project_id, None, exclusive=True) if delete else nullcontext()
+    with claim_cm, lock_cm:
         _ = get_project_row(project_id)
         project = open_project(project_id, read_only=not delete)
         if not project.state.has_manifest():

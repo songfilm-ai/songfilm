@@ -1506,6 +1506,9 @@ def apply_shot_fix(
     will_repair_still = (
         req.regenerate_now and req.target_asset == "still" and cleaned_repair is not None
     )
+    if req.regenerate_now and req.target_asset in ("still", "video"):
+        # Refuse before editing anything if a running render already owns this shot.
+        service._ensure_no_render_conflict(project_id, [req.shot_id])
 
     with get_extensions().lock_provider.acquire(project_id, ctx):
         meta = service.get_project_row(project_id)
