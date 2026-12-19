@@ -51,7 +51,7 @@ import {
   type Shot,
 } from "../types";
 import { CoDirectorPanel } from "./CoDirectorPanel";
-import { CostComparisonCard } from "./CostComparisonCard";
+import { useStudioConfig } from "../studio";
 import { CoverageLintCard } from "./CoverageLintCard";
 import { FAST_DRAFT_CLIPS_HELP, HelpTooltip } from "./HelpTooltip";
 import { LiveGenerationBar } from "./LiveGenerationBar";
@@ -85,6 +85,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
   phase,
   onUpdated,
 }) => {
+  const { slots } = useStudioConfig();
   const manifest = project.manifest;
   const shots = manifest?.shots ?? [];
   const openingSeconds = project.pipeline_settings?.opening_seconds ?? 8.0;
@@ -884,11 +885,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
         />
       )}
 
-      <CostComparisonCard
-        projectId={project.id}
-        dependencyKey={`${project.updated_at}:${project.stage}:${phase}`}
-        compact
-      />
+      {slots.stageSummary?.(project, phase)}
 
       <LiveGenerationBar
         projectId={project.id}

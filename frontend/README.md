@@ -20,7 +20,7 @@ flowchart TD
     App -- "workspace = video" --> StepRouter{"activeStep / Autopilot"}
     StepRouter -- "inputs / landing" --> DropStart["DropStartView.tsx\nProject Picker, Audio/Stems, AudioPolishPanel,\nMoodboardList & ExclusionsInput"]
     StepRouter -- "autopilot" --> Autopilot["AutopilotMonitor.tsx\nHands-Free Run Monitor & Take Control"]
-    StepRouter -- "prompts" --> Blueprint["BlueprintView.tsx\nMusical Feel, Visual Bible, Cast/Sets,\nMentionTextarea, CoverageLintCard, CostComparisonCard"]
+    StepRouter -- "prompts" --> Blueprint["BlueprintView.tsx\nMusical Feel, Visual Bible, Cast/Sets,\nMentionTextarea, CoverageLintCard"]
     StepRouter -- "cast" --> CastWorld["CastAndWorldView.tsx\nCharacter Sheets, BandPhotoModal,\nSet Plates, Hero Props & CoverageLintCard"]
     StepRouter -- "stills / videos" --> ReviewDesk["CinemaReviewDesk.tsx\nLiveGenerationBar, Opening-First Queue,\nQCBadges, OtherTakes & SFX Attach"]
     StepRouter -- "assemble" --> Assemble["StageAssemble.tsx\nRough Cut, Master Cinema Player, Timeline,\nOffline Final Render & ShortsGeneratorPanel"]
@@ -56,7 +56,6 @@ frontend/
     │   ├── mergeDraft.ts            # Preserves unsaved edits when fresh ProjectDetail snapshots arrive
     │   ├── reviewQueue.ts           # Opening-hook-first shot review ordering
     │   ├── takes.ts                 # Multi-take selection helpers
-    │   ├── costFormatting.ts        # USD pricing & first-pass vs expected cost formatting
     │   ├── audioCompare.ts          # Loudness-matched A/B audio compare helpers
     │   ├── continuityAssets.ts      # Continuity / reference / prop asset helpers
     │   ├── storyMentions.ts         # @-mention parsing for cast, sets & props
@@ -79,8 +78,7 @@ frontend/
         ├── AutopilotMonitor.tsx     # Hands-free end-to-end Autopilot monitor with Pause & Take Control
         ├── AudioPolishPanel.tsx     # Non-destructive EBU R128 mastering controls & PolishABCompare
         ├── ShortsGeneratorPanel.tsx # YouTube Shorts / Reels planner & renderer
-        ├── CoverageLintCard.tsx     # Pre-spend asset coverage lint + 1-click Hero Prop creation
-        ├── CostComparisonCard.tsx   # First-pass vs. rejection-adjusted expected cost & p90 card
+        ├── CoverageLintCard.tsx     # Asset coverage lint + 1-click Hero Prop creation
         ├── QCBadges.tsx             # Reusable mvdirector QC score & check breakdown badges
         ├── SimpleMarkdown.tsx       # Renders lib/markdown.ts AST as React elements
         └── mix/                     # WeaveShift Audio Mix Studio (4-step wizard, previews, cue sheet, video bridge)

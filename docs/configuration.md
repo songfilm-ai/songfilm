@@ -59,7 +59,6 @@ Saved under `SONGFILM_DATA_DIR` and applied to newly created projects (editable 
 | `qc_llm` (`provider`, `model`, `base_url`, `api_key_env`) | *(inherits primary LLM)* | Dedicated Vision QC model routing (e.g., Gemini Flash for Vision QC while Claude/GPT plans). |
 | `vision_spec` / `vision_artifacts` / `vision_character` | *(mvdirector defaults)* | Top-level hard-minimum QC shorthands applied to both image and video gates. |
 | `audio_listen` / `audio_llm` | `"auto"` / *(optional)* | Native MP3 listening pass before planning (reuses an audio-capable `qc_llm` when available). |
-| `still_price_usd` / `video_price_per_second_usd` | `null` | Optional local cost rates enabling first-pass vs. rejection-adjusted expected cost cards (`GET /api/projects/{id}/cost-estimate`). |
 
 ### Per-project settings
 

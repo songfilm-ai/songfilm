@@ -172,7 +172,6 @@ from songfilm_api.schemas import (
     ComfyWiringIssueOut,
     ComfyWiringReportOut,
     ComposedShotPrompts,
-    CostEstimateOut,
     CoverageFindingOut,
     CropBoxSchema,
     DetectBandMembersResponse,
@@ -11679,107 +11678,6 @@ def lint_project_assets(
     )
 
 
-def get_project_cost_estimate(project_id: str) -> CostEstimateOut:
-    _ = get_project_row(project_id)
-    stored = studio_settings.load_studio_settings()
-    pricing_configured = (
-        stored.still_price_usd is not None or stored.video_price_per_second_usd is not None
-    )
-    project = open_project(project_id, read_only=True)
-    if not project.state.has_manifest():
-        return CostEstimateOut(
-            pricing_configured=pricing_configured,
-            still_price_usd=stored.still_price_usd,
-            video_price_per_second_usd=stored.video_price_per_second_usd,
-        )
-    manifest = project.load_manifest()
-    stats = mvd_api.attempt_stats(manifest)
-    stills_only = uses_stills_only(manifest, project.config)
-
-    shot_count = len(manifest.shots)
-    total_video_seconds = (
-        0.0 if stills_only else round(sum(max(0.0, s.duration) for s in manifest.shots), 4)
-    )
-    pending_stills = sum(1 for s in manifest.shots if s.still.status is AssetStatus.PENDING)
-    pending_videos = (
-        0
-        if stills_only
-        else sum(1 for s in manifest.shots if s.video.status is AssetStatus.PENDING)
-    )
-    pending_video_seconds = (
-        0.0
-        if stills_only
-        else round(
-            sum(
-                max(0.0, s.duration)
-                for s in manifest.shots
-                if s.video.status is AssetStatus.PENDING
-            ),
-            4,
-        )
-    )
-
-    if stats.settled_count >= 20 and stats.mean_attempts_per_passed > 0.0:
-        retry_overhead_source: Literal["project", "default"] = "project"
-        retry_overhead = round(
-            max(1.0, stats.mean_attempts_per_passed * (1.0 + stats.human_reject_rate)),
-            4,
-        )
-        raw_p90 = (
-            stats.p90_multiplier * (1.0 + stats.human_reject_rate)
-            if stats.p90_multiplier > 0.0
-            else retry_overhead * 1.3
-        )
-        p90_multiplier = round(max(retry_overhead, raw_p90), 4)
-    else:
-        retry_overhead_source = "default"
-        retry_overhead = 1.35
-        p90_multiplier = 1.75
-
-    if not pricing_configured:
-        base_usd = 0.0
-        expected_usd = 0.0
-        p90_usd = 0.0
-        remaining_base_usd = 0.0
-        remaining_expected_usd = 0.0
-        remaining_p90_usd = 0.0
-    else:
-        still_rate = stored.still_price_usd or 0.0
-        video_rate = stored.video_price_per_second_usd or 0.0
-        raw_base = shot_count * still_rate + total_video_seconds * video_rate
-        raw_rem_base = pending_stills * still_rate + pending_video_seconds * video_rate
-        base_usd = round(raw_base, 4)
-        expected_usd = round(raw_base * retry_overhead, 4)
-        p90_usd = round(raw_base * p90_multiplier, 4)
-        remaining_base_usd = round(raw_rem_base, 4)
-        remaining_expected_usd = round(raw_rem_base * retry_overhead, 4)
-        remaining_p90_usd = round(raw_rem_base * p90_multiplier, 4)
-
-    return CostEstimateOut(
-        pricing_configured=pricing_configured,
-        still_price_usd=stored.still_price_usd,
-        video_price_per_second_usd=stored.video_price_per_second_usd,
-        base_usd=base_usd,
-        expected_usd=expected_usd,
-        p90_usd=p90_usd,
-        remaining_base_usd=remaining_base_usd,
-        remaining_expected_usd=remaining_expected_usd,
-        remaining_p90_usd=remaining_p90_usd,
-        retry_overhead=retry_overhead,
-        p90_multiplier=p90_multiplier,
-        settled_count=stats.settled_count,
-        retry_overhead_source=retry_overhead_source,
-        shot_count=shot_count,
-        total_video_seconds=total_video_seconds,
-        pending_stills=pending_stills,
-        pending_videos=pending_videos,
-        pending_video_seconds=pending_video_seconds,
-        mean_attempts_per_passed=round(stats.mean_attempts_per_passed, 4),
-        human_reject_rate=round(stats.human_reject_rate, 4),
-        total_rejections=stats.total_rejections,
-    )
-
-
 def _validate_set_name(set_name: str) -> str:
     if "\x00" in set_name or "/" in set_name or "\\" in set_name or ".." in set_name:
         raise HTTPException(
@@ -16861,6 +16759,12 @@ def list_project_profiles(
     _ = get_project_row(project_id)
     project = open_project(project_id, read_only=True)
     effective_policy = project.config.policy
+    resolver = get_extensions().profile_filter_resolver
+    profile_filter = (
+        resolver.resolve(project_id, project, current_request_context())
+        if resolver is not None
+        else None
+    )
     profiles_out: list[WorkflowProfileInfoOut] = []
     warnings: list[str] = []
     seen_ids: set[str] = set()
@@ -16869,6 +16773,7 @@ def list_project_profiles(
         try:
             items = mvd_api.list_bundled_profiles(
                 policy=effective_policy,
+                profile_filter=profile_filter,
                 modality=modality,
                 directory=directory,
             )
@@ -17534,8 +17439,6 @@ def _serialize_studio_settings(stored: studio_settings.StudioSettings) -> Studio
         audio_llm_model=stored.audio_llm_model,
         audio_llm_base_url=stored.audio_llm_base_url,
         audio_llm_stream=bool(stored.audio_llm_stream),
-        still_price_usd=stored.still_price_usd,
-        video_price_per_second_usd=stored.video_price_per_second_usd,
         **legacy_extras,
     )
 
@@ -17895,15 +17798,6 @@ def update_studio_settings(req: UpdateStudioSettingsRequest) -> StudioSettingsOu
                     stored.get_secret(pid, key), raw_val, f"{pid}.{key}"
                 )
                 stored.set_secret(pid, key, updated_secret)
-
-        if "still_price_usd" in provided:
-            stored.still_price_usd = studio_settings.validate_optional_price_usd(
-                req.still_price_usd, "still_price_usd"
-            )
-        if "video_price_per_second_usd" in provided:
-            stored.video_price_per_second_usd = studio_settings.validate_optional_price_usd(
-                req.video_price_per_second_usd, "video_price_per_second_usd"
-            )
 
         # Validate configured split QC / audio LLM defaults against mvdirector's LLMConfig rules.
         eff_env = studio_settings.build_llm_environ(stored)

@@ -186,7 +186,7 @@ stateDiagram-v2
     inputs --> inputs: POST /inputs, /inputs/stems, /inputs/polish,\n/prepare, /tune, /inputs/sample, /brief
     inputs --> prompts_review: POST /plan (mvd_api.analyze + mvd_api.plan)
 
-    prompts_review --> prompts_review: PUT /prompts, PATCH /bible,\nGET /assets/lint, GET /cost-estimate
+    prompts_review --> prompts_review: PUT /prompts, PATCH /bible,\nGET /assets/lint
     prompts_review --> stills_review: POST /prompts/approve
 
     stills_review --> stills_review: References / Band Photo / Plates / Props\nPOST /stills/generate, /draft-grid, /stills/{shot_id}/review
@@ -207,7 +207,7 @@ stateDiagram-v2
   - `generate_project_stills` requires `prompts_approved == True`.
   - `approve_video_prompts` requires all stills approved; `generate_project_videos` requires `video_prompts_approved == True`.
   - `assemble_project_video(force=False)` requires all video clips approved and calls `mvd_api.approve(...)` beforehand so `mvdirector`'s internal `review.is_ready(shot)` passes cleanly.
-- **Pre-spend lint & cost comparison**: `GET /api/projects/{id}/assets/lint` exposes `mvdirector.api.lint_assets` findings (`CoverageLintCard.tsx` with one-click Hero Prop creation), and `GET /api/projects/{id}/cost-estimate` combines `mvdirector.api.attempt_stats` with studio USD pricing rates (`CostComparisonCard.tsx`).
+- **Asset coverage lint**: `GET /api/projects/{id}/assets/lint` exposes `mvdirector.api.lint_assets` findings (`CoverageLintCard.tsx` with one-click Hero Prop creation). Pricing and billing UI/endpoints live outside open-source SongFilm (injectable via `StudioSlots.stageSummary` and `extra_routers`).
 - **Opening-hook priority**: Shots within `planning.opening_seconds` (`shot.is_opening == True`) get extra retry budget, optional QC threshold margin, an `Opening` badge, and sort first in the review queue (`frontend/src/lib/reviewQueue.ts`).
 
 ---
@@ -238,7 +238,7 @@ How SongFilm wires `mvdirector` to the active backend depending on `demo_mode`, 
    - Otherwise, `mvdirector`'s `StaticComfyProvider` connects over HTTP(S) to the project's `comfy.base_url` (local, LAN, or cloud GPU).
    - Every provider is wrapped in `_ProgressTrackingComfyProvider`, which forwards ComfyUI step progress to `GET /api/projects/{id}/progress` and—when both Ollama and ComfyUI run on loopback—automatically unloads Ollama models before leasing ComfyUI and calls ComfyUI `/free` on release so local VRAM/unified memory is shared cleanly.
 2. **Studio Settings & Credential Injection ([`studio_settings.py`](../backend/src/songfilm_api/studio_settings.py))**:
-   - `studio_settings.json` stores studio-wide ComfyUI URL, ComfyUI auth (`none`/`basic`/`bearer`/`header`), `COMFY_ORG_API_KEY`, allowed private hosts, primary LLM, split `qc_llm`, `audio_listen`/`audio_llm`, provider API keys, and optional USD pricing rates.
+   - `studio_settings.json` stores studio-wide ComfyUI URL, ComfyUI auth (`none`/`basic`/`bearer`/`header`), `COMFY_ORG_API_KEY`, allowed private hosts, primary LLM, split `qc_llm`, `audio_listen`/`audio_llm`, and provider API keys.
    - `sync_process_env()` overlays configured API keys into `os.environ` at startup and on every `PATCH /api/settings` (restoring original shell env vars if cleared), while `_apply_studio_runtime_credentials()` attaches ComfyUI auth headers dynamically via an `httpx` transport wrapper without ever persisting secrets into `project.yaml`.
 3. **Shared Workflow Seeding (`_seed_studio_workflows()`)**:
    - Copies `*.api.json` and `*.bindings.json` from `<SONGFILM_DATA_DIR>/workflows/` into each project's `workflows/` folder when missing or when only `mvdirector`'s untouched placeholder template exists.

@@ -481,30 +481,6 @@ export interface AssetsLintResponse {
   findings: CoverageFinding[];
 }
 
-export interface CostEstimate {
-  pricing_configured: boolean;
-  still_price_usd: number | null;
-  video_price_per_second_usd: number | null;
-  base_usd: number;
-  expected_usd: number;
-  p90_usd: number;
-  remaining_base_usd: number;
-  remaining_expected_usd: number;
-  remaining_p90_usd: number;
-  retry_overhead: number;
-  p90_multiplier: number;
-  settled_count: number;
-  retry_overhead_source: "project" | "default";
-  shot_count: number;
-  total_video_seconds: number;
-  pending_stills: number;
-  pending_videos: number;
-  pending_video_seconds: number;
-  mean_attempts_per_passed: number;
-  human_reject_rate: number;
-  total_rejections?: number;
-}
-
 export interface InterruptComfyResponse {
   interrupted: boolean;
   demo_mode: boolean;
@@ -787,9 +763,6 @@ export interface StudioSettings {
   audio_llm_model: string | null;
   audio_llm_base_url: string | null;
   audio_llm_stream: boolean;
-
-  still_price_usd?: number | null;
-  video_price_per_second_usd?: number | null;
 }
 
 export interface UpdateStudioSettingsRequest {
@@ -813,9 +786,6 @@ export interface UpdateStudioSettingsRequest {
   audio_llm_model?: string | null;
   audio_llm_base_url?: string | null;
   audio_llm_stream?: boolean;
-
-  still_price_usd?: number | null;
-  video_price_per_second_usd?: number | null;
 }
 
 export interface TestLlmRequest {

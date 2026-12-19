@@ -56,7 +56,7 @@ def _write_profile_workflow(
     stem: str,
     *,
     modality: str = "video",
-    commercial_safe: bool = True,
+    extensions: dict[str, Any] | None = None,
     vram_class: str = "24gb",
 ) -> None:
     workflows_dir.mkdir(parents=True, exist_ok=True)
@@ -73,7 +73,7 @@ def _write_profile_workflow(
             "id": stem,
             "capabilities": {"modality": modality},
             "resources": {"vram_class": vram_class},
-            "license": {"commercial_safe": commercial_safe},
+            "extensions": extensions or {},
         },
     }
     (workflows_dir / f"{stem}.bindings.json").write_text(json.dumps(bindings), encoding="utf-8")
@@ -280,11 +280,15 @@ def test_profiles_discovery_and_routing_config(client: TestClient) -> None:
     pid = proj["id"]
     project = service.open_project(pid)
     wf_dir = project.path(project.config.comfy.workflows_dir)
-    _write_profile_workflow(wf_dir, "custom_fast_video", modality="video", commercial_safe=True)
+    _write_profile_workflow(wf_dir, "custom_fast_video", modality="video")
     _write_profile_workflow(
-        wf_dir, "custom_research_video", modality="video", commercial_safe=False, vram_class="80gb"
+        wf_dir,
+        "custom_research_video",
+        modality="video",
+        extensions={"restricted": True},
+        vram_class="80gb",
     )
-    _write_profile_workflow(wf_dir, "custom_still_prof", modality="image", commercial_safe=True)
+    _write_profile_workflow(wf_dir, "custom_still_prof", modality="image")
 
     # List profiles before restricting policy.
     listed = client.get(f"/api/projects/{pid}/profiles", params={"modality": "video"})
@@ -316,9 +320,6 @@ def test_profiles_discovery_and_routing_config(client: TestClient) -> None:
                 ],
             },
             "policy": {
-                "commercial_only": True,
-                "allow_non_commercial": False,
-                "territory": "US",
                 "max_vram_class": "48gb",
             },
             "profile_escalations": [
@@ -334,18 +335,35 @@ def test_profiles_discovery_and_routing_config(client: TestClient) -> None:
     assert updated.status_code == 200, updated.text
     rc = updated.json()
     assert "fast_vid" in rc["profiles"]
-    assert rc["policy"]["commercial_only"] is True
-    assert rc["policy"]["territory"] == "US"
+    assert rc["policy"]["max_vram_class"] == "48gb"
     assert rc["routing"]["enforce_approved_anchors"] is True
     assert len(rc["profile_escalations"]) == 1
 
-    # Policy now blocks the non-commercial 80gb profile when listing profiles.
+    # Policy now blocks the 80gb profile when listing profiles.
     listed_after = client.get(f"/api/projects/{pid}/profiles", params={"modality": "video"})
     assert listed_after.status_code == 200
     by_id_after = {p["profile_id"]: p for p in listed_after.json()["profiles"]}
     assert by_id_after["custom_fast_video"]["allowed"] is True
     assert by_id_after["custom_research_video"]["allowed"] is False
     assert by_id_after["custom_research_video"]["rejection_reason"]
+
+    # External ProfileFilterResolver hook can gate on profile.extensions without core changes.
+    class _ExtResolver:
+        def resolve(self, _pid: str, _proj: Any, _ctx: RequestContext):
+            return lambda p: "restricted externally" if p.extensions.get("restricted") else None
+
+    set_extensions(SongFilmExtensions(profile_filter_resolver=_ExtResolver()))
+    try:
+        client.put(f"/api/projects/{pid}/routing", json={"policy": {"max_vram_class": None}})
+        listed_ext = client.get(f"/api/projects/{pid}/profiles", params={"modality": "video"})
+        assert listed_ext.status_code == 200
+        by_id_ext = {p["profile_id"]: p for p in listed_ext.json()["profiles"]}
+        assert by_id_ext["custom_fast_video"]["allowed"] is True
+        assert by_id_ext["custom_research_video"]["allowed"] is False
+        assert by_id_ext["custom_research_video"]["rejection_reason"] == "restricted externally"
+    finally:
+        set_extensions(None)
+        client.put(f"/api/projects/{pid}/routing", json={"policy": {"max_vram_class": "48gb"}})
 
     # GET /routing returns persisted config.
     fetched = client.get(f"/api/projects/{pid}/routing")

@@ -71,12 +71,6 @@ export {
   type PropLike,
 } from "./lib/propHelpers";
 export {
-  formatPendingScope,
-  formatRetryBasis,
-  formatUsd,
-  type CostEstimateLike,
-} from "./lib/costFormatting";
-export {
   StudioProvider,
   mergeStudioConfig,
   useStudioConfig,
@@ -91,7 +85,6 @@ export { BlueprintView } from "./components/BlueprintView";
 export { CastAndWorldView } from "./components/CastAndWorldView";
 export { CinemaReviewDesk } from "./components/CinemaReviewDesk";
 export { CoDirectorPanel } from "./components/CoDirectorPanel";
-export { CostComparisonCard, type CostComparisonCardProps } from "./components/CostComparisonCard";
 export { CoverageLintCard, type CoverageLintCardProps } from "./components/CoverageLintCard";
 export { DropStartView } from "./components/DropStartView";
 export { ExclusionsInput, type ExclusionsInputProps } from "./components/ExclusionsInput";

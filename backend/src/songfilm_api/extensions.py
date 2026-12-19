@@ -36,6 +36,7 @@ import yaml
 from fastapi import HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from mvdirector.comfy.provider import ComfyEndpointProvider
+from mvdirector.comfy.router import ProfileFilterHook
 from mvdirector.config import CONFIG_FILENAME, ProjectConfig
 from mvdirector.errors import MVDError, ProjectLocked
 from mvdirector.llm import LLMClient
@@ -378,6 +379,23 @@ class PipelineStageHook(Protocol):
         op: OperationContext,
         kwargs: Mapping[str, Any],
     ) -> Mapping[str, Any] | None: ...
+
+
+@runtime_checkable
+class ProfileFilterResolver(Protocol):
+    """Optional hook supplying an external ``mvdirector`` workflow profile filter per request.
+
+    Downstream/enterprise hosts can use this hook to enforce commercial, territory, revenue,
+    or cost-tier gating on workflow profiles without storing gating rules in open-source
+    ``songfilm`` or ``mvdirector``.
+    """
+
+    def resolve(
+        self,
+        project_id: str,
+        project: Project,
+        ctx: RequestContext,
+    ) -> ProfileFilterHook | None: ...
 
 
 # --- Default Open-Source Implementations --------------------------------------
@@ -1060,6 +1078,7 @@ class SongFilmExtensions:
     pipeline_stage_hook: PipelineStageHook | None = None
     # Called as ``factory(project_id)``, or ``factory(project_id, analysis=...)`` if accepted.
     prompt_overlay_hook_factory: Callable[..., Any] | None = None
+    profile_filter_resolver: ProfileFilterResolver | None = None
 
 
 _PROTECTED_STAGE_KWARGS: frozenset[str] = frozenset({"project", "self", "cls"})
