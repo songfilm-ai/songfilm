@@ -443,6 +443,24 @@ def _set_project_active_cancel_events(project_id: str) -> None:
         ev.set()
 
 
+_REAL_MVD_SUPPORTS_LOCK_FREE: bool = (
+    "hold_project_lock" in inspect.signature(mvd_api.generate).parameters
+)
+
+
+def _mvd_supports_lock_free(target: Callable[..., Any]) -> bool:
+    """Return True only when ``target`` explicitly accepts ``hold_project_lock``."""
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+    if "hold_project_lock" in sig.parameters:
+        return True
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()):
+        return _REAL_MVD_SUPPORTS_LOCK_FREE
+    return False
+
+
 def _mvd_target_accepts(target: Callable[..., Any], name: str) -> bool:
     try:
         sig = inspect.signature(target)
@@ -475,7 +493,7 @@ def _mvd_run_guardrail_kwargs(
         and _mvd_target_accepts(target, "max_gpu_seconds")
     ):
         extra["max_gpu_seconds"] = float(max_gpu)
-    if lock_free and _mvd_target_accepts(target, "hold_project_lock"):
+    if lock_free and _mvd_supports_lock_free(target):
         extra["hold_project_lock"] = False
     return extra
 
