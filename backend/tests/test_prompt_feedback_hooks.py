@@ -382,6 +382,7 @@ def test_shot_rejection_events_are_typed_and_skip_unknown_shots(
     assert ev.shot_id == "s001"
     assert ev.shot_type == "lipsync"
     assert ev.action_taken == "rejected"
+    assert ev.rule_or_check == "shot_rejected:identity_drift"
     assert ev.after_value == "identity_drift"
 
 
@@ -397,7 +398,7 @@ def test_prompt_event_emission_skips_invalid_specs_and_none_sink() -> None:
                     "stage": "shot_review",
                     "modality": "still",
                     "shot_id": "s1",
-                    "rule_or_check": "shot_review:rejection_reason",
+                    "rule_or_check": "shot_rejected:other",
                     "action_taken": "rejected",
                     "after_value": "multi word prose",
                 },

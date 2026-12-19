@@ -9592,7 +9592,7 @@ def _emit_shot_rejection_prompt_events(
                 "modality": "still" if target == "still" else "motion",
                 "shot_id": shot_id,
                 "shot_type": shot_type,
-                "rule_or_check": "shot_review:rejection_reason",
+                "rule_or_check": f"shot_rejected:{reason}",
                 "severity": "warning",
                 "action_taken": "rejected",
                 "after_value": reason,
