@@ -9096,6 +9096,7 @@ def update_prompts(
                                     update={"motion_action": ch_item.motion_style}
                                 )
 
+        pending_user_edits: list[tuple[str, str, str, str, str]] = []
         for item in req.shots:
             if item.id not in shot_map:
                 raise HTTPException(
@@ -9103,6 +9104,7 @@ def update_prompts(
                     detail=f"Shot '{item.id}' not found in manifest.",
                 )
             target = shot_map[item.id]
+            before_axes = _snapshot_shot_typed_axes(target)
             if item.type is not None:
                 validate_shot_type_for_style(item.type, project.config.planning.video_style)
             if item.type is not None and item.type != target.type:
@@ -9365,6 +9367,13 @@ def update_prompts(
             ):
                 target.post_recolor_hex = item.post_recolor_hex
                 assembly_dirty = True
+            after_axes = _snapshot_shot_typed_axes(target)
+            for axis, before_val in before_axes.items():
+                after_val = after_axes[axis]
+                if before_val != after_val:
+                    pending_user_edits.append(
+                        (target.id, target.type.value, axis, before_val, after_val)
+                    )
 
         all_shot_ids = [s.id for s in manifest.shots]
         has_any_stills = any(s.still.attempts for s in manifest.shots)
@@ -9444,7 +9453,101 @@ def update_prompts(
         video_approvals=video_approvals,
         exclusions=synced_exclusions,
     )
+    if pending_user_edits:
+        _emit_user_edit_prompt_events(project_id, pending_user_edits)
     return build_project_detail(project_id)
+
+
+_USER_EDIT_AXIS_MODALITY: dict[str, Literal["still", "motion", "both"]] = {
+    "framing": "still",
+    "camera_angle": "still",
+    "camera_move": "motion",
+    "mouth_state": "motion",
+    "face_visibility": "still",
+    "lighting_override": "still",
+    "identity_anchor_mode": "still",
+    "raw_override_enabled": "both",
+}
+
+
+def _enum_str(value: Any) -> str:
+    if value is None:
+        return ""
+    if hasattr(value, "value"):
+        return str(value.value)
+    return str(value)
+
+
+def _snapshot_shot_typed_axes(shot: Any) -> dict[str, str]:
+    """Capture only bounded typed-axis enum values for diff telemetry (never prose)."""
+    spec = getattr(shot, "spec", None)
+    raw_override = getattr(shot, "raw_override", None)
+    raw_enabled = bool(
+        raw_override is not None
+        and (
+            bool((getattr(raw_override, "still", None) or "").strip())
+            or bool((getattr(raw_override, "motion", None) or "").strip())
+        )
+    )
+    framing = getattr(spec, "framing", None) if spec is not None else None
+    if framing is None:
+        framing = getattr(shot, "framing", None)
+    camera_angle = getattr(spec, "camera_angle", None) if spec is not None else None
+    return {
+        "framing": _enum_str(framing),
+        "camera_angle": _enum_str(camera_angle),
+        "camera_move": _enum_str(getattr(spec, "camera_move", None) if spec is not None else None),
+        "mouth_state": _enum_str(getattr(spec, "mouth_state", None) if spec is not None else None),
+        "face_visibility": _enum_str(
+            getattr(spec, "face_visibility", None) if spec is not None else None
+        ),
+        "lighting_override": _enum_str(
+            getattr(spec, "lighting_override", None) if spec is not None else None
+        ),
+        "identity_anchor_mode": _enum_str(
+            getattr(spec, "identity_anchor_mode", None) if spec is not None else None
+        ),
+        "raw_override_enabled": "true" if raw_enabled else "false",
+    }
+
+
+def _emit_user_edit_prompt_events(
+    project_id: str,
+    edits: list[tuple[str, str, str, str, str]],
+) -> None:
+    """Emit fail-open typed-axis ``user_edit`` telemetry events after manifest persistence."""
+    factory = get_extensions().prompt_event_sink_factory
+    if factory is None:
+        return
+    try:
+        from mvdirector.planning.telemetry import (
+            PromptQualityEvent,
+            emit_prompt_event,
+            sanitize_enum_token,
+        )
+
+        sink = factory(project_id)
+        if sink is None:
+            return
+    except Exception:  # noqa: BLE001
+        return
+    for shot_id, shot_type, axis, before_val, after_val in edits:
+        modality = _USER_EDIT_AXIS_MODALITY.get(axis, "both")
+        try:
+            ev = PromptQualityEvent(
+                stage="user_edit",
+                modality=modality,
+                shot_id=sanitize_enum_token(shot_id) or "shot",
+                shot_type=sanitize_enum_token(shot_type),
+                rule_or_check=f"user_edit:{axis}",
+                severity="info",
+                action_taken="user_overridden",
+                before_value=sanitize_enum_token(before_val),
+                after_value=sanitize_enum_token(after_val),
+            )
+        except ValueError:
+            continue
+        emit_prompt_event(sink, ev)
 
 
 def update_bible(project_id: str, req: VisualBibleUpdate) -> ProjectDetail:
@@ -10665,7 +10768,10 @@ def commit_band_members(
                 if existing_id not in updated_chars:
                     updated_chars[existing_id] = existing_char
             manifest.characters = updated_chars
-            manifest.character = next(iter(updated_chars.values()))
+            next_primary_id = next(iter(updated_chars))
+            if hasattr(manifest, "primary_character"):
+                manifest.primary_character = next_primary_id
+            manifest.character = updated_chars[next_primary_id]
 
         project.reference_dir.mkdir(parents=True, exist_ok=True)
         for member, box in zip(ordered, validated_boxes, strict=True):
@@ -10835,6 +10941,8 @@ def _apply_character_roster_update(
         )
     removed_ids = set(manifest.characters) - set(updated_chars)
     manifest.characters = updated_chars
+    if hasattr(manifest, "primary_character"):
+        manifest.primary_character = next_primary_id
     manifest.character = next_primary
 
     if removed_ids:
@@ -10920,6 +11028,8 @@ def upsert_character(
             manifest.characters = chars
 
         next_primary_id = next(iter(manifest.characters))
+        if hasattr(manifest, "primary_character"):
+            manifest.primary_character = next_primary_id
         manifest.character = manifest.characters[next_primary_id]
 
         # Approved stills/videos of shots rendering this member are stale once their look
@@ -11042,6 +11152,8 @@ def delete_character(
         removed_primary = matched_key == next(iter(manifest.characters))
         next_primary_id = next(iter(remaining_chars))
         manifest.characters = remaining_chars
+        if hasattr(manifest, "primary_character"):
+            manifest.primary_character = next_primary_id
         manifest.character = remaining_chars[next_primary_id]
         modified_shots = _prune_removed_characters_from_shots(
             manifest, {matched_key}, next_primary_id

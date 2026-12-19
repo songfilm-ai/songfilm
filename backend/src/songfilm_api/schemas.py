@@ -898,12 +898,26 @@ class ChooseTakeRequest(StrictSchema):
     attempt: int = Field(ge=1, le=10_000)
 
 
+ShotRejectionReason = Literal[
+    "wrong_framing",
+    "crowd_cloning",
+    "wardrobe_drift",
+    "identity_drift",
+    "bad_lipsync",
+    "camera_motion",
+    "artifact_or_glitch",
+    "style_mismatch",
+    "other",
+]
+
+
 class ShotDecisionRequest(StrictSchema):
     decision: Literal["approve", "reject"]
     note: str = Field(default="", max_length=2000)
     prompt_override: str | None = Field(default=None, max_length=4000)
     regenerate_now: bool = True
     draft: bool = True
+    rejection_reason: ShotRejectionReason | None = None
 
     @field_validator("note")
     @classmethod
@@ -936,6 +950,23 @@ class BatchRegenerateShotsRequest(StrictSchema):
     async_mode: bool = False
     notes_by_shot: dict[str, str] | None = None
     prompt_overrides_by_shot: dict[str, str] | None = None
+    rejection_reasons_by_shot: dict[str, ShotRejectionReason] | None = None
+
+    @field_validator("rejection_reasons_by_shot")
+    @classmethod
+    def _validate_rejection_reasons_map(
+        cls, value: dict[str, ShotRejectionReason] | None
+    ) -> dict[str, ShotRejectionReason] | None:
+        if value is None:
+            return None
+        if len(value) > 200:
+            raise ValueError("rejection_reasons_by_shot may contain at most 200 shot entries.")
+        cleaned: dict[str, ShotRejectionReason] = {}
+        for shot_id, reason in value.items():
+            sid = shot_id.strip()
+            validate_safe_id(sid, "shot id")
+            cleaned[sid] = reason
+        return cleaned
 
     @field_validator("shot_ids")
     @classmethod
