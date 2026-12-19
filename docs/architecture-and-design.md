@@ -238,7 +238,7 @@ How SongFilm wires `mvdirector` to the active backend depending on `demo_mode`, 
    - Otherwise, `mvdirector`'s `StaticComfyProvider` connects over HTTP(S) to the project's `comfy.base_url` (local, LAN, or cloud GPU).
    - Every provider is wrapped in `_ProgressTrackingComfyProvider`, which forwards ComfyUI step progress to `GET /api/projects/{id}/progress` and—when both Ollama and ComfyUI run on loopback—automatically unloads Ollama models before leasing ComfyUI and calls ComfyUI `/free` on release so local VRAM/unified memory is shared cleanly.
 2. **Studio Settings & Credential Injection ([`studio_settings.py`](../backend/src/songfilm_api/studio_settings.py))**:
-   - `studio_settings.json` stores studio-wide ComfyUI URL, ComfyUI auth (`none`/`basic`/`bearer`/`header`), `COMFY_ORG_API_KEY`, allowed private hosts, primary LLM, split `qc_llm`, `audio_listen`/`audio_llm`, provider API keys, and optional USD pricing rates.
+   - `studio_settings.json` stores studio-wide ComfyUI URL, ComfyUI auth (`none`/`basic`/`bearer`/`header`), `COMFY_ORG_API_KEY`, allowed private hosts, primary LLM, split `qc_llm`, `audio_listen`/`audio_llm`, and provider API keys.
    - `sync_process_env()` overlays configured API keys into `os.environ` at startup and on every `PATCH /api/settings` (restoring original shell env vars if cleared), while `_apply_studio_runtime_credentials()` attaches ComfyUI auth headers dynamically via an `httpx` transport wrapper without ever persisting secrets into `project.yaml`.
 3. **Shared Workflow Seeding (`_seed_studio_workflows()`)**:
    - Copies `*.api.json` and `*.bindings.json` from `<SONGFILM_DATA_DIR>/workflows/` into each project's `workflows/` folder when missing or when only `mvdirector`'s untouched placeholder template exists.
