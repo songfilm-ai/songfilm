@@ -22,8 +22,10 @@ from mvdirector.config import ReviewMode
 from mvdirector.models import (
     AssetStatus,
     Attempt,
+    Character,
     Manifest,
     QCReport,
+    ReferenceSet,
     RetryStrategy,
 )
 from PIL import Image
@@ -403,39 +405,35 @@ def test_f9_project_detail_and_prepare_result_json_roundtrip(client: TestClient)
     detail = _create_planned_demo_project(client, "Roundtrip Test")
     pid = detail["id"]
 
-    # Attach turnaround_qc onto a character reference so both serializer injections run.
+    # Attach turnaround QC to an ensemble ``characters`` entry so the reference injection path
+    # runs (the demo project has no cast references; solo ``character`` is covered below).
     py_detail = service.build_project_detail(pid)
     assert py_detail.manifest is not None
     assert len(py_detail.manifest.shots) > 0
-    first_char_key = next(iter(py_detail.manifest.characters), None)
-    if first_char_key is not None:
-        char_obj = py_detail.manifest.characters[first_char_key]
-        if char_obj.references:
-            first_ref = next(iter(char_obj.references.values()))
-            first_ref.video = "assets/cast/turnaround.mp4"
-            py_detail.turnaround_qc["assets/cast/turnaround.mp4"] = TurnaroundQCOut(
-                passed=True,
-                score=0.92,
-            )
+    extra_video = "assets/cast/extra_turnaround.mp4"
+    py_detail.manifest.characters["extra"] = Character(
+        name="Extra", references={"default": ReferenceSet(video=extra_video)}
+    )
+    py_detail.turnaround_qc[extra_video] = TurnaroundQCOut(passed=False, score=0.4)
 
     dumped = py_detail.model_dump(mode="json")
     assert all("is_opening" in s for s in dumped["manifest"]["shots"])
-    if first_char_key is not None and py_detail.manifest.characters[first_char_key].references:
-        first_ref_key = next(iter(py_detail.manifest.characters[first_char_key].references))
-        assert (
-            "turnaround_qc"
-            in dumped["manifest"]["characters"][first_char_key]["references"][first_ref_key]
-        )
+    assert "turnaround_qc" in dumped["manifest"]["characters"]["extra"]["references"]["default"]
 
     # Round-trip ProjectDetail without mutating the caller's dict.
     reloaded = ProjectDetail.model_validate(dumped)
     assert isinstance(reloaded.manifest, Manifest)
     assert len(reloaded.manifest.shots) == len(py_detail.manifest.shots)
     assert all("is_opening" in s for s in dumped["manifest"]["shots"])
+    assert "turnaround_qc" in dumped["manifest"]["characters"]["extra"]["references"]["default"]
     re_dumped = reloaded.model_dump(mode="json")
     assert [s["is_opening"] for s in re_dumped["manifest"]["shots"]] == [
         s["is_opening"] for s in dumped["manifest"]["shots"]
     ]
+    assert (
+        re_dumped["manifest"]["characters"]["extra"]["references"]["default"]["turnaround_qc"]
+        == dumped["manifest"]["characters"]["extra"]["references"]["default"]["turnaround_qc"]
+    )
 
     # Round-trip PrepareResultOut (which wraps ProjectDetail).
     prep = PrepareResultOut(
@@ -456,6 +454,30 @@ def test_f9_project_detail_and_prepare_result_json_roundtrip(client: TestClient)
     bad_dumped["manifest"]["shots"][0]["unexpected_extra_key"] = True
     with pytest.raises(ValidationError, match="unexpected_extra_key"):
         ProjectDetail.model_validate(bad_dumped)
+    bad_ref = json.loads(json.dumps(dumped))
+    bad_ref["manifest"]["characters"]["extra"]["references"]["default"]["unexpected_ref_key"] = 1
+    with pytest.raises(ValidationError, match="unexpected_ref_key"):
+        ProjectDetail.model_validate(bad_ref)
+
+
+def test_f9_project_detail_solo_character_turnaround_qc_roundtrip(client: TestClient) -> None:
+    """Solo manifests dump ``character`` (not ``characters``); its QC decoration round-trips."""
+    detail = _create_planned_demo_project(client, "Solo Roundtrip Test")
+    py_detail = service.build_project_detail(detail["id"])
+    assert py_detail.manifest is not None
+    assert not py_detail.manifest.characters
+    lead_video = "assets/cast/lead_turnaround.mp4"
+    py_detail.manifest.character.references = {"default": ReferenceSet(video=lead_video)}
+    py_detail.turnaround_qc[lead_video] = TurnaroundQCOut(passed=True, score=0.92)
+
+    dumped = py_detail.model_dump(mode="json")
+    ref = dumped["manifest"]["character"]["references"]["default"]
+    assert ref["turnaround_qc"]["score"] == 0.92
+
+    reloaded = ProjectDetail.model_validate(dumped)
+    assert reloaded.manifest is not None
+    assert reloaded.manifest.character.references["default"].video == lead_video
+    assert "turnaround_qc" in dumped["manifest"]["character"]["references"]["default"]
 
 
 # ---------------------------------------------------------------------------
