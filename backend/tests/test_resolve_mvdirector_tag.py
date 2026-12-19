@@ -33,48 +33,49 @@ def _pkt_line(payload: bytes) -> bytes:
     return f"{len(payload) + 4:04x}".encode("ascii") + payload
 
 
-def test_select_latest_tag_picks_highest_semver_in_open_range() -> None:
+def test_select_latest_tag_picks_highest_semver_in_range() -> None:
     tags = [
         "latest",
         "v0.8.0b4",
-        "v1.0.0",
-        "v1.0",
-        "v1.0.1",
-        "v1.1.0",
-        "v1.2.0",
-        "v1.10.0",
-        "v1.11.0b1",
-        "v1.11.0rc1",
-        "v1.11.0-alpha.1",
-        "v1.11.0+build1",
+        "v1.17.1",
         "v2.0.0",
+        "v2.0",
+        "v2.0.1",
         "v2.1.0",
+        "v2.2.0",
+        "v2.10.0",
+        "v2.11.0b1",
+        "v2.11.0rc1",
+        "v2.11.0-alpha.1",
+        "v2.11.0+build1",
+        "v3.0.0",
+        "v3.1.0",
     ]
-    assert resolver.select_latest_tag(tags) == "v1.10.0"
+    assert resolver.select_latest_tag(tags) == "v2.10.0"
 
 
-def test_select_latest_tag_excludes_v1_0_0_and_v2_0_0_boundaries() -> None:
-    with pytest.raises(ValueError, match=">1.0.0 and <2.0.0"):
-        resolver.select_latest_tag(["v0.9.0", "v1.0", "v1.0.0", "v2.0.0", "v2.0", "latest"])
+def test_select_latest_tag_excludes_pre_2_0_0_and_v3_0_0_boundaries() -> None:
+    with pytest.raises(ValueError, match=">=2.0.0 and <3.0.0"):
+        resolver.select_latest_tag(["v0.9.0", "v1.17.1", "v2.0.0b1", "v3.0.0", "v3.0", "latest"])
 
 
-def test_select_latest_tag_accepts_v1_0_1_and_ignores_prereleases() -> None:
-    assert resolver.select_latest_tag(["v1.0.0", "v1.0.1", "v1.2.0b1", "v1.2.0-rc1"]) == "v1.0.1"
+def test_select_latest_tag_accepts_v2_0_0_and_ignores_prereleases() -> None:
+    assert resolver.select_latest_tag(["v1.17.1", "v2.0.0", "v2.2.0b1", "v2.2.0-rc1"]) == "v2.0.0"
 
 
 def test_select_latest_tag_rejects_leading_zero_unicode_digits_and_malformed_tags() -> None:
     tags = [
-        "v1.02.0",
-        "v1.\uff12.0",  # full-width Unicode digit '２'
-        "v1.\u0669.0",  # Arabic-Indic digit '٩'
-        "v1.1.0;rm -rf /",
-        "v1.1.0",
+        "v2.02.0",
+        "v2.\uff12.0",  # full-width Unicode digit '２'
+        "v2.\u0669.0",  # Arabic-Indic digit '٩'
+        "v2.1.0;rm -rf /",
+        "v2.1.0",
     ]
-    assert resolver.select_latest_tag(tags) == "v1.1.0"
+    assert resolver.select_latest_tag(tags) == "v2.1.0"
 
 
 def test_select_latest_tag_tie_breaks_deterministically() -> None:
-    assert resolver.select_latest_tag(["1.2", "1.2.0", "v1.2", "v1.2.0"]) == "v1.2.0"
+    assert resolver.select_latest_tag(["2.2", "2.2.0", "v2.2", "v2.2.0"]) == "v2.2.0"
 
 
 def test_parse_info_refs_extracts_tags_and_ignores_peeled_or_corrupt_refs() -> None:
@@ -85,20 +86,20 @@ def test_parse_info_refs_extracts_tags_and_ignores_peeled_or_corrupt_refs() -> N
             _pkt_line(b"0" * 40 + b" HEAD\x00multi_ack symref=HEAD:refs/heads/main\n"),
             _pkt_line(b"1" * 40 + b" refs/heads/main\n"),
             _pkt_line(b"2" * 40 + b" refs/tags/latest\n"),
-            _pkt_line(b"3" * 40 + b" refs/tags/v1.0.0\n"),
-            _pkt_line(b"4" * 40 + b" refs/tags/v1.0.0^{}\n"),
-            _pkt_line(b"5" * 40 + b" refs/tags/v1.1.0\n"),
-            _pkt_line(b"6" * 40 + b" refs/tags/v1.1.0^{}\n"),
-            _pkt_line(b"7" * 64 + b" refs/tags/v1.2.0\n"),  # SHA-256 OID
-            _pkt_line(b"not-an-oid refs/tags/v1.9.0\n"),
-            _pkt_line(b"8" * 40 + b" refs/tags/v1.9.0 extra-token\n"),
-            _pkt_line(b"9" * 40 + b" refs/tags/v2.0.0\n"),
+            _pkt_line(b"3" * 40 + b" refs/tags/v1.17.1\n"),
+            _pkt_line(b"4" * 40 + b" refs/tags/v1.17.1^{}\n"),
+            _pkt_line(b"5" * 40 + b" refs/tags/v2.0.0\n"),
+            _pkt_line(b"6" * 40 + b" refs/tags/v2.0.0^{}\n"),
+            _pkt_line(b"7" * 64 + b" refs/tags/v2.2.0\n"),  # SHA-256 OID
+            _pkt_line(b"not-an-oid refs/tags/v2.9.0\n"),
+            _pkt_line(b"8" * 40 + b" refs/tags/v2.9.0 extra-token\n"),
+            _pkt_line(b"9" * 40 + b" refs/tags/v3.0.0\n"),
             b"0000",
         ]
     )
     tags = resolver.parse_info_refs(body)
-    assert tags == ["latest", "v1.0.0", "v1.1.0", "v1.2.0", "v2.0.0"]
-    assert resolver.select_latest_tag(tags) == "v1.2.0"
+    assert tags == ["latest", "v1.17.1", "v2.0.0", "v2.2.0", "v3.0.0"]
+    assert resolver.select_latest_tag(tags) == "v2.2.0"
 
 
 @pytest.mark.parametrize(
@@ -147,9 +148,9 @@ def test_cli_from_info_refs_outputs_tag_and_pip_spec(
             [
                 _pkt_line(b"# service=git-upload-pack\n"),
                 b"0000",
-                _pkt_line(b"a" * 40 + b" refs/tags/v1.1.0\n"),
-                _pkt_line(b"b" * 40 + b" refs/tags/v1.2.0\n"),
-                _pkt_line(b"c" * 40 + b" refs/tags/v2.0.0\n"),
+                _pkt_line(b"a" * 40 + b" refs/tags/v2.0.0\n"),
+                _pkt_line(b"b" * 40 + b" refs/tags/v2.2.0\n"),
+                _pkt_line(b"c" * 40 + b" refs/tags/v3.0.0\n"),
                 b"0000",
             ]
         )
@@ -157,7 +158,7 @@ def test_cli_from_info_refs_outputs_tag_and_pip_spec(
 
     rc = resolver.main(["--from-info-refs", str(refs_file)])
     assert rc == 0
-    assert capsys.readouterr().out.strip() == "v1.2.0"
+    assert capsys.readouterr().out.strip() == "v2.2.0"
 
     rc = resolver.main(
         [
@@ -172,7 +173,7 @@ def test_cli_from_info_refs_outputs_tag_and_pip_spec(
     assert rc == 0
     assert (
         capsys.readouterr().out.strip()
-        == "git+https://github.com/songfilm-ai/mvdirector.git@v1.2.0"
+        == "git+https://github.com/songfilm-ai/mvdirector.git@v2.2.0"
     )
 
 
@@ -215,11 +216,11 @@ def test_fetch_tags_via_git_works_against_local_repo(tmp_path: Path) -> None:
     (repo / "README.md").write_text("hi\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
-    for tag in ("v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0b1", "v2.0.0", "latest"):
+    for tag in ("v1.17.1", "v2.0.0", "v2.2.0", "v2.3.0b1", "v3.0.0", "latest"):
         subprocess.run(["git", "tag", tag], cwd=repo, check=True)
 
     tags = resolver.fetch_tags_via_git(repo.as_uri())
-    assert resolver.select_latest_tag(tags) == "v1.2.0"
+    assert resolver.select_latest_tag(tags) == "v2.2.0"
 
 
 def test_cli_surfaces_git_stderr_on_failure(
@@ -258,8 +259,8 @@ def test_stress_large_tag_catalog_parses_quickly() -> None:
     oid = b"a" * 40
     for minor in range(1, 201):
         for patch in range(100):
-            frames.append(_pkt_line(oid + f" refs/tags/v1.{minor}.{patch}\n".encode("ascii")))
-    frames.append(_pkt_line(oid + b" refs/tags/v2.0.0\n"))
+            frames.append(_pkt_line(oid + f" refs/tags/v2.{minor}.{patch}\n".encode("ascii")))
+    frames.append(_pkt_line(oid + b" refs/tags/v3.0.0\n"))
     frames.append(b"0000")
     payload = b"".join(frames)
 
@@ -269,7 +270,7 @@ def test_stress_large_tag_catalog_parses_quickly() -> None:
     elapsed = time.monotonic() - started
 
     assert len(tags) == 20_001
-    assert winner == "v1.200.99"
+    assert winner == "v2.200.99"
     assert elapsed < 2.0
 
 
@@ -281,9 +282,9 @@ def _refs_body(*lines: bytes) -> bytes:
 
 _LATEST_SHA = "e" * 40
 _RELEASE_REFS = (
-    b"a" * 40 + b" refs/tags/v1.1.0\n",
-    b"b" * 40 + b" refs/tags/v1.2.0\n",
-    b"c" * 40 + b" refs/tags/v2.0.0\n",
+    b"a" * 40 + b" refs/tags/v2.0.0\n",
+    b"b" * 40 + b" refs/tags/v2.2.0\n",
+    b"c" * 40 + b" refs/tags/v3.0.0\n",
 )
 _MVD = "https://github.com/songfilm-ai/mvdirector.git"
 
@@ -318,12 +319,12 @@ def test_cli_default_track_follows_latest_tag(
     # An empty --track (unset build arg) still means latest.
     assert resolver.main([*args, "--track", ""]) == 0
     assert capsys.readouterr().out.strip() == f"git+{_MVD}@{_LATEST_SHA}"
-    # Release mode opts back into the newest stable 1.x tag.
+    # Release mode opts back into the newest stable 2.x tag.
     assert resolver.main([*args, "--track", "release"]) == 0
-    assert capsys.readouterr().out.strip() == f"git+{_MVD}@v1.2.0"
+    assert capsys.readouterr().out.strip() == f"git+{_MVD}@v2.2.0"
     # An explicit override still wins.
-    assert resolver.main([*args, "--override", f"git+{_MVD}@v1.1.0"]) == 0
-    assert capsys.readouterr().out.strip() == f"git+{_MVD}@v1.1.0"
+    assert resolver.main([*args, "--override", f"git+{_MVD}@v2.0.0"]) == 0
+    assert capsys.readouterr().out.strip() == f"git+{_MVD}@v2.0.0"
 
 
 def test_cli_latest_track_falls_back_to_release_tag_with_warning(
@@ -334,7 +335,7 @@ def test_cli_latest_track_falls_back_to_release_tag_with_warning(
 
     assert resolver.main(["--from-info-refs", str(refs_file)]) == 0
     captured = capsys.readouterr()
-    assert captured.out.strip() == "v1.2.0"
+    assert captured.out.strip() == "v2.2.0"
     assert "no 'latest' tag found" in captured.err
 
 
@@ -369,7 +370,7 @@ def test_fetch_tag_refs_via_git_resolves_annotated_latest_tag(tmp_path: Path) ->
         ["config", "user.email", "ci@test.local"],
         ["config", "user.name", "CI"],
         ["commit", "-q", "--allow-empty", "-m", "one"],
-        ["tag", "v1.2.0"],
+        ["tag", "v2.2.0"],
         ["commit", "-q", "--allow-empty", "-m", "two"],
         ["tag", "-a", "latest", "-m", "latest"],
     ):
@@ -378,4 +379,4 @@ def test_fetch_tag_refs_via_git_resolves_annotated_latest_tag(tmp_path: Path) ->
 
     refs = resolver.fetch_tag_refs_via_git(repo.as_uri())
     assert resolver.select_tag_commit(refs) == head
-    assert sorted(resolver.fetch_tags_via_git(repo.as_uri())) == ["latest", "v1.2.0"]
+    assert sorted(resolver.fetch_tags_via_git(repo.as_uri())) == ["latest", "v2.2.0"]

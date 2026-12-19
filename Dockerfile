@@ -15,7 +15,7 @@ FROM python:3.12-slim AS mvdirector-resolver
 ARG MVDIRECTOR_REPO="https://github.com/songfilm-ai/mvdirector.git"
 # Leave MVDIRECTOR_SPEC empty to install the commit mvdirector's `latest` tag points at (moved
 # to each main commit whose CI passed). MVDIRECTOR_TRACK=release instead picks the newest stable
-# release tag matching >1.0 and <2.0. Pass --build-arg MVDIRECTOR_SPEC="git+https://...@<ref>"
+# release tag matching >=2.0 and <3.0. Pass --build-arg MVDIRECTOR_SPEC="git+https://...@<ref>"
 # to pin an explicit ref or fork.
 ARG MVDIRECTOR_SPEC=""
 ARG MVDIRECTOR_TRACK="latest"
