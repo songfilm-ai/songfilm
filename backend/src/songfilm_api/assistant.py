@@ -17,6 +17,7 @@ import logging
 import re
 import uuid
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,7 +34,6 @@ from mvdirector.models import (
     ProjectMode,
     Shot,
     ShotType,
-    utc_now,
     validate_safe_id,
 )
 from mvdirector.project import Project
@@ -1466,12 +1466,24 @@ def clear_chat_messages(project_id: str) -> None:
     )
 
 
+def _utc_now_micros(after: str | None = None) -> str:
+    """UTC ISO-8601 timestamp with microsecond precision, strictly monotonic after ``after``."""
+    now = datetime.now(UTC)
+    if after:
+        with contextlib.suppress(ValueError):
+            prev = datetime.fromisoformat(after)
+            if now <= prev:
+                now = prev + timedelta(microseconds=1)
+    return now.isoformat(timespec="microseconds")
+
+
 def _persist_chat_message(
     project_id: str,
     role: Literal["user", "assistant"],
     content: str,
     shot_id: str | None = None,
     suggested_fix: SuggestedShotFix | None = None,
+    created_at: str | None = None,
 ) -> ChatMessageOut:
     msg = ChatMessageOut(
         id=f"msg_{uuid.uuid4().hex[:12]}",
@@ -1479,7 +1491,7 @@ def _persist_chat_message(
         content=content,
         shot_id=shot_id,
         suggested_fix=suggested_fix,
-        created_at=utc_now(),
+        created_at=created_at or _utc_now_micros(),
     )
     return get_extensions().metadata_store.add_chat_message(
         project_id,
@@ -1678,6 +1690,7 @@ def chat_with_co_director(
     resolved_shot_id = target_shot.id if target_shot else req.shot_id
 
     history = list_chat_messages(project_id)
+    user_created_at = _utc_now_micros()
 
     if _is_obviously_off_topic(req.message, has_shot_focus=req.shot_id is not None):
         _persist_chat_message(
@@ -1685,6 +1698,7 @@ def chat_with_co_director(
             role="user",
             content=req.message.strip(),
             shot_id=resolved_shot_id,
+            created_at=user_created_at,
         )
         refusal = (
             "I am your **SongFilm AI Co-Director**, so I can only help with topics related to "
@@ -1698,6 +1712,7 @@ def chat_with_co_director(
             content=refusal,
             shot_id=resolved_shot_id,
             suggested_fix=None,
+            created_at=_utc_now_micros(after=user_created_at),
         )
         return AssistantChatResponse(
             message=assistant_msg,
@@ -1754,13 +1769,6 @@ def chat_with_co_director(
             except Exception as exc:
                 log.warning("Live LLM call failed (%s); falling back to local Co-Director.", exc)
                 llm_error_notice = redact_data_paths(str(exc))
-
-    _persist_chat_message(
-        project_id=project_id,
-        role="user",
-        content=req.message.strip(),
-        shot_id=resolved_shot_id,
-    )
 
     if llm_reply is None:
         llm_reply = _synthesize_local_co_director_reply(
@@ -1834,12 +1842,20 @@ def chat_with_co_director(
             base_reply = llm_reply.reply.rstrip()
             llm_reply.reply = f"{base_reply}\n\n{defer_notice}" if base_reply else defer_notice
 
+    _persist_chat_message(
+        project_id=project_id,
+        role="user",
+        content=req.message.strip(),
+        shot_id=resolved_shot_id,
+        created_at=user_created_at,
+    )
     assistant_msg = _persist_chat_message(
         project_id=project_id,
         role="assistant",
         content=llm_reply.reply,
         shot_id=suggested_fix.shot_id if suggested_fix else resolved_shot_id,
         suggested_fix=suggested_fix,
+        created_at=_utc_now_micros(after=user_created_at),
     )
     return AssistantChatResponse(
         message=assistant_msg,

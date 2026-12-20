@@ -1090,3 +1090,34 @@ def test_batch_regenerate_shots_parallel_stills_videos_dedup_and_security(
     v_detail = v_resp.json()
     assert v_detail["video_approvals"][s1] == "pending"
     assert v_detail["video_approvals"][s2] == "pending"
+
+
+def test_assistant_timestamps_strictly_order_user_before_assistant_and_avoid_orphans(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid, shot_id = _planned_project_with_stills(client)
+
+    res = client.post(
+        f"/api/projects/{pid}/assistant/chat",
+        json={"message": "Describe how this shot looks right now.", "shot_id": shot_id},
+    )
+    assert res.status_code == 200, res.text
+    msgs = client.get(f"/api/projects/{pid}/assistant/messages").json()
+    assert len(msgs) == 2
+    assert [m["role"] for m in msgs] == ["user", "assistant"]
+    assert msgs[0]["created_at"] < msgs[1]["created_at"]
+
+    # If auto_apply raises unexpectedly before persistence, neither row is orphaned in history.
+    def _boom_apply(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("transient manifest write error")
+
+    monkeypatch.setattr(assistant, "apply_shot_fix", _boom_apply)
+    with pytest.raises(RuntimeError, match="transient manifest write error"):
+        client.post(
+            f"/api/projects/{pid}/assistant/chat",
+            json={"message": "Make this shot warmer", "shot_id": shot_id, "auto_apply": True},
+        )
+    msgs_after = client.get(f"/api/projects/{pid}/assistant/messages").json()
+    assert len(msgs_after) == 2
+    assert [m["role"] for m in msgs_after] == ["user", "assistant"]

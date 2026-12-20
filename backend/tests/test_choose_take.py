@@ -229,3 +229,124 @@ def test_replan_clears_stale_still_choices_and_video_choice_keeps_video_prompt_a
     assert replan.status_code == 200, replan.text
     assert replan.json()["still_chosen_at"] == {}
     assert not (project.root / service._STILL_CHOICES_FILE).exists()
+
+
+def test_repair_project_still_defaults_to_newly_generated_image_over_approved_take(
+    client: TestClient, monkeypatch: object
+) -> None:
+    """In-place still repair shows the newly generated image by default even when QC rejects it."""
+    from mvdirector.api import GenerateResult
+    from mvdirector.models import AssetStatus, Attempt, RetryStrategy
+
+    pid, project, shot_id = _videos_approved(client)
+    with project.edit_manifest() as manifest:
+        shot = manifest.shot(shot_id)
+        shot.still.selected_attempt = 1
+        shot.still.accepted_by_reviewer = True
+        shot.still.status = AssetStatus.PASSED
+        existing_rel = shot.still.attempts[0].path
+        assert existing_rel is not None
+
+    # 1. New renderable repair fails QC while mvdirector keeps selected_attempt=1 -> selects #2.
+    def _fake_regressed_repair(
+        scoped_proj: Project, target_id: str, **_kw: object
+    ) -> GenerateResult:
+        with scoped_proj.edit_manifest() as editable:
+            s = editable.shot(target_id)
+            next_num = max(a.number for a in s.still.attempts) + 1
+            new_rel = f"assets/stills/{target_id}_repair_{next_num}.png"
+            dst = scoped_proj.path(new_rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(scoped_proj.path(existing_rel).read_bytes())
+            s.still.attempts.append(
+                Attempt(
+                    number=next_num,
+                    seed=77,
+                    prompt=s.still_prompt,
+                    strategy=RetryStrategy.REPAIR_STILL,
+                    path=new_rel,
+                    regressed=True,
+                    qc=QCReport(
+                        passed=False,
+                        score=0.45,
+                        checks=[
+                            CheckResult(
+                                name="sharpness",
+                                status=CheckStatus.FAILED,
+                                hard=False,
+                                detail="soft edge",
+                            )
+                        ],
+                    ),
+                )
+            )
+            s.still.selected_attempt = 1
+            s.still.accepted_by_reviewer = True
+            s.still.status = AssetStatus.EXHAUSTED
+        return GenerateResult(scoped_proj, scoped_proj.load_manifest())
+
+    monkeypatch.setattr(service.mvd_api, "repair_still", _fake_regressed_repair)  # type: ignore[attr-defined]
+    detail = service.repair_project_still(pid, shot_id, instruction="Warm up the background glow")
+    assert detail.manifest is not None
+    repaired_shot = next(s for s in detail.manifest.shots if s.id == shot_id)
+    assert repaired_shot.still.selected_attempt == 2
+    assert repaired_shot.still.accepted_by_reviewer is False
+    assert [a.number for a in repaired_shot.still.attempts] == [1, 2]
+    assert detail.still_approvals[shot_id] == "pending"
+
+    # 2. Failed repair without a generated image path must NOT clobber selected_attempt.
+    def _fake_errored_repair(scoped_proj: Project, target_id: str, **_kw: object) -> GenerateResult:
+        with scoped_proj.edit_manifest() as editable:
+            s = editable.shot(target_id)
+            next_num = max(a.number for a in s.still.attempts) + 1
+            s.still.attempts.append(
+                Attempt(
+                    number=next_num,
+                    seed=88,
+                    prompt=s.still_prompt,
+                    strategy=RetryStrategy.REPAIR_STILL,
+                    path=None,
+                    error="worker timeout",
+                )
+            )
+            s.still.selected_attempt = 2
+            s.still.status = AssetStatus.EXHAUSTED
+        return GenerateResult(scoped_proj, scoped_proj.load_manifest())
+
+    monkeypatch.setattr(service.mvd_api, "repair_still", _fake_errored_repair)  # type: ignore[attr-defined]
+    detail_err = service.repair_project_still(pid, shot_id, instruction="Add subtle haze")
+    assert detail_err.manifest is not None
+    errored_shot = next(s for s in detail_err.manifest.shots if s.id == shot_id)
+    assert errored_shot.still.selected_attempt == 2
+
+    # 3. Multi-attempt repair that already selected a new attempt (> before_max) preserves it.
+    def _fake_multi_repair(scoped_proj: Project, target_id: str, **_kw: object) -> GenerateResult:
+        with scoped_proj.edit_manifest() as editable:
+            s = editable.shot(target_id)
+            base_num = max(a.number for a in s.still.attempts)
+            for offset, score in ((1, 0.85), (2, 0.55)):
+                n = base_num + offset
+                new_rel = f"assets/stills/{target_id}_repair_{n}.png"
+                dst = scoped_proj.path(new_rel)
+                dst.write_bytes(scoped_proj.path(existing_rel).read_bytes())
+                s.still.attempts.append(
+                    Attempt(
+                        number=n,
+                        seed=90 + offset,
+                        prompt=s.still_prompt,
+                        strategy=RetryStrategy.REPAIR_STILL,
+                        path=new_rel,
+                        qc=QCReport(passed=False, score=score, checks=[]),
+                    )
+                )
+            s.still.selected_attempt = base_num + 1
+            s.still.status = AssetStatus.EXHAUSTED
+        return GenerateResult(scoped_proj, scoped_proj.load_manifest())
+
+    monkeypatch.setattr(service.mvd_api, "repair_still", _fake_multi_repair)  # type: ignore[attr-defined]
+    detail_multi = service.repair_project_still(
+        pid, shot_id, instruction="Increase contrast", attempts=2
+    )
+    assert detail_multi.manifest is not None
+    multi_shot = next(s for s in detail_multi.manifest.shots if s.id == shot_id)
+    assert multi_shot.still.selected_attempt == 4
