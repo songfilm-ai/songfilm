@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Co-Director chat order (`assistant.py`, `#76`):** chat messages get microsecond `created_at` timestamps, and each reply is stamped strictly after the message it answers, so a user message and its reply made in the same second can no longer swap places in the history.
 - **Still repair shows the new image (`service.py`, `#76`):** after an in-place still repair, the newly generated attempt is selected by default (and needs approval again) even when QC rejects it, instead of falling back to an earlier take. A repair that produced no image keeps the current selection. Selecting the new attempt waits out brief manifest locks held by concurrent lock-free renders, so a finished repair no longer fails with `ProjectLocked`.
+- **Live progress on same-shot retries (`service.py`, `#77`):** when a new attempt starts on the same shot, live progress resets percent, steps, node, and queue position and leaves the `done` state, so the next take no longer starts at the previous take's 100%. Terminal `asset_passed` / `asset_exhausted` events, which report the take that was kept (possibly an earlier one), do not trigger that reset or rewind the attempt number.
 
 ## [2.1.0] - 2026-12-19
 

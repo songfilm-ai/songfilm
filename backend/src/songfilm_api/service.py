@@ -690,17 +690,33 @@ def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> 
         # ComfyUI job-done callbacks on QC retries never inflate or regress the counter.
         entry["job_counted"] = True
         shot_id = event.get("shot_id")
-        if isinstance(shot_id, str) and shot_id and entry.get("shot_id") != shot_id:
+        shot_changed = (
+            isinstance(shot_id, str) and bool(shot_id) and entry.get("shot_id") != shot_id
+        )
+        kind = str(event.get("kind") or "")
+        attempt = event.get("attempt")
+        # Terminal events (``asset_passed`` / ``asset_exhausted``) report the take that was KEPT,
+        # which can be an earlier attempt than the one that just ran. They must not look like a
+        # new take starting, or a finished shot would drop back to 0% "running".
+        attempt_changed = (
+            kind not in _FINISHED_EVENT_KINDS
+            and isinstance(attempt, int)
+            and not isinstance(attempt, bool)
+            and attempt > 0
+            and entry.get("attempt") != attempt
+        )
+        if shot_changed:
             entry["shot_id"] = shot_id
+        if attempt_changed:
+            entry["attempt"] = attempt
+        if shot_changed or attempt_changed:
             entry["step"] = None
             entry["total_steps"] = None
             entry["percent"] = 0.0
             entry["node"] = None
             entry["queue_position"] = None
-        attempt = event.get("attempt")
-        if isinstance(attempt, int) and attempt > 0:
-            entry["attempt"] = attempt
-        kind = str(event.get("kind") or "")
+            if entry.get("comfy_state") == "done":
+                entry["comfy_state"] = "running"
         if kind == "asset_restarted":
             entry["comfy_state"] = "restarting"
             entry["percent"] = 0.0
