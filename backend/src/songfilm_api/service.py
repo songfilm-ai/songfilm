@@ -3206,6 +3206,8 @@ def _has_preview_plate(
     exclude_param: str | None = None,
 ) -> bool:
     """Mirror ``ShotRunner._plate_for`` across single plates and multi-angle turnaround panels."""
+    if shot.still.retry_override is not None and shot.still.retry_override.drop_plate:
+        return False
     if tpl is not None:
         if not _has_distinct_ref_target(tpl, "set_image", exclude_param=exclude_param):
             return False
@@ -3216,7 +3218,10 @@ def _has_preview_plate(
     scene = manifest.visual_bible.find_set(shot.setting)
     if scene is None:
         return False
-    angle = mvd_plates.select_plate_angle(shot, scene)
+    angle_override = (
+        shot.still.retry_override.plate_angle if shot.still.retry_override is not None else None
+    )
+    angle = angle_override or mvd_plates.select_plate_angle(shot, scene)
     candidates: list[str] = []
     if angle and angle in scene.panels:
         candidates.append(scene.panels[angle])
@@ -3467,11 +3472,16 @@ def _preview_bind_props(
     existing_pairs: Sequence[tuple[str, str]],
     *,
     exclude_param: str | None = None,
+    kind: AssetKind = AssetKind.STILL,
 ) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    from mvdirector.planning.resolver import effective_retry_override
+
+    eff_ov = effective_retry_override(shot, kind=kind)
+    unbound_ids = {pid.lower() for pid in (eff_ov.unbind_props if eff_ov is not None else ())}
     prop_items = [
         p
         for p in manifest.visual_bible.resolve_props(shot.props)
-        if p.plate and project.path(p.plate).is_file()
+        if p.id.lower() not in unbound_ids and p.plate and project.path(p.plate).is_file()
     ]
     if not prop_items or tpl is None:
         return [], {}
@@ -3558,7 +3568,7 @@ def _compose_prompts_for_manifest(
             else []
         )
         bound_still_props, bound_still_prop_names = _preview_bind_props(
-            project, manifest, shot, still_tpl, still_pairs
+            project, manifest, shot, still_tpl, still_pairs, kind=AssetKind.STILL
         )
         if bound_still_props:
             still_pairs = [*still_pairs, *bound_still_props]
@@ -3640,7 +3650,13 @@ def _compose_prompts_for_manifest(
             exclude_param="image",
         )
         bound_video_props, bound_video_prop_names = _preview_bind_props(
-            project, manifest, shot, video_tpl, video_pairs, exclude_param="image"
+            project,
+            manifest,
+            shot,
+            video_tpl,
+            video_pairs,
+            exclude_param="image",
+            kind=AssetKind.VIDEO,
         )
         if bound_video_props:
             video_pairs = [*video_pairs, *bound_video_props]
@@ -9243,6 +9259,7 @@ def update_prompts(
                         sh = shot_map[sid]
                         if not sh.motion_prompt or sh.motion_prompt == old_motion:
                             sh.video.prompt_override = None
+                            sh.video.retry_override = None
                             update_shot_spec(sh, motion_action=ch_item.motion_style)
 
         pending_user_edits: list[tuple[str, str, str, str, str]] = []
@@ -9310,11 +9327,13 @@ def update_prompts(
                 video_dirty_shots.add(target.id)
             if item.still_prompt is not None and item.still_prompt != target.still_prompt:
                 target.still.prompt_override = None
+                target.still.retry_override = None
                 update_shot_spec(target, still_scene=item.still_prompt)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if item.motion_prompt is not None and item.motion_prompt != target.motion_prompt:
                 target.video.prompt_override = None
+                target.video.retry_override = None
                 update_shot_spec(target, motion_action=item.motion_prompt)
                 video_dirty_shots.add(target.id)
             if item.camera_angle is not None and item.camera_angle != target.camera_angle:
@@ -9359,9 +9378,11 @@ def update_prompts(
                     if item.spec.still_scene is not None:
                         spec_updates["still_scene"] = item.spec.still_scene
                         target.still.prompt_override = None
+                        target.still.retry_override = None
                     if item.spec.motion_action is not None:
                         spec_updates["motion_action"] = item.spec.motion_action
                         target.video.prompt_override = None
+                        target.video.retry_override = None
                     if item.spec.diegetic_text is not None:
                         spec_updates["diegetic_text"] = item.spec.diegetic_text
                     if item.spec.atmosphere_cue is not None:
@@ -12614,6 +12635,7 @@ def review_project_still(
                     len(target_shot.still.attempts) + interactive_attempts
                 )
             target_shot.still.prompt_override = None
+            target_shot.still.retry_override = None
             if prompt_override is not None and prompt_override.strip():
                 cleaned_still_override = prompt_override.strip()
                 update_shot_spec(target_shot, still_scene=cleaned_still_override)
@@ -13639,6 +13661,7 @@ def review_project_video(
                     len(target_shot.video.attempts) + interactive_attempts
                 )
             target_shot.video.prompt_override = None
+            target_shot.video.retry_override = None
             if prompt_override is not None and prompt_override.strip():
                 cleaned_motion_override = prompt_override.strip()
                 update_shot_spec(target_shot, motion_action=cleaned_motion_override)
@@ -14031,8 +14054,10 @@ def regenerate_project_shots_batch(
                                     len(target_shot.still.attempts) + interactive_attempts
                                 )
                             target_shot.still.prompt_override = None
+                            target_shot.still.retry_override = None
                         if override_text:
                             target_shot.still.prompt_override = None
+                            target_shot.still.retry_override = None
                             update_shot_spec(target_shot, still_scene=override_text)
                             if sid in newly_rejected_set and not note_text:
                                 target_shot.still.director_note = None
@@ -14105,8 +14130,10 @@ def regenerate_project_shots_batch(
                                     len(target_shot.video.attempts) + interactive_attempts
                                 )
                             target_shot.video.prompt_override = None
+                            target_shot.video.retry_override = None
                         if override_text:
                             target_shot.video.prompt_override = None
+                            target_shot.video.retry_override = None
                             update_shot_spec(target_shot, motion_action=override_text)
                             if sid in newly_rejected_video_set and not note_text:
                                 target_shot.video.director_note = None

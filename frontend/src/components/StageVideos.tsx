@@ -22,6 +22,7 @@ import { mergeField } from "../lib/mergeDraft";
 import { isOpeningShot } from "../lib/reviewQueue";
 import { resolveShotLyrics } from "../lib/shotLyrics";
 import {
+  formatRetryOverrideChips,
   getActiveAttempt,
   getEffectiveMotionAction,
   type ComposedShotPrompts,
@@ -612,6 +613,31 @@ export const StageVideos: React.FC<StageVideosProps> = ({
                     }
                     className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-indigo-500"
                   />
+
+                  {(() => {
+                    const retryChips = formatRetryOverrideChips(shot.video.retry_override);
+                    if (retryChips.length === 0 && !shot.video.prompt_override) return null;
+                    return (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-300/90">
+                          Retry Override:
+                        </span>
+                        {retryChips.map((chip) => (
+                          <span
+                            key={chip}
+                            className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-200 border border-amber-500/30"
+                          >
+                            {chip}
+                          </span>
+                        ))}
+                        {shot.video.prompt_override && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-fuchsia-500/15 text-fuchsia-200 border border-fuchsia-500/30">
+                            Retry motion prose active
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {composed && (
                     <div>

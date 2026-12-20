@@ -270,12 +270,22 @@ export interface Attempt {
   created_at: string;
 }
 
+export interface RetryOverride {
+  unbind_props?: string[];
+  drop_plate?: boolean;
+  plate_angle?: PlateAngle | null;
+  framing?: Framing | null;
+  face_visibility?: string | null;
+  camera_move?: string | null;
+}
+
 export interface AssetState {
   status: AssetStatus;
   attempts: Attempt[];
   attempts_allowed: number;
   selected_attempt?: number | null;
   prompt_override?: string | null;
+  retry_override?: RetryOverride | null;
   param_overrides: Record<string, unknown>;
   director_note?: string | null;
   accepted_by_reviewer: boolean;
@@ -337,6 +347,7 @@ export interface Shot {
   sfx_gain_db?: number;
   sfx_duck_db?: number;
   driving_video?: string | null;
+  driving_video_prompt?: string | null;
   lock_mouth?: boolean;
   audio_slice: AudioSlice;
   num_frames: number;
@@ -1324,7 +1335,25 @@ export function getEffectiveMotionAction(
 ): string {
   const fromApi = composedPrompts?.[shot.id]?.effective_motion_action;
   if (fromApi !== undefined && fromApi.length > 0) return fromApi;
-  return shot.video.prompt_override || shot.motion_prompt;
+  if (shot.video.prompt_override) return shot.video.prompt_override;
+  if (shot.driving_video && shot.driving_video_prompt) return shot.driving_video_prompt;
+  return shot.motion_prompt;
+}
+
+export function formatRetryOverrideChips(override?: RetryOverride | null): string[] {
+  if (!override) return [];
+  const chips: string[] = [];
+  if (override.drop_plate) chips.push("Plate dropped");
+  if (override.plate_angle) chips.push(`Plate: ${override.plate_angle}`);
+  if (override.framing) chips.push(`Framing: ${override.framing.replace(/_/g, " ")}`);
+  if (override.face_visibility) {
+    chips.push(`Face: ${override.face_visibility.replace(/_/g, " ")}`);
+  }
+  if (override.camera_move) chips.push(`Camera: ${override.camera_move.replace(/_/g, " ")}`);
+  for (const pid of override.unbind_props ?? []) {
+    if (pid) chips.push(`Unbound prop: ${pid}`);
+  }
+  return chips;
 }
 
 // --- Audio Mix Studio (WeaveShift) -------------------------------------------

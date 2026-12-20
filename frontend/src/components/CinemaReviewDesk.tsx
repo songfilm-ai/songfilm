@@ -43,6 +43,7 @@ import { extractStoryElements, type ShotBindingState } from "../lib/storyMention
 import { isOpeningShot, orderShotsForReview } from "../lib/reviewQueue";
 import { resolveShotLyrics } from "../lib/shotLyrics";
 import {
+  formatRetryOverrideChips,
   getActiveAttempt,
   getEffectiveMotionAction,
   getEffectiveStillScene,
@@ -1471,6 +1472,32 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                       className="w-full p-2.5 rounded-xl bg-[#12110F] border border-[#2E2B26] text-[#F4EFE6] focus:outline-none focus:border-[#F26430]"
                     />
                   )}
+                  {(() => {
+                    const activeAsset =
+                      phase === "stills" ? selectedShot.still : selectedShot.video;
+                    const retryChips = formatRetryOverrideChips(activeAsset.retry_override);
+                    if (retryChips.length === 0 && !activeAsset.prompt_override) return null;
+                    return (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-[#F0A500]">
+                          Active Retry Override:
+                        </span>
+                        {retryChips.map((chip) => (
+                          <span
+                            key={chip}
+                            className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#F0A500]/15 text-[#F8C85C] border border-[#F0A500]/35"
+                          >
+                            {chip}
+                          </span>
+                        ))}
+                        {activeAsset.prompt_override && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#F26430]/15 text-[#FFB394] border border-[#F26430]/35">
+                            Retry prose active
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="space-y-1.5">

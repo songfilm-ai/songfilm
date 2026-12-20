@@ -1566,16 +1566,26 @@ def apply_shot_fix(
             spec_updates: dict[str, Any] = {}
             if req.still_prompt is not None and req.still_prompt.strip():
                 cleaned_still = req.still_prompt.strip()
-                if cleaned_still != shot.still_prompt or shot.still.prompt_override is not None:
+                if (
+                    cleaned_still != shot.still_prompt
+                    or shot.still.prompt_override is not None
+                    or shot.still.retry_override is not None
+                ):
                     still_changed = True
                     video_changed = True
                 shot.still.prompt_override = None
+                shot.still.retry_override = None
                 spec_updates["still_scene"] = cleaned_still
             if req.motion_prompt is not None and req.motion_prompt.strip():
                 cleaned_motion = req.motion_prompt.strip()
-                if cleaned_motion != shot.motion_prompt or shot.video.prompt_override is not None:
+                if (
+                    cleaned_motion != shot.motion_prompt
+                    or shot.video.prompt_override is not None
+                    or shot.video.retry_override is not None
+                ):
                     video_changed = True
                 shot.video.prompt_override = None
+                shot.video.retry_override = None
                 spec_updates["motion_action"] = cleaned_motion
             if req.framing is not None and req.framing != shot.framing:
                 spec_updates["framing"] = req.framing
