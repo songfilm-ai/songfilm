@@ -12,9 +12,7 @@ import ast
 import sys
 from pathlib import Path
 
-_MIRRORED_ATTRS: frozenset[str] = frozenset(
-    {"still_prompt", "motion_prompt", "framing"}
-)
+_MIRRORED_ATTRS: frozenset[str] = frozenset({"still_prompt", "motion_prompt", "framing"})
 
 
 def _check_file(path: Path, rel: str) -> list[str]:
@@ -66,9 +64,7 @@ def _check_file(path: Path, rel: str) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--root", type=Path, default=Path(__file__).resolve().parent.parent
-    )
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
