@@ -6,15 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-19
+
+Minor release: edits no longer wait for slow renders, prompt-feedback telemetry hooks, and queue receipt headers. It now requires **`mvdirector>=2.1.0,<3.0`** and runs on mvdirector `v2.1.0`. There are no breaking REST API, SQLite schema, or project-layout changes.
+
 ### Added
 
 - **Queue receipt headers for browsers (`main.py`, `#74`):** CORS now exposes `X-SongFilm-Queued`, `X-SongFilm-Job-Id`, `X-SongFilm-Queue-Position`, `X-SongFilm-Queue-Label`, `X-SongFilm-Queue-Message`, and `X-SongFilm-Operation`, so browser clients can read queue receipts.
+- **Prompt event sink hook (`extensions.py`, `#72`):** optional `SongFilmExtensions.prompt_event_sink_factory`. Stage calls pass the sink to mvdirector's `prompt_event_sink`.
+- **Rejection reasons (`schemas.py`, `#72`):** an allowlisted `ShotRejectionReason` (`wrong_framing`, `crowd_cloning`, `wardrobe_drift`, `identity_drift`, `bad_lipsync`, `camera_motion`, `artifact_or_glitch`, `style_mismatch`, `other`), with optional `rejection_reason` on `ShotDecisionRequest` and `rejection_reasons_by_shot` on `BatchRegenerateShotsRequest`.
+- **`user_edit` telemetry (`service.py`, `#72`):** prompt updates report which typed `ShotSpec` fields changed and whether the raw override is on, through the sink. Failures never block the edit, and no prose, lyrics, or secrets are sent.
+- **OSS boundary check (`scripts/check_oss_model_agnostic.py`, `#72`):** CI fails if vendor or model names appear in OSS core modules.
 
 ### Changed
 
 - **Edits no longer wait for slow renders (`service.py`, `assistant.py`, `#74`):** stills, videos, single-shot redo/repair, batch regeneration, assembly, and Co-Director Apply Fix now hold the project lock only for short manifest and metadata updates, not for the whole GPU/FFmpeg run. Prompt edits, approvals, and cleanup previews go through right away while a render is running. When the installed mvdirector supports it, renders pass `hold_project_lock=False` so the engine merges only the shot fields it changed. Older engines keep the old behavior.
 - **Render claims stop clashing renders (`service.py`, `#74`):** each running render reserves its shots. Starting a second render of a reserved shot, including Apply Fix with `regenerate_now`, returns `409` before anything is edited. Renders of other shots still run in parallel. Deleting assets (`POST /cleanup`) returns `409` while any render or assembly is running, so files a render has written but not yet recorded are never deleted.
 - **Live progress with overlapping runs (`service.py`, `#74`):** when two runs overlap on a project, live progress is now tracked per run, so the run still going stays visible after the other one finishes.
+- **Primary character sync (`service.py`, `demo.py`, `#72`):** `manifest.primary_character` is kept in sync when the character roster changes, characters are promoted or deleted, and band photos are cropped.
+- **mvdirector floor raised to `2.1.0` (`backend/pyproject.toml`):** the floor is now `>=2.1.0`, because SongFilm uses `Manifest.primary_character`, the prompt telemetry types, and the lock-free render API (`hold_project_lock`) added there.
+
+### Fixed
+
+- **`ProjectDetail` JSON round trip (`schemas.py`, `#73`):** validation now removes the view-only fields the serializer adds (`is_opening`, `turnaround_qc`), so a `ProjectDetail` or `PrepareResultOut` dumped to JSON can be validated again. Unknown fields are still rejected.
 
 ## [2.0.0] - 2026-12-18
 
