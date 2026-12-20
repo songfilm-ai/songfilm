@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-19
+
+Patch release: Co-Director chat ordering, still repairs that show the newly generated image, and live progress that resets between takes of the same shot. It still requires **`mvdirector>=2.1.0,<3.0`** and runs on mvdirector `v2.2.1`. There are no REST API, SQLite schema, or project-layout changes.
+
 ### Fixed
 
 - **Co-Director chat order (`assistant.py`, `#76`):** chat messages get microsecond `created_at` timestamps, and each reply is stamped strictly after the message it answers, so a user message and its reply made in the same second can no longer swap places in the history.
