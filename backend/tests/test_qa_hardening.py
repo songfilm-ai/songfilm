@@ -567,6 +567,48 @@ def test_live_progress_does_not_overcount_shot_retries_but_still_counts_referenc
         assert service.get_project_progress(pid).completed_items == 0
 
 
+def test_live_progress_resets_percent_and_done_state_when_same_shot_retries(
+    client: TestClient,
+) -> None:
+    """Advancing attempt on the same shot must clear stale 100%/done state from the prior take."""
+    from mvdirector.comfy.client import ComfyProgress
+
+    pid = _create_project(client)
+    with service._track_live_progress(
+        pid, operation="videos", label="Regenerating clip", total_items=1
+    ):
+        service._update_live_progress_from_event(
+            pid, {"kind": "attempt_started", "shot_id": "s018", "attempt": 2}
+        )
+        service._update_comfy_progress(
+            pid,
+            ComfyProgress(
+                prompt_id="p2",
+                state="done",
+                step=20,
+                total_steps=20,
+                percent=100.0,
+            ),
+        )
+        take2 = service.get_project_progress(pid)
+        assert take2.attempt == 2
+        assert take2.percent == 100.0
+        assert take2.comfy_state == "done"
+
+        # Take 3 begins on the SAME shot_id: percent/steps/done state MUST reset immediately.
+        service._update_live_progress_from_event(
+            pid, {"kind": "attempt_started", "shot_id": "s018", "attempt": 3}
+        )
+        take3 = service.get_project_progress(pid)
+        assert take3.shot_id == "s018"
+        assert take3.attempt == 3
+        assert take3.percent == 0.0
+        assert take3.step is None
+        assert take3.total_steps is None
+        assert take3.comfy_state == "running"
+        assert take3.overall_percent == 0.0
+
+
 def test_analysis_fingerprint_skips_external_symlinks(client: TestClient, tmp_path: Path) -> None:
     pid = _create_project(client)
     assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200

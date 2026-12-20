@@ -690,16 +690,28 @@ def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> 
         # ComfyUI job-done callbacks on QC retries never inflate or regress the counter.
         entry["job_counted"] = True
         shot_id = event.get("shot_id")
-        if isinstance(shot_id, str) and shot_id and entry.get("shot_id") != shot_id:
+        shot_changed = (
+            isinstance(shot_id, str) and bool(shot_id) and entry.get("shot_id") != shot_id
+        )
+        attempt = event.get("attempt")
+        attempt_changed = (
+            isinstance(attempt, int)
+            and not isinstance(attempt, bool)
+            and attempt > 0
+            and entry.get("attempt") != attempt
+        )
+        if shot_changed:
             entry["shot_id"] = shot_id
+        if attempt_changed:
+            entry["attempt"] = attempt
+        if shot_changed or attempt_changed:
             entry["step"] = None
             entry["total_steps"] = None
             entry["percent"] = 0.0
             entry["node"] = None
             entry["queue_position"] = None
-        attempt = event.get("attempt")
-        if isinstance(attempt, int) and attempt > 0:
-            entry["attempt"] = attempt
+            if entry.get("comfy_state") == "done":
+                entry["comfy_state"] = "running"
         kind = str(event.get("kind") or "")
         if kind == "asset_restarted":
             entry["comfy_state"] = "restarting"
