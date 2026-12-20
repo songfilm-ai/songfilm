@@ -44,6 +44,8 @@ import { isOpeningShot, orderShotsForReview } from "../lib/reviewQueue";
 import { resolveShotLyrics } from "../lib/shotLyrics";
 import {
   getActiveAttempt,
+  getEffectiveMotionAction,
+  getEffectiveStillScene,
   type ContinuityMode,
   type Framing,
   type PlateAngle,
@@ -183,8 +185,8 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
 
   const getShotServerPrompt = (shot: Shot): string =>
     phase === "stills"
-      ? shot.still.prompt_override || shot.still_prompt
-      : shot.video.prompt_override || shot.motion_prompt;
+      ? getEffectiveStillScene(shot, project.composed_prompts)
+      : getEffectiveMotionAction(shot, project.composed_prompts);
 
   const currentServerPrompt = selectedShot ? getShotServerPrompt(selectedShot) : "";
   const shotPhaseKey = selectedShot ? `${selectedShot.id}:${phase}` : "";

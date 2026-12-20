@@ -30,6 +30,7 @@ import {
 import { extractStoryElements, type ShotBindingState } from "../lib/storyMentions";
 import {
   getActiveAttempt,
+  getEffectiveStillScene,
   getPrimaryCharacter,
   type DetectBandMembersResponse,
   type Manifest,
@@ -387,7 +388,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
     setError(null);
     setBusyShotId(shot.id);
     try {
-      const effectivePrompt = (shot.still.prompt_override || shot.still_prompt).trim();
+      const effectivePrompt = getEffectiveStillScene(shot, project.composed_prompts).trim();
       const rawOverride = promptOverrides[shot.id]?.trim();
       const promptOverride =
         rawOverride && rawOverride !== effectivePrompt ? rawOverride : undefined;
@@ -429,7 +430,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
     setError(null);
     setBusyShotId(shot.id);
     try {
-      const effectivePrompt = (shot.still.prompt_override || shot.still_prompt).trim();
+      const effectivePrompt = getEffectiveStillScene(shot, project.composed_prompts).trim();
       const rawOverride = promptOverrides[shot.id]?.trim();
       const promptOverride =
         rawOverride && rawOverride !== effectivePrompt ? rawOverride : undefined;
@@ -949,7 +950,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           {visibleShots.map((shot) => {
             const attempt = getActiveAttempt(shot.still);
-            const effectivePrompt = shot.still.prompt_override || shot.still_prompt;
+            const effectivePrompt = getEffectiveStillScene(shot, project.composed_prompts);
             const approval = project.still_approvals[shot.id] || "pending";
             const isBusy = busyShotId === shot.id;
             const editMode = shotEditMode[shot.id] ?? null;

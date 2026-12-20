@@ -581,6 +581,8 @@ export interface ComposedShotPrompts {
   shot_id: string;
   composed_still_prompt: string;
   composed_motion_prompt: string;
+  effective_still_scene?: string;
+  effective_motion_action?: string;
   resolved_framing?: string | null;
   resolved_camera_move?: string | null;
   clamps?: PromptClampRecord[];
@@ -1305,6 +1307,24 @@ export function getActiveAttempt(state: AssetState): Attempt | null {
     if (found) return found;
   }
   return state.attempts.length > 0 ? state.attempts[state.attempts.length - 1] : null;
+}
+
+export function getEffectiveStillScene(
+  shot: Shot,
+  composedPrompts?: Readonly<Record<string, ComposedShotPrompts>> | null
+): string {
+  const fromApi = composedPrompts?.[shot.id]?.effective_still_scene;
+  if (fromApi !== undefined && fromApi.length > 0) return fromApi;
+  return shot.still.prompt_override || shot.still_prompt;
+}
+
+export function getEffectiveMotionAction(
+  shot: Shot,
+  composedPrompts?: Readonly<Record<string, ComposedShotPrompts>> | null
+): string {
+  const fromApi = composedPrompts?.[shot.id]?.effective_motion_action;
+  if (fromApi !== undefined && fromApi.length > 0) return fromApi;
+  return shot.video.prompt_override || shot.motion_prompt;
 }
 
 // --- Audio Mix Studio (WeaveShift) -------------------------------------------

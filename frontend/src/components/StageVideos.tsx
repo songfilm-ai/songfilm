@@ -21,7 +21,14 @@ import { api, projectFileUrl } from "../api";
 import { mergeField } from "../lib/mergeDraft";
 import { isOpeningShot } from "../lib/reviewQueue";
 import { resolveShotLyrics } from "../lib/shotLyrics";
-import { getActiveAttempt, type Manifest, type ProjectDetail, type Shot } from "../types";
+import {
+  getActiveAttempt,
+  getEffectiveMotionAction,
+  type ComposedShotPrompts,
+  type Manifest,
+  type ProjectDetail,
+  type Shot,
+} from "../types";
 import { useStudioConfig } from "../studio";
 import { QCBadges, RunEventsDrawer } from "./QCBadges";
 
@@ -31,10 +38,13 @@ interface StageVideosProps {
   onAskCoDirector?: (shotId: string) => void;
 }
 
-function motionPromptMap(manifest: Manifest | null | undefined): Record<string, string> {
+function motionPromptMap(
+  manifest: Manifest | null | undefined,
+  composedPrompts?: Readonly<Record<string, ComposedShotPrompts>> | null
+): Record<string, string> {
   const map: Record<string, string> = {};
   for (const s of manifest?.shots ?? []) {
-    map[s.id] = s.video.prompt_override || s.motion_prompt;
+    map[s.id] = getEffectiveMotionAction(s, composedPrompts);
   }
   return map;
 }
@@ -46,7 +56,9 @@ export const StageVideos: React.FC<StageVideosProps> = ({
 }) => {
   const { slots } = useStudioConfig();
   const manifest = project.manifest;
-  const serverMotionRef = useRef<Record<string, string>>(motionPromptMap(manifest));
+  const serverMotionRef = useRef<Record<string, string>>(
+    motionPromptMap(manifest, project.composed_prompts)
+  );
   const [motionPrompts, setMotionPrompts] = useState<Record<string, string>>(
     serverMotionRef.current
   );
@@ -65,7 +77,7 @@ export const StageVideos: React.FC<StageVideosProps> = ({
   // edits: only prompts the user has not touched adopt the new server value.
   useEffect(() => {
     if (!manifest) return;
-    const next = motionPromptMap(manifest);
+    const next = motionPromptMap(manifest, project.composed_prompts);
     const prev = serverMotionRef.current;
     serverMotionRef.current = next;
     setMotionPrompts((local) => {
@@ -75,7 +87,7 @@ export const StageVideos: React.FC<StageVideosProps> = ({
       }
       return merged;
     });
-  }, [manifest]);
+  }, [manifest, project.composed_prompts]);
 
   // Poll project status while video clips are generating so completed clips & QC badges appear live.
   useEffect(() => {

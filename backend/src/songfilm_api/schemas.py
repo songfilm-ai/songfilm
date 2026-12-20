@@ -1294,6 +1294,8 @@ class ComposedShotPrompts(BaseModel):
     shot_id: str
     composed_still_prompt: str
     composed_motion_prompt: str
+    effective_still_scene: str = ""
+    effective_motion_action: str = ""
     resolved_framing: str | None = None
     resolved_camera_move: str | None = None
     clamps: list[PromptClampOut] = Field(default_factory=list)

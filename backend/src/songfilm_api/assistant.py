@@ -34,6 +34,7 @@ from mvdirector.models import (
     ProjectMode,
     Shot,
     ShotType,
+    update_shot_spec,
     validate_safe_id,
 )
 from mvdirector.project import Project
@@ -1386,8 +1387,10 @@ def _synthesize_local_co_director_reply(
         and not has_negative_phrasing
         and not is_diagnostic_command
     ):
-        still_replacements.append((None, cleaned_user_direction))
-        motion_replacements.append((None, cleaned_user_direction))
+        # Prioritize explicit user direction ahead of heuristic clauses so prose bounding never
+        # truncates the user's own refinement.
+        still_replacements.insert(0, (None, cleaned_user_direction))
+        motion_replacements.insert(0, (None, cleaned_user_direction))
         rationale_notes.append(
             f"Integrated your custom visual guidance ({cleaned_user_direction!r})."
         )
@@ -1560,29 +1563,26 @@ def apply_shot_fix(
                     detail=f"Shot '{req.shot_id}' does not have a generated still to repair.",
                 )
 
+            spec_updates: dict[str, Any] = {}
             if req.still_prompt is not None and req.still_prompt.strip():
                 cleaned_still = req.still_prompt.strip()
                 if cleaned_still != shot.still_prompt or shot.still.prompt_override is not None:
                     still_changed = True
                     video_changed = True
-                shot.still_prompt = cleaned_still
                 shot.still.prompt_override = None
-                if shot.spec is not None:
-                    shot.spec = shot.spec.model_copy(update={"still_scene": cleaned_still})
+                spec_updates["still_scene"] = cleaned_still
             if req.motion_prompt is not None and req.motion_prompt.strip():
                 cleaned_motion = req.motion_prompt.strip()
                 if cleaned_motion != shot.motion_prompt or shot.video.prompt_override is not None:
                     video_changed = True
-                shot.motion_prompt = cleaned_motion
                 shot.video.prompt_override = None
-                if shot.spec is not None:
-                    shot.spec = shot.spec.model_copy(update={"motion_action": cleaned_motion})
+                spec_updates["motion_action"] = cleaned_motion
             if req.framing is not None and req.framing != shot.framing:
-                shot.framing = req.framing
-                if shot.spec is not None:
-                    shot.spec = shot.spec.model_copy(update={"framing": req.framing})
+                spec_updates["framing"] = req.framing
                 still_changed = True
                 video_changed = True
+            if spec_updates:
+                update_shot_spec(shot, **spec_updates)
             if req.shot_type is not None and req.shot_type != shot.type:
                 shot.type = req.shot_type
                 if req.shot_type is ShotType.BROLL:

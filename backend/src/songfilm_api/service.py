@@ -106,9 +106,14 @@ from mvdirector.models import (
     VideoStyle,
     WorldFact,
     normalize_exclusions,
+    update_shot_spec,
     validate_safe_id,
 )
 from mvdirector.planning import prompts as mvd_prompts
+from mvdirector.planning.resolver import (
+    effective_shot_motion_action,
+    effective_shot_still_scene,
+)
 from mvdirector.project import Project
 from mvdirector.qc import factory as qc_factory
 from mvdirector.review.policy import is_ready as mvd_shot_is_ready
@@ -3717,6 +3722,8 @@ def _compose_prompts_for_manifest(
             shot_id=shot.id,
             composed_still_prompt=still_text,
             composed_motion_prompt=motion_text,
+            effective_still_scene=effective_shot_still_scene(shot),
+            effective_motion_action=effective_shot_motion_action(shot),
             resolved_framing=still_compiled.framing.value,
             resolved_camera_move=video_compiled.camera_move.value,
             clamps=clamp_outs,
@@ -9235,12 +9242,8 @@ def update_prompts(
                     if sid in shot_map and sid not in explicit_motion_shot_ids:
                         sh = shot_map[sid]
                         if not sh.motion_prompt or sh.motion_prompt == old_motion:
-                            sh.motion_prompt = ch_item.motion_style
                             sh.video.prompt_override = None
-                            if sh.spec is not None:
-                                sh.spec = sh.spec.model_copy(
-                                    update={"motion_action": ch_item.motion_style}
-                                )
+                            update_shot_spec(sh, motion_action=ch_item.motion_style)
 
         pending_user_edits: list[tuple[str, str, str, str, str]] = []
         for item in req.shots:
@@ -9260,9 +9263,7 @@ def update_prompts(
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if item.framing is not None and item.framing != target.framing:
-                target.framing = item.framing
-                if target.spec is not None:
-                    target.spec = target.spec.model_copy(update={"framing": item.framing})
+                update_shot_spec(target, framing=item.framing)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if item.setting is not None and item.setting != target.setting:
@@ -9308,43 +9309,28 @@ def update_prompts(
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if item.still_prompt is not None and item.still_prompt != target.still_prompt:
-                target.still_prompt = item.still_prompt
                 target.still.prompt_override = None
-                if target.spec is not None:
-                    target.spec = target.spec.model_copy(update={"still_scene": item.still_prompt})
+                update_shot_spec(target, still_scene=item.still_prompt)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if item.motion_prompt is not None and item.motion_prompt != target.motion_prompt:
-                target.motion_prompt = item.motion_prompt
                 target.video.prompt_override = None
-                if target.spec is not None:
-                    target.spec = target.spec.model_copy(
-                        update={"motion_action": item.motion_prompt}
-                    )
+                update_shot_spec(target, motion_action=item.motion_prompt)
                 video_dirty_shots.add(target.id)
             if item.camera_angle is not None and item.camera_angle != target.camera_angle:
                 target.camera_angle = item.camera_angle
-                if target.spec is not None:
-                    from mvdirector.planning.resolver import parse_camera_angle_preset
+                from mvdirector.planning.resolver import parse_camera_angle_preset
 
-                    parsed_cam_ang = parse_camera_angle_preset(item.camera_angle)
-                    if parsed_cam_ang is not None:
-                        target.spec = target.spec.model_copy(
-                            update={"camera_angle": parsed_cam_ang}
-                        )
+                parsed_cam_ang = parse_camera_angle_preset(item.camera_angle)
+                if parsed_cam_ang is not None:
+                    update_shot_spec(target, camera_angle=parsed_cam_ang)
                 still_dirty_shots.add(target.id)
             if item.spec is not None or item.camera_move is not None:
-                from mvdirector.models import ShotSpec
                 from mvdirector.planning.resolver import (
                     parse_camera_angle_preset,
                     parse_camera_move,
                 )
 
-                cur_spec = target.spec or ShotSpec(
-                    framing=target.framing,
-                    still_scene=target.still_prompt,
-                    motion_action=target.motion_prompt,
-                )
                 spec_updates: dict[str, Any] = {}
                 if item.camera_move is not None:
                     parsed_mv = parse_camera_move(item.camera_move)
@@ -9353,7 +9339,6 @@ def update_prompts(
                 if item.spec is not None:
                     if item.spec.framing is not None:
                         spec_updates["framing"] = item.spec.framing
-                        target.framing = item.spec.framing
                     if item.spec.camera_angle is not None:
                         parsed_ang = parse_camera_angle_preset(item.spec.camera_angle)
                         if parsed_ang is not None:
@@ -9373,11 +9358,9 @@ def update_prompts(
                         spec_updates["identity_anchor_mode"] = item.spec.identity_anchor_mode
                     if item.spec.still_scene is not None:
                         spec_updates["still_scene"] = item.spec.still_scene
-                        target.still_prompt = item.spec.still_scene
                         target.still.prompt_override = None
                     if item.spec.motion_action is not None:
                         spec_updates["motion_action"] = item.spec.motion_action
-                        target.motion_prompt = item.spec.motion_action
                         target.video.prompt_override = None
                     if item.spec.diegetic_text is not None:
                         spec_updates["diegetic_text"] = item.spec.diegetic_text
@@ -9386,7 +9369,7 @@ def update_prompts(
                     if item.spec.negative_additions is not None:
                         spec_updates["negative_additions"] = list(item.spec.negative_additions)
                 if spec_updates:
-                    target.spec = cur_spec.model_copy(update=spec_updates)
+                    update_shot_spec(target, **spec_updates)
                     still_dirty_shots.add(target.id)
                     video_dirty_shots.add(target.id)
             if item.raw_override is not None:
@@ -12633,11 +12616,7 @@ def review_project_still(
             target_shot.still.prompt_override = None
             if prompt_override is not None and prompt_override.strip():
                 cleaned_still_override = prompt_override.strip()
-                target_shot.still_prompt = cleaned_still_override
-                if target_shot.spec is not None:
-                    target_shot.spec = target_shot.spec.model_copy(
-                        update={"still_scene": cleaned_still_override}
-                    )
+                update_shot_spec(target_shot, still_scene=cleaned_still_override)
                 if clear_director_note or not note.strip():
                     target_shot.still.director_note = None
         still_approvals[shot_id] = "rejected"
@@ -13662,11 +13641,7 @@ def review_project_video(
             target_shot.video.prompt_override = None
             if prompt_override is not None and prompt_override.strip():
                 cleaned_motion_override = prompt_override.strip()
-                target_shot.motion_prompt = cleaned_motion_override
-                if target_shot.spec is not None:
-                    target_shot.spec = target_shot.spec.model_copy(
-                        update={"motion_action": cleaned_motion_override}
-                    )
+                update_shot_spec(target_shot, motion_action=cleaned_motion_override)
                 if clear_director_note or not note.strip():
                     target_shot.video.director_note = None
         video_approvals[shot_id] = "rejected"
@@ -14058,11 +14033,7 @@ def regenerate_project_shots_batch(
                             target_shot.still.prompt_override = None
                         if override_text:
                             target_shot.still.prompt_override = None
-                            target_shot.still_prompt = override_text
-                            if target_shot.spec is not None:
-                                target_shot.spec = target_shot.spec.model_copy(
-                                    update={"still_scene": override_text}
-                                )
+                            update_shot_spec(target_shot, still_scene=override_text)
                             if sid in newly_rejected_set and not note_text:
                                 target_shot.still.director_note = None
                         if note_text and sid not in newly_rejected_set:
@@ -14136,11 +14107,7 @@ def regenerate_project_shots_batch(
                             target_shot.video.prompt_override = None
                         if override_text:
                             target_shot.video.prompt_override = None
-                            target_shot.motion_prompt = override_text
-                            if target_shot.spec is not None:
-                                target_shot.spec = target_shot.spec.model_copy(
-                                    update={"motion_action": override_text}
-                                )
+                            update_shot_spec(target_shot, motion_action=override_text)
                             if sid in newly_rejected_video_set and not note_text:
                                 target_shot.video.director_note = None
                         if note_text and sid not in newly_rejected_video_set:
