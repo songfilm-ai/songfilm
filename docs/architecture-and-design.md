@@ -138,7 +138,7 @@ erDiagram
         string content "Markdown message text"
         string shot_id "Optional focused shot e.g. s001"
         string suggested_fix_json "Optional SuggestedShotFix JSON"
-        string created_at "ISO-8601 UTC"
+        string created_at "ISO-8601 UTC (microseconds; replies sort after their message)"
     }
 
     MIX_FILES {
