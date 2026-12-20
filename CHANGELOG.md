@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Live progress on same-shot retries (`service.py`, `#77`):** when a new attempt starts on the same shot, live progress resets percent, steps, node, and queue position and leaves the `done` state, so the next take no longer starts at the previous take's 100%. Terminal `asset_passed` / `asset_exhausted` events, which report the take that was kept (possibly an earlier one), do not trigger that reset or rewind the attempt number.
+
 ## [2.1.0] - 2026-12-19
 
 Minor release: edits no longer wait for slow renders, prompt-feedback telemetry hooks, and queue receipt headers. It now requires **`mvdirector>=2.1.0,<3.0`** and runs on mvdirector `v2.1.0`. There are no breaking REST API, SQLite schema, or project-layout changes.

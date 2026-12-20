@@ -693,9 +693,14 @@ def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> 
         shot_changed = (
             isinstance(shot_id, str) and bool(shot_id) and entry.get("shot_id") != shot_id
         )
+        kind = str(event.get("kind") or "")
         attempt = event.get("attempt")
+        # Terminal events (``asset_passed`` / ``asset_exhausted``) report the take that was KEPT,
+        # which can be an earlier attempt than the one that just ran. They must not look like a
+        # new take starting, or a finished shot would drop back to 0% "running".
         attempt_changed = (
-            isinstance(attempt, int)
+            kind not in _FINISHED_EVENT_KINDS
+            and isinstance(attempt, int)
             and not isinstance(attempt, bool)
             and attempt > 0
             and entry.get("attempt") != attempt
@@ -712,7 +717,6 @@ def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> 
             entry["queue_position"] = None
             if entry.get("comfy_state") == "done":
                 entry["comfy_state"] = "running"
-        kind = str(event.get("kind") or "")
         if kind == "asset_restarted":
             entry["comfy_state"] = "restarting"
             entry["percent"] = 0.0

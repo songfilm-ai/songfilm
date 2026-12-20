@@ -608,6 +608,20 @@ def test_live_progress_resets_percent_and_done_state_when_same_shot_retries(
         assert take3.comfy_state == "running"
         assert take3.overall_percent == 0.0
 
+        # The shot then finishes keeping the EARLIER take 2: that terminal event must not be
+        # read as a new attempt (no reset to 0%/running, no attempt rewind).
+        service._update_comfy_progress(
+            pid,
+            ComfyProgress(prompt_id="p3", state="done", step=20, total_steps=20, percent=100.0),
+        )
+        service._update_live_progress_from_event(
+            pid, {"kind": "asset_exhausted", "shot_id": "s018", "attempt": 2}
+        )
+        finished = service.get_project_progress(pid)
+        assert finished.attempt == 3
+        assert finished.comfy_state == "done"
+        assert finished.completed_items == 1
+
 
 def test_analysis_fingerprint_skips_external_symlinks(client: TestClient, tmp_path: Path) -> None:
     pid = _create_project(client)
