@@ -1470,10 +1470,11 @@ def _utc_now_micros(after: str | None = None) -> str:
     """UTC ISO-8601 timestamp with microsecond precision, strictly monotonic after ``after``."""
     now = datetime.now(UTC)
     if after:
-        with contextlib.suppress(ValueError):
+        with contextlib.suppress(ValueError, TypeError):
             prev = datetime.fromisoformat(after)
-            if now <= prev:
-                now = prev + timedelta(microseconds=1)
+            prev_utc = prev.replace(tzinfo=UTC) if prev.tzinfo is None else prev.astimezone(UTC)
+            if now <= prev_utc:
+                now = prev_utc + timedelta(microseconds=1)
     return now.isoformat(timespec="microseconds")
 
 

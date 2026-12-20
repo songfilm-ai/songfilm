@@ -1121,3 +1121,27 @@ def test_assistant_timestamps_strictly_order_user_before_assistant_and_avoid_orp
     msgs_after = client.get(f"/api/projects/{pid}/assistant/messages").json()
     assert len(msgs_after) == 2
     assert [m["role"] for m in msgs_after] == ["user", "assistant"]
+
+
+def test_utc_now_micros_handles_naive_offset_malformed_and_burst_monotonicity() -> None:
+    """_utc_now_micros handles naive/malformed timestamps and stays monotonic under burst."""
+    # Naive future timestamp must not raise TypeError and must advance monotonically.
+    naive_future = "2099-01-01T00:00:00"
+    nxt = assistant._utc_now_micros(after=naive_future)
+    assert nxt > "2099-01-01T00:00:00+00:00"
+
+    # Non-UTC offset is normalized to UTC cleanly.
+    offset_future = "2099-01-01T05:00:00+05:00"
+    nxt_off = assistant._utc_now_micros(after=offset_future)
+    assert nxt_off > "2099-01-01T00:00:00+00:00"
+
+    # Malformed string falls back cleanly to current UTC timestamp.
+    fallback = assistant._utc_now_micros(after="not-a-timestamp")
+    assert "+" in fallback or fallback.endswith("Z")
+
+    # 1,000-call burst stays strictly increasing.
+    prev = assistant._utc_now_micros()
+    for _ in range(1000):
+        cur = assistant._utc_now_micros(after=prev)
+        assert cur > prev
+        prev = cur
