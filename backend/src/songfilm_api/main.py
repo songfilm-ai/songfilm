@@ -100,6 +100,14 @@ def create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=[
+            "X-SongFilm-Queued",
+            "X-SongFilm-Job-Id",
+            "X-SongFilm-Queue-Position",
+            "X-SongFilm-Queue-Label",
+            "X-SongFilm-Queue-Message",
+            "X-SongFilm-Operation",
+        ],
     )
 
     @app.exception_handler(RequestValidationError)

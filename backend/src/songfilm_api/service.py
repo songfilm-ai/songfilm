@@ -31,7 +31,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from importlib import metadata as importlib_metadata
@@ -310,6 +310,7 @@ def serialized(fn: Callable[_P, _R]) -> Callable[_P, _R]:
 
 _LIVE_PROGRESS_LOCK = threading.Lock()
 _LIVE_PROGRESS: dict[str, dict[str, Any]] = {}
+_LIVE_PROGRESS_STACKS: dict[str, list[dict[str, Any]]] = {}
 # Striped per-project locks that serialize host ``on_live_progress`` delivery. Always taken
 # BEFORE (never inside) ``_LIVE_PROGRESS_LOCK`` so a slow hook never blocks progress updates,
 # while snapshots still reach the hook in order and none lands after the clearing ``None``.
@@ -402,6 +403,88 @@ def _register_active_run_cancel(
                         _ACTIVE_RUN_CANCELS.pop(run_key, None)
 
 
+_RENDER_CLAIMS_LOCK = threading.Lock()
+# Shots reserved by in-flight lock-free renders, per (tenant, project). ``None`` reserves the
+# whole project; an empty set reserves nothing but still marks the project as rendering.
+_RENDER_CLAIMS: dict[tuple[str, str], dict[int, frozenset[str] | None]] = {}
+_CURRENT_RENDER_CLAIM_KEYS: contextvars.ContextVar[frozenset[tuple[str, str]]] = (
+    contextvars.ContextVar("_CURRENT_RENDER_CLAIM_KEYS", default=frozenset())
+)
+_RENDER_CONFLICT_DETAIL = (
+    "Another generation or render job is already working on these shots. "
+    "Please wait for it to finish, or cancel it first."
+)
+
+
+def _claims_overlap(a: frozenset[str] | None, b: frozenset[str] | None) -> bool:
+    if (a is not None and not a) or (b is not None and not b):
+        return False
+    if a is None or b is None:
+        return True
+    return not a.isdisjoint(b)
+
+
+def _raise_if_render_conflict(
+    run_key: tuple[str, str],
+    targets: frozenset[str] | None,
+    *,
+    any_claim: bool = False,
+) -> None:
+    """Raise 409 when ``targets`` overlap a claim held by another context (caller holds lock)."""
+    if run_key in _CURRENT_RENDER_CLAIM_KEYS.get():
+        return
+    for held in _RENDER_CLAIMS.get(run_key, {}).values():
+        if any_claim or _claims_overlap(held, targets):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=_RENDER_CONFLICT_DETAIL
+            )
+
+
+def _ensure_no_render_conflict(project_id: str, shot_ids: Sequence[str] | None) -> None:
+    """Fail fast (before any manifest edit) when a render already owns these shots."""
+    targets = None if shot_ids is None else frozenset(shot_ids)
+    with _RENDER_CLAIMS_LOCK:
+        _raise_if_render_conflict(_active_run_key(project_id), targets)
+
+
+@contextmanager
+def _claim_render_targets(
+    project_id: str,
+    shot_ids: Sequence[str] | None,
+    *,
+    exclusive: bool = False,
+) -> Iterator[None]:
+    """Reserve shots for a lock-free render so overlapping renders and deletes get a 409.
+
+    Renders no longer hold the project lock across GPU work, so this registry is what keeps
+    two renders from writing the same shot and keeps asset deletion away from files a render
+    has produced but not yet recorded. ``shot_ids=None`` reserves the whole project and
+    ``exclusive=True`` additionally refuses to start while any claim is held. Nested calls in
+    the same context reuse the outer claim.
+    """
+    run_key = _active_run_key(project_id)
+    held_keys = _CURRENT_RENDER_CLAIM_KEYS.get()
+    if run_key in held_keys:
+        yield
+        return
+    targets = None if shot_ids is None else frozenset(shot_ids)
+    token = object()
+    with _RENDER_CLAIMS_LOCK:
+        _raise_if_render_conflict(run_key, targets, any_claim=exclusive)
+        _RENDER_CLAIMS.setdefault(run_key, {})[id(token)] = targets
+    ctx_token = _CURRENT_RENDER_CLAIM_KEYS.set(held_keys | {run_key})
+    try:
+        yield
+    finally:
+        _CURRENT_RENDER_CLAIM_KEYS.reset(ctx_token)
+        with _RENDER_CLAIMS_LOCK:
+            claims = _RENDER_CLAIMS.get(run_key)
+            if claims is not None:
+                claims.pop(id(token), None)
+                if not claims:
+                    _RENDER_CLAIMS.pop(run_key, None)
+
+
 @contextmanager
 def _track_leased_comfy_client(
     project_id: str,
@@ -442,6 +525,24 @@ def _set_project_active_cancel_events(project_id: str) -> None:
         ev.set()
 
 
+_REAL_MVD_SUPPORTS_LOCK_FREE: bool = (
+    "hold_project_lock" in inspect.signature(mvd_api.generate).parameters
+)
+
+
+def _mvd_supports_lock_free(target: Callable[..., Any]) -> bool:
+    """Return True only when ``target`` explicitly accepts ``hold_project_lock``."""
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+    if "hold_project_lock" in sig.parameters:
+        return True
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()):
+        return _REAL_MVD_SUPPORTS_LOCK_FREE
+    return False
+
+
 def _mvd_target_accepts(target: Callable[..., Any], name: str) -> bool:
     try:
         sig = inspect.signature(target)
@@ -458,8 +559,9 @@ def _mvd_run_guardrail_kwargs(
     project: Project,
     *,
     cancel_event: threading.Event | None = None,
+    lock_free: bool = False,
 ) -> dict[str, Any]:
-    """Build supported ``cancel_event`` and ``max_gpu_seconds`` kwargs for ``mvdirector.api``."""
+    """Build supported ``cancel_event``, ``max_gpu_seconds``, and lock-free kwargs."""
     extra: dict[str, Any] = {}
     effective_cancel = cancel_event if cancel_event is not None else _CURRENT_RUN_CANCEL.get()
     if effective_cancel is not None and _mvd_target_accepts(target, "cancel_event"):
@@ -473,6 +575,8 @@ def _mvd_run_guardrail_kwargs(
         and _mvd_target_accepts(target, "max_gpu_seconds")
     ):
         extra["max_gpu_seconds"] = float(max_gpu)
+    if lock_free and _mvd_supports_lock_free(target):
+        extra["hold_project_lock"] = False
     return extra
 
 
@@ -745,15 +849,30 @@ def _track_live_progress(
             "started_at": time.monotonic(),
             "milestones": [],
         }
+        _LIVE_PROGRESS_STACKS.setdefault(project_id, []).append(entry)
         _LIVE_PROGRESS[project_id] = entry
     _emit_current_live_progress(project_id, entry)
     try:
         yield
     finally:
         with _live_progress_emit_lock(project_id):
+            remaining_top: dict[str, Any] | None = None
             with _LIVE_PROGRESS_LOCK:
-                _LIVE_PROGRESS.pop(project_id, None)
-            _emit_live_progress_hook(project_id, None)
+                stack = _LIVE_PROGRESS_STACKS.get(project_id)
+                if stack is not None:
+                    stack[:] = [item for item in stack if item is not entry]
+                    if stack:
+                        remaining_top = stack[-1]
+                        _LIVE_PROGRESS[project_id] = remaining_top
+                    else:
+                        _LIVE_PROGRESS_STACKS.pop(project_id, None)
+                        _LIVE_PROGRESS.pop(project_id, None)
+                elif _LIVE_PROGRESS.get(project_id) is entry:
+                    _LIVE_PROGRESS.pop(project_id, None)
+            if remaining_top is not None:
+                _emit_current_live_progress(project_id, remaining_top)
+            else:
+                _emit_live_progress_hook(project_id, None)
 
 
 def _set_live_progress_stage(
@@ -12204,7 +12323,6 @@ def _require_known_chapters(
     return chapters
 
 
-@serialized
 def generate_project_stills(
     project_id: str,
     *,
@@ -12275,7 +12393,13 @@ def generate_project_stills(
     total_target_stills = (
         len(effective_shot_ids) if effective_shot_ids else len(before_still_attempts)
     )
+    claimed_still_ids = (
+        effective_shot_ids
+        if effective_shot_ids is not None
+        else (manifest.shots_for_chapters(effective_chapters) if effective_chapters else None)
+    )
     with (
+        _claim_render_targets(project_id, claimed_still_ids),
         _track_live_progress(
             project_id,
             operation="stills",
@@ -12325,6 +12449,7 @@ def generate_project_stills(
                         mvd_api.generate,
                         scoped,
                         cancel_event=cancel_event,
+                        lock_free=True,
                     ),
                 },
                 target=mvd_api.generate,
@@ -12333,42 +12458,46 @@ def generate_project_stills(
             try:
                 result = mvd_api.generate(scoped, [AssetKind.STILL], **stills_kwargs)
             except ComfyCancelledError:
-                partial_manifest = project.load_manifest()
-                fresh_meta = get_project_row(project_id)
-                partial_still_approvals = dict(fresh_meta["still_approvals"])
-                partial_video_approvals = dict(fresh_meta["video_approvals"])
-                for shot in partial_manifest.shots:
-                    regenerated = len(shot.still.attempts) > before_still_attempts.get(shot.id, 0)
-                    if regenerated or shot.id not in partial_still_approvals:
-                        partial_still_approvals[shot.id] = "pending"
-                        partial_video_approvals[shot.id] = "pending"
-                _save_project_meta(
-                    project_id,
-                    stage="stills_review",
-                    video_prompts_approved=False,
-                    still_approvals=partial_still_approvals,
-                    video_approvals=partial_video_approvals,
-                    last_events=events[-100:],
-                )
+                with get_extensions().lock_provider.acquire(project_id, ctx):
+                    partial_manifest = project.load_manifest()
+                    fresh_meta = get_project_row(project_id)
+                    partial_still_approvals = dict(fresh_meta["still_approvals"])
+                    partial_video_approvals = dict(fresh_meta["video_approvals"])
+                    for shot in partial_manifest.shots:
+                        regenerated = len(shot.still.attempts) > before_still_attempts.get(
+                            shot.id, 0
+                        )
+                        if regenerated or shot.id not in partial_still_approvals:
+                            partial_still_approvals[shot.id] = "pending"
+                            partial_video_approvals[shot.id] = "pending"
+                    _save_project_meta(
+                        project_id,
+                        stage="stills_review",
+                        video_prompts_approved=False,
+                        still_approvals=partial_still_approvals,
+                        video_approvals=partial_video_approvals,
+                        last_events=events[-100:],
+                    )
                 raise
 
-    fresh_meta = get_project_row(project_id)
-    still_approvals = dict(fresh_meta["still_approvals"])
-    video_approvals = dict(fresh_meta["video_approvals"])
-    for shot in result.manifest.shots:
-        regenerated = len(shot.still.attempts) > before_still_attempts.get(shot.id, 0)
-        if regenerated or shot.id not in still_approvals:
-            still_approvals[shot.id] = "pending"
-            video_approvals[shot.id] = "pending"
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        fresh_meta = get_project_row(project_id)
+        still_approvals = dict(fresh_meta["still_approvals"])
+        video_approvals = dict(fresh_meta["video_approvals"])
+        for shot in result.manifest.shots:
+            regenerated = len(shot.still.attempts) > before_still_attempts.get(shot.id, 0)
+            if regenerated or shot.id not in still_approvals:
+                still_approvals[shot.id] = "pending"
+                video_approvals[shot.id] = "pending"
 
-    _save_project_meta(
-        project_id,
-        stage="stills_review",
-        video_prompts_approved=False,
-        still_approvals=still_approvals,
-        video_approvals=video_approvals,
-        last_events=events[-100:],
-    )
+        _save_project_meta(
+            project_id,
+            stage="stills_review",
+            video_prompts_approved=False,
+            still_approvals=still_approvals,
+            video_approvals=video_approvals,
+            last_events=events[-100:],
+        )
     return build_project_detail(project_id)
 
 
@@ -12381,7 +12510,6 @@ def _resolve_interactive_redo_attempts(project: Project, *, regenerate_now: bool
     return 2
 
 
-@serialized
 def review_project_still(
     project_id: str,
     shot_id: str,
@@ -12395,41 +12523,67 @@ def review_project_still(
 ) -> ProjectDetail:
     _require_safe_id(shot_id, "shot id")
     ctx = current_request_context()
-    meta = get_project_row(project_id)
-    project = open_project(project_id)
-    manifest = project.load_manifest()
-    try:
-        shot = manifest.shot(shot_id)
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Shot '{shot_id}' not found.",
-        ) from exc
-
-    still_approvals = dict(meta["still_approvals"])
-    video_approvals = dict(meta["video_approvals"])
-    video_prompts_approved: bool = meta["video_prompts_approved"]
-    events: list[dict[str, Any]] = list(meta["last_events"])
-    stills_only = uses_stills_only(manifest, project.config)
-
-    if decision == "approve":
-        if shot.still.selected is None or shot.still.status not in (
-            AssetStatus.PASSED,
-            AssetStatus.EXHAUSTED,
-        ):
+    if decision != "approve" and regenerate_now:
+        _ensure_no_render_conflict(project_id, [shot_id])
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        meta = get_project_row(project_id)
+        project = open_project(project_id)
+        manifest = project.load_manifest()
+        try:
+            shot = manifest.shot(shot_id)
+        except KeyError as exc:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Shot '{shot_id}' does not have a passing or reviewable still to approve.",
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Shot '{shot_id}' not found.",
+            ) from exc
+
+        still_approvals = dict(meta["still_approvals"])
+        video_approvals = dict(meta["video_approvals"])
+        video_prompts_approved: bool = meta["video_prompts_approved"]
+        events: list[dict[str, Any]] = list(meta["last_events"])
+        stills_only = uses_stills_only(manifest, project.config)
+
+        if decision == "approve":
+            if shot.still.selected is None or shot.still.status not in (
+                AssetStatus.PASSED,
+                AssetStatus.EXHAUSTED,
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Shot '{shot_id}' does not have a passing or reviewable still to approve."
+                    ),
+                )
+            if stills_only:
+                mvd_api.approve(project, [shot_id])
+                still_approvals[shot_id] = "approved"
+                video_approvals[shot_id] = "approved"
+            else:
+                if shot.still.status is AssetStatus.EXHAUSTED:
+                    mvd_api.approve(project, [shot_id], still=True)
+                still_approvals[shot_id] = "approved"
+            updated_manifest = project.load_manifest()
+            stills_only = uses_stills_only(updated_manifest, project.config)
+            all_stills_approved = bool(updated_manifest.shots) and all(
+                still_approvals.get(s.id) == "approved" for s in updated_manifest.shots
             )
-        if stills_only:
-            mvd_api.approve(project, [shot_id])
-            still_approvals[shot_id] = "approved"
-            video_approvals[shot_id] = "approved"
-        else:
-            if shot.still.status is AssetStatus.EXHAUSTED:
-                mvd_api.approve(project, [shot_id], still=True)
-            still_approvals[shot_id] = "approved"
-    else:
+            if stills_only and all_stills_approved:
+                video_prompts_approved = True
+            next_stage = (
+                ("videos_review" if stills_only else "video_prompts_review")
+                if all_stills_approved and meta["stage"] == "stills_review"
+                else meta["stage"]
+            )
+            _save_project_meta(
+                project_id,
+                stage=next_stage,
+                video_prompts_approved=video_prompts_approved,
+                still_approvals=still_approvals,
+                video_approvals=video_approvals,
+                last_events=events,
+            )
+            return build_project_detail(project_id)
+
         interactive_attempts = _resolve_interactive_redo_attempts(
             project, regenerate_now=regenerate_now
         )
@@ -12478,111 +12632,111 @@ def review_project_still(
                 target="still",
                 reasons_by_shot={shot_id: rejection_reason},
             )
-        if regenerate_now:
-            before_redo_attempts = len(project.load_manifest().shot(shot_id).still.attempts)
-            new_events: list[dict[str, Any]] = []
+        if not regenerate_now:
+            return build_project_detail(project_id)
+        before_redo_attempts = len(project.load_manifest().shot(shot_id).still.attempts)
 
-            def _still_redo_observer(ev: RunEvent) -> None:
-                ev_dict = asdict(ev)
-                new_events.append(ev_dict)
-                _publish_run_event(project_id, ev_dict, ctx)
+    new_events: list[dict[str, Any]] = []
 
-            op = OperationContext(
-                operation="stills",
-                project_id=project_id,
-                ctx=ctx,
-                demo_mode=meta["demo_mode"],
-                shot_ids=(shot_id,),
-                metadata={"redo": True},
-            )
-            with (
-                _track_live_progress(
-                    project_id,
-                    operation="review_still",
-                    label=f"Regenerating still {shot_id}",
-                    total_items=1,
-                    shot_id=shot_id,
-                ),
-                _register_active_run_cancel(project_id) as cancel_event,
-                scoped_project(project, op) as scoped,
-            ):
-                try:
-                    ref_provider = _comfy_provider(
-                        project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
-                    )
-                    _ensure_reference_if_needed(
-                        scoped, ref_provider, skip_preflight=True, cancel_event=cancel_event
-                    )
-                    provider = _comfy_provider(
-                        project_id,
-                        scoped,
-                        demo_mode=meta["demo_mode"],
-                        workload="still",
-                        shot_ids=[shot_id],
-                    )
-                    with _demo_qc_context(meta["demo_mode"]):
-                        redo_still_kwargs = resolve_stage_kwargs(
-                            "stills",
-                            scoped,
-                            op,
-                            {
-                                "shots": [shot_id],
-                                "skip_preflight": True,
-                                "observer": _still_redo_observer,
-                                "comfy_provider": provider,
-                                "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
-                                **_mvd_run_guardrail_kwargs(
-                                    mvd_api.generate,
-                                    scoped,
-                                    cancel_event=cancel_event,
-                                ),
-                            },
-                            target=mvd_api.generate,
-                            positional_count=2,
-                        )
-                        mvd_api.generate(scoped, [AssetKind.STILL], **redo_still_kwargs)
-                except ComfyCancelledError:
-                    scoped.storage.push()
-                    partial_shot = scoped.load_manifest().shot(shot_id)
-                    if len(partial_shot.still.attempts) > before_redo_attempts:
-                        still_approvals[shot_id] = "pending"
-                    _save_project_meta(
-                        project_id,
-                        stage=rejected_stage,
-                        video_prompts_approved=video_prompts_approved,
-                        still_approvals=still_approvals,
-                        video_approvals=video_approvals,
-                        last_events=new_events[-100:] if new_events else events,
-                    )
-                    raise
-            events = new_events[-100:]
-            still_approvals[shot_id] = "pending"
+    def _still_redo_observer(ev: RunEvent) -> None:
+        ev_dict = asdict(ev)
+        new_events.append(ev_dict)
+        _publish_run_event(project_id, ev_dict, ctx)
 
-    updated_manifest = project.load_manifest()
-    stills_only = uses_stills_only(updated_manifest, project.config)
-    all_stills_approved = bool(updated_manifest.shots) and all(
-        still_approvals.get(s.id) == "approved" for s in updated_manifest.shots
+    op = OperationContext(
+        operation="stills",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        shot_ids=(shot_id,),
+        metadata={"redo": True},
     )
-    if stills_only and all_stills_approved:
-        video_prompts_approved = True
-    if decision != "approve" and meta["stage"] in (
-        "video_prompts_review",
-        "videos_review",
-        "assembled",
+    with (
+        _claim_render_targets(project_id, [shot_id]),
+        _track_live_progress(
+            project_id,
+            operation="review_still",
+            label=f"Regenerating still {shot_id}",
+            total_items=1,
+            shot_id=shot_id,
+        ),
+        _register_active_run_cancel(project_id) as cancel_event,
+        scoped_project(project, op) as scoped,
     ):
-        next_stage = "stills_review"
-    elif all_stills_approved and meta["stage"] == "stills_review":
-        next_stage = "videos_review" if stills_only else "video_prompts_review"
-    else:
-        next_stage = meta["stage"]
-    _save_project_meta(
-        project_id,
-        stage=next_stage,
-        video_prompts_approved=video_prompts_approved,
-        still_approvals=still_approvals,
-        video_approvals=video_approvals,
-        last_events=events,
-    )
+        try:
+            ref_provider = _comfy_provider(
+                project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
+            )
+            _ensure_reference_if_needed(
+                scoped, ref_provider, skip_preflight=True, cancel_event=cancel_event
+            )
+            provider = _comfy_provider(
+                project_id,
+                scoped,
+                demo_mode=meta["demo_mode"],
+                workload="still",
+                shot_ids=[shot_id],
+            )
+            with _demo_qc_context(meta["demo_mode"]):
+                redo_still_kwargs = resolve_stage_kwargs(
+                    "stills",
+                    scoped,
+                    op,
+                    {
+                        "shots": [shot_id],
+                        "skip_preflight": True,
+                        "observer": _still_redo_observer,
+                        "comfy_provider": provider,
+                        "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
+                        **_mvd_run_guardrail_kwargs(
+                            mvd_api.generate,
+                            scoped,
+                            cancel_event=cancel_event,
+                            lock_free=True,
+                        ),
+                    },
+                    target=mvd_api.generate,
+                    positional_count=2,
+                )
+                mvd_api.generate(scoped, [AssetKind.STILL], **redo_still_kwargs)
+        except ComfyCancelledError:
+            scoped.storage.push()
+            with get_extensions().lock_provider.acquire(project_id, ctx):
+                partial_shot = scoped.load_manifest().shot(shot_id)
+                fresh_meta = get_project_row(project_id)
+                cancel_still = dict(fresh_meta["still_approvals"])
+                cancel_video = dict(fresh_meta["video_approvals"])
+                if len(partial_shot.still.attempts) > before_redo_attempts:
+                    cancel_still[shot_id] = "pending"
+                _save_project_meta(
+                    project_id,
+                    stage=rejected_stage,
+                    video_prompts_approved=False,
+                    still_approvals=cancel_still,
+                    video_approvals=cancel_video,
+                    last_events=new_events[-100:] if new_events else events,
+                )
+            raise
+
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        fresh_meta = get_project_row(project_id)
+        final_still = dict(fresh_meta["still_approvals"])
+        final_video = dict(fresh_meta["video_approvals"])
+        final_still[shot_id] = "pending"
+        final_video[shot_id] = "pending"
+        next_stage = (
+            "stills_review"
+            if fresh_meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
+            else fresh_meta["stage"]
+        )
+        _save_project_meta(
+            project_id,
+            stage=next_stage,
+            video_prompts_approved=False,
+            still_approvals=final_still,
+            video_approvals=final_video,
+            last_events=new_events[-100:],
+        )
     return build_project_detail(project_id)
 
 
@@ -12701,7 +12855,6 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
     return build_project_detail(project_id)
 
 
-@serialized
 def repair_project_still(
     project_id: str,
     shot_id: str,
@@ -12712,6 +12865,7 @@ def repair_project_still(
     draft: bool = False,
 ) -> ProjectDetail:
     _require_safe_id(shot_id, "shot id")
+    _ensure_no_render_conflict(project_id, [shot_id])
     ctx = current_request_context()
     meta = get_project_row(project_id)
     project = open_project(project_id)
@@ -12756,6 +12910,7 @@ def repair_project_still(
         prompt_override.strip() if prompt_override is not None and prompt_override.strip() else None
     )
     with (
+        _claim_render_targets(project_id, [shot_id]),
         _track_live_progress(
             project_id,
             operation="repair_still",
@@ -12790,6 +12945,7 @@ def repair_project_still(
                         mvd_api.repair_still,
                         scoped,
                         cancel_event=cancel_event,
+                        lock_free=True,
                     ),
                 },
                 target=mvd_api.repair_still,
@@ -12799,49 +12955,53 @@ def repair_project_still(
                 result = mvd_api.repair_still(scoped, shot_id, **repair_kwargs)
             except ComfyCancelledError:
                 scoped.storage.push()
-                partial_shot = scoped.load_manifest().shot(shot_id)
-                partial_repaired = len(partial_shot.still.attempts) > before_attempts
-                cancel_still_approvals = dict(meta["still_approvals"])
-                cancel_video_approvals = dict(meta["video_approvals"])
-                cancel_video_prompts_approved: bool = meta["video_prompts_approved"]
-                cancel_stage: str = meta["stage"]
-                if partial_repaired:
-                    cancel_still_approvals[shot_id] = "pending"
-                    cancel_video_approvals[shot_id] = "pending"
-                    cancel_video_prompts_approved = False
-                    if cancel_stage in ("video_prompts_review", "videos_review", "assembled"):
-                        cancel_stage = "stills_review"
-                _save_project_meta(
-                    project_id,
-                    stage=cancel_stage,
-                    video_prompts_approved=cancel_video_prompts_approved,
-                    still_approvals=cancel_still_approvals,
-                    video_approvals=cancel_video_approvals,
-                    last_events=events[-100:] if events else meta["last_events"],
-                )
+                with get_extensions().lock_provider.acquire(project_id, ctx):
+                    partial_shot = scoped.load_manifest().shot(shot_id)
+                    partial_repaired = len(partial_shot.still.attempts) > before_attempts
+                    fresh_meta = get_project_row(project_id)
+                    cancel_still_approvals = dict(fresh_meta["still_approvals"])
+                    cancel_video_approvals = dict(fresh_meta["video_approvals"])
+                    cancel_video_prompts_approved: bool = fresh_meta["video_prompts_approved"]
+                    cancel_stage: str = fresh_meta["stage"]
+                    if partial_repaired:
+                        cancel_still_approvals[shot_id] = "pending"
+                        cancel_video_approvals[shot_id] = "pending"
+                        cancel_video_prompts_approved = False
+                        if cancel_stage in ("video_prompts_review", "videos_review", "assembled"):
+                            cancel_stage = "stills_review"
+                    _save_project_meta(
+                        project_id,
+                        stage=cancel_stage,
+                        video_prompts_approved=cancel_video_prompts_approved,
+                        still_approvals=cancel_still_approvals,
+                        video_approvals=cancel_video_approvals,
+                        last_events=events[-100:] if events else fresh_meta["last_events"],
+                    )
                 raise
 
     repaired_shot = result.manifest.shot(shot_id)
     repaired = len(repaired_shot.still.attempts) > before_attempts
-    still_approvals = dict(meta["still_approvals"])
-    video_approvals = dict(meta["video_approvals"])
-    video_prompts_approved: bool = meta["video_prompts_approved"]
-    next_stage: str = meta["stage"]
-    if repaired:
-        still_approvals[shot_id] = "pending"
-        video_approvals[shot_id] = "pending"
-        video_prompts_approved = False
-        if next_stage in ("video_prompts_review", "videos_review", "assembled"):
-            next_stage = "stills_review"
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        fresh_meta = get_project_row(project_id)
+        still_approvals = dict(fresh_meta["still_approvals"])
+        video_approvals = dict(fresh_meta["video_approvals"])
+        video_prompts_approved: bool = fresh_meta["video_prompts_approved"]
+        next_stage: str = fresh_meta["stage"]
+        if repaired:
+            still_approvals[shot_id] = "pending"
+            video_approvals[shot_id] = "pending"
+            video_prompts_approved = False
+            if next_stage in ("video_prompts_review", "videos_review", "assembled"):
+                next_stage = "stills_review"
 
-    _save_project_meta(
-        project_id,
-        stage=next_stage,
-        video_prompts_approved=video_prompts_approved,
-        still_approvals=still_approvals,
-        video_approvals=video_approvals,
-        last_events=events[-100:] if events else meta["last_events"],
-    )
+        _save_project_meta(
+            project_id,
+            stage=next_stage,
+            video_prompts_approved=video_prompts_approved,
+            still_approvals=still_approvals,
+            video_approvals=video_approvals,
+            last_events=events[-100:] if events else fresh_meta["last_events"],
+        )
     if not repaired and result.budget_message:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -13160,7 +13320,6 @@ def _select_canary_video_shot(
     return _pick_preferring_pending(renderable)
 
 
-@serialized
 def generate_project_videos(
     project_id: str,
     *,
@@ -13255,7 +13414,13 @@ def generate_project_videos(
     progress_label = ("Generating canary video clip" if canary else "Generating video clips") + (
         " (Fast Draft)" if draft else ""
     )
+    claimed_video_ids = (
+        effective_shot_ids
+        if effective_shot_ids is not None
+        else (manifest.shots_for_chapters(chapter_scope) if chapter_scope else None)
+    )
     with (
+        _claim_render_targets(project_id, claimed_video_ids),
         _track_live_progress(
             project_id,
             operation="videos",
@@ -13301,6 +13466,7 @@ def generate_project_videos(
                         mvd_api.generate,
                         scoped,
                         cancel_event=cancel_event,
+                        lock_free=True,
                     ),
                 },
                 target=mvd_api.generate,
@@ -13309,34 +13475,38 @@ def generate_project_videos(
             try:
                 result = mvd_api.generate(scoped, [AssetKind.VIDEO], **videos_kwargs)
             except ComfyCancelledError:
-                partial_manifest = project.load_manifest()
-                fresh_meta = get_project_row(project_id)
-                partial_video_approvals = dict(fresh_meta["video_approvals"])
-                for shot in partial_manifest.shots:
-                    regenerated = len(shot.video.attempts) > before_video_attempts.get(shot.id, 0)
-                    if regenerated or shot.id not in partial_video_approvals:
-                        partial_video_approvals[shot.id] = "pending"
-                _save_project_meta(
-                    project_id,
-                    stage="videos_review",
-                    video_approvals=partial_video_approvals,
-                    last_events=events[-100:],
-                )
+                with get_extensions().lock_provider.acquire(project_id, ctx):
+                    partial_manifest = project.load_manifest()
+                    fresh_meta = get_project_row(project_id)
+                    partial_video_approvals = dict(fresh_meta["video_approvals"])
+                    for shot in partial_manifest.shots:
+                        regenerated = len(shot.video.attempts) > before_video_attempts.get(
+                            shot.id, 0
+                        )
+                        if regenerated or shot.id not in partial_video_approvals:
+                            partial_video_approvals[shot.id] = "pending"
+                    _save_project_meta(
+                        project_id,
+                        stage="videos_review",
+                        video_approvals=partial_video_approvals,
+                        last_events=events[-100:],
+                    )
                 raise
 
-    fresh_meta = get_project_row(project_id)
-    video_approvals = dict(fresh_meta["video_approvals"])
-    for shot in result.manifest.shots:
-        regenerated = len(shot.video.attempts) > before_video_attempts.get(shot.id, 0)
-        if regenerated or shot.id not in video_approvals:
-            video_approvals[shot.id] = "pending"
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        fresh_meta = get_project_row(project_id)
+        video_approvals = dict(fresh_meta["video_approvals"])
+        for shot in result.manifest.shots:
+            regenerated = len(shot.video.attempts) > before_video_attempts.get(shot.id, 0)
+            if regenerated or shot.id not in video_approvals:
+                video_approvals[shot.id] = "pending"
 
-    _save_project_meta(
-        project_id,
-        stage="videos_review",
-        video_approvals=video_approvals,
-        last_events=events[-100:],
-    )
+        _save_project_meta(
+            project_id,
+            stage="videos_review",
+            video_approvals=video_approvals,
+            last_events=events[-100:],
+        )
     draft_detail = (
         maybe_auto_assemble_draft(project_id, triggered_by_batch=True)
         if auto_draft_assemble
@@ -13345,7 +13515,6 @@ def generate_project_videos(
     return draft_detail if draft_detail is not None else build_project_detail(project_id)
 
 
-@serialized
 def review_project_video(
     project_id: str,
     shot_id: str,
@@ -13360,32 +13529,42 @@ def review_project_video(
 ) -> ProjectDetail:
     _require_safe_id(shot_id, "shot id")
     ctx = current_request_context()
-    meta = get_project_row(project_id)
-    project = open_project(project_id)
-    manifest = project.load_manifest()
-    try:
-        shot = manifest.shot(shot_id)
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Shot '{shot_id}' not found.",
-        ) from exc
-
-    video_approvals = dict(meta["video_approvals"])
-    events: list[dict[str, Any]] = list(meta["last_events"])
-
-    if decision == "approve":
-        if shot.video.selected is None or shot.video.status not in (
-            AssetStatus.PASSED,
-            AssetStatus.EXHAUSTED,
-        ):
+    if decision != "approve" and regenerate_now:
+        _ensure_no_render_conflict(project_id, [shot_id])
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        meta = get_project_row(project_id)
+        project = open_project(project_id)
+        manifest = project.load_manifest()
+        try:
+            shot = manifest.shot(shot_id)
+        except KeyError as exc:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Shot '{shot_id}' has no passing or reviewable video clip to approve.",
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Shot '{shot_id}' not found.",
+            ) from exc
+
+        video_approvals = dict(meta["video_approvals"])
+        events: list[dict[str, Any]] = list(meta["last_events"])
+
+        if decision == "approve":
+            if shot.video.selected is None or shot.video.status not in (
+                AssetStatus.PASSED,
+                AssetStatus.EXHAUSTED,
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Shot '{shot_id}' has no passing or reviewable video clip to approve.",
+                )
+            mvd_api.approve(project, [shot_id])
+            video_approvals[shot_id] = "approved"
+            _save_project_meta(
+                project_id,
+                stage=meta["stage"],
+                video_approvals=video_approvals,
+                last_events=events,
             )
-        mvd_api.approve(project, [shot_id])
-        video_approvals[shot_id] = "approved"
-    else:
+            return build_project_detail(project_id)
+
         interactive_attempts = _resolve_interactive_redo_attempts(
             project, regenerate_now=regenerate_now
         )
@@ -13438,133 +13617,128 @@ def review_project_video(
                 target="video",
                 reasons_by_shot={shot_id: rejection_reason},
             )
-        if regenerate_now:
-            pre_redo_shot = project.load_manifest().shot(shot_id)
-            before_redo_still_attempts = len(pre_redo_shot.still.attempts)
-            before_redo_video_attempts = len(pre_redo_shot.video.attempts)
-            new_events: list[dict[str, Any]] = []
+        if not regenerate_now:
+            return build_project_detail(project_id)
+        pre_redo_shot = project.load_manifest().shot(shot_id)
+        before_redo_still_attempts = len(pre_redo_shot.still.attempts)
+        before_redo_video_attempts = len(pre_redo_shot.video.attempts)
 
-            def _video_redo_observer(ev: RunEvent) -> None:
-                ev_dict = asdict(ev)
-                new_events.append(ev_dict)
-                _publish_run_event(project_id, ev_dict, ctx)
+    new_events: list[dict[str, Any]] = []
 
-            op = OperationContext(
-                operation="videos",
-                project_id=project_id,
-                ctx=ctx,
+    def _video_redo_observer(ev: RunEvent) -> None:
+        ev_dict = asdict(ev)
+        new_events.append(ev_dict)
+        _publish_run_event(project_id, ev_dict, ctx)
+
+    op = OperationContext(
+        operation="videos",
+        project_id=project_id,
+        ctx=ctx,
+        demo_mode=meta["demo_mode"],
+        shot_ids=(shot_id,),
+        draft=draft,
+        metadata={"redo": True},
+    )
+    with (
+        _claim_render_targets(project_id, [shot_id]),
+        _track_live_progress(
+            project_id,
+            operation="review_video",
+            label=f"Regenerating video clip {shot_id}",
+            total_items=1,
+            shot_id=shot_id,
+        ),
+        _register_active_run_cancel(project_id) as cancel_event,
+        scoped_project(project, op) as scoped,
+    ):
+        try:
+            if still_reset:
+                ref_provider = _comfy_provider(
+                    project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
+                )
+                _ensure_reference_if_needed(
+                    scoped, ref_provider, skip_preflight=True, cancel_event=cancel_event
+                )
+            provider = _comfy_provider(
+                project_id,
+                scoped,
                 demo_mode=meta["demo_mode"],
-                shot_ids=(shot_id,),
-                draft=draft,
-                metadata={"redo": True},
-            )
-            with (
-                _track_live_progress(
-                    project_id,
-                    operation="review_video",
-                    label=f"Regenerating video clip {shot_id}",
-                    total_items=1,
-                    shot_id=shot_id,
+                workload="video",
+                shot_ids=[shot_id],
+                shot_class=_classify_video_shot_class(
+                    manifest,
+                    shot_ids=[shot_id],
+                    draft=draft,
+                    opening_seconds=scoped.config.planning.opening_seconds,
                 ),
-                _register_active_run_cancel(project_id) as cancel_event,
-                scoped_project(project, op) as scoped,
-            ):
-                try:
-                    if still_reset:
-                        ref_provider = _comfy_provider(
-                            project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
-                        )
-                        _ensure_reference_if_needed(
-                            scoped, ref_provider, skip_preflight=True, cancel_event=cancel_event
-                        )
-                    provider = _comfy_provider(
-                        project_id,
-                        scoped,
-                        demo_mode=meta["demo_mode"],
-                        workload="video",
-                        shot_ids=[shot_id],
-                        shot_class=_classify_video_shot_class(
-                            manifest,
-                            shot_ids=[shot_id],
-                            draft=draft,
-                            opening_seconds=scoped.config.planning.opening_seconds,
-                        ),
-                    )
-                    regen_assets = (
-                        [AssetKind.STILL, AssetKind.VIDEO] if still_reset else [AssetKind.VIDEO]
-                    )
-                    with _demo_qc_context(meta["demo_mode"]):
-                        redo_video_kwargs = resolve_stage_kwargs(
-                            "videos",
+            )
+            regen_assets = [AssetKind.STILL, AssetKind.VIDEO] if still_reset else [AssetKind.VIDEO]
+            with _demo_qc_context(meta["demo_mode"]):
+                redo_video_kwargs = resolve_stage_kwargs(
+                    "videos",
+                    scoped,
+                    op,
+                    {
+                        "shots": [shot_id],
+                        "draft": draft,
+                        "observer": _video_redo_observer,
+                        "comfy_provider": provider,
+                        "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
+                        **_mvd_run_guardrail_kwargs(
+                            mvd_api.generate,
                             scoped,
-                            op,
-                            {
-                                "shots": [shot_id],
-                                "draft": draft,
-                                "observer": _video_redo_observer,
-                                "comfy_provider": provider,
-                                "max_concurrency": ENFORCED_COMFY_MAX_CONCURRENCY,
-                                **_mvd_run_guardrail_kwargs(
-                                    mvd_api.generate,
-                                    scoped,
-                                    cancel_event=cancel_event,
-                                ),
-                            },
-                            target=mvd_api.generate,
-                            positional_count=2,
-                        )
-                        mvd_api.generate(scoped, regen_assets, **redo_video_kwargs)
-                except ComfyCancelledError:
-                    scoped.storage.push()
-                    partial_shot = scoped.load_manifest().shot(shot_id)
-                    if len(partial_shot.still.attempts) > before_redo_still_attempts:
-                        still_approvals[shot_id] = "pending"
-                    if len(partial_shot.video.attempts) > before_redo_video_attempts:
-                        video_approvals[shot_id] = "pending"
-                    cancel_stage = (
-                        "stills_review"
-                        if still_reset and partial_shot.still.status is not AssetStatus.PASSED
-                        else ("videos_review" if meta["stage"] == "assembled" else meta["stage"])
+                            cancel_event=cancel_event,
+                            lock_free=True,
+                        ),
+                    },
+                    target=mvd_api.generate,
+                    positional_count=2,
+                )
+                mvd_api.generate(scoped, regen_assets, **redo_video_kwargs)
+        except ComfyCancelledError:
+            scoped.storage.push()
+            with get_extensions().lock_provider.acquire(project_id, ctx):
+                partial_shot = scoped.load_manifest().shot(shot_id)
+                fresh_meta = get_project_row(project_id)
+                cancel_still = dict(fresh_meta["still_approvals"])
+                cancel_video = dict(fresh_meta["video_approvals"])
+                if len(partial_shot.still.attempts) > before_redo_still_attempts:
+                    cancel_still[shot_id] = "pending"
+                if len(partial_shot.video.attempts) > before_redo_video_attempts:
+                    cancel_video[shot_id] = "pending"
+                cancel_stage = (
+                    "stills_review"
+                    if still_reset and partial_shot.still.status is not AssetStatus.PASSED
+                    else (
+                        "videos_review"
+                        if fresh_meta["stage"] == "assembled"
+                        else fresh_meta["stage"]
                     )
-                    _save_project_meta(
-                        project_id,
-                        stage=cancel_stage,
-                        video_prompts_approved=video_prompts_approved,
-                        still_approvals=still_approvals,
-                        video_approvals=video_approvals,
-                        last_events=new_events[-100:] if new_events else events,
-                    )
-                    raise
-            events = new_events[-100:]
-            video_approvals[shot_id] = "pending"
+                )
+                _save_project_meta(
+                    project_id,
+                    stage=cancel_stage,
+                    video_prompts_approved=video_prompts_approved,
+                    still_approvals=cancel_still,
+                    video_approvals=cancel_video,
+                    last_events=new_events[-100:] if new_events else events,
+                )
+            raise
 
-    next_stage = (
-        "stills_review"
-        if decision != "approve"
-        and not project.config.retry.keep_still_on_video_fail
-        and not regenerate_now
-        else (
-            "videos_review"
-            if decision != "approve" and meta["stage"] == "assembled"
-            else meta["stage"]
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        fresh_meta = get_project_row(project_id)
+        final_video = dict(fresh_meta["video_approvals"])
+        final_video[shot_id] = "pending"
+        final_still = {**fresh_meta["still_approvals"], shot_id: "pending"} if still_reset else None
+        next_stage = "videos_review" if fresh_meta["stage"] == "assembled" else fresh_meta["stage"]
+        _save_project_meta(
+            project_id,
+            stage=next_stage,
+            video_prompts_approved=False if still_reset else None,
+            still_approvals=final_still,
+            video_approvals=final_video,
+            last_events=new_events[-100:],
         )
-    )
-    _save_project_meta(
-        project_id,
-        stage=next_stage,
-        video_prompts_approved=(
-            False
-            if decision != "approve" and not project.config.retry.keep_still_on_video_fail
-            else None
-        ),
-        still_approvals=(
-            {**meta["still_approvals"], shot_id: "pending"}
-            if decision != "approve" and not project.config.retry.keep_still_on_video_fail
-            else None
-        ),
-        video_approvals=video_approvals,
-        last_events=events,
-    )
     return build_project_detail(project_id)
 
 
@@ -13727,7 +13901,6 @@ def validate_batch_regenerate_inputs(
     return deduped_ids, cleaned_notes, cleaned_overrides, meta, project, manifest
 
 
-@serialized
 def regenerate_project_shots_batch(
     project_id: str,
     *,
@@ -13741,88 +13914,163 @@ def regenerate_project_shots_batch(
 ) -> ProjectDetail:
     """Regenerate multiple stills or video clips concurrently in a single parallel GPU batch."""
     ctx = current_request_context()
-    deduped_ids, cleaned_notes, cleaned_overrides, meta, project, manifest = (
-        validate_batch_regenerate_inputs(
-            project_id,
-            target=target,
-            shot_ids=shot_ids,
-            notes_by_shot=notes_by_shot,
-            prompt_overrides_by_shot=prompt_overrides_by_shot,
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        deduped_ids, cleaned_notes, cleaned_overrides, meta, project, manifest = (
+            validate_batch_regenerate_inputs(
+                project_id,
+                target=target,
+                shot_ids=shot_ids,
+                notes_by_shot=notes_by_shot,
+                prompt_overrides_by_shot=prompt_overrides_by_shot,
+            )
         )
-    )
-    batch_reasons = {
-        sid: reason
-        for sid, reason in (rejection_reasons_by_shot or {}).items()
-        if sid in deduped_ids
-    }
+        _ensure_no_render_conflict(project_id, deduped_ids)
+        batch_reasons = {
+            sid: reason
+            for sid, reason in (rejection_reasons_by_shot or {}).items()
+            if sid in deduped_ids
+        }
 
-    still_approvals = dict(meta["still_approvals"])
-    video_approvals = dict(meta["video_approvals"])
-    video_prompts_approved = bool(meta["video_prompts_approved"])
+        still_approvals = dict(meta["still_approvals"])
+        video_approvals = dict(meta["video_approvals"])
+        video_prompts_approved = bool(meta["video_prompts_approved"])
+
+        if target == "still":
+            interactive_attempts = _resolve_interactive_redo_attempts(project, regenerate_now=True)
+            assert interactive_attempts is not None
+            supports_attempts = "attempts" in inspect.signature(mvd_api.reject).parameters
+            before_still_attempts = {
+                sid: len(manifest.shot(sid).still.attempts) for sid in deduped_ids
+            }
+            newly_rejected: list[str] = []
+            shots_to_edit: list[str] = []
+            for sid in deduped_ids:
+                note_text = cleaned_notes.get(sid, "")
+                override_text = cleaned_overrides.get(sid, "")
+                if manifest.shot(sid).still.status is not AssetStatus.PENDING:
+                    reject_kwargs: dict[str, Any] = {"target": AssetKind.STILL}
+                    if supports_attempts:
+                        reject_kwargs["attempts"] = interactive_attempts
+                    mvd_api.reject(
+                        project,
+                        sid,
+                        note_text or "Regenerate still per batch reviewer request.",
+                        **reject_kwargs,
+                    )
+                    newly_rejected.append(sid)
+                    shots_to_edit.append(sid)
+                elif note_text or override_text:
+                    shots_to_edit.append(sid)
+                still_approvals[sid] = "rejected"
+                video_approvals[sid] = "pending"
+            if shots_to_edit:
+                newly_rejected_set = set(newly_rejected)
+                with project.edit_manifest() as editable:
+                    for sid in shots_to_edit:
+                        target_shot = editable.shot(sid)
+                        note_text = cleaned_notes.get(sid, "")
+                        override_text = cleaned_overrides.get(sid, "")
+                        if sid in newly_rejected_set:
+                            if not supports_attempts:
+                                target_shot.still.attempts_allowed = (
+                                    len(target_shot.still.attempts) + interactive_attempts
+                                )
+                            target_shot.still.prompt_override = None
+                        if override_text:
+                            target_shot.still.prompt_override = None
+                            target_shot.still_prompt = override_text
+                            if sid in newly_rejected_set and not note_text:
+                                target_shot.still.director_note = None
+                        if note_text and sid not in newly_rejected_set:
+                            target_shot.still.director_note = note_text
+                            target_shot.review.note = note_text
+            video_prompts_approved = False
+            rejected_stage = (
+                "stills_review"
+                if meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
+                else meta["stage"]
+            )
+            _save_project_meta(
+                project_id,
+                stage=rejected_stage,
+                video_prompts_approved=video_prompts_approved,
+                still_approvals=still_approvals,
+                video_approvals=video_approvals,
+            )
+            _emit_shot_rejection_prompt_events(
+                project_id, manifest, target="still", reasons_by_shot=batch_reasons
+            )
+        else:
+            still_reset = not project.config.retry.keep_still_on_video_fail
+            interactive_attempts = _resolve_interactive_redo_attempts(project, regenerate_now=True)
+            assert interactive_attempts is not None
+            supports_attempts = "attempts" in inspect.signature(mvd_api.reject).parameters
+            before_video_attempts = {
+                sid: len(manifest.shot(sid).video.attempts) for sid in deduped_ids
+            }
+            any_still_pending = False
+            newly_rejected_video: list[str] = []
+            video_shots_to_edit: list[str] = []
+            for sid in deduped_ids:
+                shot_obj = manifest.shot(sid)
+                note_text = cleaned_notes.get(sid, "")
+                override_text = cleaned_overrides.get(sid, "")
+                if shot_obj.video.status is not AssetStatus.PENDING:
+                    reject_kwargs = {"target": AssetKind.VIDEO}
+                    if supports_attempts:
+                        reject_kwargs["attempts"] = interactive_attempts
+                    mvd_api.reject(
+                        project,
+                        sid,
+                        note_text or "Regenerate video clip per batch reviewer request.",
+                        **reject_kwargs,
+                    )
+                    newly_rejected_video.append(sid)
+                    video_shots_to_edit.append(sid)
+                    if still_reset:
+                        still_approvals[sid] = "pending"
+                        video_prompts_approved = False
+                        any_still_pending = True
+                else:
+                    if shot_obj.still.status is AssetStatus.PENDING:
+                        any_still_pending = True
+                    if note_text or override_text:
+                        video_shots_to_edit.append(sid)
+                video_approvals[sid] = "rejected"
+            if video_shots_to_edit:
+                newly_rejected_video_set = set(newly_rejected_video)
+                with project.edit_manifest() as editable:
+                    for sid in video_shots_to_edit:
+                        target_shot = editable.shot(sid)
+                        note_text = cleaned_notes.get(sid, "")
+                        override_text = cleaned_overrides.get(sid, "")
+                        if sid in newly_rejected_video_set:
+                            if not supports_attempts:
+                                target_shot.video.attempts_allowed = (
+                                    len(target_shot.video.attempts) + interactive_attempts
+                                )
+                            target_shot.video.prompt_override = None
+                        if override_text:
+                            target_shot.video.prompt_override = None
+                            target_shot.motion_prompt = override_text
+                            if sid in newly_rejected_video_set and not note_text:
+                                target_shot.video.director_note = None
+                        if note_text and sid not in newly_rejected_video_set:
+                            target_shot.video.director_note = note_text
+                            target_shot.review.note = note_text
+            rejected_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
+            _save_project_meta(
+                project_id,
+                stage=rejected_stage,
+                video_prompts_approved=video_prompts_approved,
+                still_approvals=still_approvals,
+                video_approvals=video_approvals,
+            )
+            _emit_shot_rejection_prompt_events(
+                project_id, manifest, target="video", reasons_by_shot=batch_reasons
+            )
 
     if target == "still":
-        interactive_attempts = _resolve_interactive_redo_attempts(project, regenerate_now=True)
-        assert interactive_attempts is not None
-        supports_attempts = "attempts" in inspect.signature(mvd_api.reject).parameters
-        before_still_attempts = {sid: len(manifest.shot(sid).still.attempts) for sid in deduped_ids}
-        newly_rejected: list[str] = []
-        shots_to_edit: list[str] = []
-        for sid in deduped_ids:
-            note_text = cleaned_notes.get(sid, "")
-            override_text = cleaned_overrides.get(sid, "")
-            if manifest.shot(sid).still.status is not AssetStatus.PENDING:
-                reject_kwargs: dict[str, Any] = {"target": AssetKind.STILL}
-                if supports_attempts:
-                    reject_kwargs["attempts"] = interactive_attempts
-                mvd_api.reject(
-                    project,
-                    sid,
-                    note_text or "Regenerate still per batch reviewer request.",
-                    **reject_kwargs,
-                )
-                newly_rejected.append(sid)
-                shots_to_edit.append(sid)
-            elif note_text or override_text:
-                shots_to_edit.append(sid)
-            still_approvals[sid] = "rejected"
-            video_approvals[sid] = "pending"
-        if shots_to_edit:
-            newly_rejected_set = set(newly_rejected)
-            with project.edit_manifest() as editable:
-                for sid in shots_to_edit:
-                    target_shot = editable.shot(sid)
-                    note_text = cleaned_notes.get(sid, "")
-                    override_text = cleaned_overrides.get(sid, "")
-                    if sid in newly_rejected_set:
-                        if not supports_attempts:
-                            target_shot.still.attempts_allowed = (
-                                len(target_shot.still.attempts) + interactive_attempts
-                            )
-                        target_shot.still.prompt_override = None
-                    if override_text:
-                        target_shot.still.prompt_override = None
-                        target_shot.still_prompt = override_text
-                        if sid in newly_rejected_set and not note_text:
-                            target_shot.still.director_note = None
-                    if note_text and sid not in newly_rejected_set:
-                        target_shot.still.director_note = note_text
-                        target_shot.review.note = note_text
-        video_prompts_approved = False
-        rejected_stage = (
-            "stills_review"
-            if meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
-            else meta["stage"]
-        )
-        _save_project_meta(
-            project_id,
-            stage=rejected_stage,
-            video_prompts_approved=video_prompts_approved,
-            still_approvals=still_approvals,
-            video_approvals=video_approvals,
-        )
-        _emit_shot_rejection_prompt_events(
-            project_id, manifest, target="still", reasons_by_shot=batch_reasons
-        )
         new_events: list[dict[str, Any]] = []
 
         def _still_batch_observer(ev: RunEvent) -> None:
@@ -13839,6 +14087,7 @@ def regenerate_project_shots_batch(
             metadata={"redo": True, "batch": True},
         )
         with (
+            _claim_render_targets(project_id, deduped_ids),
             _track_live_progress(
                 project_id,
                 operation="batch_regenerate_stills",
@@ -13877,6 +14126,7 @@ def regenerate_project_shots_batch(
                             mvd_api.generate,
                             scoped,
                             cancel_event=cancel_event,
+                            lock_free=True,
                         ),
                     },
                     target=mvd_api.generate,
@@ -13885,110 +14135,46 @@ def regenerate_project_shots_batch(
                 try:
                     mvd_api.generate(scoped, [AssetKind.STILL], **redo_still_kwargs)
                 except ComfyCancelledError:
-                    partial_manifest = project.load_manifest()
-                    fresh_meta = get_project_row(project_id)
-                    merged_still_approvals = dict(fresh_meta["still_approvals"])
-                    merged_video_approvals = dict(fresh_meta["video_approvals"])
-                    for sid in deduped_ids:
-                        if sid in video_approvals:
-                            merged_video_approvals[sid] = video_approvals[sid]
-                        if (
-                            len(partial_manifest.shot(sid).still.attempts)
-                            > before_still_attempts[sid]
-                        ):
-                            merged_still_approvals[sid] = "pending"
-                    _save_project_meta(
-                        project_id,
-                        stage=rejected_stage,
-                        video_prompts_approved=video_prompts_approved,
-                        still_approvals=merged_still_approvals,
-                        video_approvals=merged_video_approvals,
-                        last_events=new_events[-100:],
-                    )
+                    with get_extensions().lock_provider.acquire(project_id, ctx):
+                        partial_manifest = project.load_manifest()
+                        fresh_meta = get_project_row(project_id)
+                        merged_still_approvals = dict(fresh_meta["still_approvals"])
+                        merged_video_approvals = dict(fresh_meta["video_approvals"])
+                        for sid in deduped_ids:
+                            if sid in video_approvals:
+                                merged_video_approvals[sid] = video_approvals[sid]
+                            if (
+                                len(partial_manifest.shot(sid).still.attempts)
+                                > before_still_attempts[sid]
+                            ):
+                                merged_still_approvals[sid] = "pending"
+                        _save_project_meta(
+                            project_id,
+                            stage=rejected_stage,
+                            video_prompts_approved=video_prompts_approved,
+                            still_approvals=merged_still_approvals,
+                            video_approvals=merged_video_approvals,
+                            last_events=new_events[-100:],
+                        )
                     raise
-        fresh_meta = get_project_row(project_id)
-        merged_still_approvals = dict(fresh_meta["still_approvals"])
-        merged_video_approvals = dict(fresh_meta["video_approvals"])
-        for sid in deduped_ids:
-            merged_still_approvals[sid] = "pending"
-            if sid in video_approvals:
-                merged_video_approvals[sid] = video_approvals[sid]
-        _save_project_meta(
-            project_id,
-            stage=rejected_stage,
-            video_prompts_approved=video_prompts_approved,
-            still_approvals=merged_still_approvals,
-            video_approvals=merged_video_approvals,
-            last_events=new_events[-100:],
-        )
+        with get_extensions().lock_provider.acquire(project_id, ctx):
+            fresh_meta = get_project_row(project_id)
+            merged_still_approvals = dict(fresh_meta["still_approvals"])
+            merged_video_approvals = dict(fresh_meta["video_approvals"])
+            for sid in deduped_ids:
+                merged_still_approvals[sid] = "pending"
+                if sid in video_approvals:
+                    merged_video_approvals[sid] = video_approvals[sid]
+            _save_project_meta(
+                project_id,
+                stage=rejected_stage,
+                video_prompts_approved=video_prompts_approved,
+                still_approvals=merged_still_approvals,
+                video_approvals=merged_video_approvals,
+                last_events=new_events[-100:],
+            )
         return build_project_detail(project_id)
 
-    still_reset = not project.config.retry.keep_still_on_video_fail
-    interactive_attempts = _resolve_interactive_redo_attempts(project, regenerate_now=True)
-    assert interactive_attempts is not None
-    supports_attempts = "attempts" in inspect.signature(mvd_api.reject).parameters
-    before_video_attempts = {sid: len(manifest.shot(sid).video.attempts) for sid in deduped_ids}
-    any_still_pending = False
-    newly_rejected_video: list[str] = []
-    video_shots_to_edit: list[str] = []
-    for sid in deduped_ids:
-        shot_obj = manifest.shot(sid)
-        note_text = cleaned_notes.get(sid, "")
-        override_text = cleaned_overrides.get(sid, "")
-        if shot_obj.video.status is not AssetStatus.PENDING:
-            reject_kwargs = {"target": AssetKind.VIDEO}
-            if supports_attempts:
-                reject_kwargs["attempts"] = interactive_attempts
-            mvd_api.reject(
-                project,
-                sid,
-                note_text or "Regenerate video clip per batch reviewer request.",
-                **reject_kwargs,
-            )
-            newly_rejected_video.append(sid)
-            video_shots_to_edit.append(sid)
-            if still_reset:
-                still_approvals[sid] = "pending"
-                video_prompts_approved = False
-                any_still_pending = True
-        else:
-            if shot_obj.still.status is AssetStatus.PENDING:
-                any_still_pending = True
-            if note_text or override_text:
-                video_shots_to_edit.append(sid)
-        video_approvals[sid] = "rejected"
-    if video_shots_to_edit:
-        newly_rejected_video_set = set(newly_rejected_video)
-        with project.edit_manifest() as editable:
-            for sid in video_shots_to_edit:
-                target_shot = editable.shot(sid)
-                note_text = cleaned_notes.get(sid, "")
-                override_text = cleaned_overrides.get(sid, "")
-                if sid in newly_rejected_video_set:
-                    if not supports_attempts:
-                        target_shot.video.attempts_allowed = (
-                            len(target_shot.video.attempts) + interactive_attempts
-                        )
-                    target_shot.video.prompt_override = None
-                if override_text:
-                    target_shot.video.prompt_override = None
-                    target_shot.motion_prompt = override_text
-                    if sid in newly_rejected_video_set and not note_text:
-                        target_shot.video.director_note = None
-                if note_text and sid not in newly_rejected_video_set:
-                    target_shot.video.director_note = note_text
-                    target_shot.review.note = note_text
-    rejected_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
-    _save_project_meta(
-        project_id,
-        stage=rejected_stage,
-        video_prompts_approved=video_prompts_approved,
-        still_approvals=still_approvals,
-        video_approvals=video_approvals,
-    )
-    _emit_shot_rejection_prompt_events(
-        project_id, manifest, target="video", reasons_by_shot=batch_reasons
-    )
     video_events: list[dict[str, Any]] = []
 
     def _video_batch_observer(ev: RunEvent) -> None:
@@ -14006,6 +14192,7 @@ def regenerate_project_shots_batch(
         metadata={"redo": True, "batch": True},
     )
     with (
+        _claim_render_targets(project_id, deduped_ids),
         _track_live_progress(
             project_id,
             operation="batch_regenerate_videos",
@@ -14054,6 +14241,7 @@ def regenerate_project_shots_batch(
                         mvd_api.generate,
                         scoped,
                         cancel_event=cancel_event,
+                        lock_free=True,
                     ),
                 },
                 target=mvd_api.generate,
@@ -14062,39 +14250,44 @@ def regenerate_project_shots_batch(
             try:
                 mvd_api.generate(scoped, regen_assets, **redo_video_kwargs)
             except ComfyCancelledError:
-                partial_manifest = project.load_manifest()
-                fresh_meta = get_project_row(project_id)
-                merged_still_approvals = dict(fresh_meta["still_approvals"])
-                merged_video_approvals = dict(fresh_meta["video_approvals"])
-                for sid in deduped_ids:
-                    if sid in still_approvals:
-                        merged_still_approvals[sid] = still_approvals[sid]
-                    if len(partial_manifest.shot(sid).video.attempts) > before_video_attempts[sid]:
-                        merged_video_approvals[sid] = "pending"
-                _save_project_meta(
-                    project_id,
-                    stage=rejected_stage,
-                    video_prompts_approved=video_prompts_approved,
-                    still_approvals=merged_still_approvals,
-                    video_approvals=merged_video_approvals,
-                    last_events=video_events[-100:],
-                )
+                with get_extensions().lock_provider.acquire(project_id, ctx):
+                    partial_manifest = project.load_manifest()
+                    fresh_meta = get_project_row(project_id)
+                    merged_still_approvals = dict(fresh_meta["still_approvals"])
+                    merged_video_approvals = dict(fresh_meta["video_approvals"])
+                    for sid in deduped_ids:
+                        if sid in still_approvals:
+                            merged_still_approvals[sid] = still_approvals[sid]
+                        if (
+                            len(partial_manifest.shot(sid).video.attempts)
+                            > before_video_attempts[sid]
+                        ):
+                            merged_video_approvals[sid] = "pending"
+                    _save_project_meta(
+                        project_id,
+                        stage=rejected_stage,
+                        video_prompts_approved=video_prompts_approved,
+                        still_approvals=merged_still_approvals,
+                        video_approvals=merged_video_approvals,
+                        last_events=video_events[-100:],
+                    )
                 raise
-    fresh_meta = get_project_row(project_id)
-    merged_still_approvals = dict(fresh_meta["still_approvals"])
-    merged_video_approvals = dict(fresh_meta["video_approvals"])
-    for sid in deduped_ids:
-        if sid in still_approvals:
-            merged_still_approvals[sid] = still_approvals[sid]
-        merged_video_approvals[sid] = "pending"
-    _save_project_meta(
-        project_id,
-        stage=rejected_stage,
-        video_prompts_approved=video_prompts_approved,
-        still_approvals=merged_still_approvals,
-        video_approvals=merged_video_approvals,
-        last_events=video_events[-100:],
-    )
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        fresh_meta = get_project_row(project_id)
+        merged_still_approvals = dict(fresh_meta["still_approvals"])
+        merged_video_approvals = dict(fresh_meta["video_approvals"])
+        for sid in deduped_ids:
+            if sid in still_approvals:
+                merged_still_approvals[sid] = still_approvals[sid]
+            merged_video_approvals[sid] = "pending"
+        _save_project_meta(
+            project_id,
+            stage=rejected_stage,
+            video_prompts_approved=video_prompts_approved,
+            still_approvals=merged_still_approvals,
+            video_approvals=merged_video_approvals,
+            last_events=video_events[-100:],
+        )
     draft_detail = (
         maybe_auto_assemble_draft(project_id, triggered_by_batch=True)
         if auto_draft_assemble
@@ -14249,7 +14442,6 @@ def _run_assemble_with_remote_hook(
     return mvd_api.assemble(project, **assemble_kwargs)
 
 
-@serialized
 def assemble_project_video(
     project_id: str,
     *,
@@ -14259,18 +14451,18 @@ def assemble_project_video(
     rebuild_cache: bool = False,
 ) -> ProjectDetail:
     ctx = current_request_context()
-    meta = get_project_row(project_id)
-    project = open_project(project_id)
-    manifest = project.load_manifest()
-    validated_chapters = _require_known_chapters(manifest, chapters)
-    if rebuild_cache and manifest.mode is not ProjectMode.MIX:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Rebuild cache is only supported on mix-mode projects.",
-        )
-
-    if not force:
-        _ensure_all_videos_approved(project, manifest, meta, "final assembly")
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        meta = get_project_row(project_id)
+        project = open_project(project_id)
+        manifest = project.load_manifest()
+        validated_chapters = _require_known_chapters(manifest, chapters)
+        if rebuild_cache and manifest.mode is not ProjectMode.MIX:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Rebuild cache is only supported on mix-mode projects.",
+            )
+        if not force:
+            _ensure_all_videos_approved(project, manifest, meta, "final assembly")
 
     op = OperationContext(
         operation="assemble",
@@ -14280,7 +14472,10 @@ def assemble_project_video(
         draft=draft,
         metadata={"force": force},
     )
-    with scoped_project(project, op) as scoped:
+    with (
+        _claim_render_targets(project_id, []),
+        scoped_project(project, op) as scoped,
+    ):
         assemble_kwargs = resolve_stage_kwargs(
             "assemble",
             scoped,
@@ -14298,11 +14493,13 @@ def assemble_project_video(
         )
     rel_output = project.rel(output_path)
 
-    _save_project_meta(
-        project_id,
-        stage="assembled" if not force else meta["stage"],
-        assembled_video_path=rel_output,
-    )
+    with get_extensions().lock_provider.acquire(project_id, ctx):
+        fresh_meta = get_project_row(project_id)
+        _save_project_meta(
+            project_id,
+            stage="assembled" if not force else fresh_meta["stage"],
+            assembled_video_path=rel_output,
+        )
     return build_project_detail(project_id)
 
 
@@ -14571,6 +14768,7 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
                                 mvd_api.upscale,
                                 scoped,
                                 cancel_event=cancel_event,
+                                lock_free=True,
                             ),
                         },
                         target=mvd_api.upscale,
@@ -14673,6 +14871,7 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
                                 mvd_api.generate,
                                 fullres_project,
                                 cancel_event=cancel_event,
+                                lock_free=True,
                             ),
                         },
                         target=mvd_api.generate,
@@ -18278,7 +18477,6 @@ def inspect_environment(
     )
 
 
-@serialized
 def cleanup_project_assets(
     project_id: str,
     *,
@@ -18293,13 +18491,18 @@ def cleanup_project_assets(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="retention_days must be an integer between 0 and 3650.",
         )
-    _ = get_project_row(project_id)
-    project = open_project(project_id, read_only=not delete)
-    if not project.state.has_manifest():
-        return CleanupPlanOut(deleted=delete)
-    plan = mvd_api.clean(project, delete=delete, retention_days=retention_days)
-    if delete and plan.files:
-        _save_project_meta(project_id)
+    ctx = current_request_context()
+    lock_cm = get_extensions().lock_provider.acquire(project_id, ctx) if delete else nullcontext()
+    # Deleting must never race a render that has written files it has not recorded yet.
+    claim_cm = _claim_render_targets(project_id, None, exclusive=True) if delete else nullcontext()
+    with claim_cm, lock_cm:
+        _ = get_project_row(project_id)
+        project = open_project(project_id, read_only=not delete)
+        if not project.state.has_manifest():
+            return CleanupPlanOut(deleted=delete)
+        plan = mvd_api.clean(project, delete=delete, retention_days=retention_days)
+        if delete and plan.files:
+            _save_project_meta(project_id)
     return CleanupPlanOut(
         superseded_count=len(plan.superseded),
         orphaned_count=len(plan.orphaned),
