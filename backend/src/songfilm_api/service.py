@@ -12855,6 +12855,9 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
     return build_project_detail(project_id)
 
 
+_NEW_STILL_SELECT_LOCK_WAIT_SECONDS = 15.0
+
+
 def _select_new_still_attempt_if_needed(
     project: Project,
     shot_id: str,
@@ -12862,7 +12865,10 @@ def _select_new_still_attempt_if_needed(
 ) -> bool:
     """Default to a newly generated still attempt rather than reverting to an earlier take."""
     changed = False
-    with project.edit_manifest() as editable:
+    # The repair already succeeded, so wait out brief manifest micro-locks held by concurrent
+    # lock-free renders of other shots instead of failing the request with ProjectLocked.
+    with project.acquire_run_lock(wait_seconds=_NEW_STILL_SELECT_LOCK_WAIT_SECONDS):
+        editable = project.load_manifest()
         shot = editable.shot(shot_id)
         newest_new = next(
             (
@@ -12879,6 +12885,7 @@ def _select_new_still_attempt_if_needed(
             shot.still.selected_attempt = newest_new.number
             shot.still.accepted_by_reviewer = False
             changed = True
+            project.save_manifest(editable)
     if changed:
         project.storage.push()
     return changed

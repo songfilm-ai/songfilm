@@ -350,3 +350,37 @@ def test_repair_project_still_defaults_to_newly_generated_image_over_approved_ta
     assert detail_multi.manifest is not None
     multi_shot = next(s for s in detail_multi.manifest.shots if s.id == shot_id)
     assert multi_shot.still.selected_attempt == 4
+
+
+def test_new_still_selection_waits_out_a_brief_concurrent_manifest_lock(
+    client: TestClient,
+) -> None:
+    """A lock-free render's micro-lock must not turn a finished repair into ProjectLocked."""
+    import threading
+    import time
+
+    pid, project, shot_id = _videos_approved(client)
+    new_num = _add_rejected_take(project, shot_id, "still")
+    with project.edit_manifest() as manifest:
+        manifest.shot(shot_id).still.selected_attempt = 1
+        manifest.shot(shot_id).still.accepted_by_reviewer = True
+
+    held = threading.Event()
+
+    def _hold_lock() -> None:
+        with Project.open(service._project_root(pid)).run_lock():
+            held.set()
+            time.sleep(0.4)
+
+    holder = threading.Thread(target=_hold_lock)
+    holder.start()
+    assert held.wait(5)
+    try:
+        assert service._select_new_still_attempt_if_needed(
+            Project.open(service._project_root(pid)), shot_id, new_num - 1
+        )
+    finally:
+        holder.join()
+    shot = project.load_manifest().shot(shot_id)
+    assert shot.still.selected_attempt == new_num
+    assert shot.still.accepted_by_reviewer is False

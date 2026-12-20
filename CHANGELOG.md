@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Co-Director chat order (`assistant.py`, `#76`):** chat messages get microsecond `created_at` timestamps, and each reply is stamped strictly after the message it answers, so a user message and its reply made in the same second can no longer swap places in the history.
+- **Still repair shows the new image (`service.py`, `#76`):** after an in-place still repair, the newly generated attempt is selected by default (and needs approval again) even when QC rejects it, instead of falling back to an earlier take. A repair that produced no image keeps the current selection. Selecting the new attempt waits out brief manifest locks held by concurrent lock-free renders, so a finished repair no longer fails with `ProjectLocked`.
+
 ## [2.1.0] - 2026-12-19
 
 Minor release: edits no longer wait for slow renders, prompt-feedback telemetry hooks, and queue receipt headers. It now requires **`mvdirector>=2.1.0,<3.0`** and runs on mvdirector `v2.1.0`. There are no breaking REST API, SQLite schema, or project-layout changes.
