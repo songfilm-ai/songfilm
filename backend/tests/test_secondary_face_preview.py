@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 from mvdirector.comfy.workflow import Binding, WorkflowBindings, WorkflowTemplate
-from mvdirector.models import Character, ReferenceSet, ShotType
+from mvdirector.models import Character, FaceVisibilityMode, ReferenceSet, ShotType
 
 from songfilm_api import service
 
@@ -80,12 +80,21 @@ def test_preview_bound_references_supports_secondary_face_and_priority_order(
         "reference_image_2_face",
     ]
 
-    # Rear-view & side-profile prompts must skip secondary frontal face panels.
-    for prompt_text in (
-        "Shot from behind, backs turned to the camera walking away",
-        "Side profile of Lead and Partner looking left across the stage",
+    # Rear-view & side-profile staging (both typed ShotSpec and legacy spec-less shots) must skip
+    # secondary frontal face panels.
+    orig_spec = manifest.shots[0].spec
+    for face_vis, prompt_text in (
+        (FaceVisibilityMode.REAR, "Shot from behind, backs turned to the camera walking away"),
+        (
+            FaceVisibilityMode.PROFILE,
+            "Side profile of Lead and Partner looking left across the stage",
+        ),
     ):
         manifest.shots[0].still_prompt = prompt_text
+        if orig_spec is not None:
+            manifest.shots[0].spec = orig_spec.model_copy(
+                update={"face_visibility": face_vis, "still_scene": prompt_text}
+            )
         avoid_pairs = service._preview_bound_reference_pairs(
             project, manifest, manifest.shots[0], tpl, plate_attached=True
         )
@@ -93,6 +102,16 @@ def test_preview_bound_references_supports_secondary_face_and_priority_order(
 
     # Aliased target nodes must not be double-bound (set_image wins over reference_image_2).
     manifest.shots[0].still_prompt = "Lead and Partner facing camera"
+    manifest.shots[0].spec = (
+        orig_spec.model_copy(
+            update={
+                "face_visibility": FaceVisibilityMode.FRONTAL,
+                "still_scene": "Lead and Partner facing camera",
+            }
+        )
+        if orig_spec is not None
+        else None
+    )
     aliased_tpl = WorkflowTemplate(
         name="aliased_ref_still",
         graph={"1": {}, "2": {}, "4": {}},

@@ -3254,21 +3254,19 @@ def _preview_bound_reference_pairs(
             _append_ref("set_image", "set_image")
 
     if shot.type.shows_singer:
+        from mvdirector.planning.compiled import resolve_shot_staging
+
         character = manifest.shot_character(shot)
         reference = character.reference_for(shot.wardrobe)
         front = reference.panel("front") if reference else None
         face_rel = reference.panel("face") if reference else None
-        raw_prompt = shot.still.prompt_override or shot.still_prompt
-        is_rear_view = shot.type is not ShotType.LIPSYNC and mvd_prompts.is_rear_view_prompt(
-            raw_prompt
-        )
-        is_profile_view = shot.type is ShotType.PERFORMANCE and mvd_prompts.is_profile_view_prompt(
-            raw_prompt
-        )
+        staging = resolve_shot_staging(manifest, shot)
+        is_rear_view = shot.type is not ShotType.LIPSYNC and staging.is_rear
+        is_profile_view = shot.type is ShotType.PERFORMANCE and staging.is_profile
         is_hands_detail = (
             shot.type is ShotType.PERFORMANCE
-            and shot.framing is Framing.CLOSE_UP
-            and mvd_prompts.is_hands_detail_prompt(raw_prompt)
+            and staging.framing is Framing.CLOSE_UP
+            and staging.is_hands_detail
         )
         avoid_frontal_face = is_rear_view or is_profile_view or is_hands_detail
         front_path: Path | None = None
@@ -3525,6 +3523,7 @@ def _compose_prompts_for_manifest(
     project_id: str | None = None,
     overlay_hook: Any | None = None,
 ) -> dict[str, ComposedShotPrompts]:
+    from mvdirector.planning.compiled import render_compiled_attempt
     from mvdirector.planning.resolver import ResolveContext, resolve_shot_intent
 
     composed: dict[str, ComposedShotPrompts] = {}
@@ -3582,25 +3581,33 @@ def _compose_prompts_for_manifest(
             extra_learned_rules=tuple(project.config.planning.learned_rules),
         )
         still_resolved = resolve_shot_intent(
-            manifest, shot, overlay_hook=active_hook, context=still_ctx
-        )
-        # Text comes from the exact compose call the generation runner makes (same cue,
-        # prop-name humanization and sketch handling); ``still_resolved`` only feeds clamps.
-        still_text = mvd_prompts.compose_still_prompt(
             manifest,
             shot,
-            plate_attached=plate_attached,
-            props_attached=props_attached,
-            reference_notation=notation,
-            bound_references=bound_refs or None,
+            kind=AssetKind.STILL,
+            overlay_hook=active_hook,
+            context=still_ctx,
+        )
+        lead_char = manifest.shot_character(shot) if shot.type.shows_singer else None
+        fallback_wardrobe = bool(
+            lead_char is not None
+            and mvd_prompts.uses_fallback_wardrobe_sheet(lead_char, shot.wardrobe)
+        )
+        still_compiled = render_compiled_attempt(
+            manifest,
+            shot,
+            still_resolved,
+            kind=AssetKind.STILL,
+            bound_ref_roles=bound_refs,
+            bound_prop_ids=[p.id for p in still_resolved.props],
             bound_prop_names=bound_still_prop_names or None,
-            pin_character_details=pin_character_details,
-            prompt_cue=project.config.comfy.still_prompt_cue,
-            extra_learned_rules=project.config.planning.learned_rules,
             dialect=still_dialect,
             capabilities=still_caps,
-            overlay_hook=active_hook,
+            reference_notation=notation,
+            fallback_wardrobe=fallback_wardrobe,
+            sketch_guidance=shot.sketch_guidance.strip() if sketch_on_disk else "",
+            prompt_cue=project.config.comfy.still_prompt_cue,
         )
+        still_text = still_compiled.generator_prompt
 
         video_tpl = templates.get("lipsync" if shot.type is ShotType.LIPSYNC else "i2v")
         has_audio_video = bool(
@@ -3669,24 +3676,28 @@ def _compose_prompts_for_manifest(
             extra_learned_rules=tuple(project.config.planning.learned_rules),
         )
         video_resolved = resolve_shot_intent(
-            manifest, shot, overlay_hook=active_hook, context=video_ctx
-        )
-        motion_text = mvd_prompts.compose_motion_prompt(
             manifest,
             shot,
-            video_config=project.config.video,
-            reference_notation=notation,
-            has_audio_video=has_audio_video,
-            previz_attached=previz_attached,
-            bound_references=video_bound_refs or None,
+            kind=AssetKind.VIDEO,
+            overlay_hook=active_hook,
+            context=video_ctx,
+        )
+        video_compiled = render_compiled_attempt(
+            manifest,
+            shot,
+            video_resolved,
+            kind=AssetKind.VIDEO,
+            bound_ref_roles=video_bound_refs,
+            bound_prop_ids=[p.id for p in video_resolved.props],
             bound_prop_names=bound_video_prop_names or None,
-            pin_character_details=pin_character_details,
-            prompt_cue=project.config.comfy.motion_prompt_cue,
-            extra_learned_rules=project.config.planning.learned_rules,
             dialect=video_dialect,
             capabilities=video_caps,
-            overlay_hook=active_hook,
+            reference_notation=notation,
+            video_config=project.config.video,
+            has_audio_video=has_audio_video,
+            prompt_cue=project.config.comfy.motion_prompt_cue,
         )
+        motion_text = video_compiled.generator_prompt
         seen_clamps: set[tuple[str, str, str]] = set()
         clamp_outs: list[PromptClampOut] = []
         for clamp in (*still_resolved.clamps, *video_resolved.clamps):
@@ -3706,8 +3717,8 @@ def _compose_prompts_for_manifest(
             shot_id=shot.id,
             composed_still_prompt=still_text,
             composed_motion_prompt=motion_text,
-            resolved_framing=still_resolved.framing.value,
-            resolved_camera_move=video_resolved.camera_move.value,
+            resolved_framing=still_compiled.framing.value,
+            resolved_camera_move=video_compiled.camera_move.value,
             clamps=clamp_outs,
         )
     return composed
@@ -12621,7 +12632,12 @@ def review_project_still(
                 )
             target_shot.still.prompt_override = None
             if prompt_override is not None and prompt_override.strip():
-                target_shot.still_prompt = prompt_override.strip()
+                cleaned_still_override = prompt_override.strip()
+                target_shot.still_prompt = cleaned_still_override
+                if target_shot.spec is not None:
+                    target_shot.spec = target_shot.spec.model_copy(
+                        update={"still_scene": cleaned_still_override}
+                    )
                 if clear_director_note or not note.strip():
                     target_shot.still.director_note = None
         still_approvals[shot_id] = "rejected"
@@ -13645,7 +13661,12 @@ def review_project_video(
                 )
             target_shot.video.prompt_override = None
             if prompt_override is not None and prompt_override.strip():
-                target_shot.motion_prompt = prompt_override.strip()
+                cleaned_motion_override = prompt_override.strip()
+                target_shot.motion_prompt = cleaned_motion_override
+                if target_shot.spec is not None:
+                    target_shot.spec = target_shot.spec.model_copy(
+                        update={"motion_action": cleaned_motion_override}
+                    )
                 if clear_director_note or not note.strip():
                     target_shot.video.director_note = None
         video_approvals[shot_id] = "rejected"
@@ -14038,6 +14059,10 @@ def regenerate_project_shots_batch(
                         if override_text:
                             target_shot.still.prompt_override = None
                             target_shot.still_prompt = override_text
+                            if target_shot.spec is not None:
+                                target_shot.spec = target_shot.spec.model_copy(
+                                    update={"still_scene": override_text}
+                                )
                             if sid in newly_rejected_set and not note_text:
                                 target_shot.still.director_note = None
                         if note_text and sid not in newly_rejected_set:
@@ -14112,6 +14137,10 @@ def regenerate_project_shots_batch(
                         if override_text:
                             target_shot.video.prompt_override = None
                             target_shot.motion_prompt = override_text
+                            if target_shot.spec is not None:
+                                target_shot.spec = target_shot.spec.model_copy(
+                                    update={"motion_action": override_text}
+                                )
                             if sid in newly_rejected_video_set and not note_text:
                                 target_shot.video.director_note = None
                         if note_text and sid not in newly_rejected_video_set:

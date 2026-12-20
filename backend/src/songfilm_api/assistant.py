@@ -429,6 +429,8 @@ def _build_content_blocks(
     history: list[ChatMessageOut],
     user_message: str,
     inspect_media: bool,
+    *,
+    project_id: str | None = None,
 ) -> list[ContentBlock]:
     blocks: list[ContentBlock] = []
     context_lines = [
@@ -561,7 +563,12 @@ def _build_content_blocks(
         context_lines.append(f"SHOT LIST OVERVIEW:\n{shot_overview}")
 
     if shot is not None and manifest is not None:
-        spec = VisionJudge.specification(shot, manifest)
+        active_hook = None
+        if project_id:
+            factory = get_extensions().prompt_overlay_hook_factory
+            if factory is not None:
+                active_hook = service._build_preview_overlay_hook(factory, project_id, project)
+        spec = VisionJudge.specification(shot, manifest, overlay_hook=active_hook)
         context_lines.append(f"\nFOCUSED SHOT SPECIFICATION:\n{spec}")
         if shot.section:
             beat = manifest.visual_bible.find_section_beat(shot.section)
@@ -1560,14 +1567,20 @@ def apply_shot_fix(
                     video_changed = True
                 shot.still_prompt = cleaned_still
                 shot.still.prompt_override = None
+                if shot.spec is not None:
+                    shot.spec = shot.spec.model_copy(update={"still_scene": cleaned_still})
             if req.motion_prompt is not None and req.motion_prompt.strip():
                 cleaned_motion = req.motion_prompt.strip()
                 if cleaned_motion != shot.motion_prompt or shot.video.prompt_override is not None:
                     video_changed = True
                 shot.motion_prompt = cleaned_motion
                 shot.video.prompt_override = None
+                if shot.spec is not None:
+                    shot.spec = shot.spec.model_copy(update={"motion_action": cleaned_motion})
             if req.framing is not None and req.framing != shot.framing:
                 shot.framing = req.framing
+                if shot.spec is not None:
+                    shot.spec = shot.spec.model_copy(update={"framing": req.framing})
                 still_changed = True
                 video_changed = True
             if req.shot_type is not None and req.shot_type != shot.type:
@@ -1751,6 +1764,7 @@ def chat_with_co_director(
                         history=history,
                         user_message=req.message,
                         inspect_media=req.inspect_media,
+                        project_id=project_id,
                     )
                     llm_reply = _call_complete_json(
                         llm_client,
