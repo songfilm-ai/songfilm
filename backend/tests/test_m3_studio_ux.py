@@ -518,13 +518,15 @@ def test_global_exclusions_stage2_bible_patch_and_shot_bindings(client: TestClie
     assert "lens flare" not in c_vb["negative_prompt"].lower()
     assert cleared.json()["exclusions"] == []
 
-    # 5. ShotPromptUpdate characters & props persistence
+    # 5. ShotPromptUpdate characters & props persistence. Character-free Mood (``broll``) shots
+    # ignore cast edits, so bind on the first shot that can show cast and check b-roll separately.
+    cast_shot = next(s for s in proj["manifest"]["shots"] if s["type"] != "broll")
     updated_shot = client.put(
         f"/api/projects/{pid}/prompts",
         json={
             "shots": [
                 {
-                    "id": first_shot["id"],
+                    "id": cast_shot["id"],
                     "still_prompt": "Lead vocalist holds brass lantern on Neon Rooftop.",
                     "characters": ["lead_vocalist", "guest_vocalist"],
                     "props": ["brass_lantern", "vintage mic"],
@@ -533,10 +535,24 @@ def test_global_exclusions_stage2_bible_patch_and_shot_bindings(client: TestClie
         },
     )
     assert updated_shot.status_code == 200, updated_shot.text
-    s0 = next(s for s in updated_shot.json()["manifest"]["shots"] if s["id"] == first_shot["id"])
+    s0 = next(s for s in updated_shot.json()["manifest"]["shots"] if s["id"] == cast_shot["id"])
     assert s0["characters"] == ["lead_vocalist", "guest_vocalist"]
     assert s0["character"] == "lead_vocalist"
     assert s0["props"] == ["brass_lantern", "vintage mic"]
+
+    broll_shot = next(
+        (s for s in updated_shot.json()["manifest"]["shots"] if s["type"] == "broll"), None
+    )
+    if broll_shot is not None:
+        broll_update = client.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": broll_shot["id"], "characters": ["lead_vocalist"]}]},
+        )
+        assert broll_update.status_code == 200, broll_update.text
+        b0 = next(
+            s for s in broll_update.json()["manifest"]["shots"] if s["id"] == broll_shot["id"]
+        )
+        assert b0["characters"] == broll_shot["characters"]
 
 
 def test_extensions_backwards_compatibility_with_metadata_store_without_exclusions(

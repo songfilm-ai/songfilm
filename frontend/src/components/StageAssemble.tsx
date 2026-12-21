@@ -1271,37 +1271,63 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              disabled={!allVideosApproved || isFinalRendering || startingFinal}
-              onClick={handleStartFinalRender}
-              className="px-5 py-2.5 rounded-xl bg-[#F26430] hover:bg-[#FF7847] text-[#141311] text-xs font-bold shadow-lg shadow-[#F26430]/20 flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
-            >
-              {isFinalRendering || startingFinal ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  Making the final video…
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-4 h-4" />
-                  {finalRender?.status === "completed"
-                    ? "Make the final video again"
-                    : "Make the final video"}
-                </>
-              )}
-            </button>
-            {isFinalRendering && (
-              <button
-                type="button"
-                disabled={cancellingFinal}
-                onClick={handleCancelFinalRender}
-                className="px-4 py-2.5 rounded-xl bg-[#26231F] hover:bg-[#332F29] border border-[#E5534B]/45 text-[#F6A6A1] text-xs font-semibold flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
-              >
-                {cancellingFinal ? "Canceling…" : "Cancel Final Render"}
-              </button>
-            )}
+          <div className="flex flex-col items-end gap-1.5 shrink-0">
+              {(() => {
+                const finalDisabledReason =
+                  isFinalRendering || startingFinal
+                    ? "Final 1080p render is already in progress."
+                    : shots.length === 0
+                      ? "Generate shots first to unlock the 1080p final render."
+                      : usesStillsOnly
+                        ? "Approve all storyboard pictures first to unlock the 1080p final render."
+                        : "Approve all video clips in Video Clips to unlock the 1080p final render.";
+                const finalDisabled = !allVideosApproved || isFinalRendering || startingFinal;
+                return (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={finalDisabled}
+                        title={finalDisabled ? finalDisabledReason : undefined}
+                        onClick={handleStartFinalRender}
+                        className="px-5 py-2.5 rounded-xl bg-[#F26430] hover:bg-[#FF7847] text-[#141311] text-xs font-bold shadow-lg shadow-[#F26430]/20 flex items-center gap-2 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {isFinalRendering || startingFinal ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            Making the final video…
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="w-4 h-4" />
+                            {finalRender?.status === "completed"
+                              ? "Make the final video again"
+                              : "Make the final video"}
+                          </>
+                        )}
+                      </button>
+                      {isFinalRendering && (
+                        <button
+                          type="button"
+                          disabled={cancellingFinal}
+                          onClick={handleCancelFinalRender}
+                          className="px-4 py-2.5 rounded-xl bg-[#26231F] hover:bg-[#332F29] border border-[#E5534B]/45 text-[#F6A6A1] text-xs font-semibold flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
+                        >
+                          {cancellingFinal ? "Canceling…" : "Cancel Final Render"}
+                        </button>
+                      )}
+                    </div>
+                    {finalDisabled && (
+                      <span
+                        data-testid="final-disabled-reason"
+                        className="text-[11px] text-[#A8A095]"
+                      >
+                        {finalDisabledReason}
+                      </span>
+                    )}
+                  </>
+                );
+              })()}
           </div>
         </div>
 

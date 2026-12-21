@@ -305,6 +305,7 @@ class UpdateTextInputsRequest(StrictSchema):
     video_style: VideoStyle | None = None
     vocals: Literal["auto", "solo", "multi"] | None = None
     max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    max_broll_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -316,7 +317,7 @@ class UpdateTextInputsRequest(StrictSchema):
     def _clean_exclusions(cls, value: Any) -> list[str] | None:
         return None if value is None else validate_exclusions_list(value)
 
-    @field_validator("max_lipsync_share", mode="before")
+    @field_validator("max_lipsync_share", "max_broll_share", mode="before")
     @classmethod
     def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_for_number(value, info)
@@ -335,6 +336,7 @@ class PatchInputsRequest(StrictSchema):
     video_style: VideoStyle | None = None
     vocals: Literal["auto", "solo", "multi"] | None = None
     max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    max_broll_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -346,7 +348,7 @@ class PatchInputsRequest(StrictSchema):
     def _clean_exclusions(cls, value: Any) -> list[str] | None:
         return None if value is None else validate_exclusions_list(value)
 
-    @field_validator("max_lipsync_share", mode="before")
+    @field_validator("max_lipsync_share", "max_broll_share", mode="before")
     @classmethod
     def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_for_number(value, info)
@@ -394,6 +396,7 @@ class PlanProjectRequest(StrictSchema):
     phase: PlanPhase = "full"
     mode: ProjectMode | None = None
     max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    max_broll_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     apply_tuning: bool = False
     auto_tune: bool | None = None
     video_style: VideoStyle | None = None
@@ -426,7 +429,9 @@ class PlanProjectRequest(StrictSchema):
     def _clean_exclusions(cls, value: Any) -> list[str] | None:
         return None if value is None else validate_exclusions_list(value)
 
-    @field_validator("max_lipsync_share", "broll_min_clip_seconds", mode="before")
+    @field_validator(
+        "max_lipsync_share", "max_broll_share", "broll_min_clip_seconds", mode="before"
+    )
     @classmethod
     def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_for_number(value, info)
@@ -970,11 +975,11 @@ class ShotDecisionRequest(StrictSchema):
     draft: bool = True
     rejection_reason: ShotRejectionReason | None = None
 
-    @field_validator("note")
+    @field_validator("note", "prompt_override")
     @classmethod
-    def _reject_nul_in_note(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("Review note must not contain NUL bytes.")
+    def _reject_nul_in_review_text(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("Review note and prompt override must not contain NUL bytes.")
         return value
 
     @model_validator(mode="after")
@@ -1063,9 +1068,10 @@ class BatchRegenerateShotsRequest(StrictSchema):
             validate_safe_id(key, "shot id")
             if "\x00" in raw_text:
                 raise ValueError(f"{info.field_name} values must not contain NUL bytes.")
-            if len(raw_text) > 1000:
+            max_chars = 4000 if info.field_name == "prompt_overrides_by_shot" else 2000
+            if len(raw_text) > max_chars:
                 raise ValueError(
-                    f"{info.field_name} entry for '{key}' must be at most 1000 characters."
+                    f"{info.field_name} entry for '{key}' must be at most {max_chars} characters."
                 )
             cleaned[key] = raw_text
         return cleaned
@@ -2236,6 +2242,7 @@ class ProjectDetail(BaseModel):
     final_render: FinalRenderJob | None = None
     autopilot: AutopilotJob | None = None
     max_lipsync_share: float | None = 0.45
+    max_broll_share: float | None = None
     video_style: VideoStyle = VideoStyle.LIPSYNC
     section_markers: list[SectionMarkerItem] = Field(default_factory=list)
     unmatched_section_markers: list[str] = Field(default_factory=list)
