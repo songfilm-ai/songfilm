@@ -1462,18 +1462,41 @@ class _ShotAwareProgressTrackingComfyProvider(_ProfileAwareProgressTrackingComfy
         shot_id: str,
         profile_id: str | None = None,
         vram_class: str = "",
+        asset_kind: str = "",
     ) -> Iterator[ComfyClient]:
         lease_fn = cast(Any, self._inner).lease_for_shot
+        lease_kwargs: dict[str, Any] = {
+            "shot_id": shot_id,
+            "profile_id": profile_id,
+            "vram_class": vram_class,
+        }
+        try:
+            lease_params = inspect.signature(lease_fn).parameters
+            if "asset_kind" in lease_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in lease_params.values()
+            ):
+                lease_kwargs["asset_kind"] = asset_kind
+        except (TypeError, ValueError):
+            pass
         with self._lease_with_tracking(
             project,
-            lambda: lease_fn(
-                project,
-                shot_id=shot_id,
-                profile_id=profile_id,
-                vram_class=vram_class,
-            ),
+            lambda: lease_fn(project, **lease_kwargs),
         ) as client:
             yield client
+
+    def shot_pool_limit(self, shot_id: str, asset_kind: str = "") -> tuple[str, int] | None:
+        limit_fn = getattr(self._inner, "shot_pool_limit", None)
+        if not callable(limit_fn):
+            return None
+        try:
+            limit_params = inspect.signature(limit_fn).parameters
+            if "asset_kind" in limit_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in limit_params.values()
+            ):
+                return cast(tuple[str, int] | None, limit_fn(shot_id, asset_kind=asset_kind))
+        except (TypeError, ValueError):
+            pass
+        return cast(tuple[str, int] | None, limit_fn(shot_id))
 
 
 def _wrap_progress_comfy_provider(
@@ -12555,6 +12578,44 @@ def _resolve_interactive_redo_attempts(project: Project, *, regenerate_now: bool
     return 2
 
 
+def _fast_reject_shot_in_manifest(
+    project: Project,
+    manifest: Manifest,
+    shot_id: str,
+    note: str,
+    target: AssetKind,
+    *,
+    attempts: int | None,
+) -> None:
+    """Apply ``review_policy.reject`` and preserve human-review prompt-outcome telemetry."""
+    from mvdirector.review import policy as review_policy
+
+    record: Any = None
+    append_fn: Any = None
+    try:
+        from mvdirector.planning.compiled import (
+            append_prompt_outcome,
+            build_human_review_outcome_record,
+        )
+
+        record = build_human_review_outcome_record(
+            manifest.shot(shot_id), target, decision="rejected", note=note
+        )
+        append_fn = append_prompt_outcome
+    except ImportError:
+        pass
+    review_policy.reject(
+        manifest,
+        shot_id,
+        note,
+        target,
+        project.config,
+        attempts=attempts,
+    )
+    if record is not None and callable(append_fn):
+        append_fn(project.root, record)
+
+
 def _apply_fast_shot_patch(
     project: Project,
     shot_updates: Mapping[str, Mapping[str, Any]],
@@ -12573,11 +12634,16 @@ def _apply_fast_shot_patch(
             if supports_return_manifest:
                 kwargs["return_manifest"] = False
             cast(Any, project.merge_shot_updates)(shot_updates, **kwargs)
-        with project.edit_manifest() as editable:
+        with project.acquire_run_lock(wait_seconds=10.0):
+            editable = project.load_manifest()
+            mutated = False
             for raw_stype in added_escalated:
                 stype = ShotType(raw_stype)
                 if stype not in editable.escalated_types:
                     editable.escalated_types.append(stype)
+                    mutated = True
+            if mutated:
+                project.save_manifest(editable)
         return
     merge_kwargs: dict[str, Any] = {"push_assets": False}
     if supports_return_manifest:
@@ -12671,16 +12737,15 @@ def review_project_still(
         )
         if use_fast_patch:
             from mvdirector.project import compute_shot_field_diff
-            from mvdirector.review import policy as review_policy
 
             before_dump = manifest.shot(shot_id).model_dump(mode="json")
             before_escalated = set(manifest.escalated_types)
-            review_policy.reject(
+            _fast_reject_shot_in_manifest(
+                project,
                 manifest,
                 shot_id,
                 note.strip() or "Regenerate still per reviewer request.",
                 AssetKind.STILL,
-                project.config,
                 attempts=interactive_attempts,
             )
             added_escalated = [
@@ -13735,16 +13800,15 @@ def review_project_video(
         )
         if use_fast_patch:
             from mvdirector.project import compute_shot_field_diff
-            from mvdirector.review import policy as review_policy
 
             before_dump = manifest.shot(shot_id).model_dump(mode="json")
             before_escalated = set(manifest.escalated_types)
-            review_policy.reject(
+            _fast_reject_shot_in_manifest(
+                project,
                 manifest,
                 shot_id,
                 note.strip() or "Regenerate video clip per reviewer request.",
                 AssetKind.VIDEO,
-                project.config,
                 attempts=interactive_attempts,
             )
             added_escalated = [
@@ -14103,6 +14167,7 @@ def _merge_project_approvals_or_save(
     project_id: str,
     *,
     stage: str | None = None,
+    prompts_approved: bool | None = None,
     video_prompts_approved: bool | None = None,
     still_updates: Mapping[str, str] | None = None,
     video_updates: Mapping[str, str] | None = None,
@@ -14117,6 +14182,8 @@ def _merge_project_approvals_or_save(
         extra: dict[str, Any] = {}
         if stage is not None:
             extra["stage"] = stage
+        if prompts_approved is not None:
+            extra["prompts_approved"] = prompts_approved
         if video_prompts_approved is not None:
             extra["video_prompts_approved"] = video_prompts_approved
         if last_events is not None:
@@ -14132,6 +14199,8 @@ def _merge_project_approvals_or_save(
     kwargs: dict[str, Any] = {}
     if stage is not None:
         kwargs["stage"] = stage
+    if prompts_approved is not None:
+        kwargs["prompts_approved"] = prompts_approved
     if video_prompts_approved is not None:
         kwargs["video_prompts_approved"] = video_prompts_approved
     if still_approvals_full is not None:
@@ -14197,7 +14266,6 @@ def regenerate_project_shots_batch(
             }
             if use_fast_patch:
                 from mvdirector.project import compute_shot_field_diff
-                from mvdirector.review import policy as review_policy
 
                 before_dumps = {
                     sid: manifest.shot(sid).model_dump(mode="json") for sid in deduped_ids
@@ -14209,12 +14277,12 @@ def regenerate_project_shots_batch(
                     target_shot = manifest.shot(sid)
                     newly_rej = False
                     if target_shot.still.status is not AssetStatus.PENDING:
-                        review_policy.reject(
+                        _fast_reject_shot_in_manifest(
+                            project,
                             manifest,
                             sid,
                             note_text or "Regenerate still per batch reviewer request.",
                             AssetKind.STILL,
-                            project.config,
                             attempts=interactive_attempts,
                         )
                         newly_rej = True
@@ -14328,7 +14396,6 @@ def regenerate_project_shots_batch(
             any_still_pending = False
             if use_fast_patch:
                 from mvdirector.project import compute_shot_field_diff
-                from mvdirector.review import policy as review_policy
 
                 before_dumps = {
                     sid: manifest.shot(sid).model_dump(mode="json") for sid in deduped_ids
@@ -14340,12 +14407,12 @@ def regenerate_project_shots_batch(
                     override_text = cleaned_overrides.get(sid, "")
                     newly_rej = False
                     if shot_obj.video.status is not AssetStatus.PENDING:
-                        review_policy.reject(
+                        _fast_reject_shot_in_manifest(
+                            project,
                             manifest,
                             sid,
                             note_text or "Regenerate video clip per batch reviewer request.",
                             AssetKind.VIDEO,
-                            project.config,
                             attempts=interactive_attempts,
                         )
                         newly_rej = True

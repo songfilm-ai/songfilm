@@ -1659,14 +1659,15 @@ def apply_shot_fix(
             service._merge_project_approvals_or_save(
                 project_id,
                 stage=next_stage,
+                prompts_approved=(
+                    prompts_approved if prompts_approved != meta["prompts_approved"] else None
+                ),
                 video_prompts_approved=video_prompts_approved,
                 still_updates=still_upd or None,
                 video_updates=video_upd or None,
                 still_approvals_full=still_approvals,
                 video_approvals_full=video_approvals,
             )
-            if prompts_approved != meta["prompts_approved"]:
-                service._save_project_meta(project_id, prompts_approved=prompts_approved)
             return service.build_project_detail(project_id)
 
     note = req.rationale.strip() or "Updated prompt via AI Co-Director."

@@ -151,3 +151,94 @@ def test_fast_patch_reject_persists_escalated_shot_types(
 
     if "add_escalated_types" in inspect.signature(Project.merge_shot_updates).parameters:
         assert seen_escalated == [[shot_type]]
+
+    # Fast-patch rejection must also preserve human-review prompt-outcome telemetry.
+    proj = service.open_project(pid)
+    outcomes_path = proj.root / "assets" / "prompt_outcomes.jsonl"
+    assert outcomes_path.is_file()
+    lines = [ln for ln in outcomes_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(f'"shot_id":"{shot_a}"' in ln and '"rejected"' in ln for ln in lines)
+
+
+def test_shot_aware_progress_wrapper_forwards_asset_kind_and_pool_limit() -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from mvdirector.config import ProjectConfig
+
+    lease_calls: list[tuple[str, str]] = []
+    limit_calls: list[tuple[str, str]] = []
+
+    class _InnerProvider:
+        @contextmanager
+        def lease(self, _project: Any) -> Any:
+            yield object()
+
+        @contextmanager
+        def lease_for_shot(
+            self,
+            _project: Any,
+            *,
+            shot_id: str,
+            profile_id: str | None = None,
+            vram_class: str = "",
+            asset_kind: str = "",
+        ) -> Any:
+            del profile_id, vram_class
+            lease_calls.append((shot_id, asset_kind))
+            yield object()
+
+        def shot_pool_limit(self, shot_id: str, asset_kind: str = "") -> tuple[str, int] | None:
+            limit_calls.append((shot_id, asset_kind))
+            return ("batch:0", 2)
+
+    wrapped = service._wrap_progress_comfy_provider("proj-1", _InnerProvider())  # type: ignore[arg-type]
+    assert isinstance(wrapped, service._ShotAwareProgressTrackingComfyProvider)
+    fake_proj = SimpleNamespace(config=ProjectConfig())
+    with wrapped.lease_for_shot(fake_proj, shot_id="s001", asset_kind="still"):  # type: ignore[arg-type]
+        pass
+    assert lease_calls == [("s001", "still")]
+    assert wrapped.shot_pool_limit("s001", asset_kind="video") == ("batch:0", 2)
+    assert limit_calls == [("s001", "video")]
+
+
+def test_merge_project_approvals_or_save_forwards_prompts_approved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    class _FakeMetaStore:
+        def merge_project_approvals(
+            self,
+            project_id: str,
+            *,
+            still_updates: Any = None,
+            video_updates: Any = None,
+            extra_fields: Any = None,
+            ctx: Any = None,
+        ) -> None:
+            captured.append(
+                {
+                    "project_id": project_id,
+                    "still_updates": still_updates,
+                    "video_updates": video_updates,
+                    "extra_fields": extra_fields,
+                    "ctx": ctx,
+                }
+            )
+
+    orig_ext = service.get_extensions()
+    monkeypatch.setattr(orig_ext, "metadata_store", _FakeMetaStore())
+    service._merge_project_approvals_or_save(
+        "proj-1",
+        stage="prompts_review",
+        prompts_approved=False,
+        video_prompts_approved=False,
+        still_updates={"s001": "pending"},
+    )
+    assert len(captured) == 1
+    assert captured[0]["extra_fields"] == {
+        "stage": "prompts_review",
+        "prompts_approved": False,
+        "video_prompts_approved": False,
+    }
