@@ -278,7 +278,7 @@ def test_oss_batch_regenerate_notes_and_overrides_validation(client: TestClient)
         json={
             "target": "still",
             "shot_ids": ["sh_01"],
-            "notes_by_shot": {"sh_01": "x" * 1001},
+            "notes_by_shot": {"sh_01": "x" * 2001},
         },
     )
     assert too_long_note.status_code == 422
@@ -288,7 +288,7 @@ def test_oss_batch_regenerate_notes_and_overrides_validation(client: TestClient)
         json={
             "target": "video",
             "shot_ids": ["sh_01"],
-            "prompt_overrides_by_shot": {"sh_01": "y" * 1001},
+            "prompt_overrides_by_shot": {"sh_01": "y" * 4001},
         },
     )
     assert too_long_override.status_code == 422
