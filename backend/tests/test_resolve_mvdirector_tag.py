@@ -303,28 +303,39 @@ def test_select_tag_commit_handles_lightweight_annotated_missing_and_invalid_tag
         resolver.select_tag_commit([("6" * 64, "refs/tags/latest")])
 
 
-def test_cli_default_track_follows_latest_tag(
+def test_cli_default_track_installs_newest_release_tag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    refs_file = tmp_path / "refs"
+    refs_file.write_bytes(_refs_body(*_RELEASE_REFS, _LATEST_SHA.encode() + b" refs/tags/latest\n"))
+
+    # SongFilm installs a tagged mvdirector release by default, even when `latest` exists.
+    assert resolver.main(["--from-info-refs", str(refs_file)]) == 0
+    assert capsys.readouterr().out.strip() == "v2.2.0"
+    args = ["--from-info-refs", str(refs_file), "--repo", _MVD, "--format", "pip-spec"]
+    assert resolver.main(args) == 0
+    assert capsys.readouterr().out.strip() == f"git+{_MVD}@v2.2.0"
+    # An empty --track (unset build arg) still means release.
+    assert resolver.main([*args, "--track", ""]) == 0
+    assert capsys.readouterr().out.strip() == f"git+{_MVD}@v2.2.0"
+    # An explicit override still wins.
+    assert resolver.main([*args, "--override", f"git+{_MVD}@v2.0.0"]) == 0
+    assert capsys.readouterr().out.strip() == f"git+{_MVD}@v2.0.0"
+
+
+def test_cli_latest_track_follows_latest_tag(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     refs_file = tmp_path / "refs"
     refs_file.write_bytes(_refs_body(*_RELEASE_REFS, _LATEST_SHA.encode() + b" refs/tags/latest\n"))
 
     # Tag format prints the tag name for `git clone --branch latest`.
-    assert resolver.main(["--from-info-refs", str(refs_file)]) == 0
+    assert resolver.main(["--from-info-refs", str(refs_file), "--track", "latest"]) == 0
     assert capsys.readouterr().out.strip() == "latest"
     # pip-spec pins the immutable commit SHA so Docker caches bust when `latest` moves.
     args = ["--from-info-refs", str(refs_file), "--repo", _MVD, "--format", "pip-spec"]
-    assert resolver.main(args) == 0
+    assert resolver.main([*args, "--track", "latest"]) == 0
     assert capsys.readouterr().out.strip() == f"git+{_MVD}@{_LATEST_SHA}"
-    # An empty --track (unset build arg) still means latest.
-    assert resolver.main([*args, "--track", ""]) == 0
-    assert capsys.readouterr().out.strip() == f"git+{_MVD}@{_LATEST_SHA}"
-    # Release mode opts back into the newest stable 2.x tag.
-    assert resolver.main([*args, "--track", "release"]) == 0
-    assert capsys.readouterr().out.strip() == f"git+{_MVD}@v2.2.0"
-    # An explicit override still wins.
-    assert resolver.main([*args, "--override", f"git+{_MVD}@v2.0.0"]) == 0
-    assert capsys.readouterr().out.strip() == f"git+{_MVD}@v2.0.0"
 
 
 def test_cli_latest_track_falls_back_to_release_tag_with_warning(
@@ -333,7 +344,7 @@ def test_cli_latest_track_falls_back_to_release_tag_with_warning(
     refs_file = tmp_path / "refs"
     refs_file.write_bytes(_refs_body(*_RELEASE_REFS))
 
-    assert resolver.main(["--from-info-refs", str(refs_file)]) == 0
+    assert resolver.main(["--from-info-refs", str(refs_file), "--track", "latest"]) == 0
     captured = capsys.readouterr()
     assert captured.out.strip() == "v2.2.0"
     assert "no 'latest' tag found" in captured.err
@@ -358,7 +369,7 @@ def test_cli_latest_track_rejects_sha256_latest_tag(
     refs_file = tmp_path / "refs"
     refs_file.write_bytes(_refs_body(*_RELEASE_REFS, b"6" * 64 + b" refs/tags/latest\n"))
 
-    assert resolver.main(["--from-info-refs", str(refs_file)]) == 1
+    assert resolver.main(["--from-info-refs", str(refs_file), "--track", "latest"]) == 1
     assert "SHA-1" in capsys.readouterr().err
 
 

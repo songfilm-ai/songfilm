@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-21
+
+Minor release: latency redesign companion changes (#82) with the workflow/UX (#86) and `@Character` binding (#87) batches. It requires **`mvdirector>=2.5.0,<3.0`** and runs on mvdirector `v2.5.0`. Existing projects and the SQLite schema load unchanged; new request fields are optional.
+
+### Added
+
+- **Shot-scoped fast patch:** shot edits, rejections and approvals go through `Project.merge_shot_updates()` when mvdirector exposes it, persisting and uploading only the touched shot. Approvals use an atomic `merge_project_approvals` when the metadata store offers one.
+- **Multi-pool forwarding:** the progress-reporting ComfyUI wrapper forwards `ShotAwareComfyProvider.lease_for_shot` / `shot_pool_limit`, so hosts can route shots to several pools in one generation pass.
+- **`max_broll_share`** on the project input endpoints (validated `0.0`–`1.0` or `null`) and in the Drop Start view, to keep performers on screen.
+- **`@Character` mentions** in prompt edits, review/repair notes, batch regenerate and Co-Director fixes bind that roster member to the shot, so compiled prompts carry their Visual Bible appearance, wardrobe and exact cast count.
+- Bulk **Set to Singing**, clickable Performance/Singing pills, and an inline reason when **Render Final 1080p** is disabled.
+
+### Changed
+
+- **mvdirector is installed from its newest stable release tag** in CI, the nightly job and the Docker image (`MVDIRECTOR_TRACK` now defaults to `release`). `MVDIRECTOR_TRACK=latest` still opts into mvdirector's CI-gated `latest` tag; only songfilm-enterprise tracks `latest` by default.
+- Toggling a shot between Performance and Singing keeps its still approvals; only switching between b-roll and a singer shot resets them. Tagging a performer on a Mood (b-roll) shot switches it to Performance or Singing unless you opt out.
+- `BatchRegenerateShotsRequest` note and override limits match single-shot review (2000 and 4000 characters).
+- Prompt previews show the same `Picture 1..N` reference order, close-up face panel and set-plate slot the runner uses.
+
+### Fixed
+
+- Fast-path shot rejection validation errors return HTTP 400 like the regular reject path.
+- A failed or zero-attempt repair rolls back `@Character` mention changes, and plain prompt overrides keep existing mention bindings.
+
 ## [2.4.0] - 2026-12-21
 
 Minor release: Set A follow-up fixes (#85). Lyric edits no longer leave a stale analysis behind, project file handling refuses symlinked or non-regular paths, and hosts can register extra Co-Director controls. It requires **`mvdirector>=2.4.0,<3.0`** and runs on mvdirector `v2.4.1`. No REST API or on-disk layout changes.

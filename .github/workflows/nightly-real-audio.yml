@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Clone mvdirector (CI-gated latest tag) and weaveshift (shallow)
+      - name: Clone mvdirector (newest release tag) and weaveshift (shallow)
         run: |
           MVDIRECTOR_TAG="$(python3 scripts/resolve_mvdirector_tag.py)"
           echo "Resolved mvdirector tag: ${MVDIRECTOR_TAG}"
