@@ -242,3 +242,251 @@ def test_merge_project_approvals_or_save_forwards_prompts_approved(
         "prompts_approved": False,
         "video_prompts_approved": False,
     }
+
+
+def test_shot_only_progress_wrapper_does_not_claim_lease_for_profile() -> None:
+    """A shot-only provider must not inherit lease_for_profile when inner does not implement it."""
+    from contextlib import contextmanager
+
+    class _ShotOnlyProvider:
+        @contextmanager
+        def lease(self, _project: Any) -> Any:
+            yield object()
+
+        @contextmanager
+        def lease_for_shot(self, _project: Any, *, shot_id: str, **_kwargs: Any) -> Any:
+            del shot_id
+            yield object()
+
+    class _ShotAndProfileProvider(_ShotOnlyProvider):
+        @contextmanager
+        def lease_for_profile(self, _project: Any, *, profile_id: str, vram_class: str) -> Any:
+            del profile_id, vram_class
+            yield object()
+
+    wrapped_shot_only = service._wrap_progress_comfy_provider("p1", _ShotOnlyProvider())  # type: ignore[arg-type]
+    assert callable(getattr(wrapped_shot_only, "lease_for_shot", None))
+    assert not hasattr(wrapped_shot_only, "lease_for_profile")
+
+    wrapped_both = service._wrap_progress_comfy_provider("p1", _ShotAndProfileProvider())  # type: ignore[arg-type]
+    assert callable(getattr(wrapped_both, "lease_for_shot", None))
+    assert callable(getattr(wrapped_both, "lease_for_profile", None))
+
+
+def test_regenerate_video_batch_preserves_concurrent_still_approval_on_target_shot(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Video-only batch regen must never revert a concurrent still approval on the target shot."""
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": "Video Batch Still Approval Preservation",
+            "music_style": "Instrumental synth",
+            "director_guidance": "Abstract monochrome prisms",
+            "demo_mode": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    pid = str(created.json()["id"])
+
+    assert (
+        client.post(
+            f"/api/projects/{pid}/prepare",
+            files={"file": ("track.wav", _wav_bytes(6.0), "audio/wav")},
+        ).status_code
+        == 200
+    )
+    planned = client.post(f"/api/projects/{pid}/plan", json={})
+    assert planned.status_code == 200, planned.text
+    shots = [str(s["id"]) for s in planned.json()["manifest"]["shots"]]
+    shot_a = shots[0]
+
+    assert client.post(f"/api/projects/{pid}/prompts/approve").status_code == 200
+    assert (
+        client.post(f"/api/projects/{pid}/stills/generate", json={"draft": True}).status_code == 200
+    )
+    assert client.post(f"/api/projects/{pid}/stills/approve-all").status_code == 200
+    assert client.post(f"/api/projects/{pid}/video-prompts/approve").status_code == 200
+    assert (
+        client.post(f"/api/projects/{pid}/videos/generate", json={"draft": True}).status_code == 200
+    )
+
+    # Set shot_a's still_approvals to pending, then approve it concurrently mid-video-regen.
+    row0 = get_project_row(pid)
+    still_map = dict(row0["still_approvals"])
+    still_map[shot_a] = "pending"
+    _save_project_meta(pid, still_approvals=still_map)
+
+    orig_generate = service.mvd_api.generate
+
+    def _generate_with_concurrent_still_approve(*args: Any, **kwargs: Any) -> Any:
+        cur = get_project_row(pid)
+        upd = dict(cur["still_approvals"])
+        upd[shot_a] = "approved"
+        _save_project_meta(pid, still_approvals=upd)
+        return orig_generate(*args, **kwargs)
+
+    monkeypatch.setattr(service.mvd_api, "generate", _generate_with_concurrent_still_approve)
+    res = client.post(
+        f"/api/projects/{pid}/shots/regenerate",
+        json={"target": "video", "shot_ids": [shot_a]},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["video_approvals"][shot_a] == "pending"
+    # Concurrent still approval on shot_a MUST NOT be reverted back to stale "pending"!
+    assert body["still_approvals"][shot_a] == "approved"
+
+
+def test_push_cancelled_shot_storage_uses_targeted_push_paths_only(tmp_path: Any) -> None:
+    """Cancel storage sync must push only target shot attempts when push_paths is available."""
+    from mvdirector import api as mvd_api
+    from mvdirector.models import (
+        AssetState,
+        AssetStatus,
+        Attempt,
+        AudioSlice,
+        Manifest,
+        RetryStrategy,
+        Shot,
+        ShotType,
+    )
+    from mvdirector.project import Project
+
+    mvd_api.init_project(tmp_path)
+    proj = Project.open(tmp_path)
+    proj.save_manifest(
+        Manifest(
+            title="Cancel Push Test",
+            duration=8.0,
+            fps=24,
+            shots=[
+                Shot(
+                    id="s001",
+                    index=0,
+                    start=0.0,
+                    end=4.0,
+                    audio_slice=AudioSlice(
+                        path="assets/audio_slices/s001.wav",
+                        start=0.0,
+                        end=4.0,
+                        head_handle=0.0,
+                    ),
+                    num_frames=97,
+                    type=ShotType.PERFORMANCE,
+                    section="Verse",
+                    intensity=0.5,
+                    still=AssetState(
+                        status=AssetStatus.PASSED,
+                        selected_attempt=1,
+                        attempts=[
+                            Attempt(
+                                number=1,
+                                strategy=RetryStrategy.INITIAL,
+                                seed=1,
+                                prompt="p",
+                                path="assets/stills/s001_a01.png",
+                            )
+                        ],
+                    ),
+                )
+            ],
+        )
+    )
+
+    class _TargetedStorage:
+        def __init__(self) -> None:
+            self.targeted: list[list[str]] = []
+            self.full_pushes = 0
+
+        def pull(self) -> None:
+            return None
+
+        def push(self) -> None:
+            self.full_pushes += 1
+
+        def push_paths(self, paths: list[str]) -> bool:
+            self.targeted.append(list(paths))
+            return True
+
+    st = _TargetedStorage()
+    scoped = Project.open(tmp_path, storage=st)
+    service._push_cancelled_shot_storage(scoped, "s001")
+    assert st.targeted == [["assets/stills/s001_a01.png"]]
+    assert st.full_pushes == 0
+
+
+def test_scoped_generate_stills_does_not_reset_concurrent_attempt_on_untargeted_shot(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scoped generate_project_stills(shot_ids=[A]) must not reset shot B's concurrent approval."""
+    from mvdirector.models import Attempt, RetryStrategy
+
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": "Scoped Still Parallel Approval Test",
+            "music_style": "Ambient electronic",
+            "director_guidance": "Minimal monochrome architectural shadows",
+            "demo_mode": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    pid = str(created.json()["id"])
+
+    assert (
+        client.post(
+            f"/api/projects/{pid}/prepare",
+            files={"file": ("track.wav", _wav_bytes(6.0), "audio/wav")},
+        ).status_code
+        == 200
+    )
+    planned = client.post(f"/api/projects/{pid}/plan", json={})
+    assert planned.status_code == 200, planned.text
+    shots = [str(s["id"]) for s in planned.json()["manifest"]["shots"]]
+    assert len(shots) >= 2
+    shot_a, shot_b = shots[0], shots[1]
+
+    assert client.post(f"/api/projects/{pid}/prompts/approve").status_code == 200
+    # Generate shot_b first, leaving shot_a pending.
+    assert (
+        client.post(
+            f"/api/projects/{pid}/stills/generate",
+            json={"shot_ids": [shot_b], "draft": True},
+        ).status_code
+        == 200
+    )
+
+    orig_generate = service.mvd_api.generate
+
+    def _generate_a_while_b_updates_and_approves(project: Any, *args: Any, **kwargs: Any) -> Any:
+        # Simulate parallel Worker B adding a new attempt on shot_b and user approving shot_b!
+        with project.edit_manifest() as m:
+            sb = m.shot(shot_b)
+            sb.still.attempts.append(
+                Attempt(
+                    number=len(sb.still.attempts) + 1,
+                    strategy=RetryStrategy.NEW_SEED,
+                    seed=777,
+                    prompt="concurrent sibling attempt",
+                    path=f"assets/stills/{shot_b}_a99.png",
+                )
+            )
+        row = get_project_row(pid)
+        upd = dict(row["still_approvals"])
+        upd[shot_b] = "approved"
+        _save_project_meta(pid, still_approvals=upd)
+        return orig_generate(project, *args, **kwargs)
+
+    monkeypatch.setattr(service.mvd_api, "generate", _generate_a_while_b_updates_and_approves)
+    res = client.post(
+        f"/api/projects/{pid}/stills/generate",
+        json={"shot_ids": [shot_a], "draft": True},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["still_approvals"][shot_a] == "pending"
+    # Untargeted shot_b's approval MUST survive even though shot_b gained a new attempt mid-run!
+    assert body["still_approvals"][shot_b] == "approved"

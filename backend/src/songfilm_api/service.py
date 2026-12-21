@@ -1451,8 +1451,8 @@ class _ProfileAwareProgressTrackingComfyProvider(_ProgressTrackingComfyProvider)
             yield client
 
 
-class _ShotAwareProgressTrackingComfyProvider(_ProfileAwareProgressTrackingComfyProvider):
-    """Shot-aware wrapper forwarding ``lease_for_shot`` (and ``lease_for_profile``) cleanly."""
+class _ShotAwareProgressTrackingComfyProvider(_ProgressTrackingComfyProvider):
+    """Shot-aware wrapper forwarding ``lease_for_shot`` without claiming ``lease_for_profile``."""
 
     @contextmanager
     def lease_for_shot(
@@ -1499,6 +1499,13 @@ class _ShotAwareProgressTrackingComfyProvider(_ProfileAwareProgressTrackingComfy
         return cast(tuple[str, int] | None, limit_fn(shot_id))
 
 
+class _ShotAndProfileAwareProgressTrackingComfyProvider(
+    _ShotAwareProgressTrackingComfyProvider,
+    _ProfileAwareProgressTrackingComfyProvider,
+):
+    """Wrapper for providers implementing both ``lease_for_shot`` and ``lease_for_profile``."""
+
+
 def _wrap_progress_comfy_provider(
     project_id: str,
     inner: ComfyEndpointProvider,
@@ -1513,11 +1520,17 @@ def _wrap_progress_comfy_provider(
         and (ctx is None or inner._ctx == ctx)
     ):
         return inner
-    if callable(getattr(inner, "lease_for_shot", None)):
+    has_shot = callable(getattr(inner, "lease_for_shot", None))
+    has_profile = callable(getattr(inner, "lease_for_profile", None))
+    if has_shot and has_profile:
+        return _ShotAndProfileAwareProgressTrackingComfyProvider(
+            project_id, inner, evict_on_exit=evict_on_exit, ctx=ctx
+        )
+    if has_shot:
         return _ShotAwareProgressTrackingComfyProvider(
             project_id, inner, evict_on_exit=evict_on_exit, ctx=ctx
         )
-    if callable(getattr(inner, "lease_for_profile", None)):
+    if has_profile:
         return _ProfileAwareProgressTrackingComfyProvider(
             project_id, inner, evict_on_exit=evict_on_exit, ctx=ctx
         )
@@ -12531,19 +12544,30 @@ def generate_project_stills(
                     fresh_meta = get_project_row(project_id)
                     partial_still_approvals = dict(fresh_meta["still_approvals"])
                     partial_video_approvals = dict(fresh_meta["video_approvals"])
+                    partial_still_updates: dict[str, str] = {}
+                    partial_video_updates: dict[str, str] = {}
+                    claimed_still_set = (
+                        set(claimed_still_ids) if claimed_still_ids is not None else None
+                    )
                     for shot in partial_manifest.shots:
+                        if claimed_still_set is not None and shot.id not in claimed_still_set:
+                            continue
                         regenerated = len(shot.still.attempts) > before_still_attempts.get(
                             shot.id, 0
                         )
                         if regenerated or shot.id not in partial_still_approvals:
                             partial_still_approvals[shot.id] = "pending"
                             partial_video_approvals[shot.id] = "pending"
-                    _save_project_meta(
+                            partial_still_updates[shot.id] = "pending"
+                            partial_video_updates[shot.id] = "pending"
+                    _merge_project_approvals_or_save(
                         project_id,
                         stage="stills_review",
                         video_prompts_approved=False,
-                        still_approvals=partial_still_approvals,
-                        video_approvals=partial_video_approvals,
+                        still_updates=partial_still_updates or None,
+                        video_updates=partial_video_updates or None,
+                        still_approvals_full=partial_still_approvals,
+                        video_approvals_full=partial_video_approvals,
                         last_events=events[-100:],
                     )
                 raise
@@ -12552,21 +12576,56 @@ def generate_project_stills(
         fresh_meta = get_project_row(project_id)
         still_approvals = dict(fresh_meta["still_approvals"])
         video_approvals = dict(fresh_meta["video_approvals"])
+        still_updates: dict[str, str] = {}
+        video_updates: dict[str, str] = {}
+        claimed_still_set = set(claimed_still_ids) if claimed_still_ids is not None else None
         for shot in result.manifest.shots:
+            if claimed_still_set is not None and shot.id not in claimed_still_set:
+                continue
             regenerated = len(shot.still.attempts) > before_still_attempts.get(shot.id, 0)
             if regenerated or shot.id not in still_approvals:
                 still_approvals[shot.id] = "pending"
                 video_approvals[shot.id] = "pending"
+                still_updates[shot.id] = "pending"
+                video_updates[shot.id] = "pending"
 
-        _save_project_meta(
+        _merge_project_approvals_or_save(
             project_id,
             stage="stills_review",
             video_prompts_approved=False,
-            still_approvals=still_approvals,
-            video_approvals=video_approvals,
+            still_updates=still_updates or None,
+            video_updates=video_updates or None,
+            still_approvals_full=still_approvals,
+            video_approvals_full=video_approvals,
             last_events=events[-100:],
         )
     return build_project_detail(project_id)
+
+
+def _push_cancelled_shot_storage(scoped: Project, shot_id: str) -> None:
+    """Push only ``shot_id``'s recorded asset paths when targeted push is supported."""
+    push_paths_fn = getattr(scoped.storage, "push_paths", None)
+    if callable(push_paths_fn):
+        try:
+            shot_obj = scoped.load_manifest().shot(shot_id)
+        except Exception:  # noqa: BLE001
+            return
+        rel_paths: list[str] = []
+        seen: set[str] = set()
+        for asset in (shot_obj.still, shot_obj.video):
+            for att in asset.attempts:
+                if att.path and att.path not in seen:
+                    seen.add(att.path)
+                    rel_paths.append(att.path)
+            if asset.upscaled_path and asset.upscaled_path not in seen:
+                seen.add(asset.upscaled_path)
+                rel_paths.append(asset.upscaled_path)
+        if rel_paths:
+            pushed = push_paths_fn(rel_paths)
+            if pushed is False:
+                scoped.storage.push()
+        return
+    scoped.storage.push()
 
 
 def _resolve_interactive_redo_attempts(project: Project, *, regenerate_now: bool) -> int | None:
@@ -12717,12 +12776,14 @@ def review_project_still(
                 if all_stills_approved and meta["stage"] == "stills_review"
                 else meta["stage"]
             )
-            _save_project_meta(
+            _merge_project_approvals_or_save(
                 project_id,
                 stage=next_stage,
                 video_prompts_approved=video_prompts_approved,
-                still_approvals=still_approvals,
-                video_approvals=video_approvals,
+                still_updates={shot_id: "approved"},
+                video_updates={shot_id: "approved"} if stills_only else None,
+                still_approvals_full=still_approvals,
+                video_approvals_full=video_approvals,
                 last_events=events,
             )
             return build_project_detail(project_id)
@@ -12878,22 +12939,26 @@ def review_project_still(
                 )
                 mvd_api.generate(scoped, [AssetKind.STILL], **redo_still_kwargs)
         except ComfyCancelledError:
-            scoped.storage.push()
             with get_extensions().lock_provider.acquire(project_id, ctx):
                 partial_shot = scoped.load_manifest().shot(shot_id)
                 fresh_meta = get_project_row(project_id)
                 cancel_still = dict(fresh_meta["still_approvals"])
                 cancel_video = dict(fresh_meta["video_approvals"])
+                cancel_still_upd: dict[str, str] = {}
                 if len(partial_shot.still.attempts) > before_redo_attempts:
                     cancel_still[shot_id] = "pending"
-                _save_project_meta(
+                    cancel_still_upd[shot_id] = "pending"
+                _merge_project_approvals_or_save(
                     project_id,
                     stage=rejected_stage,
                     video_prompts_approved=False,
-                    still_approvals=cancel_still,
-                    video_approvals=cancel_video,
+                    still_updates=cancel_still_upd or None,
+                    video_updates=None,
+                    still_approvals_full=cancel_still,
+                    video_approvals_full=cancel_video,
                     last_events=new_events[-100:] if new_events else events,
                 )
+            _push_cancelled_shot_storage(scoped, shot_id)
             raise
 
     with get_extensions().lock_provider.acquire(project_id, ctx):
@@ -13171,7 +13236,6 @@ def repair_project_still(
             try:
                 result = mvd_api.repair_still(scoped, shot_id, **repair_kwargs)
             except ComfyCancelledError:
-                scoped.storage.push()
                 with get_extensions().lock_provider.acquire(project_id, ctx):
                     partial_shot = scoped.load_manifest().shot(shot_id)
                     partial_repaired = len(partial_shot.still.attempts) > before_attempts
@@ -13188,14 +13252,17 @@ def repair_project_still(
                         cancel_video_prompts_approved = False
                         if cancel_stage in ("video_prompts_review", "videos_review", "assembled"):
                             cancel_stage = "stills_review"
-                    _save_project_meta(
+                    _merge_project_approvals_or_save(
                         project_id,
                         stage=cancel_stage,
                         video_prompts_approved=cancel_video_prompts_approved,
-                        still_approvals=cancel_still_approvals,
-                        video_approvals=cancel_video_approvals,
+                        still_updates={shot_id: "pending"} if partial_repaired else None,
+                        video_updates={shot_id: "pending"} if partial_repaired else None,
+                        still_approvals_full=cancel_still_approvals,
+                        video_approvals_full=cancel_video_approvals,
                         last_events=events[-100:] if events else fresh_meta["last_events"],
                     )
+                _push_cancelled_shot_storage(scoped, shot_id)
                 raise
 
     repaired_shot = result.manifest.shot(shot_id)
@@ -13704,16 +13771,24 @@ def generate_project_videos(
                     partial_manifest = project.load_manifest()
                     fresh_meta = get_project_row(project_id)
                     partial_video_approvals = dict(fresh_meta["video_approvals"])
+                    partial_video_updates: dict[str, str] = {}
+                    claimed_video_set = (
+                        set(claimed_video_ids) if claimed_video_ids is not None else None
+                    )
                     for shot in partial_manifest.shots:
+                        if claimed_video_set is not None and shot.id not in claimed_video_set:
+                            continue
                         regenerated = len(shot.video.attempts) > before_video_attempts.get(
                             shot.id, 0
                         )
                         if regenerated or shot.id not in partial_video_approvals:
                             partial_video_approvals[shot.id] = "pending"
-                    _save_project_meta(
+                            partial_video_updates[shot.id] = "pending"
+                    _merge_project_approvals_or_save(
                         project_id,
                         stage="videos_review",
-                        video_approvals=partial_video_approvals,
+                        video_updates=partial_video_updates or None,
+                        video_approvals_full=partial_video_approvals,
                         last_events=events[-100:],
                     )
                 raise
@@ -13721,15 +13796,21 @@ def generate_project_videos(
     with get_extensions().lock_provider.acquire(project_id, ctx):
         fresh_meta = get_project_row(project_id)
         video_approvals = dict(fresh_meta["video_approvals"])
+        video_updates: dict[str, str] = {}
+        claimed_video_set = set(claimed_video_ids) if claimed_video_ids is not None else None
         for shot in result.manifest.shots:
+            if claimed_video_set is not None and shot.id not in claimed_video_set:
+                continue
             regenerated = len(shot.video.attempts) > before_video_attempts.get(shot.id, 0)
             if regenerated or shot.id not in video_approvals:
                 video_approvals[shot.id] = "pending"
+                video_updates[shot.id] = "pending"
 
-        _save_project_meta(
+        _merge_project_approvals_or_save(
             project_id,
             stage="videos_review",
-            video_approvals=video_approvals,
+            video_updates=video_updates or None,
+            video_approvals_full=video_approvals,
             last_events=events[-100:],
         )
     draft_detail = (
@@ -13782,10 +13863,11 @@ def review_project_video(
                 )
             mvd_api.approve(project, [shot_id])
             video_approvals[shot_id] = "approved"
-            _save_project_meta(
+            _merge_project_approvals_or_save(
                 project_id,
                 stage=meta["stage"],
-                video_approvals=video_approvals,
+                video_updates={shot_id: "approved"},
+                video_approvals_full=video_approvals,
                 last_events=events,
             )
             return build_project_detail(project_id)
@@ -13956,16 +14038,19 @@ def review_project_video(
                 )
                 mvd_api.generate(scoped, regen_assets, **redo_video_kwargs)
         except ComfyCancelledError:
-            scoped.storage.push()
             with get_extensions().lock_provider.acquire(project_id, ctx):
                 partial_shot = scoped.load_manifest().shot(shot_id)
                 fresh_meta = get_project_row(project_id)
                 cancel_still = dict(fresh_meta["still_approvals"])
                 cancel_video = dict(fresh_meta["video_approvals"])
+                cancel_still_upd: dict[str, str] = {}
+                cancel_video_upd: dict[str, str] = {}
                 if len(partial_shot.still.attempts) > before_redo_still_attempts:
                     cancel_still[shot_id] = "pending"
+                    cancel_still_upd[shot_id] = "pending"
                 if len(partial_shot.video.attempts) > before_redo_video_attempts:
                     cancel_video[shot_id] = "pending"
+                    cancel_video_upd[shot_id] = "pending"
                 cancel_stage = (
                     "stills_review"
                     if still_reset and partial_shot.still.status is not AssetStatus.PASSED
@@ -13975,14 +14060,17 @@ def review_project_video(
                         else fresh_meta["stage"]
                     )
                 )
-                _save_project_meta(
+                _merge_project_approvals_or_save(
                     project_id,
                     stage=cancel_stage,
                     video_prompts_approved=video_prompts_approved,
-                    still_approvals=cancel_still,
-                    video_approvals=cancel_video,
+                    still_updates=cancel_still_upd or None,
+                    video_updates=cancel_video_upd or None,
+                    still_approvals_full=cancel_still,
+                    video_approvals_full=cancel_video,
                     last_events=new_events[-100:] if new_events else events,
                 )
+            _push_cancelled_shot_storage(scoped, shot_id)
             raise
 
     with get_extensions().lock_provider.acquire(project_id, ctx):
@@ -14724,9 +14812,9 @@ def regenerate_project_shots_batch(
                     cancel_v_still_upd: dict[str, str] = {}
                     cancel_v_video_upd: dict[str, str] = {}
                     for sid in deduped_ids:
-                        if sid in still_approvals:
-                            merged_still_approvals[sid] = still_approvals[sid]
-                            cancel_v_still_upd[sid] = still_approvals[sid]
+                        if sid in still_approval_updates:
+                            merged_still_approvals[sid] = still_approval_updates[sid]
+                            cancel_v_still_upd[sid] = still_approval_updates[sid]
                         if (
                             len(partial_manifest.shot(sid).video.attempts)
                             > before_video_attempts[sid]
@@ -14751,9 +14839,9 @@ def regenerate_project_shots_batch(
         done_v_still_upd: dict[str, str] = {}
         done_v_video_upd: dict[str, str] = {}
         for sid in deduped_ids:
-            if sid in still_approvals:
-                merged_still_approvals[sid] = still_approvals[sid]
-                done_v_still_upd[sid] = still_approvals[sid]
+            if sid in still_approval_updates:
+                merged_still_approvals[sid] = still_approval_updates[sid]
+                done_v_still_upd[sid] = still_approval_updates[sid]
             merged_video_approvals[sid] = "pending"
             done_v_video_upd[sid] = "pending"
         _merge_project_approvals_or_save(
