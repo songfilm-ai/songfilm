@@ -305,6 +305,7 @@ class UpdateTextInputsRequest(StrictSchema):
     video_style: VideoStyle | None = None
     vocals: Literal["auto", "solo", "multi"] | None = None
     max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    max_broll_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -316,7 +317,7 @@ class UpdateTextInputsRequest(StrictSchema):
     def _clean_exclusions(cls, value: Any) -> list[str] | None:
         return None if value is None else validate_exclusions_list(value)
 
-    @field_validator("max_lipsync_share", mode="before")
+    @field_validator("max_lipsync_share", "max_broll_share", mode="before")
     @classmethod
     def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_for_number(value, info)
@@ -335,6 +336,7 @@ class PatchInputsRequest(StrictSchema):
     video_style: VideoStyle | None = None
     vocals: Literal["auto", "solo", "multi"] | None = None
     max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    max_broll_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -346,7 +348,7 @@ class PatchInputsRequest(StrictSchema):
     def _clean_exclusions(cls, value: Any) -> list[str] | None:
         return None if value is None else validate_exclusions_list(value)
 
-    @field_validator("max_lipsync_share", mode="before")
+    @field_validator("max_lipsync_share", "max_broll_share", mode="before")
     @classmethod
     def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_for_number(value, info)
@@ -394,6 +396,7 @@ class PlanProjectRequest(StrictSchema):
     phase: PlanPhase = "full"
     mode: ProjectMode | None = None
     max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    max_broll_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     apply_tuning: bool = False
     auto_tune: bool | None = None
     video_style: VideoStyle | None = None
@@ -426,7 +429,9 @@ class PlanProjectRequest(StrictSchema):
     def _clean_exclusions(cls, value: Any) -> list[str] | None:
         return None if value is None else validate_exclusions_list(value)
 
-    @field_validator("max_lipsync_share", "broll_min_clip_seconds", mode="before")
+    @field_validator(
+        "max_lipsync_share", "max_broll_share", "broll_min_clip_seconds", mode="before"
+    )
     @classmethod
     def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_for_number(value, info)
@@ -2236,6 +2241,7 @@ class ProjectDetail(BaseModel):
     final_render: FinalRenderJob | None = None
     autopilot: AutopilotJob | None = None
     max_lipsync_share: float | None = 0.45
+    max_broll_share: float | None = None
     video_style: VideoStyle = VideoStyle.LIPSYNC
     section_markers: list[SectionMarkerItem] = Field(default_factory=list)
     unmatched_section_markers: list[str] = Field(default_factory=list)

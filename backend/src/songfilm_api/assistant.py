@@ -1672,15 +1672,22 @@ def apply_shot_fix(
             if spec_updates:
                 update_shot_spec(shot, **spec_updates)
             if req.shot_type is not None and req.shot_type != shot.type:
+                old_shows_singer = shot.type.shows_singer
                 shot.type = req.shot_type
                 if req.shot_type is ShotType.BROLL:
                     shot.wardrobe = None
-                service._prune_retry_override(
-                    shot.still, clear_framing=True, clear_face_visibility=True
-                )
+                    shot.lock_mouth = False
+                elif req.shot_type is ShotType.LIPSYNC:
+                    shot.lock_mouth = False
+                if shot.spec is not None and shot.spec.mouth_state is not None:
+                    shot.spec = shot.spec.model_copy(update={"mouth_state": None})
                 service._prune_retry_override(shot.video, clear_camera_move=True)
-                s_changed = True
                 v_changed = True
+                if old_shows_singer != req.shot_type.shows_singer:
+                    service._prune_retry_override(
+                        shot.still, clear_framing=True, clear_face_visibility=True
+                    )
+                    s_changed = True
             if req.setting is not None and req.setting.strip():
                 cleaned_setting = req.setting.strip()
                 if cleaned_setting != shot.setting:

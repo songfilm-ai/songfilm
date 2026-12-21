@@ -379,6 +379,7 @@ export const api = {
       video_style?: VideoStyle;
       vocals?: "auto" | "solo" | "multi";
       max_lipsync_share?: number | null;
+      max_broll_share?: number | null;
     }
   ): Promise<ProjectDetail> {
     return request<ProjectDetail>(`/api/projects/${encodeURIComponent(projectId)}/inputs/text`, {
@@ -402,6 +403,7 @@ export const api = {
       video_style?: VideoStyle;
       vocals?: "auto" | "solo" | "multi";
       max_lipsync_share?: number | null;
+      max_broll_share?: number | null;
     }
   ): Promise<ProjectDetail> {
     return request<ProjectDetail>(`/api/projects/${encodeURIComponent(projectId)}/inputs`, {
@@ -567,6 +569,7 @@ export const api = {
       phrase_dp_slicing?: boolean;
       prefer_vocal_onset?: boolean;
       broll_min_clip_seconds?: number | null;
+      max_broll_share?: number | null;
       audio_listen?: AudioListenMode;
       exclusions?: string[];
     }
@@ -574,6 +577,7 @@ export const api = {
     const body: {
       force: boolean;
       max_lipsync_share?: number | null;
+      max_broll_share?: number | null;
       mode?: ProjectMode;
       apply_tuning?: boolean;
       auto_tune?: boolean;
@@ -587,6 +591,9 @@ export const api = {
     } = { force };
     if (maxLipsyncShare !== undefined) {
       body.max_lipsync_share = maxLipsyncShare;
+    }
+    if (options?.max_broll_share !== undefined) {
+      body.max_broll_share = options.max_broll_share;
     }
     if (options?.mode !== undefined) {
       body.mode = options.mode;

@@ -4527,6 +4527,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
             AutopilotJob.model_validate(meta["autopilot"]) if meta.get("autopilot") else None
         ),
         max_lipsync_share=project.config.planning.max_lipsync_share,
+        max_broll_share=getattr(project.config.planning, "max_broll_share", None),
         video_style=project.config.planning.video_style,
         section_markers=section_marker_items,
         unmatched_section_markers=unmatched_section_markers,
@@ -4951,6 +4952,8 @@ def upload_project_inputs(
     vocals_mode: Literal["auto", "solo", "multi"] | None = None,
     max_lipsync_share: float | None = None,
     update_max_lipsync_share: bool = False,
+    max_broll_share: float | None = None,
+    update_max_broll_share: bool = False,
 ) -> ProjectDetail:
     # Validate lyrics first so an oversized lyrics payload cannot leave audio half-applied.
     final_lyrics: str | None = lyrics_text
@@ -5010,6 +5013,14 @@ def upload_project_inputs(
         update_max_lipsync_share or max_lipsync_share is not None
     ) and project.config.planning.max_lipsync_share != max_lipsync_share:
         project.config.planning.max_lipsync_share = max_lipsync_share
+        config_dirty = True
+
+    if (
+        (update_max_broll_share or max_broll_share is not None)
+        and hasattr(project.config.planning, "max_broll_share")
+        and project.config.planning.max_broll_share != max_broll_share
+    ):
+        project.config.planning.max_broll_share = max_broll_share
         config_dirty = True
 
     visual_source_before = project.config.mix.visual_source
@@ -7900,6 +7911,8 @@ def analyze_and_plan_prompts(
     phase: PlanPhase = "full",
     max_lipsync_share: float | None = None,
     update_max_lipsync_share: bool = False,
+    max_broll_share: float | None = None,
+    update_max_broll_share: bool = False,
     mode: ProjectMode | None = None,
     apply_tuning: bool = False,
     auto_tune: bool | None = None,
@@ -7924,6 +7937,8 @@ def analyze_and_plan_prompts(
             phase=phase,
             max_lipsync_share=max_lipsync_share,
             update_max_lipsync_share=update_max_lipsync_share,
+            max_broll_share=max_broll_share,
+            update_max_broll_share=update_max_broll_share,
             mode=mode,
             apply_tuning=apply_tuning,
             auto_tune=auto_tune,
@@ -7963,6 +7978,8 @@ def _analyze_and_plan_prompts_locked(
     phase: PlanPhase = "full",
     max_lipsync_share: float | None = None,
     update_max_lipsync_share: bool = False,
+    max_broll_share: float | None = None,
+    update_max_broll_share: bool = False,
     mode: ProjectMode | None = None,
     apply_tuning: bool = False,
     auto_tune: bool | None = None,
@@ -8038,6 +8055,13 @@ def _analyze_and_plan_prompts_locked(
         config_changed = True
     if update_max_lipsync_share and project.config.planning.max_lipsync_share != max_lipsync_share:
         project.config.planning.max_lipsync_share = max_lipsync_share
+        config_changed = True
+    if (
+        update_max_broll_share
+        and hasattr(project.config.planning, "max_broll_share")
+        and project.config.planning.max_broll_share != max_broll_share
+    ):
+        project.config.planning.max_broll_share = max_broll_share
         config_changed = True
 
     if (
@@ -9534,13 +9558,22 @@ def update_prompts(
             if item.type is not None:
                 validate_shot_type_for_style(item.type, project.config.planning.video_style)
             if item.type is not None and item.type != target.type:
+                old_shows_singer = target.type.shows_singer
                 target.type = item.type
                 if item.type is ShotType.BROLL:
                     target.wardrobe = None
-                _prune_retry_override(target.still, clear_framing=True, clear_face_visibility=True)
+                    target.lock_mouth = False
+                elif item.type is ShotType.LIPSYNC and item.lock_mouth is None:
+                    target.lock_mouth = False
+                if target.spec is not None and target.spec.mouth_state is not None:
+                    target.spec = target.spec.model_copy(update={"mouth_state": None})
                 _prune_retry_override(target.video, clear_camera_move=True)
-                still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
+                if old_shows_singer != item.type.shows_singer:
+                    _prune_retry_override(
+                        target.still, clear_framing=True, clear_face_visibility=True
+                    )
+                    still_dirty_shots.add(target.id)
             if item.framing is not None and (
                 item.framing != target.framing or item.framing != eff_framing
             ):

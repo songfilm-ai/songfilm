@@ -1057,6 +1057,7 @@ export interface ProjectDetail {
   final_render?: FinalRenderJob | null;
   autopilot?: AutopilotJob | null;
   max_lipsync_share?: number | null;
+  max_broll_share?: number | null;
   video_style?: VideoStyle;
   section_markers?: SectionMarkerItem[];
   unmatched_section_markers?: string[];
