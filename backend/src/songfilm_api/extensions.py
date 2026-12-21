@@ -19,6 +19,7 @@ import itertools
 import json
 import logging
 import math
+import mimetypes
 import os
 import re
 import shutil
@@ -27,7 +28,7 @@ import threading
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, BinaryIO, Literal, Protocol, runtime_checkable
 
@@ -35,7 +36,6 @@ import anyio
 import mvdirector.config as _mvdirector_config
 import yaml
 from fastapi import HTTPException, Request, Response, status
-from fastapi.responses import FileResponse
 from mvdirector.comfy.provider import ComfyEndpointProvider
 from mvdirector.comfy.router import ProfileFilterHook
 from mvdirector.config import CONFIG_FILENAME, ProjectConfig
@@ -654,14 +654,24 @@ def resolve_local_project_file(root: Path, project: Project, relative_path: str)
     """Validate and resolve a safe readable file inside ``inputs/``, ``assets/``, or ``output/``."""
     safe_rel = validate_servable_relative_path(relative_path)
     resolved_root = root.resolve()
+    # Walk every path segment without following symlinks so in-root directory symlinks
+    # (e.g. inputs -> ., output -> .) or file symlinks cannot bypass ALLOWED_SERVE_PREFIXES.
+    cur = resolved_root
+    for part in PurePosixPath(safe_rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access to this project file is not permitted.",
+            )
     target = project.path(safe_rel).resolve()
-    allowed_roots = tuple((resolved_root / prefix).resolve() for prefix in ALLOWED_SERVE_PREFIXES)
+    allowed_roots = tuple(resolved_root / prefix.rstrip("/") for prefix in ALLOWED_SERVE_PREFIXES)
     if not any(target.is_relative_to(allowed) for allowed in allowed_roots):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access to this project file is not permitted.",
         )
-    # Block symlinks resolving to hidden dotfiles (internal markers or temp .conv_*/.copy_* files).
+    # Block hidden dotfiles (internal markers or temp .conv_*/.copy_* files).
     rel_parts = target.relative_to(resolved_root).parts
     if any(part.startswith(".") for part in rel_parts):
         raise HTTPException(
@@ -898,7 +908,13 @@ class LocalWorkspaceProvider:
                 not_found_detail="No original audio to compare: the mix is not polished.",
             )
         resolved = resolve_local_project_file(root, project, relative_path)
-        return FileResponse(resolved, headers={"X-Content-Type-Options": "nosniff"})
+        guessed_type, _ = mimetypes.guess_type(str(resolved))
+        return _open_local_file_response(
+            resolved,
+            media_type=guessed_type or "application/octet-stream",
+            headers={"X-Content-Type-Options": "nosniff"},
+            not_found_detail=f"File not found: {relative_path}",
+        )
 
 
 class LocalLockProvider:

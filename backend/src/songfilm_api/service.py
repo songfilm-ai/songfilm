@@ -1264,6 +1264,10 @@ def _seed_studio_workflows(project_root: Path) -> None:
     if not shared_dir.is_dir() or shared_dir.is_symlink():
         return
     dst_dir = project_root / "workflows"
+    if dst_dir.is_symlink() or (dst_dir.exists() and not dst_dir.is_dir()):
+        raise ValueError(
+            "Project workflows path must be a regular directory inside the project workspace."
+        )
     dst_dir.mkdir(parents=True, exist_ok=True)
     for src in sorted(shared_dir.iterdir()):
         if src.is_symlink() or not src.is_file():
@@ -1271,8 +1275,10 @@ def _seed_studio_workflows(project_root: Path) -> None:
         if src.name.startswith("demo_") or not _SAFE_WORKFLOW_FILENAME_RE.match(src.name):
             continue
         dst = dst_dir / src.name
-        if dst.is_symlink():
-            continue
+        if dst.is_symlink() or dst.is_dir():
+            raise ValueError(
+                f"Project workflow '{src.name}' must be a regular file inside the workspace."
+            )
         if not dst.exists() or (
             _is_unmodified_mvdirector_template(dst) and dst.read_bytes() != src.read_bytes()
         ):
@@ -4405,35 +4411,40 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     youtube_chapters_text: str | None = None
     youtube_chapters_warnings: list[str] = []
 
-    if project.state.has_manifest():
+    if _has_safe_manifest(project):
         try:
-            _, manifest = mvd_api.load_status(project)
-            composed_prompts = _compose_prompts_for_manifest(
-                project, manifest, project_id=project_id
-            )
-            qc_markdown = mvd_api.qc_report(project, markdown=True, by_profile=True)
-            if manifest.mode is ProjectMode.MIX and manifest.chapters:
-                assembled_rel = meta.get("assembled_video_path") or ""
-                is_draft_cut = not assembled_rel or "_draft." in assembled_rel
-                cached_segments_count = mix_assemble.cached_segment_count(
-                    project, manifest, draft=is_draft_cut
+            manifest = _load_manifest_safe(project)
+            if manifest is not None:
+                composed_prompts = _compose_prompts_for_manifest(
+                    project, manifest, project_id=project_id
                 )
-                yt_text, yt_warns = format_youtube_chapters(manifest.chapters, manifest.duration)
-                youtube_chapters_text = yt_text
-                youtube_chapters_warnings = yt_warns
+                qc_markdown = mvd_api.qc_report(project, markdown=True, by_profile=True)
+                if manifest.mode is ProjectMode.MIX and manifest.chapters:
+                    assembled_rel = meta.get("assembled_video_path") or ""
+                    is_draft_cut = not assembled_rel or "_draft." in assembled_rel
+                    cached_segments_count = mix_assemble.cached_segment_count(
+                        project, manifest, draft=is_draft_cut
+                    )
+                    yt_text, yt_warns = format_youtube_chapters(
+                        manifest.chapters, manifest.duration
+                    )
+                    youtube_chapters_text = yt_text
+                    youtube_chapters_warnings = yt_warns
 
-                final_raw = meta.get("final_render")
-                candidate_outputs: list[str] = []
-                if isinstance(final_raw, dict) and isinstance(final_raw.get("output_path"), str):
-                    candidate_outputs.append(final_raw["output_path"])
-                if assembled_rel:
-                    candidate_outputs.append(assembled_rel)
-                for out_rel in candidate_outputs:
-                    with suppress(MVDError):
-                        sidecar = mix_assemble.chapters_sidecar_path(project.path(out_rel))
-                        if sidecar.is_file():
-                            chapters_sidecar_path = project.rel(sidecar)
-                            break
+                    final_raw = meta.get("final_render")
+                    candidate_outputs: list[str] = []
+                    if isinstance(final_raw, dict) and isinstance(
+                        final_raw.get("output_path"), str
+                    ):
+                        candidate_outputs.append(final_raw["output_path"])
+                    if assembled_rel:
+                        candidate_outputs.append(assembled_rel)
+                    for out_rel in candidate_outputs:
+                        with suppress(MVDError):
+                            sidecar = mix_assemble.chapters_sidecar_path(project.path(out_rel))
+                            if sidecar.is_file():
+                                chapters_sidecar_path = project.rel(sidecar)
+                                break
         except MVDError:
             manifest = None
 
@@ -6620,6 +6631,18 @@ def tune_project(
     meta = get_project_row(project_id)
     project = open_project(project_id)
 
+    inputs_dir = _require_safe_inputs_dir(project)
+    disallow_dirs = (inputs_dir,)
+    _require_safe_input_path(
+        project, project.config.inputs.style, label="style", disallow_paths=disallow_dirs
+    )
+    _require_safe_lyrics_path(project, disallow_paths=disallow_dirs)
+    if _is_unsafe_local_state_file(project, "analysis.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project analysis path must be a regular file inside the project workspace.",
+        )
+
     has_custom_style = bool(
         meta["music_style"].strip()
         or meta["director_guidance"].strip()
@@ -6859,7 +6882,13 @@ def update_project_mode(
         cfg.comfy.poll_interval = 0.0
         cfg.qc.on_missing_dependency = "skip"
     else:
-        _seed_studio_workflows(root)
+        try:
+            _seed_studio_workflows(root)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
         if cfg.comfy.workflows == DEMO_WORKFLOWS_MAP or any(
             v.startswith("demo_") for v in cfg.comfy.workflows.values()
         ):
@@ -6876,8 +6905,8 @@ def update_project_mode(
         _apply_lipsync_gating(cfg)
         cfg.qc.on_missing_dependency = "fail"
         if cfg.inputs.word_timestamps == "inputs/word_timestamps.json":
-            wt_file = root / "inputs" / "word_timestamps.json"
-            wt_text = _read_optional_text(wt_file)
+            wt_file = _resolve_project_file_no_symlink(project, "inputs/word_timestamps.json")
+            wt_text = _read_optional_text(wt_file) if wt_file is not None else None
             if wt_text is None or wt_text.strip() == "[]":
                 cfg.inputs.word_timestamps = None
         prev_llm_provider = cfg.llm.provider
@@ -7690,6 +7719,11 @@ def _require_safe_analysis_inputs(
                 label="word timestamps",
                 disallow_paths=disallow_dirs,
             )
+    if _is_unsafe_local_state_file(project, "analysis.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project analysis path must be a regular file inside the project workspace.",
+        )
 
 
 def _lyric_line_signature(lines: Sequence[Any]) -> list[tuple[str | None, str]]:
@@ -7707,12 +7741,32 @@ def _lyric_line_signature(lines: Sequence[Any]) -> list[tuple[str | None, str]]:
     return sig
 
 
+def _is_unsafe_local_state_file(project: Project, filename: str) -> bool:
+    """Return True when a local state file (analysis/manifest) is a symlink or directory."""
+    if not isinstance(project.state, LocalStateStore):
+        return False
+    target = project.root / filename
+    return target.is_symlink() or target.is_dir()
+
+
+def _has_safe_manifest(project: Project) -> bool:
+    """True when ``manifest.json`` is present and not a local symlink or directory."""
+    if _is_unsafe_local_state_file(project, "manifest.json"):
+        return False
+    return project.state.has_manifest()
+
+
+def _load_manifest_safe(project: Project) -> Manifest | None:
+    """Load ``manifest.json`` while refusing local symlinked or directory manifest paths."""
+    if not _has_safe_manifest(project):
+        return None
+    return project.load_manifest()
+
+
 def _load_analysis_safe(project: Project) -> Analysis | None:
     """Load ``analysis.json`` while refusing local symlinked ``analysis.json`` files."""
-    if isinstance(project.state, LocalStateStore):
-        analysis_path = project.root / "analysis.json"
-        if analysis_path.is_symlink() or analysis_path.is_dir():
-            return None
+    if _is_unsafe_local_state_file(project, "analysis.json"):
+        return None
     return project.load_analysis()
 
 
@@ -8204,13 +8258,13 @@ def _reusable_plan(
     style_ref_notes: str = "",
 ) -> bool:
     """True when ``manifest.json`` was produced from the current planning inputs and config."""
-    if not project.state.has_manifest():
+    if not _has_safe_manifest(project):
         return False
     marker = project.root / _PLAN_FINGERPRINT_FILE
     if not marker.is_file() or marker.is_symlink():
         return False
     try:
-        if project.load_manifest() is None:
+        if _load_manifest_safe(project) is None:
             return False
         raw_marker = json.loads(marker.read_text(encoding="utf-8"))
         if not isinstance(raw_marker, dict):
@@ -8543,10 +8597,16 @@ def _analyze_and_plan_prompts_locked(
         demo_mode=bool(meta["demo_mode"]),
         effective_mode=effective_mode,
     )
+    if _is_unsafe_local_state_file(project, "manifest.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project manifest path must be a regular file inside the project workspace.",
+        )
+    backup_path = _require_safe_input_path(project, "manifest.backup.json", label="manifest backup")
 
-    if project.state.has_manifest():
+    if _has_safe_manifest(project):
         try:
-            existing = project.load_manifest()
+            existing = _load_manifest_safe(project)
         except MVDError:
             existing = None
         has_attempts = bool(
@@ -8566,8 +8626,13 @@ def _analyze_and_plan_prompts_locked(
                     "Pass force=true to re-plan and overwrite."
                 ),
             )
-        if project.manifest_path.is_file():
-            shutil.copyfile(project.manifest_path, root / "manifest.backup.json")
+        if not project.manifest_path.is_symlink() and project.manifest_path.is_file():
+            tmp_backup = root / f".manifest.backup.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                tmp_backup.write_bytes(project.manifest_path.read_bytes())
+                _atomic_replace(tmp_backup, backup_path)
+            finally:
+                tmp_backup.unlink(missing_ok=True)
 
     config_changed = False
     mode_changed = False
@@ -18607,6 +18672,12 @@ def calibrate_project_qc(project_id: str, *, by_profile: bool = False) -> Calibr
 def _measure_audio_qc_safe(
     project: Project, audio_path: Path | None = None
 ) -> BroadcastAudioReportOut | None:
+    if _is_unsafe_local_state_file(project, "analysis.json"):
+        return None
+    if audio_path is None:
+        safe_mix = _resolve_project_file_no_symlink(project, project.config.inputs.mix)
+        if safe_mix is None or not safe_mix.is_file():
+            return None
     try:
         report = mvd_api.audio_qc(project, audio_path=audio_path)
     except (MVDError, OSError, ValueError):
@@ -18626,6 +18697,15 @@ def run_audio_qc(project_id: str) -> BroadcastAudioReportOut:
     """Run streaming ITU-R BS.1770-4 LUFS, 4x True Peak, and splice-click QA on the project mix."""
     _ = get_project_row(project_id)
     project = open_project(project_id, read_only=True)
+    inputs_dir = _require_safe_inputs_dir(project)
+    _require_safe_input_path(
+        project, project.config.inputs.mix, label="mix", disallow_paths=(inputs_dir,)
+    )
+    if _is_unsafe_local_state_file(project, "analysis.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project analysis path must be a regular file inside the project workspace.",
+        )
     report = mvd_api.audio_qc(project)
     problems = report.problems()
     return BroadcastAudioReportOut(
@@ -18711,9 +18791,9 @@ def _load_project_analysis_and_manifest(
         analysis = None
 
     manifest: Manifest | None = None
-    if project.state.has_manifest():
+    if _has_safe_manifest(project):
         try:
-            _, manifest = mvd_api.load_status(project)
+            manifest = _load_manifest_safe(project)
         except MVDError:
             manifest = None
     return analysis, manifest

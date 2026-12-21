@@ -2655,3 +2655,145 @@ def test_r12_analyze_plan_demo_workflows_polish_fingerprint_and_autopilot_guards
     (inputs_dir / "mix.wav").symlink_to(inputs_dir / "lyrics.txt")
     ap_res = client.post(f"/api/projects/{pid}/autopilot", json={})
     assert ap_res.status_code == 400, ap_res.text
+
+
+def test_r13_serve_file_manifest_backup_seed_workflows_tune_and_audio_qc_guards(client, tmp_path):
+    import io
+    import shutil as _shutil
+    import wave
+
+    def _make_wav() -> bytes:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(8000)
+            wf.writeframes(b"\x00\x00" * 1600)
+        return buf.getvalue()
+
+    create = client.post("/api/projects", json={"title": "R13 Guards", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    root = service._project_root(pid)
+
+    # 1a. In-root directory symlink `inputs -> .` must NOT bypass ALLOWED_SERVE_PREFIXES.
+    if (root / "inputs").exists():
+        _shutil.rmtree(root / "inputs")
+    (root / "inputs").symlink_to(root)
+    assert client.get(f"/api/projects/{pid}/files/inputs/project.yaml").status_code == 403
+    (root / "inputs").unlink()
+    (root / "inputs").mkdir()
+
+    # 1b. Poisoning `output -> .` + file symlink `inputs/leak.txt -> ../project.yaml` -> 403.
+    if (root / "output").exists():
+        _shutil.rmtree(root / "output")
+    (root / "output").symlink_to(root)
+    (root / "inputs" / "leak.txt").symlink_to(root / "project.yaml")
+    assert client.get(f"/api/projects/{pid}/files/inputs/leak.txt").status_code == 403
+    (root / "inputs" / "leak.txt").unlink()
+    (root / "output").unlink()
+    (root / "output").mkdir()
+
+    # Valid regular file inside inputs/ still serves 200 via _open_local_file_response.
+    (root / "inputs" / "notes.txt").write_text("hello", encoding="utf-8")
+    ok_file = client.get(f"/api/projects/{pid}/files/inputs/notes.txt")
+    assert ok_file.status_code == 200 and ok_file.text == "hello"
+
+    # 2. Symlinked/directory manifest.backup.json -> 400 (no outside overwrite, no 500),
+    # and symlinked manifest.json must NOT be exfiltrated by GET /api/projects/{pid}.
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
+    assert (root / "manifest.json").is_file()
+
+    outside_victim = tmp_path / "outside_manifest_victim.txt"
+    outside_victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+    (root / "manifest.backup.json").unlink(missing_ok=True)
+    (root / "manifest.backup.json").symlink_to(outside_victim)
+    res_bak_sym = client.post(f"/api/projects/{pid}/plan", json={"force": True})
+    assert res_bak_sym.status_code == 400, res_bak_sym.text
+    assert outside_victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
+    (root / "manifest.backup.json").unlink()
+
+    (root / "manifest.backup.json").mkdir()
+    res_bak_dir = client.post(f"/api/projects/{pid}/plan", json={"force": True})
+    assert res_bak_dir.status_code == 400, res_bak_dir.text
+    (root / "manifest.backup.json").rmdir()
+
+    ext_manifest = tmp_path / "external_manifest.json"
+    ext_manifest.write_bytes((root / "manifest.json").read_bytes())
+    (root / "manifest.json").unlink()
+    (root / "manifest.json").symlink_to(ext_manifest)
+    detail_res = client.get(f"/api/projects/{pid}")
+    assert detail_res.status_code == 200
+    assert detail_res.json()["manifest"] is None
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 400
+    (root / "manifest.json").unlink()
+
+    # 3. PATCH /mode demo_mode=False rejects symlinked/regular-file workflows/ (no outside write,
+    # no 500) and ignores symlinked inputs/word_timestamps.json.
+    shared_wf = service.get_settings().data_dir / "workflows"
+    shared_wf.mkdir(parents=True, exist_ok=True)
+    (shared_wf / "live_t2i.bindings.json").write_text('{"test": true}\n', encoding="utf-8")
+
+    m_create = client.post("/api/projects", json={"title": "R13 Live Mode", "demo_mode": True})
+    assert m_create.status_code == 201
+    m_pid = m_create.json()["id"]
+    m_root = service._project_root(m_pid)
+
+    outside_wf = tmp_path / "outside_wf_r13"
+    outside_wf.mkdir()
+    _shutil.rmtree(m_root / "workflows")
+    (m_root / "workflows").symlink_to(outside_wf)
+    live_sym_res = client.patch(f"/api/projects/{m_pid}/mode", json={"demo_mode": False})
+    assert live_sym_res.status_code == 400, live_sym_res.text
+    assert list(outside_wf.iterdir()) == []
+    (m_root / "workflows").unlink()
+
+    (m_root / "workflows").write_text("not a dir", encoding="utf-8")
+    live_file_res = client.patch(f"/api/projects/{m_pid}/mode", json={"demo_mode": False})
+    assert live_file_res.status_code == 400, live_file_res.text
+    (m_root / "workflows").unlink()
+    (m_root / "workflows").mkdir()
+
+    # Symlinked word_timestamps.json is not dereferenced when switching demo -> live.
+    m_proj = service.open_project(m_pid)
+    m_proj.config.inputs.word_timestamps = "inputs/word_timestamps.json"
+    service._write_project_config(m_root, m_proj.config)
+    (m_root / "inputs").mkdir(exist_ok=True)
+    ext_wt = tmp_path / "outside_wt.json"
+    ext_wt.write_text('[{"word": "secret", "start": 0.0, "end": 0.5}]', encoding="utf-8")
+    (m_root / "inputs" / "word_timestamps.json").unlink(missing_ok=True)
+    (m_root / "inputs" / "word_timestamps.json").symlink_to(ext_wt)
+    live_ok = client.patch(f"/api/projects/{m_pid}/mode", json={"demo_mode": False})
+    assert live_ok.status_code == 200, live_ok.text
+    assert service.open_project(m_pid).config.inputs.word_timestamps is None
+
+    # 4. POST /tune and GET /audio-qc reject symlinked lyrics/mix/analysis.json.
+    t_create = client.post("/api/projects", json={"title": "R13 Tune QC", "demo_mode": True})
+    assert t_create.status_code == 201
+    t_pid = t_create.json()["id"]
+    t_root = service._project_root(t_pid)
+    t_inputs = t_root / "inputs"
+    t_inputs.mkdir(exist_ok=True)
+    (t_inputs / "mix.wav").write_bytes(_make_wav())
+    (t_inputs / "vocals.wav").write_bytes(_make_wav())
+
+    (t_root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (t_inputs / "lyrics.txt").unlink(missing_ok=True)
+    (t_inputs / "lyrics.txt").symlink_to(t_root / ".env")
+    assert client.post(f"/api/projects/{t_pid}/tune", json={"apply": False}).status_code == 400
+    (t_inputs / "lyrics.txt").unlink()
+
+    ext_an = tmp_path / "outside_an_r13.json"
+    ext_an.write_text("{}", encoding="utf-8")
+    (t_root / "analysis.json").unlink(missing_ok=True)
+    (t_root / "analysis.json").symlink_to(ext_an)
+    assert client.post(f"/api/projects/{t_pid}/tune", json={"apply": False}).status_code == 400
+    assert client.get(f"/api/projects/{t_pid}/audio-qc").status_code == 400
+    assert service._measure_audio_qc_safe(service.open_project(t_pid)) is None
+    (t_root / "analysis.json").unlink()
+
+    (t_inputs / "mix.wav").unlink()
+    (t_inputs / "mix.wav").symlink_to(t_inputs / "vocals.wav")
+    assert client.get(f"/api/projects/{t_pid}/audio-qc").status_code == 400
+    assert service._measure_audio_qc_safe(service.open_project(t_pid)) is None
