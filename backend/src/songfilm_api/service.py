@@ -1451,6 +1451,31 @@ class _ProfileAwareProgressTrackingComfyProvider(_ProgressTrackingComfyProvider)
             yield client
 
 
+class _ShotAwareProgressTrackingComfyProvider(_ProfileAwareProgressTrackingComfyProvider):
+    """Shot-aware wrapper forwarding ``lease_for_shot`` (and ``lease_for_profile``) cleanly."""
+
+    @contextmanager
+    def lease_for_shot(
+        self,
+        project: Project,
+        *,
+        shot_id: str,
+        profile_id: str | None = None,
+        vram_class: str = "",
+    ) -> Iterator[ComfyClient]:
+        lease_fn = cast(Any, self._inner).lease_for_shot
+        with self._lease_with_tracking(
+            project,
+            lambda: lease_fn(
+                project,
+                shot_id=shot_id,
+                profile_id=profile_id,
+                vram_class=vram_class,
+            ),
+        ) as client:
+            yield client
+
+
 def _wrap_progress_comfy_provider(
     project_id: str,
     inner: ComfyEndpointProvider,
@@ -1465,6 +1490,10 @@ def _wrap_progress_comfy_provider(
         and (ctx is None or inner._ctx == ctx)
     ):
         return inner
+    if callable(getattr(inner, "lease_for_shot", None)):
+        return _ShotAwareProgressTrackingComfyProvider(
+            project_id, inner, evict_on_exit=evict_on_exit, ctx=ctx
+        )
     if callable(getattr(inner, "lease_for_profile", None)):
         return _ProfileAwareProgressTrackingComfyProvider(
             project_id, inner, evict_on_exit=evict_on_exit, ctx=ctx
