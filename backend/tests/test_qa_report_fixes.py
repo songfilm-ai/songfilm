@@ -1795,3 +1795,194 @@ def test_clearing_unset_section_markers_keeps_analysis(client):
         == 200
     )
     assert not (root / "analysis.json").exists()
+
+
+def test_r9_prepare_inferred_markers_tracklist_import_and_stem_pack_symlink_guards(
+    client, tmp_path
+):
+    import io
+    import wave
+
+    import pytest
+    from fastapi import HTTPException
+
+    def _wav_bytes(freq_hz: float = 440.0) -> bytes:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(8000)
+            wf.writeframes(b"\x00\x00" * 1600)
+        return buf.getvalue()
+
+    wav_data = _wav_bytes()
+    wav_file = tmp_path / "local_mix.wav"
+    wav_file.write_bytes(wav_data)
+
+    create = client.post("/api/projects", json={"title": "R9 Symlink Guards", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    root = service._project_root(pid)
+    inputs_dir = root / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    assert (
+        client.post(
+            f"/api/projects/{pid}/inputs",
+            files={"mix": ("mix.wav", wav_data, "audio/wav")},
+        ).status_code
+        == 200
+    )
+    yaml_snapshot = (root / "project.yaml").read_text(encoding="utf-8")
+
+    # 1. POST /prepare rejects symlinked/directory .lyrics.txt.inferred.json,
+    # .style.md.inferred.json, and symlinked inputs/stems before touching disk.
+    for marker_name in (".lyrics.txt.inferred.json", ".style.md.inferred.json"):
+        marker_path = inputs_dir / marker_name
+        marker_path.unlink(missing_ok=True)
+        marker_path.symlink_to(root / "project.yaml")
+        res = client.post(f"/api/projects/{pid}/prepare", json={"overwrite": True})
+        assert res.status_code == 400, (marker_name, res.text)
+        assert (root / "project.yaml").read_text(encoding="utf-8") == yaml_snapshot
+        marker_path.unlink()
+
+    dir_marker = inputs_dir / ".lyrics.txt.inferred.json"
+    dir_marker.mkdir()
+    res_dir_marker = client.post(f"/api/projects/{pid}/prepare", json={"overwrite": True})
+    assert res_dir_marker.status_code == 400, res_dir_marker.text
+    dir_marker.rmdir()
+
+    outside_stems = tmp_path / "outside_stems"
+    outside_stems.mkdir()
+    stems_link = inputs_dir / "stems"
+    stems_link.symlink_to(outside_stems)
+    assert client.post(f"/api/projects/{pid}/prepare", json={"overwrite": True}).status_code == 400
+    stems_link.unlink()
+
+    # 2. _save_tracklist_input / PATCH /inputs / upload_tracklist guard dirs & symlinks.
+    tl_txt = inputs_dir / "tracklist.txt"
+    tl_txt.mkdir()
+    res_tl_dir = client.patch(
+        f"/api/projects/{pid}/inputs",
+        json={"tracklist_text": "00:00 Track A\n02:00 Track B"},
+    )
+    assert res_tl_dir.status_code == 400, res_tl_dir.text
+    res_tl_clear_dir = client.patch(
+        f"/api/projects/{pid}/inputs",
+        json={"tracklist_text": ""},
+    )
+    assert res_tl_clear_dir.status_code == 200, res_tl_clear_dir.text
+    assert tl_txt.is_dir()
+    tl_txt.rmdir()
+
+    tl_txt.symlink_to(root / "project.yaml")
+    res_tl_sym = client.patch(
+        f"/api/projects/{pid}/inputs",
+        json={"tracklist_text": "00:00 Track A\n02:00 Track B"},
+    )
+    assert res_tl_sym.status_code == 400, res_tl_sym.text
+    assert tl_txt.is_symlink()
+    assert (root / "project.yaml").read_text(encoding="utf-8") == yaml_snapshot
+    res_tl_clear_sym = client.patch(
+        f"/api/projects/{pid}/inputs",
+        json={"tracklist_text": ""},
+    )
+    assert res_tl_clear_sym.status_code == 200, res_tl_clear_sym.text
+    assert tl_txt.is_symlink()
+    res_tl_json_upload = client.post(
+        f"/api/projects/{pid}/inputs/tracklist",
+        files={
+            "file": (
+                "tracklist.json",
+                b'{"tracks":[{"title":"Track A","start":0.0,"end":60.0}]}',
+                "application/json",
+            )
+        },
+    )
+    assert res_tl_json_upload.status_code == 200, res_tl_json_upload.text
+    assert tl_txt.is_symlink()
+    assert "mode: mix" in (root / "project.yaml").read_text(encoding="utf-8")
+    tl_txt.unlink()
+    (inputs_dir / "tracklist.json").unlink(missing_ok=True)
+
+    # 3. import_local_mix_into_project validates inputs.style upfront with zero partial mutation.
+    mix_backup = (inputs_dir / "mix.wav").read_bytes()
+    analysis_sentinel = '{"sentinel": "keep"}'
+    (root / "analysis.json").write_text(analysis_sentinel, encoding="utf-8")
+    style_link = inputs_dir / "style.md"
+    style_link.unlink(missing_ok=True)
+    style_link.symlink_to(root / "project.yaml")
+    yaml_before_import = (root / "project.yaml").read_text(encoding="utf-8")
+    with pytest.raises(HTTPException) as exc_info:
+        service.import_local_mix_into_project(
+            pid,
+            wav_file,
+            music_style="Progressive House",
+            tracklist_entries=[{"title": "Intro", "start": 0.0, "end": 30.0}],
+        )
+    assert exc_info.value.status_code == 400
+    assert (root / "analysis.json").read_text(encoding="utf-8") == analysis_sentinel
+    assert (inputs_dir / "mix.wav").read_bytes() == mix_backup
+    assert not (inputs_dir / "tracklist.json").exists()
+    assert (root / "project.yaml").read_text(encoding="utf-8") == yaml_before_import
+    style_link.unlink()
+    (root / "analysis.json").unlink(missing_ok=True)
+
+    # 4. upload_stem_pack and clear_stem_pack reject symlinks/dirs without mutating targets.
+    vocals_path = inputs_dir / "vocals.wav"
+    vocals_path.unlink(missing_ok=True)
+    vocals_path.symlink_to(root / "project.yaml")
+    res_stem_voc = client.post(
+        f"/api/projects/{pid}/inputs/stems",
+        files=[("files", ("vocals.wav", wav_data, "audio/wav"))],
+    )
+    assert res_stem_voc.status_code == 400, res_stem_voc.text
+    assert (root / "project.yaml").read_text(encoding="utf-8") == yaml_before_import
+
+    # clear_stem_pack with symlinked vocals.wav and real .vocals_from_stems must not delete
+    # project.yaml.
+    (inputs_dir / ".vocals_from_stems").write_text("1\n", encoding="utf-8")
+    res_clear_sym = client.delete(f"/api/projects/{pid}/inputs/stems")
+    assert res_clear_sym.status_code == 200, res_clear_sym.text
+    assert (root / "project.yaml").is_file()
+    assert (root / "project.yaml").read_text(encoding="utf-8") == yaml_before_import
+    vocals_path.unlink()
+
+    outside_marker = tmp_path / "outside_marker.txt"
+    outside_marker.write_text("untouched", encoding="utf-8")
+    marker_link = inputs_dir / ".vocals_from_stems"
+    marker_link.unlink(missing_ok=True)
+    marker_link.symlink_to(outside_marker)
+    res_stem_marker = client.post(
+        f"/api/projects/{pid}/inputs/stems",
+        files=[("files", ("vocals.wav", wav_data, "audio/wav"))],
+    )
+    assert res_stem_marker.status_code == 400, res_stem_marker.text
+    assert outside_marker.read_text(encoding="utf-8") == "untouched"
+    marker_link.unlink()
+
+    stems_link.symlink_to(outside_stems)
+    assert (
+        client.post(
+            f"/api/projects/{pid}/inputs/stems",
+            files=[("files", ("vocals.wav", wav_data, "audio/wav"))],
+        ).status_code
+        == 400
+    )
+    assert client.delete(f"/api/projects/{pid}/inputs/stems").status_code == 400
+    assert list(outside_stems.iterdir()) == []
+    stems_link.unlink()
+
+    # Directory collision inside inputs/stems/ returns 400 without clearing existing stems.
+    stems_dir = inputs_dir / "stems"
+    stems_dir.mkdir(exist_ok=True)
+    existing_stem = stems_dir / "bass.wav"
+    existing_stem.write_bytes(wav_data)
+    colliding_dir = stems_dir / "vocals.wav"
+    colliding_dir.mkdir()
+    res_stem_dir = client.post(
+        f"/api/projects/{pid}/inputs/stems",
+        files=[("files", ("vocals.wav", wav_data, "audio/wav"))],
+    )
+    assert res_stem_dir.status_code == 400, res_stem_dir.text
+    assert existing_stem.is_file()
+    colliding_dir.rmdir()
