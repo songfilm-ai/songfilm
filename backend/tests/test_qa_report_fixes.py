@@ -1542,14 +1542,78 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     assert sym_body["inputs"]["lyrics_text"] == ""
     assert sym_body["unmatched_section_markers"] == []
 
-    # Symlinked analysis.json outside root must never be read or followed on lyric edits.
+    # Symlinked inputs/lyrics.txt must also be rejected on write paths (PUT /inputs/text,
+    # PATCH /inputs, and POST /brief) so project.yaml can never be overwritten.
+    original_yaml = (sym_proj.root / "project.yaml").read_text(encoding="utf-8")
+    put_sym = client.put(
+        f"/api/projects/{sym_pid}/inputs/text",
+        json={"lyrics": "", "director_guidance": "Warm twilight"},
+    )
+    assert put_sym.status_code == 400, put_sym.text
+    patch_sym = client.patch(
+        f"/api/projects/{sym_pid}/inputs",
+        json={"lyrics": "OVERWRITE=1\n"},
+    )
+    assert patch_sym.status_code == 400, patch_sym.text
+    brief_sym = client.post(
+        f"/api/projects/{sym_pid}/brief",
+        json={"idea": "Twilight rooftop", "duration": 60.0},
+    )
+    assert brief_sym.status_code == 400, brief_sym.text
+    assert (sym_proj.root / "project.yaml").read_text(encoding="utf-8") == original_yaml
+
+    # Symlinked analysis.json outside root must never be read or returned over HTTP.
     ext_analysis = sym_proj.root.parent / "external_analysis.json"
     ext_analysis.write_text((sym_proj.root / "analysis.json").read_text("utf-8"), encoding="utf-8")
     (sym_proj.root / "analysis.json").unlink()
     (sym_proj.root / "analysis.json").symlink_to(ext_analysis)
     assert service._invalidate_analysis_if_lyrics_stale(sym_proj, "[Chorus]\nEdited\n") is False
+    sym_lyrics.unlink()
+    sym_lyrics.write_text("[Chorus]\nReal line\n", encoding="utf-8")
+    get_sym = client.get(f"/api/projects/{sym_pid}")
+    assert get_sym.status_code == 200, get_sym.text
+    assert get_sym.json()["analysis"] is None
+    patch_ext = client.patch(
+        f"/api/projects/{sym_pid}/inputs",
+        json={"lyrics": "[Chorus]\nEdited\n"},
+    )
+    assert patch_ext.status_code == 200, patch_ext.text
+    assert patch_ext.json()["analysis"] is None
     assert (sym_proj.root / "analysis.json").is_symlink()
     ext_analysis.unlink(missing_ok=True)
+
+    # Aborted prepare_project_from_audio with untouched 0-byte lyrics must keep valid analysis.json.
+    prep_create = client.post(
+        "/api/projects", json={"title": "Aborted Prepare Keeps Analysis", "demo_mode": True}
+    )
+    assert prep_create.status_code == 201
+    prep_pid = prep_create.json()["id"]
+    prep_proj = service.open_project(prep_pid)
+    (prep_proj.root / "inputs" / "lyrics.txt").write_text("", encoding="utf-8")
+    prep_proj.state.save_analysis(
+        Analysis(
+            duration=60.0,
+            tempo_bpm=120.0,
+            beats=[],
+            bars=[],
+            bar_intensity=[],
+            vocal_windows=[],
+            lyric_lines=[
+                LyricLine(
+                    text="Existing sung line",
+                    section="Chorus",
+                    start=5.0,
+                    end=15.0,
+                    timing_source="aligned",
+                )
+            ],
+        )
+    )
+    assert (
+        service._invalidate_analysis_if_lyrics_stale(prep_proj, "", skip_if_untouched_empty=True)
+        is False
+    )
+    assert (prep_proj.root / "analysis.json").is_file()
 
 
 def test_clearing_unset_section_markers_keeps_analysis(client):

@@ -4372,7 +4372,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
 
     analysis: Analysis | None = None
     try:
-        analysis = project.load_analysis()
+        analysis = _load_analysis_safe(project)
     except MVDError:
         analysis = None
 
@@ -5037,7 +5037,12 @@ def upload_project_inputs(
     lyrics_changed = False
     if final_lyrics is not None:
         lyrics_rel = _lyrics_rel(project.config)
-        lyrics_file_path = project.path(lyrics_rel)
+        lyrics_file_path = _resolve_project_file_no_symlink(project, lyrics_rel)
+        if lyrics_file_path is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or symlinked lyrics file path.",
+            )
         prev_lyrics = _read_optional_text(lyrics_file_path) or ""
         if final_lyrics.strip():
             new_lyrics_content = final_lyrics.strip() + "\n"
@@ -6294,11 +6299,14 @@ def prepare_project_from_audio(
         finally:
             _restore_preserved_prepare_inputs(scoped, prep_plan)
             if not prep_plan.preserve_lyrics:
-                prep_lyrics_rel = (scoped.config.inputs.lyrics or "").strip() or "inputs/lyrics.txt"
+                prep_lyrics_rel = _lyrics_rel(scoped.config)
                 prep_lyrics_file = _resolve_project_file_no_symlink(scoped, prep_lyrics_rel)
-                _invalidate_analysis_if_lyrics_stale(
-                    scoped, _read_optional_text(prep_lyrics_file) or ""
-                )
+                if prep_lyrics_file is not None:
+                    _invalidate_analysis_if_lyrics_stale(
+                        scoped,
+                        _read_optional_text(prep_lyrics_file) or "",
+                        skip_if_untouched_empty=True,
+                    )
 
         _clear_vocals_from_mix_marker(scoped)
         if (
@@ -7025,6 +7033,12 @@ def run_brief_draft(
     new_guidance: str = meta["director_guidance"]
     final_exclusions: list[str] = list(project.config.inputs.exclusions)
     with scoped_project(project, op) as scoped:
+        lyrics_rel = _lyrics_rel(scoped.config)
+        if _resolve_project_file_no_symlink(scoped, lyrics_rel) is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or symlinked lyrics file path.",
+            )
         if scoped.config.llm.enabled and not meta["demo_mode"]:
             _release_local_comfy_for_llm(scoped)
             brief_kwargs = resolve_stage_kwargs(
@@ -7080,7 +7094,6 @@ def run_brief_draft(
                 "[Outro]\n"
             )
             guidance = f"Visual Concept: {idea.strip()}. Aesthetic & Vibe: {vibe_text}."
-            lyrics_rel = _lyrics_rel(scoped.config)
             scoped.write_text(lyrics_rel, lyrics)
             _invalidate_analysis_if_lyrics_stale(scoped, lyrics)
             if not (scoped.config.inputs.lyrics or "").strip():
@@ -7209,6 +7222,15 @@ def _lyric_line_signature(lines: Sequence[Any]) -> list[tuple[str | None, str]]:
     return sig
 
 
+def _load_analysis_safe(project: Project) -> Analysis | None:
+    """Load ``analysis.json`` while refusing local symlinked ``analysis.json`` files."""
+    if isinstance(project.state, LocalStateStore):
+        analysis_path = project.root / "analysis.json"
+        if analysis_path.is_symlink() or not analysis_path.is_file():
+            return None
+    return project.load_analysis()
+
+
 def _invalidate_analysis_if_lyrics_stale(
     project: Project,
     lyrics_text: str,
@@ -7223,16 +7245,8 @@ def _invalidate_analysis_if_lyrics_stale(
     """
     analysis_obj = existing_analysis
     if analysis_obj is None:
-        analysis_path = project.root / "analysis.json"
-        load_analysis = getattr(project.state, "load_analysis", None)
-        local_analysis_ok = not analysis_path.is_symlink() and analysis_path.is_file()
         try:
-            if callable(load_analysis) and (
-                not isinstance(project.state, LocalStateStore) or local_analysis_ok
-            ):
-                analysis_obj = load_analysis()
-            elif local_analysis_ok:
-                analysis_obj = project.load_analysis()
+            analysis_obj = _load_analysis_safe(project)
         except Exception:  # noqa: BLE001 - corrupt analysis handled on next analyze
             return False
     if analysis_obj is None:
@@ -8518,6 +8532,8 @@ def _ensure_transcribed_lyrics_for_vocal_track(
     if not formatted_lyrics or formatted_lyrics.casefold() == "[instrumental]":
         return False
 
+    if _resolve_project_file_no_symlink(project, lyrics_rel) is None:
+        return False
     lyrics_payload = formatted_lyrics + "\n"
     written_lyrics = project.write_text(lyrics_rel, lyrics_payload)
     project.write_text(
@@ -12797,7 +12813,7 @@ def update_project_section_markers(
         if not analysis_path.is_symlink():
             existing_analysis: Analysis | None = None
             try:
-                existing_analysis = project.load_analysis()
+                existing_analysis = _load_analysis_safe(project)
             except MVDError:
                 existing_analysis = None
             except Exception as exc:  # noqa: BLE001
@@ -18195,7 +18211,7 @@ def _load_project_analysis_and_manifest(
 ) -> tuple[Analysis | None, Manifest | None]:
     analysis: Analysis | None = None
     try:
-        analysis = project.load_analysis()
+        analysis = _load_analysis_safe(project)
     except MVDError:
         analysis = None
 
