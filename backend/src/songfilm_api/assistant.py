@@ -1687,7 +1687,13 @@ def apply_shot_fix(
 
         still_changed = False
         video_changed = False
-        with project.edit_manifest() as manifest:
+        use_fast_patch = cleaned_bible_rule is None and callable(
+            getattr(getattr(project, "state", None), "patch_shots", None)
+        )
+
+        def _apply_shot_edits(
+            manifest: Manifest,
+        ) -> tuple[bool, bool, bool, bool, bool, str | None]:
             try:
                 shot = manifest.shot(req.shot_id)
             except KeyError as exc:
@@ -1698,7 +1704,9 @@ def apply_shot_fix(
 
             if req.shot_type is not None:
                 service.validate_shot_type_for_style(
-                    req.shot_type, project.config.planning.video_style
+                    req.shot_type,
+                    project.config.planning.video_style,
+                    mode=project.config.mode,
                 )
             if will_repair_still and shot.still.active_attempt() is None:
                 raise HTTPException(
@@ -1712,6 +1720,8 @@ def apply_shot_fix(
                 effective_shot_still_scene,
             )
 
+            s_changed = False
+            v_changed = False
             spec_updates: dict[str, Any] = {}
             cur_eff_still = effective_shot_still_scene(shot)
             cur_eff_motion = effective_shot_motion_action(shot)
@@ -1725,6 +1735,7 @@ def apply_shot_fix(
                     else shot.framing
                 )
             )
+            orig_shows_singer = shot.type.shows_singer
             still_text_changed = False
             cleaned_still: str | None = None
             if req.still_prompt is not None and req.still_prompt.strip():
@@ -1736,9 +1747,23 @@ def apply_shot_fix(
                     shot.still.prompt_override = None
                     if not will_repair_still:
                         shot.still.retry_override = None
-                    spec_updates["still_scene"] = cleaned_still
-                    still_changed = True
-                    video_changed = True
+                        prev_fix_type = shot.type
+                        cleaned_still, _ = service._resolve_character_mentions_for_shot(
+                            manifest,
+                            shot,
+                            cleaned_still,
+                            video_style=project.config.planning.video_style,
+                            mode=project.config.mode,
+                            explicit_type=req.shot_type,
+                        )
+                        if shot.type != prev_fix_type:
+                            service._prune_retry_override(shot.video, clear_camera_move=True)
+                            service._prune_retry_override(
+                                shot.still, clear_framing=True, clear_face_visibility=True
+                            )
+                        spec_updates["still_scene"] = cleaned_still
+                    s_changed = True
+                    v_changed = True
             if req.motion_prompt is not None and req.motion_prompt.strip():
                 cleaned_motion = req.motion_prompt.strip()
                 motion_text_changed = cleaned_motion != cur_eff_motion
@@ -1749,32 +1774,47 @@ def apply_shot_fix(
                         shot.video.prompt_override = None
                         shot.video.retry_override = None
                         spec_updates["motion_action"] = cleaned_motion
-                    video_changed = True
+                    v_changed = True
             if req.framing is not None and (
                 req.framing != cur_eff_framing or req.framing != shot.framing
             ):
                 spec_updates["framing"] = req.framing
                 service._prune_retry_override(shot.still, clear_framing=True)
-                still_changed = True
-                video_changed = True
+                s_changed = True
+                v_changed = True
             if spec_updates:
                 update_shot_spec(shot, **spec_updates)
             if req.shot_type is not None and req.shot_type != shot.type:
                 shot.type = req.shot_type
                 if req.shot_type is ShotType.BROLL:
                     shot.wardrobe = None
-                service._prune_retry_override(
-                    shot.still, clear_framing=True, clear_face_visibility=True
-                )
+                    shot.lock_mouth = False
+                    shot.singers = []
+                    shot.characters = []
+                    shot.character = None
+                    shot.character_wardrobes = {}
+                elif req.shot_type is ShotType.PERFORMANCE:
+                    shot.lock_mouth = bool((shot.lyrics or "").strip())
+                    shot.singers = []
+                elif req.shot_type is ShotType.LIPSYNC:
+                    shot.lock_mouth = False
+                    if shot.characters and not shot.singers:
+                        shot.singers = list(shot.characters)
+                if shot.spec is not None and shot.spec.mouth_state is not None:
+                    shot.spec = shot.spec.model_copy(update={"mouth_state": None})
                 service._prune_retry_override(shot.video, clear_camera_move=True)
-                still_changed = True
-                video_changed = True
+                v_changed = True
+                if orig_shows_singer != req.shot_type.shows_singer:
+                    service._prune_retry_override(
+                        shot.still, clear_framing=True, clear_face_visibility=True
+                    )
+                    s_changed = True
             if req.setting is not None and req.setting.strip():
                 cleaned_setting = req.setting.strip()
                 if cleaned_setting != shot.setting:
                     service._prune_retry_override(shot.still, clear_plate=True)
-                    still_changed = True
-                    video_changed = True
+                    s_changed = True
+                    v_changed = True
                 shot.setting = cleaned_setting
             if (
                 cleaned_bible_rule is not None
@@ -1783,13 +1823,60 @@ def apply_shot_fix(
             ):
                 manifest.visual_bible.rules.append(cleaned_bible_rule)
 
-            has_any_stills = any(s.still.attempts for s in manifest.shots)
-            stills_only = service.uses_stills_only(manifest, project.config)
+            any_stills = any(s.still.attempts for s in manifest.shots)
+            stills_only_flag = service.uses_stills_only(manifest, project.config)
+            return (
+                s_changed,
+                v_changed,
+                any_stills,
+                stills_only_flag,
+                still_text_changed,
+                cleaned_still,
+            )
+
+        if use_fast_patch:
+            from mvdirector.project import compute_shot_field_diff
+
+            manifest = project.load_manifest()
+            try:
+                before_dump = manifest.shot(req.shot_id).model_dump(mode="json")
+            except KeyError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Shot '{req.shot_id}' not found in manifest.",
+                ) from exc
+            (
+                still_changed,
+                video_changed,
+                has_any_stills,
+                stills_only,
+                still_text_changed,
+                cleaned_still,
+            ) = _apply_shot_edits(manifest)
+            diff = compute_shot_field_diff(
+                before_dump, manifest.shot(req.shot_id).model_dump(mode="json")
+            )
+            if diff:
+                service._apply_fast_shot_patch(project, {req.shot_id: diff})
+        else:
+            with project.acquire_run_lock(wait_seconds=10.0):
+                manifest = project.load_manifest()
+                (
+                    still_changed,
+                    video_changed,
+                    has_any_stills,
+                    stills_only,
+                    still_text_changed,
+                    cleaned_still,
+                ) = _apply_shot_edits(manifest)
+                project.save_manifest(manifest)
 
         will_trigger_regen = bool(req.regenerate_now and req.target_asset in ("still", "video"))
         if not will_trigger_regen:
             still_approvals = dict(meta["still_approvals"])
             video_approvals = dict(meta["video_approvals"])
+            still_upd: dict[str, str] = {}
+            video_upd: dict[str, str] = {}
             prompts_approved: bool = meta["prompts_approved"]
             video_prompts_approved: bool = meta["video_prompts_approved"]
             next_stage: str = meta["stage"]
@@ -1797,6 +1884,8 @@ def apply_shot_fix(
             if still_changed:
                 still_approvals[req.shot_id] = "pending"
                 video_approvals[req.shot_id] = "pending"
+                still_upd[req.shot_id] = "pending"
+                video_upd[req.shot_id] = "pending"
                 video_prompts_approved = False
                 if not has_any_stills:
                     prompts_approved = False
@@ -1809,17 +1898,22 @@ def apply_shot_fix(
                         next_stage = "videos_review"
                 else:
                     video_approvals[req.shot_id] = "pending"
+                    video_upd[req.shot_id] = "pending"
                     video_prompts_approved = False
                     if next_stage in ("videos_review", "assembled"):
                         next_stage = "video_prompts_review"
 
-            service._save_project_meta(
+            service._merge_project_approvals_or_save(
                 project_id,
                 stage=next_stage,
-                prompts_approved=prompts_approved,
+                prompts_approved=(
+                    prompts_approved if prompts_approved != meta["prompts_approved"] else None
+                ),
                 video_prompts_approved=video_prompts_approved,
-                still_approvals=still_approvals,
-                video_approvals=video_approvals,
+                still_updates=still_upd or None,
+                video_updates=video_upd or None,
+                still_approvals_full=still_approvals,
+                video_approvals_full=video_approvals,
             )
             return service.build_project_detail(project_id)
 
@@ -1835,11 +1929,15 @@ def apply_shot_fix(
             clear_director_note=True,
         )
     if will_repair_still and cleaned_repair is not None:
+        repair_extra_kwargs: dict[str, Any] = {}
+        if req.shot_type is not None:
+            repair_extra_kwargs["explicit_type"] = req.shot_type
         return service.repair_project_still(
             project_id=project_id,
             shot_id=req.shot_id,
             instruction=cleaned_repair,
             prompt_override=cleaned_still if still_text_changed else None,
+            **repair_extra_kwargs,
         )
     if req.target_asset == "still" or (req.target_asset == "video" and stills_only):
         return service.review_project_still(
@@ -1847,7 +1945,7 @@ def apply_shot_fix(
             shot_id=req.shot_id,
             decision="reject",
             note=note,
-            prompt_override=req.still_prompt,
+            prompt_override=cleaned_still if cleaned_still is not None else req.still_prompt,
             regenerate_now=True,
             clear_director_note=True,
         )

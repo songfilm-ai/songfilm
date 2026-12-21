@@ -112,6 +112,9 @@ export const StageInputs: React.FC<StageInputsProps> = ({
       ? "unlimited"
       : String(project.max_lipsync_share ?? 0.45)
   );
+  const [performersAlwaysOnScreen, setPerformersAlwaysOnScreen] = useState<boolean>(
+    () => project.max_broll_share === 0
+  );
   const [separateDrumsOnPrepare, setSeparateDrumsOnPrepare] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [tuning, setTuning] = useState(false);
@@ -167,6 +170,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
         ? "unlimited"
         : String(project.max_lipsync_share ?? 0.45)
     );
+    setPerformersAlwaysOnScreen(project.max_broll_share === 0);
     if (project.mix_config) {
       setVisualSource(project.mix_config.visual_source);
       setClipsPerSegment(project.mix_config.clips_per_segment);
@@ -199,6 +203,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
     exclusionsKey,
     project.video_style,
     project.max_lipsync_share,
+    project.max_broll_share,
     mixConfigKey,
     project.pipeline_settings?.vocals,
     project.pipeline_settings?.phrase_dp_slicing,
@@ -263,6 +268,18 @@ export const StageInputs: React.FC<StageInputsProps> = ({
           : isUnlimitedLipsync
             ? null
             : Number(lipsyncSharePreset);
+      const parsedBrollShare: number | null | undefined =
+        projectMode !== "standard"
+          ? undefined
+          : videoStyle === "visual"
+            ? project.max_broll_share === 0
+              ? null
+              : undefined
+            : performersAlwaysOnScreen
+              ? 0
+              : project.max_broll_share === 0
+                ? null
+                : undefined;
       if (!mixFile && !vocalsFile && !drumsFile && !tracklistFile) {
         updated = await api.updateTextInputs(project.id, {
           lyrics,
@@ -280,6 +297,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
             (typeof parsedLipsyncShare === "number" && Number.isFinite(parsedLipsyncShare))
               ? parsedLipsyncShare
               : undefined,
+          ...(parsedBrollShare !== undefined ? { max_broll_share: parsedBrollShare } : {}),
         });
       } else {
         const form = new FormData();
@@ -303,6 +321,11 @@ export const StageInputs: React.FC<StageInputsProps> = ({
             Number.isFinite(parsedLipsyncShare)
           ) {
             form.append("max_lipsync_share", String(parsedLipsyncShare));
+          }
+          if (videoStyle !== "visual" && performersAlwaysOnScreen) {
+            form.append("max_broll_share", "0");
+          } else if (project.max_broll_share === 0) {
+            form.append("clear_max_broll_share", "true");
           }
         }
         updated = await api.uploadInputs(project.id, form);
@@ -558,7 +581,14 @@ export const StageInputs: React.FC<StageInputsProps> = ({
           phrase_dp_slicing: phraseDpSlicing,
           prefer_vocal_onset: preferVocalOnset,
           ...(projectMode === "standard"
-            ? { broll_min_clip_seconds: parsedBrollFloor }
+            ? {
+                broll_min_clip_seconds: parsedBrollFloor,
+                ...(videoStyle !== "visual" && performersAlwaysOnScreen
+                  ? { max_broll_share: 0 }
+                  : project.max_broll_share === 0
+                    ? { max_broll_share: null }
+                    : {}),
+              }
             : {}),
         }
       );
@@ -1565,6 +1595,24 @@ export const StageInputs: React.FC<StageInputsProps> = ({
                     </select>
                   </label>
                 </>
+              )}
+
+              {videoStyle !== "visual" && (
+                <label
+                  className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer"
+                  title="Sets planning.max_broll_share to 0 so non-singing beats stay performance shots with performers on screen instead of empty-room cutaways."
+                >
+                  <input
+                    type="checkbox"
+                    checked={performersAlwaysOnScreen}
+                    onChange={(e) => setPerformersAlwaysOnScreen(e.target.checked)}
+                    disabled={planning || saving}
+                    className="rounded border-slate-700 bg-slate-950"
+                  />
+                  <span className="text-[11px] text-slate-300">
+                    Performers always on screen (no empty cutaways)
+                  </span>
+                </label>
               )}
 
               <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">

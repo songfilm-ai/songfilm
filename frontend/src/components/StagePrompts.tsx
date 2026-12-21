@@ -318,15 +318,21 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
         })),
         shots: shots.map((s) => {
           const baseShot = serverDraftRef.current.shots.find((b) => b.id === s.id);
+          const chars = s.characters ?? [];
+          const baseChars = baseShot?.characters ?? [];
+          const charsChanged =
+            baseShot === undefined ||
+            chars.length !== baseChars.length ||
+            chars.some((c, idx) => c !== baseChars[idx]);
           return {
             id: s.id,
-            type: s.type,
+            ...(baseShot === undefined || s.type !== baseShot.type ? { type: s.type } : {}),
             ...(baseShot === undefined || s.framing !== baseShot.framing
               ? { framing: s.framing }
               : {}),
             setting: s.setting,
             wardrobe: isVisualStyle ? undefined : s.wardrobe || undefined,
-            characters: s.characters ?? [],
+            ...(charsChanged ? { characters: chars } : {}),
             props: s.props ?? [],
             continuity: s.continuity ?? "cut",
             ...(baseShot === undefined || (s.plate_angle ?? null) !== (baseShot.plate_angle ?? null)
@@ -1455,18 +1461,28 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
                       setting: shot.setting,
                     }}
                     onChange={(nextText) => updateShotField(shot.id, "still_prompt", nextText)}
-                    onMentionSelect={({ nextBindings }) => {
+                    onMentionSelect={({ element, nextBindings }) => {
                       setShots((prev) =>
-                        prev.map((s) =>
-                          s.id === shot.id
-                            ? {
-                                ...s,
-                                characters: nextBindings.characters,
-                                props: nextBindings.props,
-                                setting: nextBindings.setting,
-                              }
-                            : s
-                        )
+                        prev.map((s) => {
+                          if (s.id !== shot.id) return s;
+                          const promoteMood =
+                            element.kind === "character" &&
+                            s.type === "broll" &&
+                            !isVisualStyle &&
+                            project.mode !== "mix";
+                          const nextType: ShotType = promoteMood
+                            ? project.video_style === "lipsync" && (s.lyrics || "").trim()
+                              ? "lipsync"
+                              : "performance"
+                            : s.type;
+                          return {
+                            ...s,
+                            type: nextType,
+                            characters: nextBindings.characters,
+                            props: nextBindings.props,
+                            setting: nextBindings.setting,
+                          };
+                        })
                       );
                     }}
                     className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-indigo-500"

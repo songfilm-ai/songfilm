@@ -348,6 +348,8 @@ def upload_inputs(
     vocals_mode: Literal["auto", "solo", "multi"] | None = Form(default=None),
     max_lipsync_share: float | None = Form(default=None, ge=0.0, le=1.0, allow_inf_nan=False),
     clear_max_lipsync_share: bool = Form(default=False),
+    max_broll_share: float | None = Form(default=None, ge=0.0, le=1.0, allow_inf_nan=False),
+    clear_max_broll_share: bool = Form(default=False),
 ) -> ProjectDetail:
     parsed_exclusions = _parse_form_exclusions(exclusions, do_not_show)
     return service.upload_project_inputs(
@@ -369,6 +371,8 @@ def upload_inputs(
         vocals_mode=vocals_mode,
         max_lipsync_share=None if clear_max_lipsync_share else max_lipsync_share,
         update_max_lipsync_share=clear_max_lipsync_share or (max_lipsync_share is not None),
+        max_broll_share=None if clear_max_broll_share else max_broll_share,
+        update_max_broll_share=clear_max_broll_share or (max_broll_share is not None),
     )
 
 
@@ -488,6 +492,8 @@ def update_text_inputs(project_id: str, req: UpdateTextInputsRequest) -> Project
         vocals_mode=req.vocals,
         max_lipsync_share=req.max_lipsync_share,
         update_max_lipsync_share="max_lipsync_share" in req.model_fields_set,
+        max_broll_share=req.max_broll_share,
+        update_max_broll_share="max_broll_share" in req.model_fields_set,
     )
 
 
@@ -508,6 +514,8 @@ def patch_inputs(project_id: str, req: PatchInputsRequest) -> ProjectDetail:
         vocals_mode=req.vocals,
         max_lipsync_share=req.max_lipsync_share,
         update_max_lipsync_share="max_lipsync_share" in req.model_fields_set,
+        max_broll_share=req.max_broll_share,
+        update_max_broll_share="max_broll_share" in req.model_fields_set,
     )
 
 
@@ -565,6 +573,8 @@ def plan_project(
         update_max_lipsync_share=bool(
             req is not None and "max_lipsync_share" in req.model_fields_set
         ),
+        max_broll_share=req.max_broll_share if req is not None else None,
+        update_max_broll_share=bool(req is not None and "max_broll_share" in req.model_fields_set),
         mode=req.mode if req is not None else None,
         apply_tuning=bool(req and req.apply_tuning),
         auto_tune=req.auto_tune if req is not None else None,

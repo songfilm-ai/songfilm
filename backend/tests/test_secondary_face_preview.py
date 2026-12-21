@@ -8,7 +8,14 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 from mvdirector.comfy.workflow import Binding, WorkflowBindings, WorkflowTemplate
-from mvdirector.models import Character, FaceVisibilityMode, ReferenceSet, ShotType
+from mvdirector.models import (
+    Character,
+    FaceVisibilityMode,
+    Framing,
+    ReferenceSet,
+    ShotType,
+    update_shot_spec,
+)
 
 from songfilm_api import service
 
@@ -51,6 +58,8 @@ def test_preview_bound_references_supports_secondary_face_and_priority_order(
         }
         shot = manifest.shots[0]
         shot.type = ShotType.PERFORMANCE
+        # Wide shots skip secondary face slots at render time; keep the preview on that path too.
+        update_shot_spec(shot, framing=Framing.MEDIUM)
         shot.character = "lead"
         shot.characters = ["lead", "partner"]
         shot.still_prompt = "Medium shot of Lead and Partner facing the camera under neon lights"
