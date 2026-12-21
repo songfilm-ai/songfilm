@@ -975,11 +975,11 @@ class ShotDecisionRequest(StrictSchema):
     draft: bool = True
     rejection_reason: ShotRejectionReason | None = None
 
-    @field_validator("note")
+    @field_validator("note", "prompt_override")
     @classmethod
-    def _reject_nul_in_note(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("Review note must not contain NUL bytes.")
+    def _reject_nul_in_review_text(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("Review note and prompt override must not contain NUL bytes.")
         return value
 
     @model_validator(mode="after")

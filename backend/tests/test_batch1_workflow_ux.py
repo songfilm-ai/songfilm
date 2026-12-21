@@ -291,3 +291,25 @@ def test_max_broll_share_persists_across_text_patch_and_multipart_inputs(
     )
     assert put_res.status_code == 200
     assert put_res.json()["max_broll_share"] == 0.0
+
+    # Multipart boundary checks: reject NaN, Inf, and out-of-range values
+    for bad in ("nan", "inf", "-0.01", "1.01"):
+        bad_form = client.post(
+            f"/api/projects/{project_id}/inputs",
+            data={"max_broll_share": bad},
+        )
+        assert bad_form.status_code == 422
+
+
+def test_shot_decision_rejects_nul_bytes_in_prompt_override(client: TestClient) -> None:
+    project_id, _ = _seed_project_with_approved_stills(client)
+    res = client.post(
+        f"/api/projects/{project_id}/stills/s001/review",
+        json={
+            "decision": "reject",
+            "note": "clean note",
+            "prompt_override": "Rewrite with\x00nul byte",
+            "regenerate_now": False,
+        },
+    )
+    assert res.status_code == 422

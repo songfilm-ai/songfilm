@@ -273,7 +273,9 @@ export const StageInputs: React.FC<StageInputsProps> = ({
           ? undefined
           : performersAlwaysOnScreen
             ? 0
-            : null;
+            : project.max_broll_share === 0
+              ? null
+              : undefined;
       if (!mixFile && !vocalsFile && !drumsFile && !tracklistFile) {
         updated = await api.updateTextInputs(project.id, {
           lyrics,
@@ -319,7 +321,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
           if (videoStyle !== "visual") {
             if (performersAlwaysOnScreen) {
               form.append("max_broll_share", "0");
-            } else {
+            } else if (project.max_broll_share === 0) {
               form.append("clear_max_broll_share", "true");
             }
           }
@@ -579,7 +581,8 @@ export const StageInputs: React.FC<StageInputsProps> = ({
           ...(projectMode === "standard"
             ? {
                 broll_min_clip_seconds: parsedBrollFloor,
-                ...(videoStyle !== "visual"
+                ...(videoStyle !== "visual" &&
+                (performersAlwaysOnScreen || project.max_broll_share === 0)
                   ? { max_broll_share: performersAlwaysOnScreen ? 0 : null }
                   : {}),
               }
