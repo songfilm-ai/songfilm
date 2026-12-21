@@ -353,7 +353,7 @@ flowchart TD
    - Click **Go step by step** (analyze & plan) or **Make my video** (Autopilot).
 2. **Shot Plan (`BlueprintView`)**:
    - Inspect acoustic `MusicalFeatures`, `SongInterpretation`, structural cues, and broadcast audio QA.
-   - Edit the Visual Bible, characters, wardrobe states, sets, world facts, and per-shot `still_prompt` / `motion_prompt` / `continuity` (`cut`, `reframe`, `continue`). Use `@` mentions to reference cast, sets, and props consistently.
+   - Edit the Visual Bible, characters, wardrobe states, sets, world facts, and per-shot **Scene Description** (still scene) / motion text / `continuity` (`cut`, `reframe`, `continue`). Edits are written to the shot's typed `ShotSpec` (`still_scene` / `motion_action`); the fully compiled still and motion prompts are shown read-only, and any active retry override (for example a dropped set plate, unbound prop, or locked camera) appears as a chip. Saving without changing a shot's text keeps its overrides and approvals. Use `@` mentions to reference cast, sets, and props consistently.
    - Review the **Coverage Lint** card and **Cost Comparison** card (first-pass vs. rejection-adjusted expected cost) before spending GPU time.
    - Click **Approve Shot Plan** (or **Let the AI finish** to hand the rest to Autopilot).
 3. **Characters & Places (`CastAndWorldView`)** *(Standard Song `lipsync`/`narrative` modes)*:

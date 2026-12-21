@@ -9325,13 +9325,25 @@ def update_prompts(
                 target.props = list(item.props)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
-            if item.still_prompt is not None and item.still_prompt != target.still_prompt:
+            # The Prompts editor round-trips the *effective* scene/motion text (prompt_override or
+            # the driving-video relight prompt when present), so echoing it back unchanged must
+            # not count as an edit: that would clear overrides, promote them into the spec and
+            # reset approvals on every shot whenever any unrelated field is saved.
+            if (
+                item.still_prompt is not None
+                and item.still_prompt != target.still_prompt
+                and item.still_prompt.strip() != effective_shot_still_scene(target)
+            ):
                 target.still.prompt_override = None
                 target.still.retry_override = None
                 update_shot_spec(target, still_scene=item.still_prompt)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
-            if item.motion_prompt is not None and item.motion_prompt != target.motion_prompt:
+            if (
+                item.motion_prompt is not None
+                and item.motion_prompt != target.motion_prompt
+                and item.motion_prompt.strip() != effective_shot_motion_action(target)
+            ):
                 target.video.prompt_override = None
                 target.video.retry_override = None
                 update_shot_spec(target, motion_action=item.motion_prompt)

@@ -176,3 +176,58 @@ def test_studio_prompt_edit_clears_stale_retry_override(tmp_path: Path, monkeypa
     assert reloaded.spec is not None
     assert reloaded.spec.still_scene == "Fresh director still description."
     assert reloaded.spec.motion_action == "Fresh director motion description."
+
+
+def test_echoing_effective_prompts_is_not_an_edit(tmp_path: Path, monkeypatch) -> None:
+    """The Prompts editor round-trips effective text; saving unrelated fields must keep overrides.
+
+    Regression: the draft loads ``effective_still_scene`` / ``effective_motion_action`` (the
+    prompt_override or relight prompt), so a plain re-save used to look like an edit of every
+    such shot, clearing overrides, promoting them into the spec, and resetting approvals.
+    """
+    pid, project, manifest = _create_project_with_props(tmp_path)
+    shot = manifest.shot("s001")
+    original_scene = shot.spec.still_scene if shot.spec is not None else shot.still_prompt
+    shot.still.retry_override = RetryOverride(drop_plate=True)
+    shot.still.prompt_override = "Redo override still prose."
+    shot.driving_video = "assets/driving/s001.mp4"
+    shot.driving_video_prompt = "Relight with a crisp amber key."
+    project.save_manifest(manifest)
+
+    saved: dict[str, object] = {}
+    monkeypatch.setattr(service, "open_project", lambda _pid: project)
+    monkeypatch.setattr(
+        service,
+        "get_project_row",
+        lambda _pid: {
+            "id": pid,
+            "stage": "videos_review",
+            "still_approvals": {"s001": "approved"},
+            "video_approvals": {"s001": "approved"},
+            "prompts_approved": True,
+            "video_prompts_approved": True,
+        },
+    )
+    monkeypatch.setattr(service, "_save_project_meta", lambda *_a, **kw: saved.update(kw))
+    monkeypatch.setattr(service, "build_project_detail", lambda _pid: {"ok": True})
+
+    req = schemas.UpdatePromptsRequest(
+        shots=[
+            schemas.ShotPromptUpdate(
+                id="s001",
+                still_prompt="Redo override still prose.",
+                motion_prompt="Relight with a crisp amber key.",
+            )
+        ]
+    )
+    service.update_prompts(pid, req)
+
+    reloaded = project.load_manifest().shot("s001")
+    assert reloaded.still.prompt_override == "Redo override still prose."
+    assert reloaded.still.retry_override is not None and reloaded.still.retry_override.drop_plate
+    assert reloaded.driving_video_prompt == "Relight with a crisp amber key."
+    assert reloaded.spec is not None
+    assert reloaded.spec.still_scene == original_scene
+    assert saved.get("still_approvals") == {"s001": "approved"}
+    assert saved.get("video_approvals") == {"s001": "approved"}
+    assert saved.get("stage") == "videos_review"
