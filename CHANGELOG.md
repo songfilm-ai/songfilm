@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-21
+
+Minor release: Studio adopts mvdirector `2.3.0`'s Prompt Compiler (Cuts 1–3). Shot edits write the typed `ShotSpec`, previews come from the same compiled attempt the renderer uses, and structured retry overrides are visible in Studio. It requires **`mvdirector>=2.3.0,<3.0`** and runs on mvdirector `v2.3.0`. The REST API gains optional response fields only; existing projects migrate on load.
+
+### Added
+
+- **Effective prompt fields:** `composed_prompts[shot_id]` now carries `effective_still_scene` and `effective_motion_action` (prompt override, relight prompt, or spec text, in resolver precedence) alongside the compiled still and motion previews, which reflect any active `retry_override`.
+- **Retry override chips:** Studio shot history, redo, still, and video views show active `RetryOverride` levers (dropped plate, plate angle, framing, face visibility, unbound props, camera move).
+- **Prompt-writer CI gate:** `scripts/check_prompt_writers.py` fails CI on direct writes to `still_prompt` / `motion_prompt` / `framing` outside `update_shot_spec`.
+
+### Changed
+
+- The Prompts stage edits a shot's **Scene Description** (`ShotSpec.still_scene`) and motion text, with the compiled prompts shown read-only.
+- Assistant, Studio redo/edit handlers, and the demo project patch `ShotSpec` through `update_shot_spec` instead of mutating raw prompt strings; Vision QC specifications use the active overlay hook and the asset kind being judged.
+
+### Fixed
+
+- Saving the Prompts stage (or an Assistant shot fix) without changing a shot's text no longer clears its prompt/retry overrides, promotes them into the spec, or resets its still/video approvals.
+- Motion edits on relit driving-video shots update `driving_video_prompt`, so the edit actually renders.
+- Still replacement and upgrade resets clear stale retry overrides; edits that change framing, face visibility, camera move, or plate prune only the conflicting override axes.
+
 ## [2.1.1] - 2026-12-19
 
 Patch release: Co-Director chat ordering, still repairs that show the newly generated image, and live progress that resets between takes of the same shot. It still requires **`mvdirector>=2.1.0,<3.0`** and runs on mvdirector `v2.2.1`. There are no REST API, SQLite schema, or project-layout changes.
