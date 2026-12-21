@@ -99,23 +99,38 @@ DEMO_WORKFLOWS_MAP: dict[str, str] = {
 }
 
 
+def _prepare_safe_demo_subdir(project_root: Path, subdir: str, filenames: tuple[str, ...]) -> Path:
+    """Validate ``project_root/<subdir>`` and all target files before creating or writing."""
+    target_dir = project_root / subdir
+    if target_dir.is_symlink() or (target_dir.exists() and not target_dir.is_dir()):
+        raise ValueError(f"Refusing to write demo files to unsafe {subdir} directory.")
+    for name in filenames:
+        dest = target_dir / name
+        if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+            raise ValueError(f"Refusing to write demo file to unsafe path: {name}")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    return target_dir
+
+
 def ensure_demo_workflows(project_root: Path) -> dict[str, str]:
     """Ensure dedicated demo workflow JSON and bindings exist in ``project_root/workflows``.
 
     Uses ``demo_*.bindings.json`` filenames so the starter bindings created by
     ``mvdirector.api.init_project`` are never overwritten.
     """
-    wf_dir = project_root / "workflows"
-    wf_dir.mkdir(parents=True, exist_ok=True)
-    graph_path = wf_dir / "demo_graph.api.json"
-    graph_path.write_text(json.dumps(DEMO_WORKFLOW_GRAPH, indent=2), encoding="utf-8")
-
     specs = {
         "t2i": (DEMO_WORKFLOWS_MAP["t2i"], ".png"),
         "still": (DEMO_WORKFLOWS_MAP["still"], ".png"),
         "lipsync": (DEMO_WORKFLOWS_MAP["lipsync"], ".mp4"),
         "i2v": (DEMO_WORKFLOWS_MAP["i2v"], ".mp4"),
     }
+    wf_dir = _prepare_safe_demo_subdir(
+        project_root,
+        "workflows",
+        ("demo_graph.api.json", *(filename for filename, _ in specs.values())),
+    )
+    graph_path = wf_dir / "demo_graph.api.json"
+    graph_path.write_text(json.dumps(DEMO_WORKFLOW_GRAPH, indent=2), encoding="utf-8")
     mapping: dict[str, str] = {}
     for logical_name, (filename, extension) in specs.items():
         bindings: dict[str, Any] = {
@@ -145,6 +160,11 @@ def ensure_demo_workflows(project_root: Path) -> dict[str, str]:
     return mapping
 
 
+def _prepare_safe_demo_inputs_dir(project_root: Path, filenames: tuple[str, ...]) -> Path:
+    """Validate ``inputs/`` and all target files before creating or writing any demo inputs."""
+    return _prepare_safe_demo_subdir(project_root, "inputs", filenames)
+
+
 def synthesize_demo_inputs(
     project_root: Path,
     title: str,
@@ -152,8 +172,10 @@ def synthesize_demo_inputs(
     director_guidance: str,
 ) -> tuple[str, str]:
     """Create sample mix.wav, vocals.wav, drums.wav, lyrics.txt, and style.md."""
-    inputs_dir = project_root / "inputs"
-    inputs_dir.mkdir(parents=True, exist_ok=True)
+    inputs_dir = _prepare_safe_demo_inputs_dir(
+        project_root,
+        ("mix.wav", "vocals.wav", "drums.wav", "word_timestamps.json", "lyrics.txt", "style.md"),
+    )
 
     rng = np.random.default_rng(42)
     total_samples = int(DEMO_DURATION * SAMPLE_RATE)
@@ -219,8 +241,10 @@ def synthesize_demo_mix_inputs(
     director_guidance: str,
 ) -> tuple[str, str]:
     """Create a 36s 3-chapter continuous demo mix (`inputs/mix.wav`) and `inputs/tracklist.json`."""
-    inputs_dir = project_root / "inputs"
-    inputs_dir.mkdir(parents=True, exist_ok=True)
+    inputs_dir = _prepare_safe_demo_inputs_dir(
+        project_root,
+        ("mix.wav", "tracklist.json", "style.md"),
+    )
 
     rng = np.random.default_rng(77)
     total_samples = int(DEMO_MIX_DURATION * SAMPLE_RATE)

@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,7 +22,6 @@ from typing import Any, Literal
 
 import soundfile as sf
 from fastapi import HTTPException, status
-from mvdirector.errors import MVDError
 from mvdirector.project import Project
 from mvdirector.store import atomic_write
 
@@ -84,6 +84,105 @@ POLISH_PRESETS: dict[AudioPolishPreset, PolishPresetSpec] = {
 }
 
 
+def _safe_polish_inputs_dir(project: Project) -> Path | None:
+    """Return the parent directory of ``inputs.mix`` only when no component is a symlink."""
+    raw_mix = project.config.inputs.mix or ""
+    if (
+        not raw_mix
+        or raw_mix != raw_mix.strip()
+        or "\x00" in raw_mix
+        or raw_mix.startswith(("/", "~"))
+    ):
+        return None
+    rel_path = Path(raw_mix)
+    if rel_path.is_absolute() or not rel_path.parts or ".." in rel_path.parts:
+        return None
+    cur = project.root
+    try:
+        for part in rel_path.parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+                return None
+        leaf = cur / rel_path.parts[-1]
+        if leaf.exists() and leaf.is_dir():
+            return None
+        if not cur.resolve().is_relative_to(project.root.resolve()):
+            return None
+        return cur
+    except OSError:
+        return None
+
+
+def _safe_polish_paths(project: Project) -> tuple[Path, Path, Path] | None:
+    """Return ``(mix_path, backup_path, meta_path)`` only when ``inputs.mix`` has no symlinks."""
+    inputs_dir = _safe_polish_inputs_dir(project)
+    if inputs_dir is None:
+        return None
+    mix_name = Path(project.config.inputs.mix).name
+    if not mix_name or mix_name in (".", ".."):
+        return None
+    mix_path = inputs_dir / mix_name
+    try:
+        if mix_path.is_symlink() or (mix_path.exists() and not mix_path.is_file()):
+            return None
+        resolved_root = project.root.resolve()
+        resolved_mix = mix_path.resolve()
+        if resolved_mix == resolved_root or not resolved_mix.is_relative_to(resolved_root):
+            return None
+    except OSError:
+        return None
+    return (
+        mix_path,
+        inputs_dir / _ORIGINAL_BACKUP_NAME,
+        inputs_dir / _POLISH_META_NAME,
+    )
+
+
+def safe_original_backup_path(project: Project) -> Path | None:
+    """Return the existing non-symlink polish backup path inside project root, or ``None``."""
+    paths = _safe_polish_paths(project)
+    if paths is None:
+        return None
+    _mix_path, backup, _meta = paths
+    try:
+        if (
+            not backup.is_symlink()
+            and backup.is_file()
+            and backup.resolve().is_relative_to(project.root.resolve())
+        ):
+            return backup
+    except OSError:
+        return None
+    return None
+
+
+def require_safe_polish_targets(project: Project) -> tuple[Path, Path, Path]:
+    """Validate ``mix.wav``, backup, and metadata paths before DSP or file writes."""
+    paths = _safe_polish_paths(project)
+    if paths is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or symlinked mix audio path.",
+        )
+    mix_path, backup, meta_file = paths
+    if not mix_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Upload a mix audio track before polishing.",
+        )
+    if backup.is_symlink() or (backup.exists() and not backup.is_file()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid audio backup path.",
+        )
+    if meta_file.is_symlink() or (meta_file.exists() and not meta_file.is_file()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid audio polish metadata path.",
+        )
+    return mix_path, backup, meta_file
+
+
 def _inputs_dir(project: Project) -> Path:
     return project.path(project.config.inputs.mix).parent
 
@@ -98,10 +197,23 @@ def polish_meta_path(project: Project) -> Path:
 
 def clear_polish_backup(project: Project) -> None:
     """Remove polish backup & metadata locally and from remote storage if supported."""
-    backup = original_backup_path(project)
-    meta = polish_meta_path(project)
-    backup.unlink(missing_ok=True)
-    meta.unlink(missing_ok=True)
+    inputs_dir = _safe_polish_inputs_dir(project)
+    if inputs_dir is None:
+        return
+    resolved_root = project.root.resolve()
+    backup = inputs_dir / _ORIGINAL_BACKUP_NAME
+    meta = inputs_dir / _POLISH_META_NAME
+    rel_paths: list[str] = []
+    rel_parent = inputs_dir.relative_to(project.root)
+    for name, path in ((_ORIGINAL_BACKUP_NAME, backup), (_POLISH_META_NAME, meta)):
+        is_unsafe = False
+        with suppress(OSError):
+            if path.is_symlink() or path.is_dir():
+                is_unsafe = True
+            elif path.is_file() and path.resolve().is_relative_to(resolved_root):
+                path.unlink()
+        if not is_unsafe:
+            rel_paths.append((rel_parent / name).as_posix())
 
     storage = getattr(project, "storage", None)
     if storage is None:
@@ -110,13 +222,6 @@ def clear_polish_backup(project: Project) -> None:
     delete_object = getattr(storage, "delete_object", None)
     if not callable(delete_objects) and not callable(delete_object):
         return
-
-    rel_paths: list[str] = []
-    for path in (backup, meta):
-        try:
-            rel_paths.append(project.rel(path))
-        except (MVDError, OSError, ValueError):
-            continue
     if not rel_paths:
         return
 
@@ -157,17 +262,19 @@ def is_polish_original_rel_path(project: Project, relative_path: str) -> bool:
     cleaned = relative_path.lstrip("/")
     if not cleaned or any(part in ("", ".", "..") for part in cleaned.split("/")):
         return False
+    paths = _safe_polish_paths(project)
+    if paths is None:
+        return False
+    _mix_path, backup, _meta = paths
     try:
-        expected = project.rel(original_backup_path(project))
-    except (MVDError, OSError, ValueError):
+        expected = backup.relative_to(project.root).as_posix()
+    except ValueError:
         return False
     return cleaned == expected
 
 
 def read_polish_status(project: Project) -> dict[str, Any]:
     """Return persisted polish metadata if the mix is currently polished."""
-    backup = original_backup_path(project)
-    meta_file = polish_meta_path(project)
     empty = {
         "polished": False,
         "preset": None,
@@ -176,15 +283,22 @@ def read_polish_status(project: Project) -> dict[str, Any]:
         "polished_lufs": None,
         "polished_at": None,
     }
+    paths = _safe_polish_paths(project)
+    if paths is None:
+        return empty
+    _mix_path, backup, meta_file = paths
     resolved_root = project.root.resolve()
-    if (
-        backup.is_symlink()
-        or meta_file.is_symlink()
-        or not backup.is_file()
-        or not meta_file.is_file()
-        or not backup.resolve().is_relative_to(resolved_root)
-        or not meta_file.resolve().is_relative_to(resolved_root)
-    ):
+    try:
+        if (
+            backup.is_symlink()
+            or meta_file.is_symlink()
+            or not backup.is_file()
+            or not meta_file.is_file()
+            or not backup.resolve().is_relative_to(resolved_root)
+            or not meta_file.resolve().is_relative_to(resolved_root)
+        ):
+            return empty
+    except OSError:
         return empty
     try:
         raw = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -218,13 +332,19 @@ def record_polish_loudness(
 
     Lets the UI loudness-match an A/B comparison across reloads without re-measuring.
     """
-    meta_file = polish_meta_path(project)
+    paths = _safe_polish_paths(project)
+    if paths is None:
+        return
+    _mix_path, _backup, meta_file = paths
     resolved_root = project.root.resolve()
-    if (
-        meta_file.is_symlink()
-        or not meta_file.is_file()
-        or not meta_file.resolve().is_relative_to(resolved_root)
-    ):
+    try:
+        if (
+            meta_file.is_symlink()
+            or not meta_file.is_file()
+            or not meta_file.resolve().is_relative_to(resolved_root)
+        ):
+            return
+    except OSError:
         return
     try:
         raw = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -238,18 +358,29 @@ def record_polish_loudness(
 
 def polished_original_file(project: Project) -> Path:
     """Return the pre-polish original mix for A/B listening, or 404 if not polished."""
-    backup = original_backup_path(project)
-    resolved_root = project.root.resolve()
-    if (
-        not read_polish_status(project)["polished"]
-        or backup.is_symlink()
-        or not backup.is_file()
-        or not backup.resolve().is_relative_to(resolved_root)
-    ):
+    paths = _safe_polish_paths(project)
+    if paths is None or not read_polish_status(project)["polished"]:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No original audio to compare: the mix is not polished.",
         )
+    _mix_path, backup, _meta_file = paths
+    resolved_root = project.root.resolve()
+    try:
+        if (
+            backup.is_symlink()
+            or not backup.is_file()
+            or not backup.resolve().is_relative_to(resolved_root)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No original audio to compare: the mix is not polished.",
+            )
+    except OSError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No original audio to compare: the mix is not polished.",
+        ) from exc
     return backup
 
 
@@ -321,19 +452,7 @@ def _run_ffmpeg(
 def polish_project_mix(project: Project, preset: AudioPolishPreset) -> PolishPresetSpec:
     """Apply two-pass EBU R128 mastering to ``inputs/mix.wav``, backing up the original first."""
     spec = POLISH_PRESETS[preset]
-    mix_path = project.path(project.config.inputs.mix)
-    if not mix_path.is_file() or mix_path.is_symlink():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Upload a mix audio track before polishing.",
-        )
-
-    backup = original_backup_path(project)
-    if backup.is_symlink():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid audio backup path.",
-        )
+    mix_path, backup, meta_file = require_safe_polish_targets(project)
     if not backup.is_file():
         tmp_backup = mix_path.parent / f".tmp_backup_{uuid.uuid4().hex[:8]}.wav"
         try:
@@ -390,7 +509,7 @@ def polish_project_mix(project: Project, preset: AudioPolishPreset) -> PolishPre
         tmp_out.unlink(missing_ok=True)
 
     atomic_write(
-        polish_meta_path(project),
+        meta_file,
         json.dumps(
             {
                 "preset": spec.id,
@@ -404,13 +523,18 @@ def polish_project_mix(project: Project, preset: AudioPolishPreset) -> PolishPre
 
 def revert_project_mix(project: Project) -> None:
     """Restore ``inputs/mix.wav`` from the pre-polish original backup."""
-    backup = original_backup_path(project)
+    paths = _safe_polish_paths(project)
+    if paths is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or symlinked mix audio path.",
+        )
+    mix_path, backup, _meta_file = paths
     if not backup.is_file() or backup.is_symlink():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No original audio backup available to revert to.",
         )
-    mix_path = project.path(project.config.inputs.mix)
     tmp_restore = mix_path.parent / f".restore_{uuid.uuid4().hex[:8]}.wav"
     try:
         shutil.copyfile(backup, tmp_restore)
