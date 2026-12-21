@@ -826,7 +826,9 @@ def _safe_unlink_file(path: Path) -> None:
 
 def _clear_vocals_from_mix_marker(project: Project) -> None:
     """Remove ``inputs/.vocals_from_mix`` locally and remotely so later pulls do not re-separate."""
-    _safe_unlink_file(project.root / "inputs" / ".vocals_from_mix")
+    marker = _resolve_project_file_no_symlink(project, "inputs/.vocals_from_mix")
+    if marker is not None:
+        _safe_unlink_file(marker)
     _delete_storage_files_best_effort(project, ["inputs/.vocals_from_mix"])
 
 
@@ -4699,6 +4701,12 @@ def _sync_style_document(
     project_id: str | None = None,
 ) -> str:
     """Synthesize notes from style reference images (if any) and write inputs/style.md."""
+    style_path = _require_safe_input_path(
+        project,
+        project.config.inputs.style,
+        label="style",
+        disallow_paths=(project.root / "inputs",),
+    )
     style_ref_notes = style_refs.synthesize_style_notes(
         project,
         demo_mode=demo_mode,
@@ -4715,12 +4723,6 @@ def _sync_style_document(
         director_guidance,
         style_ref_notes,
         exclusions=effective_exclusions,
-    )
-    style_path = _require_safe_input_path(
-        project,
-        project.config.inputs.style,
-        label="style",
-        disallow_paths=(project.root / "inputs",),
     )
     atomic_write(style_path, combined_style)
     return style_ref_notes
@@ -6846,7 +6848,13 @@ def update_project_mode(
         cfg.qc.lipsync_backend = lipsync_backend  # type: ignore[assignment]
 
     if demo_mode:
-        cfg.comfy.workflows = ensure_demo_workflows(root)
+        try:
+            cfg.comfy.workflows = ensure_demo_workflows(root)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
         cfg.llm.enabled = False
         cfg.comfy.poll_interval = 0.0
         cfg.qc.on_missing_dependency = "skip"
@@ -7622,6 +7630,68 @@ def _require_safe_prepare_inputs(
         )
 
 
+def _require_safe_analysis_inputs(
+    project: Project,
+    *,
+    demo_mode: bool,
+    effective_mode: ProjectMode | None = None,
+) -> None:
+    """Validate all inputs read or written by analyze/plan flows before touching disk or DB."""
+    inputs_dir = _require_safe_inputs_dir(project)
+    disallow_dirs = (inputs_dir,)
+    mode = effective_mode or project.config.mode
+    _require_safe_input_path(
+        project, project.config.inputs.mix, label="mix", disallow_paths=disallow_dirs
+    )
+    _require_safe_input_path(
+        project, project.config.inputs.style, label="style", disallow_paths=disallow_dirs
+    )
+    _require_safe_project_dir(
+        project,
+        project.config.inputs.stems_dir or "inputs/stems",
+        label="stems directory",
+        disallow_paths=disallow_dirs,
+    )
+    if mode is ProjectMode.MIX:
+        if project.config.inputs.tracklist:
+            _require_safe_input_path(
+                project,
+                project.config.inputs.tracklist,
+                label="tracklist",
+                disallow_paths=disallow_dirs,
+            )
+    else:
+        _require_safe_lyrics_path(project, disallow_paths=disallow_dirs)
+        if project.config.inputs.vocals:
+            _require_safe_input_path(
+                project,
+                project.config.inputs.vocals,
+                label="vocals",
+                disallow_paths=disallow_dirs,
+            )
+        if project.config.inputs.drums:
+            _require_safe_input_path(
+                project,
+                project.config.inputs.drums,
+                label="drums",
+                disallow_paths=disallow_dirs,
+            )
+        if project.config.inputs.word_timestamps:
+            _require_safe_input_path(
+                project,
+                project.config.inputs.word_timestamps,
+                label="word timestamps",
+                disallow_paths=disallow_dirs,
+            )
+        if demo_mode:
+            _require_safe_input_path(
+                project,
+                "inputs/word_timestamps.json",
+                label="word timestamps",
+                disallow_paths=disallow_dirs,
+            )
+
+
 def _lyric_line_signature(lines: Sequence[Any]) -> list[tuple[str | None, str]]:
     """Canonical ``(normalized_section, collapsed_text)`` signature for staleness checks."""
     sig: list[tuple[str | None, str]] = []
@@ -7875,7 +7945,7 @@ def _analysis_fingerprint(
         resolved_style = _resolve_project_file_no_symlink(project, cfg.inputs.style)
         if resolved_style is not None:
             style_path = resolved_style.resolve()
-    default_style_path = (resolved_root / "inputs" / "style.md").resolve()
+    default_style_path = resolved_root / "inputs" / "style.md"
     files: dict[str, Any] = {}
     for path in sorted(paths):
         if path.is_symlink() or not path.is_relative_to(resolved_root):
@@ -8231,9 +8301,13 @@ def _stem_lyric_sync_milestone_payload(
     project: Project,
     analysis: Analysis | None,
 ) -> dict[str, Any]:
-    vocals_path = project.path(_vocals_rel(project.config))
-    marker = project.root / "inputs" / ".vocals_from_mix"
-    has_isolated_vocals = vocals_path.is_file() and not marker.is_file()
+    vocals_path = _resolve_project_file_no_symlink(project, _vocals_rel(project.config))
+    marker = _resolve_project_file_no_symlink(project, "inputs/.vocals_from_mix")
+    has_isolated_vocals = (
+        vocals_path is not None
+        and vocals_path.is_file()
+        and not (marker is not None and marker.is_file())
+    )
     has_vocals = bool(has_isolated_vocals or (analysis is not None and analysis.vocal_windows))
     word_count = 0
     if analysis is not None:
@@ -8463,6 +8537,12 @@ def _analyze_and_plan_prompts_locked(
             status_code=status.HTTP_409_CONFLICT,
             detail="Draft a story treatment first before directing shots.",
         )
+
+    _require_safe_analysis_inputs(
+        project,
+        demo_mode=bool(meta["demo_mode"]),
+        effective_mode=effective_mode,
+    )
 
     if project.state.has_manifest():
         try:
@@ -8717,7 +8797,9 @@ def _clear_stale_word_timestamps(project: Project, *, demo_mode: bool) -> bool:
 
 def _clear_auto_transcribe_marker(project: Project) -> None:
     """Remove the auto-transcription attempt cache when source audio changes."""
-    _safe_unlink_file(project.root / "inputs" / _AUTO_TRANSCRIBE_MARKER)
+    marker = _resolve_project_file_no_symlink(project, f"inputs/{_AUTO_TRANSCRIBE_MARKER}")
+    if marker is not None:
+        _safe_unlink_file(marker)
 
 
 def _sha256_file_streaming(path: Path) -> str:
@@ -9042,6 +9124,7 @@ def analyze_audio_only(project_id: str) -> ProjectDetail:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Upload a song before analyzing it.",
             )
+        _require_safe_analysis_inputs(project, demo_mode=bool(meta["demo_mode"]))
         if _apply_mode_input_defaults(project, meta):
             _write_project_config(project.root, project.config)
             project.storage.push()
@@ -17274,7 +17357,8 @@ def start_autopilot(
         existing_ap = meta.get("autopilot")
 
         project = open_project(project_id, read_only=True)
-        if not project.path(project.config.inputs.mix).is_file():
+        ap_mix = _resolve_project_file_no_symlink(project, project.config.inputs.mix)
+        if ap_mix is None or not ap_mix.is_file():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Upload or prepare an audio track before starting Autopilot.",
@@ -18562,11 +18646,13 @@ def polish_project_audio(
     """Non-destructively polish ``inputs/mix.wav`` using two-pass EBU R128 mastering."""
     _ = get_project_row(project_id)
     project = open_project(project_id)
+    # Validate targets upfront so symlinked mix/backup/meta never trigger wasted DSP work.
+    mix_path, _backup, _meta = audio_polish.require_safe_polish_targets(project)
     # On a re-polish the live mix is already polished; "before" must describe the original.
     original = audio_polish.safe_original_backup_path(project)
-    before = _measure_audio_qc_safe(project, audio_path=original)
+    before = _measure_audio_qc_safe(project, audio_path=original or mix_path)
     spec = audio_polish.polish_project_mix(project, preset)
-    after = _measure_audio_qc_safe(project)
+    after = _measure_audio_qc_safe(project, audio_path=mix_path)
     audio_polish.record_polish_loudness(
         project,
         before.integrated_lufs if before else None,

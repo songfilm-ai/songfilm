@@ -2462,3 +2462,196 @@ def test_r11_polish_style_refs_defaults_transcribe_fingerprints_and_nested_dirs(
     no_inp_proj.config.inputs.word_timestamps = "inputs"
     assert service._clear_stale_word_timestamps(no_inp_proj, demo_mode=True) is False
     assert not no_inp_dir.exists()
+
+
+def test_r12_analyze_plan_demo_workflows_polish_fingerprint_and_autopilot_guards(
+    client, tmp_path, monkeypatch
+):
+    import io
+    import shutil as _shutil
+    import wave
+
+    import pytest
+    from fastapi import HTTPException
+
+    from songfilm_api import audio_polish
+    from songfilm_api.extensions import LocalWorkspaceProvider, RequestContext
+
+    def _make_wav(amplitude: int = 0) -> bytes:
+        buf = io.BytesIO()
+        sample = amplitude.to_bytes(2, "little", signed=True)
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(8000)
+            wf.writeframes(sample * 1600)
+        return buf.getvalue()
+
+    wav_a = _make_wav(0)
+    wav_b = _make_wav(500)
+
+    create = client.post("/api/projects", json={"title": "R12 Guards", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    root = service._project_root(pid)
+    inputs_dir = root / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    (inputs_dir / "mix.wav").write_bytes(wav_a)
+    (inputs_dir / "vocals.wav").write_bytes(wav_a)
+
+    # 1a. Symlinked inputs/lyrics.txt -> ../.env must be blocked upfront in POST /analyze and /plan.
+    (root / ".env").write_text("API_SECRET=top-secret-123\n", encoding="utf-8")
+    (inputs_dir / "lyrics.txt").unlink(missing_ok=True)
+    (inputs_dir / "lyrics.txt").symlink_to(root / ".env")
+    assert client.post(f"/api/projects/{pid}/analyze").status_code == 400
+    assert client.post(f"/api/projects/{pid}/plan", json={}).status_code == 400
+    (inputs_dir / "lyrics.txt").unlink()
+
+    # 1b. Symlinked inputs/style.md must fail upfront in POST /analyze BEFORE
+    # _apply_mode_input_defaults creates word_timestamps.json or mutates project.yaml, and before
+    # _sync_style_document calls style_refs.synthesize_style_notes.
+    proj = service.open_project(pid)
+    proj.config.inputs.word_timestamps = None
+    service._write_project_config(root, proj.config)
+    (inputs_dir / "word_timestamps.json").unlink(missing_ok=True)
+    (inputs_dir / "style.md").unlink(missing_ok=True)
+    (inputs_dir / "style.md").symlink_to(root / "project.yaml")
+    yaml_before = (root / "project.yaml").read_text(encoding="utf-8")
+    assert client.post(f"/api/projects/{pid}/analyze").status_code == 400
+    assert not (inputs_dir / "word_timestamps.json").exists()
+    assert (root / "project.yaml").read_text(encoding="utf-8") == yaml_before
+
+    synth_calls: list[int] = []
+    orig_synth = service.style_refs.synthesize_style_notes
+    monkeypatch.setattr(
+        service.style_refs,
+        "synthesize_style_notes",
+        lambda *a, **kw: (synth_calls.append(1), orig_synth(*a, **kw))[1],
+    )
+    with pytest.raises(HTTPException) as sync_exc:
+        service._sync_style_document(
+            service.open_project(pid),
+            demo_mode=False,
+            music_style="Synthwave",
+            director_guidance="Neon",
+            use_llm=True,
+        )
+    assert sync_exc.value.status_code == 400
+    assert synth_calls == []
+    monkeypatch.setattr(service.style_refs, "synthesize_style_notes", orig_synth)
+    (inputs_dir / "style.md").unlink()
+
+    # 2. demo.ensure_demo_workflows rejects symlinked workflows/ and symlinked workflow files.
+    live_create = client.post("/api/projects", json={"title": "R12 Mode", "demo_mode": False})
+    assert live_create.status_code == 201
+    live_pid = live_create.json()["id"]
+    live_root = service._project_root(live_pid)
+    outside_wf = tmp_path / "outside_wf_r12"
+    outside_wf.mkdir()
+    _shutil.rmtree(live_root / "workflows")
+    (live_root / "workflows").symlink_to(outside_wf)
+    mode_sym_dir = client.patch(f"/api/projects/{live_pid}/mode", json={"demo_mode": True})
+    assert mode_sym_dir.status_code == 400, mode_sym_dir.text
+    assert list(outside_wf.iterdir()) == []
+    (live_root / "workflows").unlink()
+    (live_root / "workflows").mkdir()
+    live_yaml = (live_root / "project.yaml").read_text(encoding="utf-8")
+    (live_root / "workflows" / "demo_graph.api.json").symlink_to(live_root / "project.yaml")
+    mode_sym_file = client.patch(f"/api/projects/{live_pid}/mode", json={"demo_mode": True})
+    assert mode_sym_file.status_code == 400, mode_sym_file.text
+    assert (live_root / "project.yaml").read_text(encoding="utf-8") == live_yaml
+
+    # 3. _analysis_fingerprint: inputs/style.md -> inputs/mix.wav must NOT drop mix.wav from
+    # include_style=False fingerprint, and a self-loop symlink must not raise ELOOP/RuntimeError.
+    (inputs_dir / "style.md").symlink_to(inputs_dir / "mix.wav")
+    fp_proj = service.open_project(pid)
+    fp1 = service._analysis_fingerprint(fp_proj, include_style=False)
+    (inputs_dir / "mix.wav").write_bytes(wav_b)
+    fp2 = service._analysis_fingerprint(fp_proj, include_style=False)
+    assert fp1 != fp2
+    (inputs_dir / "style.md").unlink()
+    (inputs_dir / "style.md").symlink_to(inputs_dir / "style.md")
+    assert isinstance(service._analysis_fingerprint(fp_proj), str)
+    (inputs_dir / "style.md").unlink()
+
+    # 4. LocalWorkspaceProvider.build_file_response & is_polish_original_rel_path must never serve
+    # a decoy .mix_original.wav from another dir via symlinked inputs/mix.wav, and
+    # inputs.mix='inputs' (existing dir) must fail closed.
+    assets_dir = root / "assets"
+    assets_dir.mkdir(exist_ok=True)
+    (assets_dir / "decoy.wav").write_bytes(wav_a)
+    (assets_dir / ".mix_original.wav").write_bytes(b"WRONG_DIR_PAYLOAD")
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / "mix.wav").symlink_to(assets_dir / "decoy.wav")
+    p_decoy = service.open_project(pid)
+    assert audio_polish.is_polish_original_rel_path(p_decoy, "inputs/.mix_original.wav") is False
+    provider = LocalWorkspaceProvider()
+    with pytest.raises(HTTPException) as bfr_exc:
+        provider.build_file_response(pid, "inputs/.mix_original.wav", RequestContext())
+    assert bfr_exc.value.status_code == 403
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / "mix.wav").write_bytes(wav_a)
+    (inputs_dir / ".mix_original.wav").symlink_to(assets_dir / ".mix_original.wav")
+    with pytest.raises(HTTPException) as sym_orig_exc:
+        provider.build_file_response(pid, "inputs/.mix_original.wav", RequestContext())
+    assert sym_orig_exc.value.status_code == 404
+    (inputs_dir / ".mix_original.wav").unlink()
+    p_dir_mix = service.open_project(pid)
+    p_dir_mix.config.inputs.mix = "inputs"
+    assert audio_polish._safe_polish_inputs_dir(p_dir_mix) is None
+    assert audio_polish.is_polish_original_rel_path(p_dir_mix, ".mix_original.wav") is False
+
+    # 5. polish_project_audio rejects symlinked mix.wav BEFORE invoking _measure_audio_qc_safe.
+    qc_calls: list[int] = []
+    orig_qc = service._measure_audio_qc_safe
+    monkeypatch.setattr(
+        service,
+        "_measure_audio_qc_safe",
+        lambda *a, **kw: (qc_calls.append(1), orig_qc(*a, **kw))[1],
+    )
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / "mix.wav").symlink_to(inputs_dir / "vocals.wav")
+    pol_res = client.post(f"/api/projects/{pid}/inputs/polish", json={"preset": "streaming"})
+    assert pol_res.status_code == 400, pol_res.text
+    assert qc_calls == []
+    monkeypatch.setattr(service, "_measure_audio_qc_safe", orig_qc)
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / "mix.wav").write_bytes(wav_a)
+
+    # 6. _stem_lyric_sync_milestone_payload handles outside-root and in-root vocals.wav symlinks.
+    outside_voc = tmp_path / "outside_voc_r12.wav"
+    outside_voc.write_bytes(wav_a)
+    (inputs_dir / "vocals.wav").unlink()
+    (inputs_dir / "vocals.wav").symlink_to(outside_voc)
+    ms_out = service._stem_lyric_sync_milestone_payload(service.open_project(pid), None)
+    assert ms_out == {"has_vocals": False, "word_count": 0}
+    (inputs_dir / "vocals.wav").unlink()
+    (inputs_dir / "vocals.wav").symlink_to(root / "project.yaml")
+    ms_in = service._stem_lyric_sync_milestone_payload(service.open_project(pid), None)
+    assert ms_in == {"has_vocals": False, "word_count": 0}
+    (inputs_dir / "vocals.wav").unlink()
+
+    # 7. _clear_vocals_from_mix_marker & _clear_auto_transcribe_marker never follow symlinked
+    # inputs/.
+    outside_markers = tmp_path / "outside_markers_r12"
+    outside_markers.mkdir()
+    ext_vfm = outside_markers / ".vocals_from_mix"
+    ext_at = outside_markers / service._AUTO_TRANSCRIBE_MARKER
+    ext_vfm.write_text("1\n", encoding="utf-8")
+    ext_at.write_text("{}", encoding="utf-8")
+    m_create = client.post("/api/projects", json={"title": "R12 Markers", "demo_mode": True})
+    m_proj = service.open_project(m_create.json()["id"])
+    if (m_proj.root / "inputs").exists():
+        _shutil.rmtree(m_proj.root / "inputs")
+    (m_proj.root / "inputs").symlink_to(outside_markers)
+    service._clear_vocals_from_mix_marker(m_proj)
+    service._clear_auto_transcribe_marker(m_proj)
+    assert ext_vfm.is_file() and ext_at.is_file()
+    (m_proj.root / "inputs").unlink()
+
+    # 8. start_autopilot rejects in-root symlinked inputs/mix.wav -> lyrics.txt with HTTP 400.
+    (inputs_dir / "lyrics.txt").write_text("[Verse 1]\nHello\n", encoding="utf-8")
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / "mix.wav").symlink_to(inputs_dir / "lyrics.txt")
+    ap_res = client.post(f"/api/projects/{pid}/autopilot", json={})
+    assert ap_res.status_code == 400, ap_res.text

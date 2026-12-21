@@ -99,23 +99,38 @@ DEMO_WORKFLOWS_MAP: dict[str, str] = {
 }
 
 
+def _prepare_safe_demo_subdir(project_root: Path, subdir: str, filenames: tuple[str, ...]) -> Path:
+    """Validate ``project_root/<subdir>`` and all target files before creating or writing."""
+    target_dir = project_root / subdir
+    if target_dir.is_symlink() or (target_dir.exists() and not target_dir.is_dir()):
+        raise ValueError(f"Refusing to write demo files to unsafe {subdir} directory.")
+    for name in filenames:
+        dest = target_dir / name
+        if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+            raise ValueError(f"Refusing to write demo file to unsafe path: {name}")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    return target_dir
+
+
 def ensure_demo_workflows(project_root: Path) -> dict[str, str]:
     """Ensure dedicated demo workflow JSON and bindings exist in ``project_root/workflows``.
 
     Uses ``demo_*.bindings.json`` filenames so the starter bindings created by
     ``mvdirector.api.init_project`` are never overwritten.
     """
-    wf_dir = project_root / "workflows"
-    wf_dir.mkdir(parents=True, exist_ok=True)
-    graph_path = wf_dir / "demo_graph.api.json"
-    graph_path.write_text(json.dumps(DEMO_WORKFLOW_GRAPH, indent=2), encoding="utf-8")
-
     specs = {
         "t2i": (DEMO_WORKFLOWS_MAP["t2i"], ".png"),
         "still": (DEMO_WORKFLOWS_MAP["still"], ".png"),
         "lipsync": (DEMO_WORKFLOWS_MAP["lipsync"], ".mp4"),
         "i2v": (DEMO_WORKFLOWS_MAP["i2v"], ".mp4"),
     }
+    wf_dir = _prepare_safe_demo_subdir(
+        project_root,
+        "workflows",
+        ("demo_graph.api.json", *(filename for filename, _ in specs.values())),
+    )
+    graph_path = wf_dir / "demo_graph.api.json"
+    graph_path.write_text(json.dumps(DEMO_WORKFLOW_GRAPH, indent=2), encoding="utf-8")
     mapping: dict[str, str] = {}
     for logical_name, (filename, extension) in specs.items():
         bindings: dict[str, Any] = {
@@ -147,15 +162,7 @@ def ensure_demo_workflows(project_root: Path) -> dict[str, str]:
 
 def _prepare_safe_demo_inputs_dir(project_root: Path, filenames: tuple[str, ...]) -> Path:
     """Validate ``inputs/`` and all target files before creating or writing any demo inputs."""
-    inputs_dir = project_root / "inputs"
-    if inputs_dir.is_symlink() or (inputs_dir.exists() and not inputs_dir.is_dir()):
-        raise ValueError("Refusing to write demo inputs to unsafe inputs directory.")
-    for name in filenames:
-        dest = inputs_dir / name
-        if dest.is_symlink() or (dest.exists() and not dest.is_file()):
-            raise ValueError(f"Refusing to write demo input to unsafe path: {name}")
-    inputs_dir.mkdir(parents=True, exist_ok=True)
-    return inputs_dir
+    return _prepare_safe_demo_subdir(project_root, "inputs", filenames)
 
 
 def synthesize_demo_inputs(

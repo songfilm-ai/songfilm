@@ -103,6 +103,9 @@ def _safe_polish_inputs_dir(project: Project) -> Path | None:
             cur = cur / part
             if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
                 return None
+        leaf = cur / rel_path.parts[-1]
+        if leaf.exists() and leaf.is_dir():
+            return None
         if not cur.resolve().is_relative_to(project.root.resolve()):
             return None
         return cur
@@ -151,6 +154,33 @@ def safe_original_backup_path(project: Project) -> Path | None:
     except OSError:
         return None
     return None
+
+
+def require_safe_polish_targets(project: Project) -> tuple[Path, Path, Path]:
+    """Validate ``mix.wav``, backup, and metadata paths before DSP or file writes."""
+    paths = _safe_polish_paths(project)
+    if paths is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or symlinked mix audio path.",
+        )
+    mix_path, backup, meta_file = paths
+    if not mix_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Upload a mix audio track before polishing.",
+        )
+    if backup.is_symlink() or (backup.exists() and not backup.is_file()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid audio backup path.",
+        )
+    if meta_file.is_symlink() or (meta_file.exists() and not meta_file.is_file()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid audio polish metadata path.",
+        )
+    return mix_path, backup, meta_file
 
 
 def _inputs_dir(project: Project) -> Path:
@@ -232,11 +262,12 @@ def is_polish_original_rel_path(project: Project, relative_path: str) -> bool:
     cleaned = relative_path.lstrip("/")
     if not cleaned or any(part in ("", ".", "..") for part in cleaned.split("/")):
         return False
-    inputs_dir = _safe_polish_inputs_dir(project)
-    if inputs_dir is None:
+    paths = _safe_polish_paths(project)
+    if paths is None:
         return False
+    _mix_path, backup, _meta = paths
     try:
-        expected = (inputs_dir.relative_to(project.root) / _ORIGINAL_BACKUP_NAME).as_posix()
+        expected = backup.relative_to(project.root).as_posix()
     except ValueError:
         return False
     return cleaned == expected
@@ -421,28 +452,7 @@ def _run_ffmpeg(
 def polish_project_mix(project: Project, preset: AudioPolishPreset) -> PolishPresetSpec:
     """Apply two-pass EBU R128 mastering to ``inputs/mix.wav``, backing up the original first."""
     spec = POLISH_PRESETS[preset]
-    paths = _safe_polish_paths(project)
-    if paths is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or symlinked mix audio path.",
-        )
-    mix_path, backup, meta_file = paths
-    if not mix_path.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Upload a mix audio track before polishing.",
-        )
-    if backup.is_symlink() or (backup.exists() and not backup.is_file()):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid audio backup path.",
-        )
-    if meta_file.is_symlink() or (meta_file.exists() and not meta_file.is_file()):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid audio polish metadata path.",
-        )
+    mix_path, backup, meta_file = require_safe_polish_targets(project)
     if not backup.is_file():
         tmp_backup = mix_path.parent / f".tmp_backup_{uuid.uuid4().hex[:8]}.wav"
         try:

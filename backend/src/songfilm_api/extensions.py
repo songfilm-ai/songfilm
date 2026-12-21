@@ -885,9 +885,8 @@ class LocalWorkspaceProvider:
         root = self.project_root(project_id, ctx)
         project = self.open_project(project_id, ctx, read_only=True)
         if audio_polish.is_polish_original_rel_path(project, relative_path):
-            backup = audio_polish.original_backup_path(project)
-            resolved_root = root.resolve()
-            if backup.is_symlink() or not backup.parent.resolve().is_relative_to(resolved_root):
+            backup = audio_polish.safe_original_backup_path(project)
+            if backup is None:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="No original audio to compare: the mix is not polished.",
