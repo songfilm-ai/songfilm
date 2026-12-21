@@ -274,7 +274,7 @@ def test_at_character_mentions_bind_cast_and_inject_appearance_wardrobe_and_coun
 
     # Compiled preview reflects both characters' appearance + wardrobe + count + graph slot order.
     compiled_two = updated.composed_prompts["s01"].composed_still_prompt
-    assert "Exactly 2 distinct performers in frame (Devon, Nadia" in compiled_two
+    assert "Exactly 2 performers (Devon, Nadia" in compiled_two
     assert "rectangular eyeglasses" in compiled_two
     assert "burgundy corduroy overshirt" in compiled_two
     assert "braided dark hair" in compiled_two
@@ -453,3 +453,135 @@ def test_at_mention_adversarial_metachars_unicode_cap_and_instrumental_switch() 
     )
     assert (time.perf_counter() - t0) < 0.25
     assert cleaned_spam.endswith(" Alex")
+
+
+def test_peer_review_batch2_video_style_mixed_cast_unicode_and_repair_rollback(
+    client: Any, monkeypatch: Any
+) -> None:
+    """Regression suite for songfilm Batch 2 peer-review findings (B6, B8, H6, H7, M4)."""
+    from mvdirector import api as mvd_api
+    from mvdirector.models import VideoStyle
+
+    pid, _ = _seed_band_project(client)
+
+    # B6: NARRATIVE flips BROLL -> PERFORMANCE (never LIPSYNC); VISUAL never flips or binds;
+    # explicit_type=BROLL is never silently overridden.
+    proj = oss_service.open_project(pid)
+    manifest = proj.load_manifest()
+    s_broll = manifest.shot("s02")
+
+    s_nar = s_broll.model_copy(deep=True)
+    cleaned_nar, changed_nar = oss_service._resolve_character_mentions_for_shot(
+        manifest, s_nar, "@Nadia enters quietly.", video_style=VideoStyle.NARRATIVE
+    )
+    assert changed_nar is True
+    assert cleaned_nar == "Nadia enters quietly."
+    assert s_nar.type is ShotType.PERFORMANCE
+    assert s_nar.singers == []
+
+    s_vis = s_broll.model_copy(deep=True)
+    cleaned_vis, changed_vis = oss_service._resolve_character_mentions_for_shot(
+        manifest, s_vis, "@Nadia enters quietly.", video_style=VideoStyle.VISUAL
+    )
+    assert changed_vis is False
+    assert cleaned_vis == "@Nadia enters quietly."
+    assert s_vis.type is ShotType.BROLL
+    assert s_vis.characters == []
+
+    s_exp = s_broll.model_copy(deep=True)
+    _, changed_exp = oss_service._resolve_character_mentions_for_shot(
+        manifest,
+        s_exp,
+        "@Nadia poster on the studio wall.",
+        video_style=VideoStyle.LIPSYNC,
+        explicit_type=ShotType.BROLL,
+    )
+    assert changed_exp is False
+    assert s_exp.type is ShotType.BROLL
+    assert s_exp.characters == []
+
+    # B8: Mixed plain-name + @mention preserves still-named cast in prompt order,
+    # while replacing cast no longer named in the rewrite.
+    s_mixed = manifest.shot("s01").model_copy(deep=True)
+    assert s_mixed.characters == ["vocalist_a"]
+    cleaned_mixed, _ = oss_service._resolve_character_mentions_for_shot(
+        manifest, s_mixed, "Nadia passes the microphone to @Devon."
+    )
+    assert cleaned_mixed == "Nadia passes the microphone to Devon."
+    assert s_mixed.characters == ["vocalist_a", "vocalist_b"]
+
+    s_replace = manifest.shot("s01").model_copy(deep=True)
+    oss_service._resolve_character_mentions_for_shot(
+        manifest, s_replace, "@Devon performs a solo verse."
+    )
+    assert s_replace.characters == ["vocalist_b"]
+
+    # M4: Unicode boundary prevents @Élo matching inside @Éloïse or @田中 inside @田中さん,
+    # and canonical cid takes precedence over another character's display name.
+    u_chars = {
+        "elo": Character(name="Élo"),
+        "jp": Character(name="田中"),
+        "a_cid": Character(name="b_cid"),
+        "b_cid": Character(name="Real B"),
+    }
+    u_manifest = Manifest(
+        title="Unicode Guard",
+        duration=4.0,
+        fps=24,
+        character=u_chars["elo"],
+        characters=u_chars,
+        visual_bible=VisualBible(settings=[SetDesign(name="Stage", description="Stage")]),
+        shots=[s_broll.model_copy(deep=True)],
+    )
+    u_shot = u_manifest.shots[0]
+    u_cleaned, _ = oss_service._resolve_character_mentions_for_shot(
+        u_manifest,
+        u_shot,
+        "@Éloïse and @田中さん walk past @b_cid.",
+        video_style=VideoStyle.LIPSYNC,
+    )
+    assert "@Éloïse" in u_cleaned
+    assert "@田中さん" in u_cleaned
+    assert "Real B" in u_cleaned
+    assert u_shot.characters == ["b_cid"]
+
+    # H7: repair_project_still injects inline Visual Bible traits for newly added @Character
+    # AND rolls back manifest mention bindings when repair fails with 0 new attempts.
+    captured_instructions: list[str] = []
+
+    def _failing_repair(_scoped: Any, _sid: str, **kwargs: Any) -> Any:
+        captured_instructions.append(str(kwargs.get("instruction") or ""))
+        raise RuntimeError("simulated repair failure")
+
+    monkeypatch.setattr(mvd_api, "repair_still", _failing_repair)
+    try:
+        oss_service.repair_project_still(
+            pid,
+            "s01",
+            instruction="Add @Devon standing on the right side.",
+        )
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("Expected RuntimeError from failing repair_still")
+
+    assert len(captured_instructions) == 1
+    assert "Devon" in captured_instructions[0]
+    assert "rectangular eyeglasses" in captured_instructions[0]
+    assert "burgundy corduroy overshirt" in captured_instructions[0]
+    # Failed repair with 0 new attempts MUST revert s01.characters back to ["vocalist_a"]
+    after_fail = oss_service.open_project(pid).load_manifest().shot("s01")
+    assert after_fail.characters == ["vocalist_a"]
+
+    # M4: Director Note @Character mention resolves in review_project_still (append mode)
+    rev_note = oss_service.review_project_still(
+        pid,
+        "s01",
+        decision="reject",
+        note="Bring @Devon into frame on the right",
+        regenerate_now=False,
+    )
+    s01_after_note = next(s for s in rev_note.manifest.shots if s.id == "s01")
+    assert s01_after_note.characters == ["vocalist_a", "vocalist_b"]
+    assert "@Devon" not in (s01_after_note.still.director_note or "")
+    assert "Bring Devon into frame" in (s01_after_note.still.director_note or "")

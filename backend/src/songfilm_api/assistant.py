@@ -1651,7 +1651,10 @@ def apply_shot_fix(
                     if not will_repair_still:
                         shot.still.retry_override = None
                     cleaned_still, _ = service._resolve_character_mentions_for_shot(
-                        manifest, shot, cleaned_still
+                        manifest,
+                        shot,
+                        cleaned_still,
+                        video_style=project.config.planning.video_style,
                     )
                     spec_updates["still_scene"] = cleaned_still
                     s_changed = True
@@ -1834,7 +1837,7 @@ def apply_shot_fix(
             shot_id=req.shot_id,
             decision="reject",
             note=note,
-            prompt_override=req.still_prompt,
+            prompt_override=cleaned_still if cleaned_still is not None else req.still_prompt,
             regenerate_now=True,
             clear_director_note=True,
         )
