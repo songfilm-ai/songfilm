@@ -1557,17 +1557,60 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     assert patch_sym.status_code == 400, patch_sym.text
     brief_sym = client.post(
         f"/api/projects/{sym_pid}/brief",
-        json={"idea": "Twilight rooftop", "duration": 60.0},
+        json={"idea": "Twilight rooftop", "duration": 60.0, "exclusions": ["fog"]},
     )
     assert brief_sym.status_code == 400, brief_sym.text
     assert (sym_proj.root / "project.yaml").read_text(encoding="utf-8") == original_yaml
+    # Prepare (JSON + multipart) and demo sample inputs also reject symlinked lyrics up front
+    # without overwriting project.yaml or mutating existing audio/analysis.
+    import io
+    import wave
 
-    # Symlinked analysis.json outside root must never be read or returned over HTTP.
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x00\x00" * 8000)
+    tiny_wav = wav_buf.getvalue()
+    sample_sym = client.post(f"/api/projects/{sym_pid}/inputs/sample")
+    assert sample_sym.status_code == 400, sample_sym.text
+    prep_json_sym = client.post(f"/api/projects/{sym_pid}/prepare", json={})
+    assert prep_json_sym.status_code == 400, prep_json_sym.text
+    prep_mp_sym = client.post(
+        f"/api/projects/{sym_pid}/prepare",
+        files={"file": ("song.wav", tiny_wav, "audio/wav")},
+    )
+    assert prep_mp_sym.status_code == 400, prep_mp_sym.text
+    inputs_mp_sym = client.post(
+        f"/api/projects/{sym_pid}/inputs",
+        data={"lyrics_text": "[Chorus]\nBad\n"},
+        files={"mix": ("mix.wav", tiny_wav, "audio/wav")},
+    )
+    assert inputs_mp_sym.status_code == 400, inputs_mp_sym.text
+    assert not (sym_proj.root / "inputs" / "mix.wav").exists()
+    assert (sym_proj.root / "analysis.json").is_file()
+    assert (sym_proj.root / "project.yaml").read_text(encoding="utf-8") == original_yaml
+
+    # Directory paths ('.' or 'inputs') in inputs.lyrics fail closed (None / HTTP 400, never 500).
+    assert service._resolve_project_file_no_symlink(sym_proj, ".") is None
+    assert service._resolve_project_file_no_symlink(sym_proj, "inputs") is None
+
+    # Symlinked analysis.json outside root must never be read or returned over HTTP,
+    # nor loaded by _reusable_analysis or Co-Director assistant._build_content_blocks.
+    from songfilm_api import assistant as oss_assistant
+
     ext_analysis = sym_proj.root.parent / "external_analysis.json"
     ext_analysis.write_text((sym_proj.root / "analysis.json").read_text("utf-8"), encoding="utf-8")
     (sym_proj.root / "analysis.json").unlink()
     (sym_proj.root / "analysis.json").symlink_to(ext_analysis)
     assert service._invalidate_analysis_if_lyrics_stale(sym_proj, "[Chorus]\nEdited\n") is False
+    assert service._load_analysis_safe(sym_proj) is None
+    assert service._reusable_analysis(sym_proj) is False
+    blocks = oss_assistant._build_content_blocks(
+        sym_proj, None, None, [], "hello", inspect_media=False
+    )
+    assert blocks and not any("TRACK PROFILE:" in str(b) for b in blocks)
     sym_lyrics.unlink()
     sym_lyrics.write_text("[Chorus]\nReal line\n", encoding="utf-8")
     get_sym = client.get(f"/api/projects/{sym_pid}")

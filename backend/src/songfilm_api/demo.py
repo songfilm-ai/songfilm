@@ -207,8 +207,13 @@ def synthesize_demo_inputs(
     )
     style_text = f"# Music Style\n{style_val}\n\n# Director Guidance\n{guidance_val}\n"
 
-    (inputs_dir / "lyrics.txt").write_text(lyrics_text, encoding="utf-8")
-    (inputs_dir / "style.md").write_text(style_text, encoding="utf-8")
+    lyrics_dest = inputs_dir / "lyrics.txt"
+    style_dest = inputs_dir / "style.md"
+    for dest in (lyrics_dest, style_dest):
+        if dest.is_symlink() or dest.is_dir():
+            raise ValueError(f"Refusing to write demo input to unsafe path: {dest.name}")
+    lyrics_dest.write_text(lyrics_text, encoding="utf-8")
+    style_dest.write_text(style_text, encoding="utf-8")
     return lyrics_text, style_text
 
 

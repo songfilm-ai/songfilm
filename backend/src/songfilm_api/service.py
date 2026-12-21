@@ -3585,7 +3585,7 @@ def _build_preview_overlay_hook(
         return factory(project_id)
     analysis: Analysis | None = None
     with suppress(MVDError, OSError, ValueError):
-        analysis = project.load_analysis()
+        analysis = _load_analysis_safe(project)
     return factory(project_id, analysis=analysis)
 
 
@@ -4916,6 +4916,8 @@ def upload_project_inputs(
         current_request_context(),
     )
     project = open_project(project_id)
+    if final_lyrics is not None:
+        _require_safe_lyrics_path(project)
     root = project.root
     inputs_dir = root / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
@@ -5036,13 +5038,7 @@ def upload_project_inputs(
 
     lyrics_changed = False
     if final_lyrics is not None:
-        lyrics_rel = _lyrics_rel(project.config)
-        lyrics_file_path = _resolve_project_file_no_symlink(project, lyrics_rel)
-        if lyrics_file_path is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid or symlinked lyrics file path.",
-            )
+        lyrics_rel, lyrics_file_path = _require_safe_lyrics_path(project)
         prev_lyrics = _read_optional_text(lyrics_file_path) or ""
         if final_lyrics.strip():
             new_lyrics_content = final_lyrics.strip() + "\n"
@@ -5664,6 +5660,11 @@ def populate_demo_sample_inputs(project_id: str) -> ProjectDetail:
             project.config.video.max_clip_seconds, project.config.mix.clip_seconds
         )
     else:
+        if _resolve_project_file_no_symlink(project, "inputs/lyrics.txt") is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or symlinked lyrics file path.",
+            )
         style_val = meta["music_style"] or "Cinematic synthwave, moody electronic pop, 120 BPM"
         guidance_val = (
             meta["director_guidance"]
@@ -5767,7 +5768,7 @@ def _plan_prepare_input_preservation(
     style_path = scoped.path(style_rel) if style_rel else None
     existing_style = _read_optional_text(style_path) if style_path else None
     lyrics_rel = _lyrics_rel(scoped.config)
-    lyrics_path = scoped.path(lyrics_rel)
+    lyrics_path = _resolve_project_file_no_symlink(scoped, lyrics_rel)
     existing_lyrics = _read_optional_text(lyrics_path) or ""
     has_custom_style = bool(
         (meta.get("music_style") or "").strip()
@@ -5794,7 +5795,8 @@ def _plan_prepare_input_preservation(
         existing_style is not None and (needs_lyrics or mix_missing or vocals_missing)
     )
     if force_overwrite_existing_inputs and (
-        (style_path is not None and style_path.is_file()) or lyrics_path.is_file()
+        (style_path is not None and style_path.is_file())
+        or (lyrics_path is not None and lyrics_path.is_file())
     ):
         effective_overwrite = True
 
@@ -5812,7 +5814,10 @@ def _plan_prepare_input_preservation(
 
 def _restore_preserved_prepare_inputs(scoped: Project, plan: _PrepareInputPreservation) -> None:
     """Restore pre-existing custom ``lyrics.txt`` and ``style.md`` after ``mvd prepare``."""
-    if plan.preserve_lyrics:
+    if (
+        plan.preserve_lyrics
+        and _resolve_project_file_no_symlink(scoped, plan.lyrics_rel) is not None
+    ):
         restored_lyrics = scoped.write_text(plan.lyrics_rel, plan.existing_lyrics)
         lyrics_marker = restored_lyrics.parent / f".{restored_lyrics.name}.inferred.json"
         with suppress(OSError):
@@ -5852,6 +5857,7 @@ def prepare_project_audio(
                 "song projects. Mix mode analyzes the full mix directly without vocal stems."
             ),
         )
+    _require_safe_lyrics_path(project)
     inputs_dir = project.root / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
     tmp_audio = inputs_dir / f".prepare_{uuid.uuid4().hex[:8]}{ext_suffix}"
@@ -6084,6 +6090,7 @@ def prepare_project_from_audio(
             ),
         )
 
+    _require_safe_lyrics_path(project)
     mix_path = project.path(project.config.inputs.mix)
     if not mix_path.is_file():
         raise HTTPException(
@@ -7015,6 +7022,7 @@ def run_brief_draft(
     ctx = current_request_context()
     meta = get_project_row(project_id)
     project = open_project(project_id)
+    _require_safe_lyrics_path(project)
     if exclusions is not None:
         cleaned_exclusions = normalize_exclusions(list(exclusions))
         if cleaned_exclusions != project.config.inputs.exclusions:
@@ -7033,12 +7041,7 @@ def run_brief_draft(
     new_guidance: str = meta["director_guidance"]
     final_exclusions: list[str] = list(project.config.inputs.exclusions)
     with scoped_project(project, op) as scoped:
-        lyrics_rel = _lyrics_rel(scoped.config)
-        if _resolve_project_file_no_symlink(scoped, lyrics_rel) is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid or symlinked lyrics file path.",
-            )
+        lyrics_rel, _ = _require_safe_lyrics_path(scoped)
         if scoped.config.llm.enabled and not meta["demo_mode"]:
             _release_local_comfy_for_llm(scoped)
             brief_kwargs = resolve_stage_kwargs(
@@ -7190,21 +7193,37 @@ def _invalidate_analysis_artifacts(project: Project) -> None:
 
 
 def _resolve_project_file_no_symlink(project: Project, raw_rel: str) -> Path | None:
-    """Resolve ``raw_rel`` inside ``project.root`` rejecting symlinks at any path component."""
+    """Resolve ``raw_rel`` inside ``project.root`` rejecting symlinks and directories."""
     cleaned = raw_rel.strip()
     if not cleaned or "\x00" in cleaned or cleaned.startswith(("/", "~")):
         return None
     rel_path = Path(cleaned)
-    if rel_path.is_absolute() or ".." in rel_path.parts:
+    if rel_path.is_absolute() or not rel_path.parts or ".." in rel_path.parts:
         return None
-    cur = project.root
-    for part in rel_path.parts:
-        cur = cur / part
-        if cur.is_symlink():
+    try:
+        cur = project.root
+        for part in rel_path.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        resolved = project.path(cleaned)
+        if resolved == project.root or resolved == project.root.resolve() or resolved.is_dir():
             return None
-    with suppress(MVDError):
-        return project.path(cleaned)
-    return None
+        return resolved
+    except (MVDError, OSError):
+        return None
+
+
+def _require_safe_lyrics_path(project: Project) -> tuple[str, Path]:
+    """Resolve ``_lyrics_rel(project.config)`` rejecting symlinks/directories with HTTP 400."""
+    lyrics_rel = _lyrics_rel(project.config)
+    lyrics_path = _resolve_project_file_no_symlink(project, lyrics_rel)
+    if lyrics_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or symlinked lyrics file path.",
+        )
+    return lyrics_rel, lyrics_path
 
 
 def _lyric_line_signature(lines: Sequence[Any]) -> list[tuple[str | None, str]]:
@@ -7530,7 +7549,7 @@ def _reusable_analysis(project: Project, *, ignore_style: bool = False) -> bool:
     if not marker.is_file() or marker.is_symlink():
         return False
     try:
-        if project.load_analysis() is None:
+        if _load_analysis_safe(project) is None:
             return False
         doc = json.loads(marker.read_text(encoding="utf-8"))
         if not isinstance(doc, Mapping):
@@ -8356,14 +8375,8 @@ def _ensure_transcribed_lyrics_for_vocal_track(
 
     resolved_root = project.root.resolve()
     lyrics_rel = _lyrics_rel(project.config)
-    raw_lyrics_path = project.root / lyrics_rel
-    if raw_lyrics_path.is_symlink():
-        return False
-    try:
-        lyrics_path = project.path(lyrics_rel)
-        if lyrics_path.is_symlink() or not lyrics_path.resolve().is_relative_to(resolved_root):
-            return False
-    except (ConfigError, OSError):
+    lyrics_path = _resolve_project_file_no_symlink(project, lyrics_rel)
+    if lyrics_path is None:
         return False
 
     existing_lyrics = _read_optional_text(lyrics_path) or ""
@@ -8709,7 +8722,7 @@ def _run_analysis_stage(
             project_id, label="Reusing your earlier audio analysis", completed_items=0
         )
         with suppress(MVDError):
-            analysis_obj = scoped.load_analysis()
+            analysis_obj = _load_analysis_safe(scoped)
     else:
         _set_live_progress_stage(
             project_id,

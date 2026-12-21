@@ -557,9 +557,9 @@ def _build_content_blocks(
         f"PROJECT MODE: {project.config.mode.value}",
         f"VIDEO STYLE: {project.config.planning.video_style.value}",
     ]
-    if project.analysis_path.is_file():
-        with contextlib.suppress(MVDError):
-            analysis = project.load_analysis()
+    with contextlib.suppress(MVDError):
+        analysis = service._load_analysis_safe(project)
+        if analysis is not None:
             tp = analysis.track_profile
             if tp is not None:
                 langs = ", ".join(tp.languages) if tp.languages else "unknown"
