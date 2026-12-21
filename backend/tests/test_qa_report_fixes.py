@@ -2114,7 +2114,7 @@ def test_r10_sample_stems_detail_polish_whitespace_transcribe_and_style_ref_guar
     proj_ws.config.inputs.lyrics = orig_lyrics_cfg
     service._write_project_config(root, proj_ws.config)
 
-    # 6. _ensure_transcribed_lyrics_for_vocal_track never follows in-root vocals/mix symlinks
+    # 5. _ensure_transcribed_lyrics_for_vocal_track never follows in-root vocals/mix symlinks
     # and never writes .auto_transcribe_attempted.json outside project.root via symlinked inputs/.
     live_proj = service.open_project(pid)
     (inputs_dir / "lyrics.txt").write_text("", encoding="utf-8")
@@ -2186,7 +2186,7 @@ def test_r10_sample_stems_detail_polish_whitespace_transcribe_and_style_ref_guar
     )
     assert (tr_inputs / service._AUTO_TRANSCRIBE_MARKER).is_dir()
 
-    # 7. Style-reference endpoints reject symlinked inputs/style.md BEFORE mutating style refs.
+    # 6. Style-reference endpoints reject symlinked inputs/style.md BEFORE mutating style refs.
     from PIL import Image
 
     img_buf = io.BytesIO()
@@ -2211,14 +2211,254 @@ def test_r10_sample_stems_detail_polish_whitespace_transcribe_and_style_ref_guar
     ] == ref_files_before
     style_path.unlink()
 
-    # 8. _clear_stale_word_timestamps creates missing parent dir atomically instead of 500.
+    # 7. _clear_stale_word_timestamps creates missing parent dir atomically instead of 500.
     live_proj.config.inputs.word_timestamps = "inputs/nested_wt/word_timestamps.json"
     assert service._clear_stale_word_timestamps(live_proj, demo_mode=True) is False
     assert (inputs_dir / "nested_wt" / "word_timestamps.json").read_text(encoding="utf-8") == "[]\n"
 
-    # 9. _safe_unlink_file suppresses OSError even if is_file() raises PermissionError.
+    # 8. _safe_unlink_file suppresses OSError even if is_file() raises PermissionError.
     def _raise_perm(_self) -> bool:
         raise PermissionError("EACCES")
 
     monkeypatch.setattr(Path, "is_file", _raise_perm)
     service._safe_unlink_file(inputs_dir / "nonexistent_perm.txt")
+
+
+def test_r11_polish_style_refs_defaults_transcribe_fingerprints_and_nested_dirs(
+    client, tmp_path, monkeypatch
+):
+    import io
+    import shutil as _shutil
+    import wave
+
+    from mvdirector.audio.lyrics import Transcript, TranscriptSegment, Word
+    from mvdirector.models import VideoStyle
+    from PIL import Image
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x00\x00" * 1600)
+    wav_data = buf.getvalue()
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (16, 16), color=(32, 96, 160)).save(img_buf, format="PNG")
+    png_16x16 = img_buf.getvalue()
+
+    create = client.post("/api/projects", json={"title": "R11 Guards", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    root = service._project_root(pid)
+    inputs_dir = root / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. audio_polish: reject in-root symlinks on polish/revert, directory .polish_meta.json,
+    # and return 404 (not 400) on GET /inputs/polish/original when mix.wav escapes root.
+    (inputs_dir / "lyrics.txt").write_text("[Verse 1]\nKeep my lyrics\n", encoding="utf-8")
+    (inputs_dir / ".mix_original.wav").write_bytes(wav_data)
+    (inputs_dir / "mix.wav").symlink_to(inputs_dir / "lyrics.txt")
+    rev_sym = client.post(f"/api/projects/{pid}/inputs/polish/revert")
+    assert rev_sym.status_code == 400, rev_sym.text
+    assert (inputs_dir / "lyrics.txt").read_text(encoding="utf-8") == "[Verse 1]\nKeep my lyrics\n"
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / ".mix_original.wav").unlink()
+
+    (inputs_dir / "vocals.wav").write_bytes(wav_data)
+    (inputs_dir / "mix.wav").symlink_to(inputs_dir / "vocals.wav")
+    pol_sym = client.post(f"/api/projects/{pid}/inputs/polish", json={"preset": "streaming"})
+    assert pol_sym.status_code == 400, pol_sym.text
+    assert (inputs_dir / "vocals.wav").read_bytes() == wav_data
+    (inputs_dir / "mix.wav").unlink()
+
+    (inputs_dir / "mix.wav").write_bytes(wav_data)
+    meta_dir = inputs_dir / ".polish_meta.json"
+    meta_dir.mkdir()
+    pol_dir = client.post(f"/api/projects/{pid}/inputs/polish", json={"preset": "streaming"})
+    assert pol_dir.status_code == 400, pol_dir.text
+    assert not (inputs_dir / ".mix_original.wav").exists()
+    meta_dir.rmdir()
+
+    outside_mix = tmp_path / "outside_mix_r11.wav"
+    outside_mix.write_bytes(wav_data)
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / "mix.wav").symlink_to(outside_mix)
+    orig_get = client.get(f"/api/projects/{pid}/inputs/polish/original")
+    assert orig_get.status_code == 404, orig_get.text
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / "mix.wav").write_bytes(wav_data)
+
+    # 2. style_refs: file/symlink/dir collisions must never cause 500s, in-root writes, or GET DoS.
+    sr_path = inputs_dir / "style_references"
+    sr_path.write_text("regular file", encoding="utf-8")
+    res_sr_file = client.post(
+        f"/api/projects/{pid}/inputs",
+        files={"mix": ("mix.wav", wav_data, "audio/wav")},
+        data={"director_guidance": "Moody neon rain"},
+    )
+    assert res_sr_file.status_code == 200, res_sr_file.text
+    sr_path.unlink()
+
+    wf_dir = root / "workflows"
+    wf_dir.mkdir(exist_ok=True)
+    wf_before = sorted(p.name for p in wf_dir.iterdir())
+    sr_path.symlink_to(wf_dir)
+    res_sr_inroot = client.post(
+        f"/api/projects/{pid}/inputs/style-references",
+        files=[("files", ("ref.png", png_16x16, "image/png"))],
+    )
+    assert res_sr_inroot.status_code == 400, res_sr_inroot.text
+    assert sorted(p.name for p in wf_dir.iterdir()) == wf_before
+    sr_path.unlink()
+
+    outside_sr = tmp_path / "outside_sr_r11"
+    outside_sr.mkdir()
+    sr_path.symlink_to(outside_sr)
+    get_sr_out = client.get(f"/api/projects/{pid}")
+    assert get_sr_out.status_code == 200, get_sr_out.text
+    assert get_sr_out.json()["inputs"]["style_references"] == []
+    sr_path.unlink()
+
+    sr_path.mkdir()
+    (sr_path / ".synthesis.json").mkdir()
+    res_sr_meta_dir = client.post(
+        f"/api/projects/{pid}/inputs/style-references",
+        files=[("files", ("ref.png", png_16x16, "image/png"))],
+    )
+    assert res_sr_meta_dir.status_code == 400, res_sr_meta_dir.text
+    assert [p.name for p in sr_path.iterdir()] == [".synthesis.json"]
+    (sr_path / ".synthesis.json").rmdir()
+    sr_path.rmdir()
+
+    # 3. _apply_mode_input_defaults & analyze_audio_only reject dangling/dir word_timestamps
+    # and in-root symlinked mix.wav without creating outside-root files or HTTP 500s.
+    outside_wt = tmp_path / "outside_created_wt.json"
+    wt_link = inputs_dir / "word_timestamps.json"
+    wt_link.unlink(missing_ok=True)
+    wt_link.symlink_to(outside_wt)
+    res_an_wt = client.post(f"/api/projects/{pid}/analyze")
+    assert res_an_wt.status_code == 400, res_an_wt.text
+    assert not outside_wt.exists()
+    wt_link.unlink()
+
+    wt_link.mkdir()
+    res_an_wt_dir = client.post(f"/api/projects/{pid}/analyze")
+    assert res_an_wt_dir.status_code == 400, res_an_wt_dir.text
+    wt_link.rmdir()
+
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / "mix.wav").symlink_to(inputs_dir / "lyrics.txt")
+    res_an_mix_sym = client.post(f"/api/projects/{pid}/analyze")
+    assert res_an_mix_sym.status_code == 409, res_an_mix_sym.text
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / "mix.wav").write_bytes(wav_data)
+
+    # 4. _ensure_transcribed_lyrics_for_vocal_track never pushes inputs/.auto_transcribe_attempted
+    # through symlinked inputs/ on non-empty words, and rejects unsafe wt_rel BEFORE transcribing.
+    outside_tr = tmp_path / "outside_tr_r11"
+    outside_tr.mkdir()
+    (outside_tr / service._AUTO_TRANSCRIBE_MARKER).write_text('{"secret": 1}', encoding="utf-8")
+    tr_create = client.post("/api/projects", json={"title": "R11 Transcribe", "demo_mode": False})
+    assert tr_create.status_code == 201
+    tr_pid = tr_create.json()["id"]
+    tr_proj = service.open_project(tr_pid)
+    (tr_proj.root / "lyrics.txt").write_text("", encoding="utf-8")
+    (tr_proj.root / "mix.wav").write_bytes(wav_data)
+    tr_proj.config.inputs.lyrics = "lyrics.txt"
+    tr_proj.config.inputs.mix = "mix.wav"
+    tr_proj.config.inputs.vocals = None
+    tr_proj.config.inputs.word_timestamps = "word_timestamps.json"
+    tr_inputs = tr_proj.root / "inputs"
+    if tr_inputs.exists():
+        _shutil.rmtree(tr_inputs)
+    tr_inputs.symlink_to(outside_tr)
+    pushed: list[str] = []
+    monkeypatch.setattr(tr_proj.storage, "push_file", pushed.append, raising=False)
+    transcribe_calls: list[int] = []
+    hook = service.get_extensions().execution_hook
+
+    def _nonempty_transcribe(**_kw):
+        transcribe_calls.append(1)
+        return Transcript(
+            words=[Word(word="hello", start=0.05, end=0.15)],
+            segments=[TranscriptSegment(text="hello", start=0.05, end=0.15)],
+        )
+
+    monkeypatch.setattr(hook, "transcribe_audio", _nonempty_transcribe, raising=False)
+    assert (
+        service._ensure_transcribed_lyrics_for_vocal_track(
+            tr_proj,
+            demo_mode=False,
+            effective_style=VideoStyle.LIPSYNC,
+            project_id=tr_pid,
+        )
+        is True
+    )
+    assert f"inputs/{service._AUTO_TRANSCRIBE_MARKER}" not in pushed
+    assert "lyrics.txt" in pushed
+
+    # Unsafe wt_rel must abort BEFORE calling transcribe_audio or writing the attempt cache.
+    tr_inputs.unlink()
+    tr_inputs.mkdir()
+    (tr_proj.root / "lyrics.txt").write_text("", encoding="utf-8")
+    (tr_proj.root / "word_timestamps.json").unlink(missing_ok=True)
+    (tr_proj.root / "word_timestamps.json").symlink_to(tr_proj.root / "project.yaml")
+    transcribe_calls.clear()
+    assert (
+        service._ensure_transcribed_lyrics_for_vocal_track(
+            tr_proj,
+            demo_mode=False,
+            effective_style=VideoStyle.LIPSYNC,
+            project_id=tr_pid,
+        )
+        is False
+    )
+    assert transcribe_calls == []
+    assert not (tr_inputs / service._AUTO_TRANSCRIBE_MARKER).exists()
+    (tr_proj.root / "word_timestamps.json").unlink()
+
+    # 5. _analysis_fingerprint & _plan_fingerprint never dereference in-root symlinks.
+    fp_proj = service.open_project(pid)
+    (inputs_dir / "lyrics.txt").unlink(missing_ok=True)
+    (inputs_dir / "lyrics.txt").symlink_to(root / "project.yaml")
+    (inputs_dir / "style.md").unlink(missing_ok=True)
+    (inputs_dir / "style.md").symlink_to(root / "project.yaml")
+    afp_before = service._analysis_fingerprint(fp_proj)
+    pfp_before = service._plan_fingerprint(
+        fp_proj, effective_style=VideoStyle.LIPSYNC, demo_mode=True
+    )
+    (root / "project.yaml").write_text(
+        (root / "project.yaml").read_text(encoding="utf-8") + "# benign comment\n",
+        encoding="utf-8",
+    )
+    afp_after = service._analysis_fingerprint(fp_proj)
+    pfp_after = service._plan_fingerprint(
+        fp_proj, effective_style=VideoStyle.LIPSYNC, demo_mode=True
+    )
+    assert afp_before == afp_after
+    assert pfp_before == pfp_after
+    (inputs_dir / "lyrics.txt").unlink()
+    (inputs_dir / "style.md").unlink()
+
+    # 6. Nested missing parent dirs in inputs.vocals are created atomically (no HTTP 500).
+    nested_proj = service.open_project(pid)
+    nested_proj.config.inputs.vocals = "inputs/nested_v/vocals.wav"
+    service._write_project_config(root, nested_proj.config)
+    res_nested = client.post(
+        f"/api/projects/{pid}/inputs",
+        files={"mix": ("mix.wav", wav_data, "audio/wav")},
+    )
+    assert res_nested.status_code == 200, res_nested.text
+    assert (inputs_dir / "nested_v" / "vocals.wav").is_file()
+
+    # 7. _clear_stale_word_timestamps refuses word_timestamps='inputs' when inputs/ doesn't exist.
+    no_inp_create = client.post("/api/projects", json={"title": "R11 No Inputs", "demo_mode": True})
+    assert no_inp_create.status_code == 201
+    no_inp_proj = service.open_project(no_inp_create.json()["id"])
+    no_inp_dir = no_inp_proj.root / "inputs"
+    if no_inp_dir.exists():
+        _shutil.rmtree(no_inp_dir)
+    no_inp_proj.config.inputs.word_timestamps = "inputs"
+    assert service._clear_stale_word_timestamps(no_inp_proj, demo_mode=True) is False
+    assert not no_inp_dir.exists()

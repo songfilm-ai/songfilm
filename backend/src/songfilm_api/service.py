@@ -799,8 +799,8 @@ def _push_storage_files_best_effort(project: Project, rel_paths: Sequence[str]) 
         if not cleaned:
             continue
         with suppress(Exception):
-            candidate = project.root / cleaned
-            if not candidate.is_symlink() and candidate.is_file():
+            candidate = _resolve_project_file_no_symlink(project, cleaned)
+            if candidate is not None and candidate.is_file():
                 push_file(cleaned)
 
 
@@ -4526,9 +4526,21 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
 
 def _atomic_replace(tmp_path: Path, target_path: Path) -> None:
     try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
         os.replace(tmp_path, target_path)
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    """Copy ``src`` to ``dst`` atomically, creating missing parent directories."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_copy = dst.parent / f".copy_{uuid.uuid4().hex[:8]}_{dst.name}"
+    try:
+        shutil.copyfile(src, tmp_copy)
+        os.replace(tmp_copy, dst)
+    finally:
+        tmp_copy.unlink(missing_ok=True)
 
 
 def _strip_audio_to_wav(
@@ -4987,6 +4999,10 @@ def upload_project_inputs(
         _require_safe_input_path(
             project, project.config.inputs.style, label="style", disallow_paths=disallow_dirs
         )
+    if style_reference_files and any(
+        f is not None and (f.filename or "").strip() for f in style_reference_files
+    ):
+        style_refs.require_safe_style_refs_paths(project)
     if meta["demo_mode"] and not project.config.inputs.word_timestamps:
         _require_safe_input_path(
             project,
@@ -5100,7 +5116,7 @@ def upload_project_inputs(
         ):
             # Fallback: copy mix to vocals when only a full track is uploaded in lip-sync mode
             if mix_target.resolve() != vocals_target.resolve():
-                shutil.copyfile(mix_target, vocals_target)
+                _copy_file_atomic(mix_target, vocals_target)
             atomic_write(vocals_marker, "1\n")
             if not (project.config.inputs.vocals or "").strip():
                 project.config.inputs.vocals = vocals_rel
@@ -5264,7 +5280,7 @@ def import_local_mix_into_project(
         and (not vocals_target.is_file() or vocals_matched_old_mix)
     ):
         if mix_target.resolve() != vocals_target.resolve():
-            shutil.copyfile(mix_target, vocals_target)
+            _copy_file_atomic(mix_target, vocals_target)
         atomic_write(vocals_marker, "1\n")
         if not (project.config.inputs.vocals or "").strip():
             project.config.inputs.vocals = vocals_rel
@@ -5711,6 +5727,7 @@ def upload_style_references(
     _require_safe_input_path(
         project, project.config.inputs.style, label="style", disallow_paths=(inputs_dir,)
     )
+    style_refs.require_safe_style_refs_paths(project)
     settings = get_settings()
     style_refs.save_style_references(
         project,
@@ -5743,6 +5760,7 @@ def update_style_reference_description(
     _require_safe_input_path(
         project, project.config.inputs.style, label="style", disallow_paths=(inputs_dir,)
     )
+    style_refs.require_safe_style_refs_paths(project)
     style_refs.update_style_reference_description(project, filename, description)
     _sync_style_document(
         project,
@@ -5768,6 +5786,7 @@ def delete_style_reference(
     _require_safe_input_path(
         project, project.config.inputs.style, label="style", disallow_paths=(inputs_dir,)
     )
+    style_refs.require_safe_style_refs_paths(project)
     style_refs.delete_style_reference(project, filename)
     _sync_style_document(
         project,
@@ -6091,7 +6110,7 @@ def prepare_project_audio(
                 _convert_audio_to_wav(tmp_audio, mix_dest)
                 if overwrite or not vocals_dest.is_file():
                     if mix_dest.resolve() != vocals_dest.resolve():
-                        shutil.copyfile(mix_dest, vocals_dest)
+                        _copy_file_atomic(mix_dest, vocals_dest)
                     atomic_write(scoped_inputs_dir / ".vocals_from_mix", "1\n")
                 if scoped.config.inputs.word_timestamps:
                     wt_path = _require_safe_input_path(
@@ -7442,7 +7461,13 @@ def _resolve_project_file_no_symlink(project: Project, raw_rel: str) -> Path | N
         leaf = cur / parts[-1]
         if leaf.is_symlink():
             return None
-        resolved = project.path(cleaned)
+        path_fn = getattr(project, "path", None)
+        if callable(path_fn):
+            resolved = path_fn(cleaned)
+        else:
+            resolved = leaf.resolve()
+            if not resolved.is_relative_to(project.root.resolve()):
+                return None
         if resolved == project.root or resolved == project.root.resolve():
             return None
         if resolved.exists() and not resolved.is_file():
@@ -7835,8 +7860,9 @@ def _analysis_fingerprint(
         cfg.inputs.tracklist,
     ):
         if rel:
-            with suppress(MVDError, OSError, ValueError):
-                _collect_if_contained(project.path(rel))
+            resolved_input = _resolve_project_file_no_symlink(project, rel)
+            if resolved_input is not None:
+                _collect_if_contained(resolved_input)
     if cfg.inputs.stems_dir:
         stems = _resolve_project_dir_no_symlink(
             project, cfg.inputs.stems_dir, disallow_paths=(project.root / "inputs",)
@@ -7846,8 +7872,9 @@ def _analysis_fingerprint(
                 _collect_if_contained(p)
     style_path: Path | None = None
     if cfg.inputs.style:
-        with suppress(MVDError, OSError, ValueError):
-            style_path = project.path(cfg.inputs.style).resolve()
+        resolved_style = _resolve_project_file_no_symlink(project, cfg.inputs.style)
+        if resolved_style is not None:
+            style_path = resolved_style.resolve()
     default_style_path = (resolved_root / "inputs" / "style.md").resolve()
     files: dict[str, Any] = {}
     for path in sorted(paths):
@@ -8017,14 +8044,14 @@ def _plan_fingerprint(
     resolved_root = project.root.resolve()
 
     def _file_content_digest(rel: str | None) -> Any:
-        if not rel or not rel.strip():
+        if not rel:
             return None
         try:
-            candidate = project.path(rel)
-            if candidate.is_symlink():
+            candidate = _resolve_project_file_no_symlink(project, rel)
+            if candidate is None or not candidate.is_file():
                 return None
             resolved = candidate.resolve()
-            if not resolved.is_relative_to(resolved_root) or not resolved.is_file():
+            if not resolved.is_relative_to(resolved_root):
                 return None
             st = resolved.stat()
             if st.st_size <= _ANALYSIS_HASH_MAX_BYTES:
@@ -8675,7 +8702,7 @@ def _clear_stale_word_timestamps(project: Project, *, demo_mode: bool) -> bool:
     if not wt_rel:
         return False
     wt_path = _resolve_project_file_no_symlink(project, wt_rel)
-    if wt_path is None:
+    if wt_path is None or wt_path == project.root / "inputs":
         if demo_mode:
             return False
         project.config.inputs.word_timestamps = None
@@ -8721,7 +8748,11 @@ def _ensure_transcribed_lyrics_for_vocal_track(
 
     lyrics_rel = _lyrics_rel(project.config)
     lyrics_path = _resolve_project_file_no_symlink(project, lyrics_rel)
-    if lyrics_path is None:
+    if lyrics_path is None or lyrics_path == project.root / "inputs":
+        return False
+    wt_rel = project.config.inputs.word_timestamps or "inputs/word_timestamps.json"
+    wt_path = _resolve_project_file_no_symlink(project, wt_rel)
+    if wt_path is None or wt_path == project.root / "inputs":
         return False
 
     existing_lyrics = _read_optional_text(lyrics_path) or ""
@@ -8899,7 +8930,6 @@ def _ensure_transcribed_lyrics_for_vocal_track(
     if not formatted_lyrics or formatted_lyrics.casefold() == "[instrumental]":
         return False
 
-    wt_rel = project.config.inputs.word_timestamps or "inputs/word_timestamps.json"
     if (
         _resolve_project_file_no_symlink(project, lyrics_rel) is None
         or _resolve_project_file_no_symlink(project, wt_rel) is None
@@ -8936,7 +8966,10 @@ def _ensure_transcribed_lyrics_for_vocal_track(
     pushed_files = [lyrics_rel]
     if wrote_inferred_marker:
         pushed_files.append(inferred_marker_rel)
-    pushed_files.extend([wt_rel, f"inputs/{_AUTO_TRANSCRIBE_MARKER}", CONFIG_FILENAME])
+    pushed_files.append(wt_rel)
+    if marker_path is not None:
+        pushed_files.append(f"inputs/{_AUTO_TRANSCRIBE_MARKER}")
+    pushed_files.append(CONFIG_FILENAME)
     _push_storage_files_best_effort(project, pushed_files)
     _invalidate_analysis_if_lyrics_stale(project, lyrics_payload)
 
@@ -8962,14 +8995,20 @@ def _apply_mode_input_defaults(project: Project, meta: dict[str, Any]) -> bool:
             project.config.video.max_clip_seconds = project.config.mix.clip_seconds
             changed = True
         if project.config.inputs.tracklist:
-            tl_path = project.path(project.config.inputs.tracklist)
-            if not tl_path.is_file():
+            tl_path = _resolve_project_file_no_symlink(project, project.config.inputs.tracklist)
+            if tl_path is None or not tl_path.is_file():
                 project.config.inputs.tracklist = None
                 changed = True
     elif meta["demo_mode"]:
-        wt_path = project.root / "inputs" / "word_timestamps.json"
+        inputs_dir = _require_safe_inputs_dir(project)
+        wt_path = _require_safe_input_path(
+            project,
+            "inputs/word_timestamps.json",
+            label="word timestamps",
+            disallow_paths=(inputs_dir,),
+        )
         if not wt_path.is_file():
-            wt_path.write_text("[]\n", encoding="utf-8")
+            atomic_write(wt_path, "[]\n")
         if project.config.inputs.word_timestamps != "inputs/word_timestamps.json":
             project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
             changed = True
@@ -8997,8 +9036,8 @@ def analyze_audio_only(project_id: str) -> ProjectDetail:
         project = open_project(project_id)
         if project.state.has_manifest():
             return build_project_detail(project_id)
-        mix_path = project.path(project.config.inputs.mix)
-        if mix_path.is_symlink() or not mix_path.is_file():
+        mix_path = _resolve_project_file_no_symlink(project, project.config.inputs.mix)
+        if mix_path is None or not mix_path.is_file():
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Upload a song before analyzing it.",
@@ -18524,8 +18563,7 @@ def polish_project_audio(
     _ = get_project_row(project_id)
     project = open_project(project_id)
     # On a re-polish the live mix is already polished; "before" must describe the original.
-    backup = audio_polish.original_backup_path(project)
-    original = backup if backup.is_file() and not backup.is_symlink() else None
+    original = audio_polish.safe_original_backup_path(project)
     before = _measure_audio_qc_safe(project, audio_path=original)
     spec = audio_polish.polish_project_mix(project, preset)
     after = _measure_audio_qc_safe(project)

@@ -23,6 +23,7 @@ import re
 import time
 import uuid
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -78,14 +79,62 @@ class _StyleSynthesisReply(BaseModel):
     negative_cues: str = ""
 
 
+def _safe_unlink_file(path: Path) -> None:
+    """Unlink ``path`` only if it is a regular non-symlink file, ignoring OSError."""
+    with suppress(OSError):
+        if path.is_file() and not path.is_symlink():
+            path.unlink()
+
+
+def _safe_style_refs_dir(project: Project) -> Path | None:
+    """Return ``inputs/style_references`` only when no path component is a symlink or file."""
+    cur = project.root
+    try:
+        for part in Path(STYLE_REFS_SUBDIR).parts:
+            cur = cur / part
+            if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+                return None
+        resolved_root = project.root.resolve()
+        if not cur.resolve().is_relative_to(resolved_root):
+            return None
+        return cur
+    except OSError:
+        return None
+
+
+def _is_safe_sidecar_file(path: Path) -> bool:
+    """True when ``path`` is absent or a regular non-symlink file."""
+    try:
+        return not path.is_symlink() and not (path.exists() and not path.is_file())
+    except OSError:
+        return False
+
+
+def require_safe_style_refs_paths(project: Project) -> Path:
+    """Validate ``inputs/style_references`` and its JSON sidecars, raising HTTP 400 if unsafe."""
+    folder = _safe_style_refs_dir(project)
+    if folder is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or symlinked style references directory.",
+        )
+    for sidecar_name in (_SYNTHESIS_CACHE_NAME, _DESCRIPTIONS_FILE_NAME):
+        if not _is_safe_sidecar_file(folder / sidecar_name):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or symlinked style reference metadata file.",
+            )
+    return folder
+
+
 def style_refs_dir(project: Project) -> Path:
     return project.path(STYLE_REFS_SUBDIR)
 
 
 def list_style_references(project: Project) -> list[str]:
     """Return sorted project-relative POSIX paths for all uploaded style reference images."""
-    folder = style_refs_dir(project)
-    if not folder.is_dir():
+    folder = _safe_style_refs_dir(project)
+    if folder is None or not folder.is_dir():
         return []
     files = sorted(
         p
@@ -105,8 +154,14 @@ def resolve_style_reference(project: Project, path_or_name: str) -> Path:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid style reference image identifier.",
         )
-    folder = style_refs_dir(project).resolve()
-    raw_target = folder / filename
+    safe_dir = _safe_style_refs_dir(project)
+    if safe_dir is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or symlinked style references directory.",
+        )
+    folder = safe_dir.resolve()
+    raw_target = safe_dir / filename
     if raw_target.is_symlink():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -213,13 +268,13 @@ def save_style_references(
             ),
         )
 
+    folder = require_safe_style_refs_paths(project)
     # Validate the entire batch before writing anything to disk.
     decoded_images: list[Image.Image] = []
     try:
         for upload in valid_uploads:
             decoded_images.append(read_and_validate_image(upload, max_upload_bytes))
 
-        folder = style_refs_dir(project)
         folder.mkdir(parents=True, exist_ok=True)
         ts_ms = int(time.time() * 1000)
         saved_paths: list[str] = []
@@ -242,8 +297,11 @@ def save_style_references(
 
 
 def _load_raw_descriptions(project: Project) -> dict[str, str]:
-    desc_path = style_refs_dir(project) / _DESCRIPTIONS_FILE_NAME
-    if not desc_path.is_file():
+    folder = _safe_style_refs_dir(project)
+    if folder is None:
+        return {}
+    desc_path = folder / _DESCRIPTIONS_FILE_NAME
+    if desc_path.is_symlink() or not desc_path.is_file():
         return {}
     try:
         raw = json.loads(desc_path.read_text(encoding="utf-8"))
@@ -262,10 +320,10 @@ def _load_raw_descriptions(project: Project) -> dict[str, str]:
 
 
 def _save_raw_descriptions(project: Project, descriptions: dict[str, str]) -> None:
-    folder = style_refs_dir(project)
+    folder = require_safe_style_refs_paths(project)
     desc_path = folder / _DESCRIPTIONS_FILE_NAME
     if not descriptions:
-        desc_path.unlink(missing_ok=True)
+        _safe_unlink_file(desc_path)
         return
     folder.mkdir(parents=True, exist_ok=True)
     atomic_write(desc_path, json.dumps(descriptions, indent=2))
@@ -290,6 +348,7 @@ def update_style_reference_description(
     description: str,
 ) -> str:
     """Persist or clear the director's description for one uploaded style reference image."""
+    folder = require_safe_style_refs_paths(project)
     target = resolve_style_reference(project, filename)
     cleaned = description.strip()[:_MAX_DESCRIPTION_CHARS]
     raw = _load_raw_descriptions(project)
@@ -298,12 +357,13 @@ def update_style_reference_description(
     else:
         raw.pop(target.name, None)
     _save_raw_descriptions(project, raw)
-    (style_refs_dir(project) / _SYNTHESIS_CACHE_NAME).unlink(missing_ok=True)
+    _safe_unlink_file(folder / _SYNTHESIS_CACHE_NAME)
     return cleaned
 
 
 def delete_style_reference(project: Project, filename: str) -> None:
     """Delete a single uploaded style reference image by filename."""
+    folder = require_safe_style_refs_paths(project)
     target = resolve_style_reference(project, filename)
     target.unlink()
     raw = _load_raw_descriptions(project)
@@ -311,9 +371,8 @@ def delete_style_reference(project: Project, filename: str) -> None:
         raw.pop(target.name, None)
         _save_raw_descriptions(project, raw)
     if not list_style_references(project):
-        cache_file = style_refs_dir(project) / _SYNTHESIS_CACHE_NAME
-        cache_file.unlink(missing_ok=True)
-        (style_refs_dir(project) / _DESCRIPTIONS_FILE_NAME).unlink(missing_ok=True)
+        _safe_unlink_file(folder / _SYNTHESIS_CACHE_NAME)
+        _safe_unlink_file(folder / _DESCRIPTIONS_FILE_NAME)
 
 
 def _fingerprint(
@@ -341,8 +400,11 @@ def _fingerprint(
 
 
 def _load_cache(project: Project) -> dict[str, Any] | None:
-    cache_path = style_refs_dir(project) / _SYNTHESIS_CACHE_NAME
-    if not cache_path.is_file():
+    folder = _safe_style_refs_dir(project)
+    if folder is None:
+        return None
+    cache_path = folder / _SYNTHESIS_CACHE_NAME
+    if cache_path.is_symlink() or not cache_path.is_file():
         return None
     try:
         raw = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -352,9 +414,14 @@ def _load_cache(project: Project) -> dict[str, Any] | None:
 
 
 def _save_cache(project: Project, payload: dict[str, Any]) -> None:
-    folder = style_refs_dir(project)
+    folder = _safe_style_refs_dir(project)
+    if folder is None:
+        return
+    cache_path = folder / _SYNTHESIS_CACHE_NAME
+    if not _is_safe_sidecar_file(cache_path):
+        return
     folder.mkdir(parents=True, exist_ok=True)
-    atomic_write(folder / _SYNTHESIS_CACHE_NAME, json.dumps(payload, indent=2))
+    atomic_write(cache_path, json.dumps(payload, indent=2))
 
 
 def _describe_rgb(r: int, g: int, b: int) -> str:
@@ -580,12 +647,18 @@ def synthesize_style_notes(
     project_id: str | None = None,
 ) -> str:
     """Return synthesized visual style notes for the project's uploaded style reference images."""
+    folder = _safe_style_refs_dir(project)
     rel_paths = list_style_references(project)
-    if not rel_paths:
-        (style_refs_dir(project) / _SYNTHESIS_CACHE_NAME).unlink(missing_ok=True)
+    if not rel_paths or folder is None:
+        if folder is not None:
+            _safe_unlink_file(folder / _SYNTHESIS_CACHE_NAME)
         return ""
 
-    image_paths = [project.path(rel) for rel in rel_paths]
+    image_paths = [
+        p for rel in rel_paths if (p := folder / Path(rel).name).is_file() and not p.is_symlink()
+    ]
+    if not image_paths:
+        return ""
     descriptions = _load_raw_descriptions(project)
     desc_block = _format_image_descriptions(image_paths, descriptions)
     wants_llm = use_llm and not demo_mode and project.config.llm.enabled
