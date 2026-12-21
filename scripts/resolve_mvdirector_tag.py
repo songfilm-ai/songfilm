@@ -7,12 +7,14 @@
 
 Two tracking modes (``--track``):
 
-* ``latest`` (default): mvdirector's ``latest`` tag, which its "Update latest tag" workflow
-  moves to each ``main`` commit whose CI passed, so new mvdirector changes arrive without
-  cutting release tags. ``--format tag`` prints ``latest`` (for ``git clone --branch``);
-  ``--format pip-spec`` pins the tag's 40-char commit SHA so Docker caches bust exactly when
-  it moves. Falls back to ``release`` mode (with a warning) when there is no ``latest`` tag.
-* ``release``: the newest stable 2.x release tag (``>=2.0`` and ``<3.0``).
+* ``release`` (default): the newest stable 2.x release tag (``>=2.0`` and ``<3.0``), so
+  SongFilm CI and images always install a tagged mvdirector release. Only
+  songfilm-enterprise follows the moving ``latest`` tags of its siblings.
+* ``latest`` (opt-in): mvdirector's ``latest`` tag, which its "Update latest tag" workflow
+  moves to each ``main`` commit whose CI passed. ``--format tag`` prints ``latest`` (for
+  ``git clone --branch``); ``--format pip-spec`` pins the tag's 40-char commit SHA so Docker
+  caches bust exactly when it moves. Falls back to ``release`` mode (with a warning) when
+  there is no ``latest`` tag.
 
 An explicit ``--override`` (``MVDIRECTOR_SPEC``) wins over both modes.
 """
@@ -261,8 +263,8 @@ def format_output(tag: str, *, repo_url: str, output_format: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Resolve the mvdirector ref to install: its CI-gated 'latest' tag (default) or the "
-            "newest stable release tag (>=2.0 and <3.0)."
+            "Resolve the mvdirector ref to install: the newest stable release tag (>=2.0 and "
+            "<3.0, default) or its CI-gated 'latest' tag."
         )
     )
     parser.add_argument(
@@ -283,10 +285,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--track",
-        default="latest",
+        default="release",
         help=(
-            "'latest' (default): mvdirector's 'latest' tag, falling back to release mode when "
-            "absent; 'release': newest stable 2.x tag. An empty value means 'latest'."
+            "'release' (default): newest stable 2.x tag; 'latest': mvdirector's 'latest' tag, "
+            "falling back to release mode when absent. An empty value means 'release'."
         ),
     )
     parser.add_argument(
@@ -297,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    track = str(args.track).strip().lower() or "latest"
+    track = str(args.track).strip().lower() or "release"
     try:
         if track not in TRACK_MODES:
             raise ValueError(f"Invalid --track {args.track!r}: expected one of {TRACK_MODES}.")
