@@ -5642,6 +5642,12 @@ def populate_demo_sample_inputs(project_id: str) -> ProjectDetail:
     root = project.root
 
     if project.config.mode is ProjectMode.MIX:
+        for rel in ("inputs/mix.wav", "inputs/tracklist.json", "inputs/style.md"):
+            if _resolve_project_file_no_symlink(project, rel) is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid or symlinked input file path.",
+                )
         style_val = (
             meta["music_style"]
             or "Continuous progressive electronic & melodic house DJ mix, 120-126 BPM"
@@ -5651,7 +5657,13 @@ def populate_demo_sample_inputs(project_id: str) -> ProjectDetail:
             or "Uninhabited architectural & atmospheric visual environments with high chapter "
             "contrast and hypnotic loop motion."
         )
-        synthesize_demo_mix_inputs(root, meta["title"], style_val, guidance_val)
+        try:
+            synthesize_demo_mix_inputs(root, meta["title"], style_val, guidance_val)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
         for sfx in SUPPORTED_TRACKLIST_SUFFIXES:
             if sfx != ".json":
                 (root / "inputs" / f"tracklist{sfx}").unlink(missing_ok=True)
@@ -5660,18 +5672,32 @@ def populate_demo_sample_inputs(project_id: str) -> ProjectDetail:
             project.config.video.max_clip_seconds, project.config.mix.clip_seconds
         )
     else:
-        if _resolve_project_file_no_symlink(project, "inputs/lyrics.txt") is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid or symlinked lyrics file path.",
-            )
+        for rel in (
+            "inputs/mix.wav",
+            "inputs/vocals.wav",
+            "inputs/drums.wav",
+            "inputs/word_timestamps.json",
+            "inputs/lyrics.txt",
+            "inputs/style.md",
+        ):
+            if _resolve_project_file_no_symlink(project, rel) is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid or symlinked input file path.",
+                )
         style_val = meta["music_style"] or "Cinematic synthwave, moody electronic pop, 120 BPM"
         guidance_val = (
             meta["director_guidance"]
             or "Anamorphic 35mm film look, rain-slicked cyberpunk rooftop and neon transit car, "
             "cyan and amber contrast, dramatic rim lighting."
         )
-        synthesize_demo_inputs(root, meta["title"], style_val, guidance_val)
+        try:
+            synthesize_demo_inputs(root, meta["title"], style_val, guidance_val)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
         _clear_vocals_from_mix_marker(project)
         project.config.inputs.drums = "inputs/drums.wav"
         project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
@@ -7245,7 +7271,7 @@ def _load_analysis_safe(project: Project) -> Analysis | None:
     """Load ``analysis.json`` while refusing local symlinked ``analysis.json`` files."""
     if isinstance(project.state, LocalStateStore):
         analysis_path = project.root / "analysis.json"
-        if analysis_path.is_symlink() or not analysis_path.is_file():
+        if analysis_path.is_symlink() or analysis_path.is_dir():
             return None
     return project.load_analysis()
 

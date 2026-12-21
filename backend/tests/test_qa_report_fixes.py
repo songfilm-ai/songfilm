@@ -1596,6 +1596,45 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     assert service._resolve_project_file_no_symlink(sym_proj, ".") is None
     assert service._resolve_project_file_no_symlink(sym_proj, "inputs") is None
 
+    # POST /inputs/sample must also reject symlinked/directory inputs/style.md and
+    # inputs/word_timestamps.json with HTTP 400 BEFORE mutating mix.wav or project.yaml.
+    import pytest
+
+    from songfilm_api import demo as demo_mod
+
+    sym_lyrics.unlink()
+    sym_lyrics.write_text("[Chorus]\nReal line\n", encoding="utf-8")
+    style_path = sym_proj.root / "inputs" / "style.md"
+    style_path.unlink(missing_ok=True)
+    style_path.symlink_to(sym_proj.root / "project.yaml")
+    res_style_sym = client.post(f"/api/projects/{sym_pid}/inputs/sample")
+    assert res_style_sym.status_code == 400, res_style_sym.text
+    assert not (sym_proj.root / "inputs" / "mix.wav").exists()
+    assert (sym_proj.root / "project.yaml").read_text(encoding="utf-8") == original_yaml
+    style_path.unlink()
+
+    wt_path = sym_proj.root / "inputs" / "word_timestamps.json"
+    wt_path.unlink(missing_ok=True)
+    wt_path.symlink_to(sym_proj.root / "project.yaml")
+    res_wt_sym = client.post(f"/api/projects/{sym_pid}/inputs/sample")
+    assert res_wt_sym.status_code == 400, res_wt_sym.text
+    assert not (sym_proj.root / "inputs" / "mix.wav").exists()
+    assert (sym_proj.root / "project.yaml").read_text(encoding="utf-8") == original_yaml
+    wt_path.unlink()
+
+    # Direct synthesize_demo_inputs rejects symlinked inputs/ directory before writing anything.
+    ext_dir = sym_proj.root.parent / "outside_demo_dir"
+    ext_dir.mkdir(exist_ok=True)
+    fake_root = sym_proj.root.parent / "fake_demo_root"
+    fake_root.mkdir(exist_ok=True)
+    (fake_root / "inputs").symlink_to(ext_dir)
+    with pytest.raises(ValueError, match="unsafe inputs directory"):
+        demo_mod.synthesize_demo_inputs(fake_root, "Demo", "", "")
+    assert list(ext_dir.iterdir()) == []
+    (fake_root / "inputs").unlink()
+    fake_root.rmdir()
+    ext_dir.rmdir()
+
     # Symlinked analysis.json outside root must never be read or returned over HTTP,
     # nor loaded by _reusable_analysis or Co-Director assistant._build_content_blocks.
     from songfilm_api import assistant as oss_assistant
@@ -1611,8 +1650,6 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
         sym_proj, None, None, [], "hello", inspect_media=False
     )
     assert blocks and not any("TRACK PROFILE:" in str(b) for b in blocks)
-    sym_lyrics.unlink()
-    sym_lyrics.write_text("[Chorus]\nReal line\n", encoding="utf-8")
     get_sym = client.get(f"/api/projects/{sym_pid}")
     assert get_sym.status_code == 200, get_sym.text
     assert get_sym.json()["analysis"] is None

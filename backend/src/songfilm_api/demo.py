@@ -145,6 +145,19 @@ def ensure_demo_workflows(project_root: Path) -> dict[str, str]:
     return mapping
 
 
+def _prepare_safe_demo_inputs_dir(project_root: Path, filenames: tuple[str, ...]) -> Path:
+    """Validate ``inputs/`` and all target files before creating or writing any demo inputs."""
+    inputs_dir = project_root / "inputs"
+    if inputs_dir.is_symlink() or (inputs_dir.exists() and not inputs_dir.is_dir()):
+        raise ValueError("Refusing to write demo inputs to unsafe inputs directory.")
+    for name in filenames:
+        dest = inputs_dir / name
+        if dest.is_symlink() or dest.is_dir():
+            raise ValueError(f"Refusing to write demo input to unsafe path: {name}")
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    return inputs_dir
+
+
 def synthesize_demo_inputs(
     project_root: Path,
     title: str,
@@ -152,8 +165,10 @@ def synthesize_demo_inputs(
     director_guidance: str,
 ) -> tuple[str, str]:
     """Create sample mix.wav, vocals.wav, drums.wav, lyrics.txt, and style.md."""
-    inputs_dir = project_root / "inputs"
-    inputs_dir.mkdir(parents=True, exist_ok=True)
+    inputs_dir = _prepare_safe_demo_inputs_dir(
+        project_root,
+        ("mix.wav", "vocals.wav", "drums.wav", "word_timestamps.json", "lyrics.txt", "style.md"),
+    )
 
     rng = np.random.default_rng(42)
     total_samples = int(DEMO_DURATION * SAMPLE_RATE)
@@ -207,13 +222,8 @@ def synthesize_demo_inputs(
     )
     style_text = f"# Music Style\n{style_val}\n\n# Director Guidance\n{guidance_val}\n"
 
-    lyrics_dest = inputs_dir / "lyrics.txt"
-    style_dest = inputs_dir / "style.md"
-    for dest in (lyrics_dest, style_dest):
-        if dest.is_symlink() or dest.is_dir():
-            raise ValueError(f"Refusing to write demo input to unsafe path: {dest.name}")
-    lyrics_dest.write_text(lyrics_text, encoding="utf-8")
-    style_dest.write_text(style_text, encoding="utf-8")
+    (inputs_dir / "lyrics.txt").write_text(lyrics_text, encoding="utf-8")
+    (inputs_dir / "style.md").write_text(style_text, encoding="utf-8")
     return lyrics_text, style_text
 
 
@@ -224,8 +234,10 @@ def synthesize_demo_mix_inputs(
     director_guidance: str,
 ) -> tuple[str, str]:
     """Create a 36s 3-chapter continuous demo mix (`inputs/mix.wav`) and `inputs/tracklist.json`."""
-    inputs_dir = project_root / "inputs"
-    inputs_dir.mkdir(parents=True, exist_ok=True)
+    inputs_dir = _prepare_safe_demo_inputs_dir(
+        project_root,
+        ("mix.wav", "tracklist.json", "style.md"),
+    )
 
     rng = np.random.default_rng(77)
     total_samples = int(DEMO_MIX_DURATION * SAMPLE_RATE)
