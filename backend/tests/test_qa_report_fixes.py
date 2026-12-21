@@ -1620,7 +1620,48 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     assert res_wt_sym.status_code == 400, res_wt_sym.text
     assert not (sym_proj.root / "inputs" / "mix.wav").exists()
     assert (sym_proj.root / "project.yaml").read_text(encoding="utf-8") == original_yaml
+    # Also verify _clear_stale_word_timestamps never overwrites/deletes symlinked project.yaml
+    # on lyrics edits in either demo_mode=True or demo_mode=False.
+    sym_proj.config.inputs.word_timestamps = "inputs/word_timestamps.json"
+    service._write_project_config(sym_proj.root, sym_proj.config)
+    yaml_with_wt = (sym_proj.root / "project.yaml").read_text(encoding="utf-8")
+    assert service._clear_stale_word_timestamps(sym_proj, demo_mode=True) is False
+    assert (sym_proj.root / "project.yaml").read_text(encoding="utf-8") == yaml_with_wt
+    assert service._clear_stale_word_timestamps(sym_proj, demo_mode=False) is True
+    assert (sym_proj.root / "project.yaml").is_file()
+    assert (sym_proj.root / "project.yaml").read_text(encoding="utf-8") == yaml_with_wt
     wt_path.unlink()
+
+    # Symlinked inputs/style.md -> ../project.yaml must never leak style_text over GET or
+    # overwrite project.yaml on PUT /inputs/text or POST /brief.
+    style_path.symlink_to(sym_proj.root / "project.yaml")
+    get_style_sym = client.get(f"/api/projects/{sym_pid}")
+    assert get_style_sym.status_code == 200, get_style_sym.text
+    assert get_style_sym.json()["inputs"]["style_text"] == ""
+    put_style_sym = client.put(
+        f"/api/projects/{sym_pid}/inputs/text",
+        json={"lyrics": "", "director_guidance": "Warm twilight"},
+    )
+    assert put_style_sym.status_code == 400, put_style_sym.text
+    brief_style_sym = client.post(
+        f"/api/projects/{sym_pid}/brief",
+        json={"idea": "Twilight rooftop", "duration": 60.0},
+    )
+    assert brief_style_sym.status_code == 400, brief_style_sym.text
+    assert (sym_proj.root / "project.yaml").read_text(encoding="utf-8") == yaml_with_wt
+    style_path.unlink()
+
+    # Regular-file ancestor component (e.g. 'inputs' is a regular file) fails closed as None.
+    reg_anc_root = sym_proj.root.parent / "reg_ancestor_proj"
+    reg_anc_root.mkdir(exist_ok=True)
+    (reg_anc_root / "inputs").write_text("not a dir", encoding="utf-8")
+    from mvdirector.config import ProjectConfig
+    from mvdirector.project import Project
+
+    reg_anc_proj = Project(reg_anc_root, ProjectConfig())
+    assert service._resolve_project_file_no_symlink(reg_anc_proj, "inputs/lyrics.txt") is None
+    (reg_anc_root / "inputs").unlink()
+    reg_anc_root.rmdir()
 
     # Direct synthesize_demo_inputs rejects symlinked inputs/ directory before writing anything.
     ext_dir = sym_proj.root.parent / "outside_demo_dir"

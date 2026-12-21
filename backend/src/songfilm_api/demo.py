@@ -152,7 +152,7 @@ def _prepare_safe_demo_inputs_dir(project_root: Path, filenames: tuple[str, ...]
         raise ValueError("Refusing to write demo inputs to unsafe inputs directory.")
     for name in filenames:
         dest = inputs_dir / name
-        if dest.is_symlink() or dest.is_dir():
+        if dest.is_symlink() or (dest.exists() and not dest.is_file()):
             raise ValueError(f"Refusing to write demo input to unsafe path: {name}")
     inputs_dir.mkdir(parents=True, exist_ok=True)
     return inputs_dir
