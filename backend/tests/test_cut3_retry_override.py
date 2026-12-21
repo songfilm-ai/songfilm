@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from mvdirector.config import ProjectConfig
 from mvdirector.models import (
     AudioSlice,
@@ -269,3 +270,194 @@ def test_motion_edit_on_relit_shot_updates_driving_video_prompt(
     reloaded = project.load_manifest().shot("s001")
     assert reloaded.driving_video_prompt == "Relight with soft teal dusk."
     assert effective_shot_motion_action(reloaded) == "Relight with soft teal dusk."
+
+
+def test_qa_audit_pass1_untouched_override_preservation_axis_pruning_and_ast_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass 1 /qa-audit regressions for songfilm#80 service, driving_video_prompt, and AST gate."""
+    from mvdirector.models import FaceVisibilityMode
+
+    from songfilm_api import assistant as assistant_mod
+
+    project_id, project, manifest = _create_project_with_props(tmp_path)
+    meta_store: dict[str, object] = {
+        "id": project_id,
+        "stage": "prompts_review",
+        "still_approvals": {"s001": "approved"},
+        "video_approvals": {"s001": "approved"},
+        "prompts_approved": False,
+        "video_prompts_approved": False,
+    }
+    monkeypatch.setattr(service, "open_project", lambda _pid: project)
+    monkeypatch.setattr(service, "get_project_row", lambda _pid: meta_store)
+    monkeypatch.setattr(
+        service,
+        "_save_project_meta",
+        lambda _pid, **kwargs: meta_store.update(kwargs),
+    )
+    monkeypatch.setattr(service, "build_project_detail", lambda _pid: {"ok": True})
+
+    # Seed shot s001 with active overrides + approved still + driving_video_prompt.
+    sh = manifest.shot("s001")
+    sh.still.prompt_override = "Retry prose scene."
+    sh.still.retry_override = RetryOverride(
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.PROFILE,
+        drop_plate=True,
+        unbind_props=["prop_lantern"],
+    )
+    sh.driving_video = "inputs/driving_videos/s001.mp4"
+    sh.driving_video_prompt = "Neon amber relight pass."
+    sh.video.retry_override = RetryOverride(camera_move=CameraMove.STATIC)
+    project.save_manifest(manifest)
+
+    # 1. Echoing effective prompts unchanged must NOT clobber overrides or invalidate approvals.
+    service.update_prompts(
+        project_id,
+        schemas.UpdatePromptsRequest(
+            shots=[
+                schemas.ShotPromptUpdate(
+                    id="s001",
+                    still_prompt="Retry prose scene.",
+                    motion_prompt="Neon amber relight pass.",
+                )
+            ]
+        ),
+    )
+    sh1 = project.load_manifest().shot("s001")
+    assert sh1.still.retry_override is not None and sh1.still.retry_override.drop_plate is True
+    assert sh1.video.retry_override is not None
+    assert meta_store["still_approvals"] == {"s001": "approved"}
+
+    # 2. Reverting framing back to base MEDIUM clears still.retry_override.framing; editing
+    #    motion on a relit driving_video shot updates driving_video_prompt.
+    service.update_prompts(
+        project_id,
+        schemas.UpdatePromptsRequest(
+            shots=[
+                schemas.ShotPromptUpdate(
+                    id="s001",
+                    framing=Framing.MEDIUM,
+                    motion_prompt="Warm tungsten relight pass.",
+                )
+            ]
+        ),
+    )
+    sh2 = project.load_manifest().shot("s001")
+    assert sh2.still.retry_override is not None
+    assert sh2.still.retry_override.framing is None
+    assert sh2.still.retry_override.drop_plate is True
+    assert sh2.driving_video_prompt == "Warm tungsten relight pass."
+    assert sh2.video.retry_override is None
+
+    # 3. Reverting still_prompt back to original base text clears prompt_override & retry_override.
+    service.update_prompts(
+        project_id,
+        schemas.UpdatePromptsRequest(
+            shots=[schemas.ShotPromptUpdate(id="s001", still_prompt=sh2.still_prompt)]
+        ),
+    )
+    sh3 = project.load_manifest().shot("s001")
+    assert sh3.still.prompt_override is None
+    assert sh3.still.retry_override is None
+
+    # 4. clear_shot_driving_video clears driving_video_prompt too.
+    service.clear_shot_driving_video(project_id, "s001")
+    sh4 = project.load_manifest().shot("s001")
+    assert sh4.driving_video is None
+    assert sh4.driving_video_prompt is None
+
+    # 5. assistant.apply_shot_fix preserves overrides on unchanged prompt echoes.
+    m_fix = project.load_manifest()
+    m_fix.shot("s001").still.retry_override = RetryOverride(drop_plate=True)
+    m_fix.shot("s001").video.retry_override = RetryOverride(camera_move=CameraMove.STATIC)
+    project.save_manifest(m_fix)
+    meta_store["still_approvals"] = {"s001": "approved"}
+    meta_store["video_approvals"] = {"s001": "approved"}
+    assistant_mod.apply_shot_fix(
+        project_id,
+        schemas.ApplySuggestedFixRequest(
+            shot_id="s001",
+            target_asset="prompt_only",
+            still_prompt=sh4.still_prompt,
+            motion_prompt=sh4.motion_prompt,
+            regenerate_now=False,
+        ),
+    )
+    sh5 = project.load_manifest().shot("s001")
+    assert sh5.still.retry_override is not None and sh5.still.retry_override.drop_plate is True
+    assert sh5.video.retry_override is not None
+    assert sh5.video.retry_override.camera_move is CameraMove.STATIC
+    assert meta_store["still_approvals"] == {"s001": "approved"}
+    assert meta_store["video_approvals"] == {"s001": "approved"}
+
+    # 5b. service.update_prompts: explicit plate_angle prunes still plate override; relit
+    #     spec.motion_action edit sanitizes driving_video_prompt without dirtying approved still.
+    m_relit = project.load_manifest()
+    m_relit.shot("s001").driving_video = "inputs/driving_videos/s001.mp4"
+    m_relit.shot("s001").driving_video_prompt = "Warm tungsten glow."
+    project.save_manifest(m_relit)
+    meta_store["still_approvals"] = {"s001": "approved"}
+    service.update_prompts(
+        project_id,
+        schemas.UpdatePromptsRequest(
+            shots=[
+                schemas.ShotPromptUpdate(
+                    id="s001",
+                    spec=schemas.ShotSpecUpdate(motion_action="Cool\x00blue haze across the lens."),
+                )
+            ]
+        ),
+    )
+    sh5b = project.load_manifest().shot("s001")
+    assert sh5b.driving_video_prompt is not None and "\x00" not in sh5b.driving_video_prompt
+    assert meta_store["still_approvals"] == {"s001": "approved"}
+
+    service.update_prompts(
+        project_id,
+        schemas.UpdatePromptsRequest(
+            shots=[
+                schemas.ShotPromptUpdate(
+                    id="s001",
+                    motion_prompt="Oversize\x00relight " + ("glow " * 600),
+                )
+            ]
+        ),
+    )
+    sh5b_cap = project.load_manifest().shot("s001")
+    assert sh5b_cap.driving_video_prompt is not None
+    assert "\x00" not in sh5b_cap.driving_video_prompt
+    assert len(sh5b_cap.driving_video_prompt) <= 2000
+    assert meta_store["still_approvals"] == {"s001": "approved"}
+
+    service.update_prompts(
+        project_id,
+        schemas.UpdatePromptsRequest(
+            shots=[schemas.ShotPromptUpdate(id="s001", plate_angle="wide")]
+        ),
+    )
+    sh5c = project.load_manifest().shot("s001")
+    assert sh5c.plate_angle == "wide"
+    assert sh5c.still.retry_override is None
+
+    # 6. AST gate catches AugAssign and tuple unpacking while allowing spec.model_copy().
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "check_prompt_writers.py"
+    spec = importlib.util.spec_from_file_location("sf_check_prompt_writers", script_path)
+    assert spec is not None and spec.loader is not None
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+
+    bad_file = tmp_path / "bad_writer.py"
+    bad_file.write_text(
+        "def f(shot, spec):\n"
+        "    shot.still_prompt += ' x'\n"
+        "    shot.framing, shot.motion_prompt = None, 'y'\n"
+        "    spec.model_copy(update={'framing': None})\n",
+        encoding="utf-8",
+    )
+    violations = gate._check_file(bad_file, "bad_writer.py")
+    assert len(violations) == 3
+    assert not any("model_copy" in v for v in violations)

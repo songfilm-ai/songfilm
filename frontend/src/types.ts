@@ -354,6 +354,7 @@ export interface Shot {
   still: AssetState;
   video: AssetState;
   review: Review;
+  spec?: ShotSpec | null;
   is_opening?: boolean;
   still_restarts?: number;
   rejection_count?: number;
@@ -1320,13 +1321,30 @@ export function getActiveAttempt(state: AssetState): Attempt | null {
   return state.attempts.length > 0 ? state.attempts[state.attempts.length - 1] : null;
 }
 
+const VALID_FRAMING_VALUES: ReadonlySet<string> = new Set([
+  "close_up",
+  "medium_close",
+  "medium",
+  "wide",
+]);
+
+export function getEffectiveFraming(shot: Shot): Framing {
+  const candidates = [shot.still?.retry_override?.framing, shot.spec?.framing, shot.framing];
+  for (const cand of candidates) {
+    if (typeof cand === "string" && VALID_FRAMING_VALUES.has(cand)) {
+      return cand as Framing;
+    }
+  }
+  return shot.framing;
+}
+
 export function getEffectiveStillScene(
   shot: Shot,
   composedPrompts?: Readonly<Record<string, ComposedShotPrompts>> | null
 ): string {
   const fromApi = composedPrompts?.[shot.id]?.effective_still_scene;
   if (fromApi !== undefined && fromApi.length > 0) return fromApi;
-  return shot.still.prompt_override || shot.still_prompt;
+  return shot.still?.prompt_override?.trim() || shot.still_prompt || "";
 }
 
 export function getEffectiveMotionAction(
@@ -1335,9 +1353,31 @@ export function getEffectiveMotionAction(
 ): string {
   const fromApi = composedPrompts?.[shot.id]?.effective_motion_action;
   if (fromApi !== undefined && fromApi.length > 0) return fromApi;
-  if (shot.video.prompt_override) return shot.video.prompt_override;
-  if (shot.driving_video && shot.driving_video_prompt) return shot.driving_video_prompt;
-  return shot.motion_prompt;
+  if (shot.video?.prompt_override?.trim()) return shot.video.prompt_override.trim();
+  if (shot.driving_video && shot.driving_video_prompt?.trim()) {
+    return shot.driving_video_prompt.trim();
+  }
+  return shot.motion_prompt || "";
+}
+
+export function mergeRetryOverrides(
+  stillOverride?: RetryOverride | null,
+  videoOverride?: RetryOverride | null
+): RetryOverride | null {
+  if (!stillOverride && !videoOverride) return null;
+  if (!stillOverride) return videoOverride ?? null;
+  if (!videoOverride) return stillOverride;
+  const unbindProps = Array.from(
+    new Set([...(stillOverride.unbind_props ?? []), ...(videoOverride.unbind_props ?? [])])
+  );
+  return {
+    unbind_props: unbindProps,
+    drop_plate: stillOverride.drop_plate,
+    plate_angle: stillOverride.plate_angle ?? null,
+    framing: stillOverride.framing ?? null,
+    face_visibility: stillOverride.face_visibility ?? null,
+    camera_move: videoOverride.camera_move ?? stillOverride.camera_move ?? null,
+  };
 }
 
 export function formatRetryOverrideChips(override?: RetryOverride | null): string[] {

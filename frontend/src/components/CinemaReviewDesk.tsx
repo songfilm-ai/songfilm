@@ -47,6 +47,8 @@ import {
   getActiveAttempt,
   getEffectiveMotionAction,
   getEffectiveStillScene,
+  mergeRetryOverrides,
+  type ComposedShotPrompts,
   type ContinuityMode,
   type Framing,
   type PlateAngle,
@@ -184,10 +186,13 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
 
   const storyElements = useMemo(() => extractStoryElements(manifest), [manifest]);
 
-  const getShotServerPrompt = (shot: Shot): string =>
+  const getShotServerPrompt = (
+    shot: Shot,
+    composedPrompts: Readonly<Record<string, ComposedShotPrompts>> | null | undefined = project.composed_prompts
+  ): string =>
     phase === "stills"
-      ? getEffectiveStillScene(shot, project.composed_prompts)
-      : getEffectiveMotionAction(shot, project.composed_prompts);
+      ? getEffectiveStillScene(shot, composedPrompts)
+      : getEffectiveMotionAction(shot, composedPrompts);
 
   const currentServerPrompt = selectedShot ? getShotServerPrompt(selectedShot) : "";
   const shotPhaseKey = selectedShot ? `${selectedShot.id}:${phase}` : "";
@@ -444,7 +449,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       setBindingDraft(null);
       const updatedShot = updated.manifest?.shots.find((s) => s.id === shot.id);
       if (updatedShot) {
-        const nextPrompt = getShotServerPrompt(updatedShot);
+        const nextPrompt = getShotServerPrompt(updatedShot, updated.composed_prompts);
         prevServerPromptRef.current = nextPrompt;
         setPromptDraft(nextPrompt);
       }
@@ -488,7 +493,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       setBindingDraft(null);
       const updatedShot = updated.manifest?.shots.find((s) => s.id === shot.id);
       if (updatedShot) {
-        const nextPrompt = getShotServerPrompt(updatedShot);
+        const nextPrompt = getShotServerPrompt(updatedShot, updated.composed_prompts);
         prevServerPromptRef.current = nextPrompt;
         setPromptDraft(nextPrompt);
       }
@@ -562,7 +567,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       if (updates.prompt !== undefined) {
         const updatedShot = updated.manifest?.shots.find((s) => s.id === selectedShot.id);
         if (updatedShot) {
-          const nextPrompt = getShotServerPrompt(updatedShot);
+          const nextPrompt = getShotServerPrompt(updatedShot, updated.composed_prompts);
           prevServerPromptRef.current = nextPrompt;
           setPromptDraft(nextPrompt);
         }
@@ -1475,8 +1480,16 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                   {(() => {
                     const activeAsset =
                       phase === "stills" ? selectedShot.still : selectedShot.video;
-                    const retryChips = formatRetryOverrideChips(activeAsset.retry_override);
-                    if (retryChips.length === 0 && !activeAsset.prompt_override) return null;
+                    const effectiveOverride =
+                      phase === "stills"
+                        ? selectedShot.still?.retry_override
+                        : mergeRetryOverrides(
+                            selectedShot.still?.retry_override,
+                            selectedShot.video?.retry_override
+                          );
+                    const retryChips = formatRetryOverrideChips(effectiveOverride);
+                    const hasRetryProse = Boolean(activeAsset?.prompt_override?.trim());
+                    if (retryChips.length === 0 && !hasRetryProse) return null;
                     return (
                       <div className="flex flex-wrap items-center gap-1.5 pt-1">
                         <span className="text-[10px] font-semibold uppercase tracking-wide text-[#F0A500]">
@@ -1490,7 +1503,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                             {chip}
                           </span>
                         ))}
-                        {activeAsset.prompt_override && (
+                        {hasRetryProse && (
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#F26430]/15 text-[#FFB394] border border-[#F26430]/35">
                             Retry prose active
                           </span>

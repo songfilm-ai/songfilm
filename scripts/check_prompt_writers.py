@@ -15,6 +15,23 @@ from pathlib import Path
 _MIRRORED_ATTRS: frozenset[str] = frozenset({"still_prompt", "motion_prompt", "framing"})
 
 
+def _iter_targets(target: ast.AST) -> list[ast.AST]:
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: list[ast.AST] = []
+        for elt in target.elts:
+            out.extend(_iter_targets(elt))
+        return out
+    if isinstance(target, ast.Starred):
+        return _iter_targets(target.value)
+    return [target]
+
+
+def _is_spec_receiver(target: ast.AST) -> bool:
+    if isinstance(target, ast.Attribute) and target.attr == "spec":
+        return True
+    return isinstance(target, ast.Name) and (target.id == "spec" or target.id.endswith("_spec"))
+
+
 def _check_file(path: Path, rel: str) -> list[str]:
     try:
         source = path.read_text(encoding="utf-8")
@@ -25,26 +42,32 @@ def _check_file(path: Path, rel: str) -> list[str]:
     violations: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Attribute) and target.attr in _MIRRORED_ATTRS:
-                    violations.append(
-                        f"{rel}:{node.lineno}: direct assignment to '.{target.attr}' "
-                        "(use update_shot_spec instead)"
-                    )
+            for raw_target in node.targets:
+                for target in _iter_targets(raw_target):
+                    if isinstance(target, ast.Attribute) and target.attr in _MIRRORED_ATTRS:
+                        violations.append(
+                            f"{rel}:{node.lineno}: direct assignment to '.{target.attr}' "
+                            "(use update_shot_spec instead)"
+                        )
         elif isinstance(node, ast.AnnAssign):
-            if (
-                isinstance(node.target, ast.Attribute)
-                and node.target.attr in _MIRRORED_ATTRS
-                and node.value is not None
-            ):
+            if node.value is not None:
+                for target in _iter_targets(node.target):
+                    if isinstance(target, ast.Attribute) and target.attr in _MIRRORED_ATTRS:
+                        violations.append(
+                            f"{rel}:{node.lineno}: direct assignment to '.{target.attr}' "
+                            "(use update_shot_spec instead)"
+                        )
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Attribute) and node.target.attr in _MIRRORED_ATTRS:
                 violations.append(
-                    f"{rel}:{node.lineno}: direct assignment to '.{node.target.attr}' "
+                    f"{rel}:{node.lineno}: direct augmented assignment to '.{node.target.attr}' "
                     "(use update_shot_spec instead)"
                 )
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr == "model_copy"
+            and not _is_spec_receiver(node.func.value)
         ):
             for kw in node.keywords:
                 if kw.arg == "update" and isinstance(kw.value, ast.Dict):

@@ -1068,8 +1068,9 @@ export const StageStills: React.FC<StageStillsProps> = ({
                     <p className="text-xs text-slate-300 line-clamp-2">{effectivePrompt}</p>
 
                     {(() => {
-                      const retryChips = formatRetryOverrideChips(shot.still.retry_override);
-                      if (retryChips.length === 0 && !shot.still.prompt_override) return null;
+                      const retryChips = formatRetryOverrideChips(shot.still?.retry_override);
+                      const hasRetryProse = Boolean(shot.still?.prompt_override?.trim());
+                      if (retryChips.length === 0 && !hasRetryProse) return null;
                       return (
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-300/90">
@@ -1083,7 +1084,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
                               {chip}
                             </span>
                           ))}
-                          {shot.still.prompt_override && (
+                          {hasRetryProse && (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/15 text-indigo-200 border border-indigo-500/30">
                               Retry prose active
                             </span>

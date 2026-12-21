@@ -24,6 +24,7 @@ import { PLATE_ANGLE_LABELS, PLATE_ANGLE_ORDER } from "../lib/continuityAssets";
 import { mergeById, mergeField } from "../lib/mergeDraft";
 import { extractStoryElements } from "../lib/storyMentions";
 import {
+  getEffectiveFraming,
   getEffectiveMotionAction,
   getEffectiveStillScene,
   getPrimaryCharacter,
@@ -100,6 +101,7 @@ function draftFromManifest(
   const char = getPrimaryCharacter(manifest);
   const normalizedShots = (manifest?.shots || []).map((s) => ({
     ...s,
+    framing: getEffectiveFraming(s),
     still_prompt: getEffectiveStillScene(s, composedPrompts),
     motion_prompt: getEffectiveMotionAction(s, composedPrompts),
   }));
@@ -231,7 +233,13 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
     setShots((l) => mergeById(l, prev.shots, next.shots, EDITABLE_SHOT_FIELDS));
     // replaceDraft only calls state setters, which are stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [manifest, project.plan_id, project.exclusions, project.inputs.exclusions]);
+  }, [
+    manifest,
+    project.plan_id,
+    project.exclusions,
+    project.inputs.exclusions,
+    project.composed_prompts,
+  ]);
 
   const storyElements = useMemo(() => extractStoryElements(manifest), [manifest]);
 
@@ -308,20 +316,31 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
           lighting: ch.lighting,
           motion_style: ch.motion_style,
         })),
-        shots: shots.map((s) => ({
-          id: s.id,
-          type: s.type,
-          framing: s.framing,
-          setting: s.setting,
-          wardrobe: isVisualStyle ? undefined : s.wardrobe || undefined,
-          characters: s.characters ?? [],
-          props: s.props ?? [],
-          continuity: s.continuity ?? "cut",
-          plate_angle: s.plate_angle ?? null,
-          camera_path_zoom: s.camera_path_zoom ?? null,
-          still_prompt: s.still_prompt,
-          motion_prompt: s.motion_prompt,
-        })),
+        shots: shots.map((s) => {
+          const baseShot = serverDraftRef.current.shots.find((b) => b.id === s.id);
+          return {
+            id: s.id,
+            type: s.type,
+            ...(baseShot === undefined || s.framing !== baseShot.framing
+              ? { framing: s.framing }
+              : {}),
+            setting: s.setting,
+            wardrobe: isVisualStyle ? undefined : s.wardrobe || undefined,
+            characters: s.characters ?? [],
+            props: s.props ?? [],
+            continuity: s.continuity ?? "cut",
+            ...(baseShot === undefined || (s.plate_angle ?? null) !== (baseShot.plate_angle ?? null)
+              ? { plate_angle: s.plate_angle ?? null }
+              : {}),
+            camera_path_zoom: s.camera_path_zoom ?? null,
+            ...(baseShot === undefined || s.still_prompt !== baseShot.still_prompt
+              ? { still_prompt: s.still_prompt }
+              : {}),
+            ...(baseShot === undefined || s.motion_prompt !== baseShot.motion_prompt
+              ? { motion_prompt: s.motion_prompt }
+              : {}),
+          };
+        }),
         base_plan_id: planIdRef.current ?? undefined,
       });
       setSavedNotice("Visual bible and shot prompts saved to manifest.json.");

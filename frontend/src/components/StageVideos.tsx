@@ -25,6 +25,7 @@ import {
   formatRetryOverrideChips,
   getActiveAttempt,
   getEffectiveMotionAction,
+  mergeRetryOverrides,
   type ComposedShotPrompts,
   type Manifest,
   type ProjectDetail,
@@ -133,13 +134,21 @@ export const StageVideos: React.FC<StageVideosProps> = ({
 
   const handleSaveMotionPrompts = async (): Promise<ProjectDetail | null> => {
     setError(null);
+    const dirtyShots = shots
+      .map((s) => {
+        const current = motionPrompts[s.id] ?? getEffectiveMotionAction(s, project.composed_prompts);
+        const baseline =
+          serverMotionRef.current[s.id] ?? getEffectiveMotionAction(s, project.composed_prompts);
+        return current !== baseline ? { id: s.id, motion_prompt: current } : null;
+      })
+      .filter((entry): entry is { id: string; motion_prompt: string } => entry !== null);
+    if (dirtyShots.length === 0) {
+      return project;
+    }
     setSavingPrompts(true);
     try {
       const updated = await api.updatePrompts(project.id, {
-        shots: shots.map((s) => ({
-          id: s.id,
-          motion_prompt: motionPrompts[s.id] ?? s.motion_prompt,
-        })),
+        shots: dirtyShots,
       });
       onUpdated(updated, false);
       return updated;
@@ -207,10 +216,18 @@ export const StageVideos: React.FC<StageVideosProps> = ({
     setError(null);
     setBusyShotId(shot.id);
     try {
+      const currentDraft = (
+        motionPrompts[shot.id] ?? getEffectiveMotionAction(shot, project.composed_prompts)
+      ).trim();
+      const serverBaseline = (
+        serverMotionRef.current[shot.id] ?? getEffectiveMotionAction(shot, project.composed_prompts)
+      ).trim();
+      const promptOverride =
+        currentDraft && currentDraft !== serverBaseline ? currentDraft : undefined;
       const updated = await api.reviewVideo(project.id, shot.id, {
         decision: "reject",
         note: rejectNotes[shot.id] || "Smooth out camera motion and improve lip sync.",
-        prompt_override: motionPrompts[shot.id] || undefined,
+        prompt_override: promptOverride,
         regenerate_now: true,
         draft: draftMode,
       });
@@ -607,7 +624,10 @@ export const StageVideos: React.FC<StageVideosProps> = ({
                   </label>
                   <textarea
                     rows={3}
-                    value={motionPrompts[shot.id] ?? shot.motion_prompt}
+                    value={
+                      motionPrompts[shot.id] ??
+                      getEffectiveMotionAction(shot, project.composed_prompts)
+                    }
                     onChange={(e) =>
                       setMotionPrompts((prev) => ({ ...prev, [shot.id]: e.target.value }))
                     }
@@ -615,8 +635,13 @@ export const StageVideos: React.FC<StageVideosProps> = ({
                   />
 
                   {(() => {
-                    const retryChips = formatRetryOverrideChips(shot.video.retry_override);
-                    if (retryChips.length === 0 && !shot.video.prompt_override) return null;
+                    const effectiveVideoOv = mergeRetryOverrides(
+                      shot.still?.retry_override,
+                      shot.video?.retry_override
+                    );
+                    const retryChips = formatRetryOverrideChips(effectiveVideoOv);
+                    const hasRetryProse = Boolean(shot.video?.prompt_override?.trim());
+                    if (retryChips.length === 0 && !hasRetryProse) return null;
                     return (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-300/90">
@@ -630,7 +655,7 @@ export const StageVideos: React.FC<StageVideosProps> = ({
                             {chip}
                           </span>
                         ))}
-                        {shot.video.prompt_override && (
+                        {hasRetryProse && (
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-fuchsia-500/15 text-fuchsia-200 border border-fuchsia-500/30">
                             Retry motion prose active
                           </span>

@@ -97,6 +97,7 @@ from mvdirector.models import (
     Framing,
     Manifest,
     ProjectMode,
+    RetryStrategy,
     Review,
     ReviewDecision,
     SectionBeat,
@@ -3196,6 +3197,59 @@ def _preview_is_param_free(
     return bool(targets) and targets.isdisjoint(used_targets)
 
 
+def _is_shot_user_owned(shot: Shot) -> bool:
+    return bool(shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+
+
+def _prune_retry_override(
+    asset: Any,
+    *,
+    clear_framing: bool = False,
+    clear_face_visibility: bool = False,
+    clear_plate: bool = False,
+    clear_unbind_props: bool = False,
+    clear_camera_move: bool = False,
+) -> bool:
+    """Clear conflicting fields on ``asset.retry_override`` (dropping empty overrides to None)."""
+    ov = getattr(asset, "retry_override", None)
+    if ov is None:
+        return False
+    updates: dict[str, Any] = {}
+    if clear_framing and ov.framing is not None:
+        updates["framing"] = None
+    if clear_face_visibility and ov.face_visibility is not None:
+        updates["face_visibility"] = None
+    if clear_plate and (ov.drop_plate or ov.plate_angle is not None):
+        updates["drop_plate"] = False
+        updates["plate_angle"] = None
+    if clear_unbind_props and ov.unbind_props:
+        updates["unbind_props"] = []
+    if clear_camera_move and ov.camera_move is not None:
+        updates["camera_move"] = None
+    if not updates:
+        return False
+    next_ov = ov.model_copy(update=updates)
+    asset.retry_override = None if next_ov.is_empty() else next_ov
+    return True
+
+
+def _apply_user_motion_edit(shot: Shot, cleaned_motion: str) -> None:
+    """Apply an explicit user motion edit, updating ``driving_video_prompt`` on relit shots."""
+    from mvdirector.models import sanitize_prompt_text
+
+    shot.video.prompt_override = None
+    shot.video.retry_override = None
+    relight_edit = sanitize_prompt_text(cleaned_motion, max_chars=2000)
+    if shot.driving_video and (shot.driving_video_prompt or "").strip() and relight_edit:
+        # Relit driving-video shots render (and display) driving_video_prompt ahead of
+        # spec.motion_action, so an edit written to the spec would never take effect.
+        # A blank edit keeps the relight prompt: clearing it would let mvdirector's
+        # load-time legacy backfill resurrect it from attempt params.
+        shot.driving_video_prompt = relight_edit
+    else:
+        update_shot_spec(shot, motion_action=cleaned_motion)
+
+
 def _has_preview_plate(
     project: Project,
     manifest: Manifest,
@@ -3206,7 +3260,8 @@ def _has_preview_plate(
     exclude_param: str | None = None,
 ) -> bool:
     """Mirror ``ShotRunner._plate_for`` across single plates and multi-angle turnaround panels."""
-    if shot.still.retry_override is not None and shot.still.retry_override.drop_plate:
+    still_ov = None if _is_shot_user_owned(shot) else shot.still.retry_override
+    if still_ov is not None and still_ov.drop_plate:
         return False
     if tpl is not None:
         if not _has_distinct_ref_target(tpl, "set_image", exclude_param=exclude_param):
@@ -3218,9 +3273,7 @@ def _has_preview_plate(
     scene = manifest.visual_bible.find_set(shot.setting)
     if scene is None:
         return False
-    angle_override = (
-        shot.still.retry_override.plate_angle if shot.still.retry_override is not None else None
-    )
+    angle_override = still_ov.plate_angle if still_ov is not None else None
     angle = angle_override or mvd_plates.select_plate_angle(shot, scene)
     candidates: list[str] = []
     if angle and angle in scene.panels:
@@ -3241,6 +3294,7 @@ def _preview_bound_reference_pairs(
     *,
     plate_attached: bool,
     exclude_param: str | None = None,
+    overlay_hook: Any = None,
 ) -> list[tuple[str, str]]:
     """Mirror ``ShotRunner._collect_reference_paths`` ``(param, role)`` pairs."""
     if tpl is None:
@@ -3270,15 +3324,18 @@ def _preview_bound_reference_pairs(
         reference = character.reference_for(shot.wardrobe)
         front = reference.panel("front") if reference else None
         face_rel = reference.panel("face") if reference else None
-        staging = resolve_shot_staging(manifest, shot)
+        staging = resolve_shot_staging(manifest, shot, overlay_hook=overlay_hook)
         is_rear_view = shot.type is not ShotType.LIPSYNC and staging.is_rear
         is_profile_view = shot.type is ShotType.PERFORMANCE and staging.is_profile
-        is_hands_detail = (
-            shot.type is ShotType.PERFORMANCE
-            and staging.framing is Framing.CLOSE_UP
-            and staging.is_hands_detail
+        is_hands_detail = shot.type is ShotType.PERFORMANCE and staging.is_hands_detail
+        avoid_frontal_face = (
+            is_rear_view
+            or is_profile_view
+            or is_hands_detail
+            or (shot.type is ShotType.PERFORMANCE and staging.is_silhouette)
+            or (shot.type is ShotType.PERFORMANCE and staging.is_face_obscured)
+            or (shot.type is ShotType.PERFORMANCE and staging.is_overhead_wide)
         )
-        avoid_frontal_face = is_rear_view or is_profile_view or is_hands_detail
         front_path: Path | None = None
 
         def _first_existing_panel(ref_set: Any, names: tuple[str, ...]) -> str | None:
@@ -3294,7 +3351,7 @@ def _preview_bound_reference_pairs(
             use_face = (
                 not avoid_frontal_face
                 and project.config.reference.closeup_face_panel
-                and shot.framing is Framing.CLOSE_UP
+                and staging.framing is Framing.CLOSE_UP
                 and not _can_bind("reference_face")
                 and not _can_bind("reference_image_2")
                 and face_rel is not None
@@ -3476,7 +3533,7 @@ def _preview_bind_props(
 ) -> tuple[list[tuple[str, str]], dict[str, str]]:
     from mvdirector.planning.resolver import effective_retry_override
 
-    eff_ov = effective_retry_override(shot, kind=kind)
+    eff_ov = None if _is_shot_user_owned(shot) else effective_retry_override(shot, kind=kind)
     unbound_ids = {pid.lower() for pid in (eff_ov.unbind_props if eff_ov is not None else ())}
     prop_items = [
         p
@@ -3562,7 +3619,12 @@ def _compose_prompts_for_manifest(
         )
         still_pairs = (
             _preview_bound_reference_pairs(
-                project, manifest, shot, still_tpl, plate_attached=plate_attached
+                project,
+                manifest,
+                shot,
+                still_tpl,
+                plate_attached=plate_attached,
+                overlay_hook=active_hook,
             )
             if shot.type.shows_singer
             else []
@@ -3648,6 +3710,7 @@ def _compose_prompts_for_manifest(
             video_tpl,
             plate_attached=video_plate_attached,
             exclude_param="image",
+            overlay_hook=active_hook,
         )
         bound_video_props, bound_video_prop_names = _preview_bind_props(
             project,
@@ -3686,6 +3749,14 @@ def _compose_prompts_for_manifest(
         video_bound_refs = [role for _, role in video_pairs]
         if previz_attached and "previz_video" not in video_bound_refs:
             video_bound_refs.append("previz_video")
+        if (
+            shot.driving_video
+            and video_tpl is not None
+            and video_tpl.accepts("driving_video")
+            and project.path(shot.driving_video).is_file()
+            and "driving_video" not in video_bound_refs
+        ):
+            video_bound_refs.append("driving_video")
         video_profile = video_tpl.bindings.profile if video_tpl is not None else None
         video_dialect = video_profile.prompt_dialect if video_profile is not None else None
         video_caps = video_profile.capabilities if video_profile is not None else None
@@ -9271,20 +9342,44 @@ def update_prompts(
                 )
             target = shot_map[item.id]
             before_axes = _snapshot_shot_typed_axes(target)
+            from mvdirector.planning.resolver import (
+                effective_retry_override,
+                effective_shot_motion_action,
+                effective_shot_still_scene,
+            )
+
+            eff_still_scene = effective_shot_still_scene(target)
+            eff_motion_action = effective_shot_motion_action(target)
+            eff_still_ov = effective_retry_override(target, kind=AssetKind.STILL)
+            eff_framing = (
+                eff_still_ov.framing
+                if (eff_still_ov is not None and eff_still_ov.framing is not None)
+                else (
+                    target.spec.framing
+                    if target.spec is not None and target.spec.framing is not None
+                    else target.framing
+                )
+            )
             if item.type is not None:
                 validate_shot_type_for_style(item.type, project.config.planning.video_style)
             if item.type is not None and item.type != target.type:
                 target.type = item.type
                 if item.type is ShotType.BROLL:
                     target.wardrobe = None
+                _prune_retry_override(target.still, clear_framing=True, clear_face_visibility=True)
+                _prune_retry_override(target.video, clear_camera_move=True)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
-            if item.framing is not None and item.framing != target.framing:
+            if item.framing is not None and (
+                item.framing != target.framing or item.framing != eff_framing
+            ):
+                _prune_retry_override(target.still, clear_framing=True)
                 update_shot_spec(target, framing=item.framing)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if item.setting is not None and item.setting != target.setting:
                 target.setting = item.setting
+                _prune_retry_override(target.still, clear_plate=True)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if (
@@ -9323,44 +9418,22 @@ def update_prompts(
                     video_dirty_shots.add(target.id)
             if item.props is not None and item.props != target.props:
                 target.props = list(item.props)
+                _prune_retry_override(target.still, clear_unbind_props=True)
+                _prune_retry_override(target.video, clear_unbind_props=True)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             # The Prompts editor round-trips the *effective* scene/motion text (prompt_override or
             # the driving-video relight prompt when present), so echoing it back unchanged must
-            # not count as an edit: that would clear overrides, promote them into the spec and
-            # reset approvals on every shot whenever any unrelated field is saved.
-            if (
-                item.still_prompt is not None
-                and item.still_prompt != target.still_prompt
-                and item.still_prompt.strip() != effective_shot_still_scene(target)
-            ):
+            # not count as an edit; comparing strictly against the effective value also lets a
+            # user revert back to the original base prompt to clear an active override.
+            if item.still_prompt is not None and item.still_prompt.strip() != eff_still_scene:
                 target.still.prompt_override = None
                 target.still.retry_override = None
                 update_shot_spec(target, still_scene=item.still_prompt)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
-            if (
-                item.motion_prompt is not None
-                and item.motion_prompt != target.motion_prompt
-                and item.motion_prompt.strip() != effective_shot_motion_action(target)
-            ):
-                target.video.prompt_override = None
-                target.video.retry_override = None
-                from mvdirector.models import sanitize_prompt_text
-
-                relight_edit = sanitize_prompt_text(item.motion_prompt, max_chars=2000)
-                if (
-                    target.driving_video
-                    and (target.driving_video_prompt or "").strip()
-                    and relight_edit
-                ):
-                    # Relit driving-video shots render (and display) driving_video_prompt ahead of
-                    # spec.motion_action, so an edit written to the spec would never take effect.
-                    # A blank edit keeps the relight prompt: clearing it would let mvdirector's
-                    # load-time legacy backfill resurrect it from attempt params.
-                    target.driving_video_prompt = relight_edit
-                else:
-                    update_shot_spec(target, motion_action=item.motion_prompt)
+            if item.motion_prompt is not None and item.motion_prompt.strip() != eff_motion_action:
+                _apply_user_motion_edit(target, item.motion_prompt)
                 video_dirty_shots.add(target.id)
             if item.camera_angle is not None and item.camera_angle != target.camera_angle:
                 target.camera_angle = item.camera_angle
@@ -9377,13 +9450,16 @@ def update_prompts(
                 )
 
                 spec_updates: dict[str, Any] = {}
+                relit_motion_updated = False
                 if item.camera_move is not None:
                     parsed_mv = parse_camera_move(item.camera_move)
                     if parsed_mv is not None:
                         spec_updates["camera_move"] = parsed_mv
+                        _prune_retry_override(target.video, clear_camera_move=True)
                 if item.spec is not None:
                     if item.spec.framing is not None:
                         spec_updates["framing"] = item.spec.framing
+                        _prune_retry_override(target.still, clear_framing=True)
                     if item.spec.camera_angle is not None:
                         parsed_ang = parse_camera_angle_preset(item.spec.camera_angle)
                         if parsed_ang is not None:
@@ -9393,8 +9469,10 @@ def update_prompts(
                         parsed_mv2 = parse_camera_move(item.spec.camera_move)
                         if parsed_mv2 is not None:
                             spec_updates["camera_move"] = parsed_mv2
+                            _prune_retry_override(target.video, clear_camera_move=True)
                     if item.spec.face_visibility is not None:
                         spec_updates["face_visibility"] = item.spec.face_visibility
+                        _prune_retry_override(target.still, clear_face_visibility=True)
                     if item.spec.mouth_state is not None:
                         spec_updates["mouth_state"] = item.spec.mouth_state
                     if item.spec.lighting_override is not None:
@@ -9406,18 +9484,24 @@ def update_prompts(
                         target.still.prompt_override = None
                         target.still.retry_override = None
                     if item.spec.motion_action is not None:
-                        spec_updates["motion_action"] = item.spec.motion_action
-                        target.video.prompt_override = None
-                        target.video.retry_override = None
+                        if target.driving_video and (target.driving_video_prompt or "").strip():
+                            _apply_user_motion_edit(target, item.spec.motion_action)
+                            relit_motion_updated = True
+                        else:
+                            spec_updates["motion_action"] = item.spec.motion_action
+                            target.video.prompt_override = None
+                            target.video.retry_override = None
                     if item.spec.diegetic_text is not None:
                         spec_updates["diegetic_text"] = item.spec.diegetic_text
                     if item.spec.atmosphere_cue is not None:
                         spec_updates["atmosphere_cue"] = item.spec.atmosphere_cue
                     if item.spec.negative_additions is not None:
                         spec_updates["negative_additions"] = list(item.spec.negative_additions)
-                if spec_updates:
-                    update_shot_spec(target, **spec_updates)
-                    still_dirty_shots.add(target.id)
+                if spec_updates or relit_motion_updated:
+                    if spec_updates:
+                        update_shot_spec(target, **spec_updates)
+                    if set(spec_updates) - {"motion_action", "camera_move"}:
+                        still_dirty_shots.add(target.id)
                     video_dirty_shots.add(target.id)
             if item.raw_override is not None:
                 from mvdirector.models import RawPromptOverride
@@ -9455,8 +9539,15 @@ def update_prompts(
                 target.continuity = item.continuity
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
-            if "plate_angle" in item.model_fields_set and item.plate_angle != target.plate_angle:
+            eff_plate_override = bool(
+                eff_still_ov is not None
+                and (eff_still_ov.drop_plate or eff_still_ov.plate_angle is not None)
+            )
+            if "plate_angle" in item.model_fields_set and (
+                item.plate_angle != target.plate_angle or eff_plate_override
+            ):
                 target.plate_angle = item.plate_angle
+                _prune_retry_override(target.still, clear_plate=True)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if (
@@ -12884,6 +12975,10 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
             state.upscaled_path = None
             state.upscaled_from_attempt = None
             state.clear_pending_overrides()
+            latest_num = max((a.number for a in state.attempts), default=attempt)
+            if attempt != latest_num or take.strategy is RetryStrategy.INITIAL:
+                state.prompt_override = None
+                state.retry_override = None
             # A new pick needs approving again; keep why the shot was flagged for review.
             shot.review = Review(required=shot.review.required, reasons=shot.review.reasons)
             if kind == "still":
@@ -13690,7 +13785,7 @@ def review_project_video(
             target_shot.video.retry_override = None
             if prompt_override is not None and prompt_override.strip():
                 cleaned_motion_override = prompt_override.strip()
-                update_shot_spec(target_shot, motion_action=cleaned_motion_override)
+                _apply_user_motion_edit(target_shot, cleaned_motion_override)
                 if clear_director_note or not note.strip():
                     target_shot.video.director_note = None
         video_approvals[shot_id] = "rejected"
@@ -14088,6 +14183,8 @@ def regenerate_project_shots_batch(
                             if sid in newly_rejected_set and not note_text:
                                 target_shot.still.director_note = None
                         if note_text and sid not in newly_rejected_set:
+                            target_shot.still.prompt_override = None
+                            target_shot.still.retry_override = None
                             target_shot.still.director_note = note_text
                             target_shot.review.note = note_text
             video_prompts_approved = False
@@ -14158,12 +14255,12 @@ def regenerate_project_shots_batch(
                             target_shot.video.prompt_override = None
                             target_shot.video.retry_override = None
                         if override_text:
-                            target_shot.video.prompt_override = None
-                            target_shot.video.retry_override = None
-                            update_shot_spec(target_shot, motion_action=override_text)
+                            _apply_user_motion_edit(target_shot, override_text)
                             if sid in newly_rejected_video_set and not note_text:
                                 target_shot.video.director_note = None
                         if note_text and sid not in newly_rejected_video_set:
+                            target_shot.video.prompt_override = None
+                            target_shot.video.retry_override = None
                             target_shot.video.director_note = note_text
                             target_shot.review.note = note_text
             rejected_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
@@ -16833,6 +16930,7 @@ def upload_shot_driving_video(
     with project.edit_manifest() as editable:
         shot = editable.shot(shot_id)
         shot.driving_video = project.rel(target_path)
+        shot.driving_video_prompt = None
         shot.lock_mouth = bool(lock_mouth)
 
     next_stage, video_approvals = _invalidate_shot_video_approval(meta, shot_id)
@@ -16877,6 +16975,7 @@ def clear_shot_driving_video(project_id: str, shot_id: str) -> ProjectDetail:
             )
         old_driving_rel = shot.driving_video
         shot.driving_video = None
+        shot.driving_video_prompt = None
 
     if old_driving_rel:
         with suppress(MVDError, OSError):
