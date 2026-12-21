@@ -3352,6 +3352,138 @@ def _has_preview_plate(
     return any(project.path(rel).is_file() for rel in dict.fromkeys(candidates))
 
 
+def _resolve_character_mentions_for_shot(
+    manifest: Manifest,
+    shot: Shot,
+    text: str,
+    *,
+    explicit_characters: Sequence[str] | None = None,
+) -> tuple[str, bool]:
+    """Resolve ``@char_id`` / ``@Name`` tokens in a still rewrite and bind those cast members.
+
+    Returns ``(cleaned_text, bindings_changed)``. Stripping raw ``@`` prefixes keeps prose natural
+    while binding mentioned roster members onto ``shot.characters`` so the prompt compiler
+    automatically injects their Visual Bible appearance, wardrobe, and exact cast count. If a
+    performer is ``@``-tagged on a Mood (``broll``) shot, the shot is also switched to ``lipsync``
+    (when lyrics exist) or ``performance`` so it does not trip the No People check.
+    """
+    if not text or "@" not in text:
+        return text, False
+    solo_name = (
+        (manifest.character.name or "").strip()
+        if not manifest.characters and manifest.character is not None
+        else ""
+    )
+    if not manifest.characters and not solo_name:
+        return text, False
+
+    from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
+
+    # Build lookup pairs sorted longest-first so multi-word names match before prefixes.
+    candidates: list[tuple[str, str | None, str]] = []
+    seen_keys: set[str] = set()
+    if manifest.characters:
+        for cid, char in manifest.characters.items():
+            display = (char.name or cid).strip() or cid
+            for token in (display, cid):
+                norm = token.strip()
+                if not norm:
+                    continue
+                key = norm.casefold()
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                candidates.append((norm, cid, display))
+    elif solo_name:
+        candidates.append((solo_name, None, solo_name))
+    if not candidates:
+        return text, False
+    candidates.sort(key=lambda item: len(item[0]), reverse=True)
+
+    # Match @<token> not preceded by an email/word char and followed by a word boundary.
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9._+-])@("
+        + "|".join(re.escape(tok) for tok, _, _ in candidates)
+        + r")(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    )
+    by_lower: dict[str, tuple[str | None, str]] = {
+        tok.casefold(): (cid, display) for tok, cid, display in candidates
+    }
+    mentioned_ids: list[str] = []
+    matched_any = False
+
+    def _replace_match(m: re.Match[str]) -> str:
+        nonlocal matched_any
+        matched_key = m.group(1).casefold()
+        entry = by_lower.get(matched_key)
+        if entry is None:
+            return m.group(0)
+        matched_any = True
+        cid, display = entry
+        if cid is not None and cid not in mentioned_ids:
+            mentioned_ids.append(cid)
+        return display
+
+    cleaned = pattern.sub(_replace_match, text)
+    if not matched_any:
+        return text, False
+
+    changed = False
+    if mentioned_ids:
+        if explicit_characters is not None:
+            merged = list(shot.characters)
+            for cid in mentioned_ids:
+                if cid not in merged and len(merged) < MAX_SIMULTANEOUS_MEMBERS:
+                    merged.append(cid)
+        else:
+            merged = mentioned_ids[:MAX_SIMULTANEOUS_MEMBERS]
+
+        if merged != shot.characters:
+            shot.characters = merged
+            changed = True
+        if merged and shot.character != merged[0]:
+            shot.character = merged[0]
+            changed = True
+    if shot.type is ShotType.BROLL:
+        shot.type = ShotType.LIPSYNC if (shot.lyrics or "").strip() else ShotType.PERFORMANCE
+        shot.lock_mouth = False
+        if shot.spec is not None and shot.spec.mouth_state is not None:
+            shot.spec = shot.spec.model_copy(update={"mouth_state": None})
+        changed = True
+    if mentioned_ids:
+        allowed = set(shot.characters)
+        if shot.singers:
+            filtered_singers = [cid for cid in shot.singers if cid in allowed]
+            if filtered_singers != shot.singers:
+                shot.singers = filtered_singers
+                changed = True
+        if shot.type is ShotType.LIPSYNC and shot.characters and not shot.singers:
+            shot.singers = list(shot.characters)
+            changed = True
+        if shot.character_wardrobes:
+            filtered_w = {cid: w for cid, w in shot.character_wardrobes.items() if cid in allowed}
+            if filtered_w != shot.character_wardrobes:
+                shot.character_wardrobes = filtered_w
+                changed = True
+    return cleaned, changed
+
+
+def _order_preview_ref_pairs(
+    tpl: WorkflowTemplate | None,
+    pairs: Sequence[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Align preview ``(param, role)`` pairs with autogrow graph ``images.image*`` order."""
+    if tpl is None or len(pairs) < 2:
+        return list(pairs)
+    order_fn = getattr(tpl, "order_reference_triples", None)
+    if not callable(order_fn):
+        return list(pairs)
+    dummy = Path()
+    ordered = order_fn([(param, role, dummy) for param, role in pairs])
+    return [(param, role) for param, role, _ in ordered]
+
+
 def _preview_bound_reference_pairs(
     project: Project,
     manifest: Manifest,
@@ -3413,13 +3545,15 @@ def _preview_bound_reference_pairs(
                     return str(rel)
             return None
 
+        visible = manifest.visible_characters(shot)
+        lead_used_face_as_primary = False
         if _can_bind("reference_image") and front:
             use_face = (
                 not avoid_frontal_face
+                and len(visible) == 1
                 and project.config.reference.closeup_face_panel
                 and staging.framing is Framing.CLOSE_UP
                 and not _can_bind("reference_face")
-                and not _can_bind("reference_image_2")
                 and face_rel is not None
                 and project.path(face_rel).is_file()
             )
@@ -3433,19 +3567,32 @@ def _preview_bound_reference_pairs(
                 )
             elif use_face and face_rel is not None:
                 primary_panel = face_rel
+                lead_used_face_as_primary = True
             else:
                 primary_panel = front
             if project.path(primary_panel).is_file():
                 front_path = project.path(primary_panel)
-                _append_ref("reference_image", "reference_image")
+                primary_role = (
+                    "reference_face"
+                    if (lead_used_face_as_primary and _can_bind("reference_image_2"))
+                    else "reference_image"
+                )
+                _append_ref("reference_image", primary_role)
 
-        has_face_ref = False
+        has_face_ref = lead_used_face_as_primary
         if reference is not None:
-            extra_angles = (
-                ("profile", "three_quarter")
-                if avoid_frontal_face
-                else ("profile", "three_quarter", "face")
-            )
+            if len(visible) > 1:
+                extra_angles: tuple[str, ...] = (
+                    ("face",)
+                    if (not avoid_frontal_face and _can_bind("reference_image_2_face"))
+                    else ()
+                )
+            elif avoid_frontal_face:
+                extra_angles = ("profile", "three_quarter")
+            elif staging.framing is Framing.CLOSE_UP:
+                extra_angles = ("three_quarter", "face")
+            else:
+                extra_angles = ("profile", "three_quarter", "face")
             for angle in extra_angles:
                 param = f"reference_{angle}"
                 panel_rel = reference.panel(angle)
@@ -3454,19 +3601,26 @@ def _preview_bound_reference_pairs(
                     if angle == "face":
                         has_face_ref = True
 
-        visible = manifest.visible_characters(shot)
         if (
             len(visible) == 1
-            and not has_face_ref
             and reference is not None
-            and face_rel
             and _can_bind("reference_image_2")
             and not avoid_frontal_face
         ):
-            face_path = project.path(face_rel)
-            same_as_front = front_path is not None and face_path.resolve() == front_path.resolve()
-            if not same_as_front and face_path.is_file():
-                _append_ref("reference_image_2", "reference_face")
+            if lead_used_face_as_primary and front:
+                wardrobe_path = project.path(front)
+                same_as_primary = (
+                    front_path is not None and wardrobe_path.resolve() == front_path.resolve()
+                )
+                if not same_as_primary and wardrobe_path.is_file():
+                    _append_ref("reference_image_2", "reference_image")
+            elif not has_face_ref and face_rel:
+                face_path = project.path(face_rel)
+                same_as_front = (
+                    front_path is not None and face_path.resolve() == front_path.resolve()
+                )
+                if not same_as_front and face_path.is_file():
+                    _append_ref("reference_image_2", "reference_face")
 
         _append_set_plate()
 
@@ -3501,7 +3655,7 @@ def _preview_bound_reference_pairs(
                             _append_ref(face_param, face_param)
     else:
         _append_set_plate()
-    return bound_refs
+    return _order_preview_ref_pairs(tpl, bound_refs)
 
 
 def _preview_bound_references(
@@ -3710,6 +3864,7 @@ def _compose_prompts_for_manifest(
                 if sketch_param is not None:
                     still_pairs = [*still_pairs, (sketch_param, "sketch_image")]
 
+        still_pairs = _order_preview_ref_pairs(still_tpl, still_pairs)
         bound_refs = [role for _, role in still_pairs]
         still_profile = still_tpl.bindings.profile if still_tpl is not None else None
         still_dialect = still_profile.prompt_dialect if still_profile is not None else None
@@ -9664,7 +9819,13 @@ def update_prompts(
             if item.still_prompt is not None and item.still_prompt.strip() != eff_still_scene:
                 target.still.prompt_override = None
                 target.still.retry_override = None
-                update_shot_spec(target, still_scene=item.still_prompt)
+                cleaned_still_text, _ = _resolve_character_mentions_for_shot(
+                    manifest,
+                    target,
+                    item.still_prompt,
+                    explicit_characters=item.characters,
+                )
+                update_shot_spec(target, still_scene=cleaned_still_text)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             if item.motion_prompt is not None and item.motion_prompt.strip() != eff_motion_action:
@@ -9715,7 +9876,13 @@ def update_prompts(
                     if item.spec.identity_anchor_mode is not None:
                         spec_updates["identity_anchor_mode"] = item.spec.identity_anchor_mode
                     if item.spec.still_scene is not None:
-                        spec_updates["still_scene"] = item.spec.still_scene
+                        cleaned_spec_scene, _ = _resolve_character_mentions_for_shot(
+                            manifest,
+                            target,
+                            item.spec.still_scene,
+                            explicit_characters=item.characters,
+                        )
+                        spec_updates["still_scene"] = cleaned_spec_scene
                         target.still.prompt_override = None
                         target.still.retry_override = None
                     if item.spec.motion_action is not None:
@@ -13343,7 +13510,9 @@ def review_project_still(
             target_shot.still.prompt_override = None
             target_shot.still.retry_override = None
             if prompt_override is not None and prompt_override.strip():
-                cleaned_still_override = prompt_override.strip()
+                cleaned_still_override, _ = _resolve_character_mentions_for_shot(
+                    manifest, target_shot, prompt_override.strip()
+                )
                 update_shot_spec(target_shot, still_scene=cleaned_still_override)
                 if clear_director_note or not note.strip():
                     target_shot.still.director_note = None
@@ -13372,7 +13541,10 @@ def review_project_still(
                 target_shot.still.prompt_override = None
                 target_shot.still.retry_override = None
                 if prompt_override is not None and prompt_override.strip():
-                    update_shot_spec(target_shot, still_scene=prompt_override.strip())
+                    cleaned_still_override, _ = _resolve_character_mentions_for_shot(
+                        editable, target_shot, prompt_override.strip()
+                    )
+                    update_shot_spec(target_shot, still_scene=cleaned_still_override)
                     if clear_director_note or not note.strip():
                         target_shot.still.director_note = None
         still_approvals[shot_id] = "rejected"
@@ -13748,6 +13920,7 @@ def repair_project_still(
         draft=draft,
         metadata={"repair": True},
     )
+    cleaned_instruction = instruction.strip()
     cleaned_override = (
         prompt_override.strip() if prompt_override is not None and prompt_override.strip() else None
     )
@@ -13763,6 +13936,41 @@ def repair_project_still(
         _register_active_run_cancel(project_id) as cancel_event,
         scoped_project(project, op) as scoped,
     ):
+        has_mention_candidate = (
+            bool(manifest.characters)
+            or (manifest.character is not None and bool((manifest.character.name or "").strip()))
+        ) and (
+            ("@" in cleaned_instruction)
+            or (cleaned_override is not None and "@" in cleaned_override)
+        )
+        if has_mention_candidate:
+            latest_manifest = scoped.load_manifest()
+            target_for_mentions = latest_manifest.shot(shot_id)
+            before_mention_dump = target_for_mentions.model_dump(mode="json")
+            bindings_changed = False
+            if cleaned_override is not None and "@" in cleaned_override:
+                cleaned_override, ov_changed = _resolve_character_mentions_for_shot(
+                    latest_manifest, target_for_mentions, cleaned_override
+                )
+                bindings_changed = bindings_changed or ov_changed
+            if "@" in cleaned_instruction:
+                # Inpaint instructions refine an existing still, so append newly tagged
+                # performers rather than dropping existing cast on the shot.
+                cleaned_instruction, inst_changed = _resolve_character_mentions_for_shot(
+                    latest_manifest,
+                    target_for_mentions,
+                    cleaned_instruction,
+                    explicit_characters=list(target_for_mentions.characters),
+                )
+                bindings_changed = bindings_changed or inst_changed
+            if bindings_changed:
+                from mvdirector.project import compute_shot_field_diff
+
+                mention_diff = compute_shot_field_diff(
+                    before_mention_dump, target_for_mentions.model_dump(mode="json")
+                )
+                if mention_diff:
+                    _apply_fast_shot_patch(scoped, {shot_id: mention_diff})
         provider = _comfy_provider(
             project_id,
             scoped,
@@ -13776,7 +13984,7 @@ def repair_project_still(
                 scoped,
                 op,
                 {
-                    "instruction": instruction.strip(),
+                    "instruction": cleaned_instruction,
                     "prompt_override": cleaned_override,
                     "attempts": attempts,
                     "draft": draft,
@@ -14975,7 +15183,10 @@ def regenerate_project_shots_batch(
                     if override_text:
                         target_shot.still.prompt_override = None
                         target_shot.still.retry_override = None
-                        update_shot_spec(target_shot, still_scene=override_text)
+                        cleaned_batch_override, _ = _resolve_character_mentions_for_shot(
+                            manifest, target_shot, override_text
+                        )
+                        update_shot_spec(target_shot, still_scene=cleaned_batch_override)
                         if newly_rej and not note_text:
                             target_shot.still.director_note = None
                     if note_text and not newly_rej:
@@ -15045,7 +15256,10 @@ def regenerate_project_shots_batch(
                             if override_text:
                                 target_shot.still.prompt_override = None
                                 target_shot.still.retry_override = None
-                                update_shot_spec(target_shot, still_scene=override_text)
+                                cleaned_batch_override, _ = _resolve_character_mentions_for_shot(
+                                    editable, target_shot, override_text
+                                )
+                                update_shot_spec(target_shot, still_scene=cleaned_batch_override)
                                 if sid in newly_rejected_set and not note_text:
                                     target_shot.still.director_note = None
                             if note_text and sid not in newly_rejected_set:

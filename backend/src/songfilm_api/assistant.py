@@ -1650,6 +1650,9 @@ def apply_shot_fix(
                     shot.still.prompt_override = None
                     if not will_repair_still:
                         shot.still.retry_override = None
+                    cleaned_still, _ = service._resolve_character_mentions_for_shot(
+                        manifest, shot, cleaned_still
+                    )
                     spec_updates["still_scene"] = cleaned_still
                     s_changed = True
                     v_changed = True
