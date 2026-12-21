@@ -1639,6 +1639,7 @@ def apply_shot_fix(
                     else shot.framing
                 )
             )
+            orig_shows_singer = shot.type.shows_singer
             still_text_changed = False
             cleaned_still: str | None = None
             if req.still_prompt is not None and req.still_prompt.strip():
@@ -1650,7 +1651,21 @@ def apply_shot_fix(
                     shot.still.prompt_override = None
                     if not will_repair_still:
                         shot.still.retry_override = None
-                    spec_updates["still_scene"] = cleaned_still
+                        prev_fix_type = shot.type
+                        cleaned_still, _ = service._resolve_character_mentions_for_shot(
+                            manifest,
+                            shot,
+                            cleaned_still,
+                            video_style=project.config.planning.video_style,
+                            mode=project.config.mode,
+                            explicit_type=req.shot_type,
+                        )
+                        if shot.type != prev_fix_type:
+                            service._prune_retry_override(shot.video, clear_camera_move=True)
+                            service._prune_retry_override(
+                                shot.still, clear_framing=True, clear_face_visibility=True
+                            )
+                        spec_updates["still_scene"] = cleaned_still
                     s_changed = True
                     v_changed = True
             if req.motion_prompt is not None and req.motion_prompt.strip():
@@ -1674,7 +1689,6 @@ def apply_shot_fix(
             if spec_updates:
                 update_shot_spec(shot, **spec_updates)
             if req.shot_type is not None and req.shot_type != shot.type:
-                old_shows_singer = shot.type.shows_singer
                 shot.type = req.shot_type
                 if req.shot_type is ShotType.BROLL:
                     shot.wardrobe = None
@@ -1694,7 +1708,7 @@ def apply_shot_fix(
                     shot.spec = shot.spec.model_copy(update={"mouth_state": None})
                 service._prune_retry_override(shot.video, clear_camera_move=True)
                 v_changed = True
-                if old_shows_singer != req.shot_type.shows_singer:
+                if orig_shows_singer != req.shot_type.shows_singer:
                     service._prune_retry_override(
                         shot.still, clear_framing=True, clear_face_visibility=True
                     )
@@ -1819,11 +1833,15 @@ def apply_shot_fix(
             clear_director_note=True,
         )
     if will_repair_still and cleaned_repair is not None:
+        repair_extra_kwargs: dict[str, Any] = {}
+        if req.shot_type is not None:
+            repair_extra_kwargs["explicit_type"] = req.shot_type
         return service.repair_project_still(
             project_id=project_id,
             shot_id=req.shot_id,
             instruction=cleaned_repair,
             prompt_override=cleaned_still if still_text_changed else None,
+            **repair_extra_kwargs,
         )
     if req.target_asset == "still" or (req.target_asset == "video" and stills_only):
         return service.review_project_still(
@@ -1831,7 +1849,7 @@ def apply_shot_fix(
             shot_id=req.shot_id,
             decision="reject",
             note=note,
-            prompt_override=req.still_prompt,
+            prompt_override=cleaned_still if cleaned_still is not None else req.still_prompt,
             regenerate_now=True,
             clear_director_note=True,
         )

@@ -15,6 +15,7 @@ from typing import Any, Literal, cast, get_args
 
 import pytest
 from mvdirector import api as mvd_api
+from mvdirector.config import ProjectMode
 from mvdirector.models import (
     AudioSlice,
     CameraAnglePreset,
@@ -212,6 +213,7 @@ def test_update_prompts_emits_user_edit_events_on_commit_only(
 
     fake_project = SimpleNamespace(
         config=SimpleNamespace(
+            mode=ProjectMode.STANDARD,
             planning=SimpleNamespace(video_style="lipsync"),
             inputs=SimpleNamespace(exclusions=[]),
             video=SimpleNamespace(stills_only=False),
