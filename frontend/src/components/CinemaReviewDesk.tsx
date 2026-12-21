@@ -117,6 +117,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
   const [repairOpen, setRepairOpen] = useState(false);
   const [repairInstruction, setRepairInstruction] = useState("");
   const [bindingDraft, setBindingDraft] = useState<ShotBindingState | null>(null);
+  const [typeDraft, setTypeDraft] = useState<ShotType | null>(null);
   const [sketchAnalyzeWithLlm, setSketchAnalyzeWithLlm] = useState(false);
   const [sketchResetStill, setSketchResetStill] = useState(false);
   const [generatingAll, setGeneratingAll] = useState(false);
@@ -197,7 +198,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       : getEffectiveMotionAction(shot, composedPrompts);
 
   const currentServerPrompt = selectedShot ? getShotServerPrompt(selectedShot) : "";
-  const shotPhaseKey = selectedShot ? `${selectedShot.id}:${phase}` : "";
+  const shotPhaseKey = selectedShot ? `${project.id}:${selectedShot.id}:${phase}` : "";
   const prevShotPhaseKeyRef = useRef<string>("");
   const prevServerPromptRef = useRef<string>(currentServerPrompt);
 
@@ -214,6 +215,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       setRepairOpen(false);
       setRepairInstruction("");
       setBindingDraft(null);
+      setTypeDraft(null);
       return;
     }
     const prevServer = prevServerPromptRef.current;
@@ -221,7 +223,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       prevServerPromptRef.current = currentServerPrompt;
       setPromptDraft((prev) => mergeField(prev, prevServer, currentServerPrompt));
     }
-  }, [selectedShot?.id, selectedId, phase, shotPhaseKey, currentServerPrompt]);
+  }, [project.id, selectedShot?.id, selectedId, phase, shotPhaseKey, currentServerPrompt]);
 
   const attentionShots = useMemo(
     () =>
@@ -419,8 +421,11 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
           bindingDraft.props.some((p, idx) => p !== (shot.props ?? [])[idx]) ||
           bindingDraft.setting !== shot.setting)
     );
+    const canPromoteMoodShot = !isMixMode && project.video_style !== "visual";
     const typeChanged =
-      shot.type === "broll" && Boolean(typeDraft && typeDraft !== shot.type);
+      canPromoteMoodShot &&
+      shot.type === "broll" &&
+      Boolean(typeDraft && typeDraft !== shot.type);
     if (!bindingsChanged && !typeChanged) return;
     const saved = await api.updatePrompts(project.id, {
       shots: [
@@ -542,13 +547,12 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
   };
 
   const [bulkSwitchingType, setBulkSwitchingType] = useState(false);
-  const [typeDraft, setTypeDraft] = useState<ShotType | null>(null);
   const isMixMode = (manifest?.mode || project.mode) === "mix";
   const isLipsyncStyle = project.video_style === "lipsync" && !isMixMode;
 
   useEffect(() => {
     setTypeDraft(null);
-  }, [selectedShot?.id, selectedShot?.type]);
+  }, [project.id, phase, selectedShot?.id, selectedShot?.type]);
 
   const handleToggleShotType = async (shot: Shot) => {
     if (!isLipsyncStyle || generationRunning || bulkSwitchingType) return;
@@ -611,7 +615,11 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       const activeSetting = updates.setting ?? bindingDraft?.setting;
       const activeType =
         updates.type ??
-        (selectedShot.type === "broll" && typeDraft && typeDraft !== selectedShot.type
+        (!isMixMode &&
+        project.video_style !== "visual" &&
+        selectedShot.type === "broll" &&
+        typeDraft &&
+        typeDraft !== selectedShot.type
           ? typeDraft
           : undefined);
       const updated = await api.updatePrompts(project.id, {
@@ -1546,7 +1554,11 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                         }}
                         className="w-full p-2.5 rounded-xl bg-[#12110F] border border-[#2E2B26] text-[#F4EFE6] focus:outline-none focus:border-[#F26430]"
                       />
-                      {selectedShot.type === "broll" && typeDraft && typeDraft !== "broll" && (
+                      {!isMixMode &&
+                        project.video_style !== "visual" &&
+                        selectedShot.type === "broll" &&
+                        typeDraft &&
+                        typeDraft !== "broll" && (
                         <div className="p-2 rounded-lg bg-[#1FB6A6]/12 border border-[#2DD4BF]/40 text-[11px] text-[#99F6E4] flex flex-wrap items-center justify-between gap-2">
                           <span>
                             Performer tagged on a Mood shot — switching to{" "}

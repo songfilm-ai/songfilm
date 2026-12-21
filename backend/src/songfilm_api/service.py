@@ -9619,7 +9619,9 @@ def update_prompts(
                 target.wardrobe = item.wardrobe
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
-            if item.characters is not None:
+            if item.characters is not None and (
+                target.type is not ShotType.BROLL or not item.characters
+            ):
                 next_chars = [cid for cid in item.characters if cid not in removed_roster_ids]
                 if not next_chars and target.type.shows_singer and removed_roster_ids:
                     primary_id = manifest.primary_character_id()

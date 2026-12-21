@@ -461,6 +461,33 @@ def test_r2_batch_text_limits_mix_mode_guard_and_broll_to_lipsync_singers(
     assert s2_out["characters"] == ["a", "b"]
     assert s2_out["singers"] == ["a", "b"]
 
+    # SF-R4-M3: Switching a shot to broll while echoing/sending characters must NOT re-write
+    # characters back onto the broll shot (and sending non-empty characters on an existing broll
+    # shot without changing type must also be ignored).
+    res_broll = client.put(
+        f"/api/projects/{project_id}/prompts",
+        json={"shots": [{"id": "s002", "type": "broll", "characters": ["a", "b"]}]},
+    )
+    assert res_broll.status_code == 200, res_broll.text
+    s2_broll = next(s for s in res_broll.json()["manifest"]["shots"] if s["id"] == "s002")
+    assert s2_broll["type"] == "broll"
+    assert s2_broll["characters"] == []
+    assert s2_broll["character"] is None
+    assert s2_broll["singers"] == []
+    assert s2_broll["character_wardrobes"] == {}
+
+    res_broll_again = client.put(
+        f"/api/projects/{project_id}/prompts",
+        json={"shots": [{"id": "s002", "characters": ["a"]}]},
+    )
+    assert res_broll_again.status_code == 200, res_broll_again.text
+    s2_broll_again = next(
+        s for s in res_broll_again.json()["manifest"]["shots"] if s["id"] == "s002"
+    )
+    assert s2_broll_again["type"] == "broll"
+    assert s2_broll_again["characters"] == []
+    assert s2_broll_again["character"] is None
+
     # SF-H5: ProjectMode.MIX rejects non-broll shot types even when video_style is lipsync
     from fastapi import HTTPException
     from mvdirector.models import ProjectMode, VideoStyle

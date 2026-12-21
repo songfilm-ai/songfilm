@@ -480,7 +480,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       nextVibe.trim() === saved.vibe &&
       lyrics === savedLyrics &&
       exclusionsSame &&
-      brollUpdate === undefined
+      (brollUpdate === undefined || brollUpdate === (project.max_broll_share ?? null))
     ) {
       return;
     }

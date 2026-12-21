@@ -147,6 +147,16 @@ export const StageStills: React.FC<StageStillsProps> = ({
     };
   }, [generatingStills, project.id, onUpdated]);
 
+  // Reset per-shot local draft state when switching projects so shot IDs (e.g. "s001") cannot leak.
+  useEffect(() => {
+    setRejectNotes({});
+    setRepairInstructions({});
+    setPromptOverrides({});
+    setBindingOverrides({});
+    setTypeOverrides({});
+    setShotEditMode({});
+  }, [project.id]);
+
   if (!manifest) return null;
 
   const isMixMode = (manifest.mode || project.mode) === "mix";
@@ -371,7 +381,11 @@ export const StageStills: React.FC<StageStillsProps> = ({
   const persistShotBindingsIfDirty = async (shot: Shot): Promise<ProjectDetail | null> => {
     const ov = bindingOverrides[shot.id];
     const nextType = typeOverrides[shot.id];
-    const typeChanged = shot.type === "broll" && Boolean(nextType && nextType !== shot.type);
+    const typeChanged =
+      !isMixMode &&
+      !isVisualStyle &&
+      shot.type === "broll" &&
+      Boolean(nextType && nextType !== shot.type);
     const bindingsChanged = Boolean(
       ov &&
         (ov.setting !== shot.setting ||
@@ -430,10 +444,9 @@ export const StageStills: React.FC<StageStillsProps> = ({
     }
   };
 
-  const bulkPerformanceToSingingTargets = useMemo(() => {
-    if (!isLipsyncStyle) return [];
-    return visibleShots.filter((s) => s.type === "performance");
-  }, [isLipsyncStyle, visibleShots]);
+  const bulkPerformanceToSingingTargets = isLipsyncStyle
+    ? visibleShots.filter((s) => s.type === "performance")
+    : [];
 
   const handleBulkSetPerformanceToSinging = async () => {
     if (!isLipsyncStyle || bulkUpdatingType || generatingStills) return;
@@ -1341,7 +1354,9 @@ export const StageStills: React.FC<StageStillsProps> = ({
                         }}
                         className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-slate-200"
                       />
-                      {shot.type === "broll" &&
+                      {!isMixMode &&
+                        !isVisualStyle &&
+                        shot.type === "broll" &&
                         typeOverrides[shot.id] &&
                         typeOverrides[shot.id] !== "broll" && (
                           <div className="p-2 rounded-lg bg-sky-950/50 border border-sky-500/40 text-[11px] text-sky-200 flex flex-wrap items-center justify-between gap-2">
