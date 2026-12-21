@@ -13745,14 +13745,17 @@ def review_project_still(
             target_shot.still.retry_override = None
             prev_review_type = target_shot.type
             has_prompt_override = bool(prompt_override is not None and prompt_override.strip())
+            override_had_mentions = False
             if has_prompt_override and prompt_override is not None:
-                cleaned_still_override, _ = _resolve_character_mentions_for_shot(
+                raw_still_override = prompt_override.strip()
+                cleaned_still_override, ov_changed = _resolve_character_mentions_for_shot(
                     manifest,
                     target_shot,
-                    prompt_override.strip(),
+                    raw_still_override,
                     video_style=project.config.planning.video_style,
                     mode=project.config.mode,
                 )
+                override_had_mentions = ov_changed or (cleaned_still_override != raw_still_override)
                 update_shot_spec(target_shot, still_scene=cleaned_still_override)
                 if clear_director_note or not note.strip():
                     target_shot.still.director_note = None
@@ -13764,7 +13767,7 @@ def review_project_still(
                     video_style=project.config.planning.video_style,
                     mode=project.config.mode,
                     append_only=True,
-                    strip_only=has_prompt_override or clear_director_note,
+                    strip_only=override_had_mentions or clear_director_note,
                 )
                 if target_shot.still.director_note:
                     target_shot.still.director_note = cleaned_note
@@ -13800,13 +13803,18 @@ def review_project_still(
                 target_shot.still.retry_override = None
                 prev_review_type = target_shot.type
                 has_prompt_override = bool(prompt_override is not None and prompt_override.strip())
+                override_had_mentions = False
                 if has_prompt_override and prompt_override is not None:
-                    cleaned_still_override, _ = _resolve_character_mentions_for_shot(
+                    raw_still_override = prompt_override.strip()
+                    cleaned_still_override, ov_changed = _resolve_character_mentions_for_shot(
                         editable,
                         target_shot,
-                        prompt_override.strip(),
+                        raw_still_override,
                         video_style=project.config.planning.video_style,
                         mode=project.config.mode,
+                    )
+                    override_had_mentions = ov_changed or (
+                        cleaned_still_override != raw_still_override
                     )
                     update_shot_spec(target_shot, still_scene=cleaned_still_override)
                     if clear_director_note or not note.strip():
@@ -13819,7 +13827,7 @@ def review_project_still(
                         video_style=project.config.planning.video_style,
                         mode=project.config.mode,
                         append_only=True,
-                        strip_only=has_prompt_override or clear_director_note,
+                        strip_only=override_had_mentions or clear_director_note,
                     )
                     if target_shot.still.director_note:
                         target_shot.still.director_note = cleaned_note
@@ -14158,6 +14166,7 @@ def repair_project_still(
     prompt_override: str | None = None,
     attempts: int | None = None,
     draft: bool = False,
+    explicit_type: ShotType | None = None,
 ) -> ProjectDetail:
     _require_safe_id(shot_id, "shot id")
     _ensure_no_render_conflict(project_id, [shot_id])
@@ -14247,6 +14256,7 @@ def repair_project_still(
                     cleaned_override,
                     video_style=scoped.config.planning.video_style,
                     mode=scoped.config.mode,
+                    explicit_type=explicit_type,
                 )
                 override_had_mentions = ov_changed or (cleaned_override != before_ov_text)
                 bindings_changed = bindings_changed or ov_changed
@@ -14261,6 +14271,7 @@ def repair_project_still(
                     cleaned_instruction,
                     video_style=scoped.config.planning.video_style,
                     mode=scoped.config.mode,
+                    explicit_type=explicit_type,
                     append_only=True,
                     strip_only=override_had_mentions,
                 )
@@ -15579,15 +15590,19 @@ def regenerate_project_shots_batch(
                         target_shot.still.prompt_override = None
                         target_shot.still.retry_override = None
                     prev_batch_type = target_shot.type
+                    override_had_mentions = False
                     if override_text:
                         target_shot.still.prompt_override = None
                         target_shot.still.retry_override = None
-                        cleaned_batch_override, _ = _resolve_character_mentions_for_shot(
+                        cleaned_batch_override, ov_changed = _resolve_character_mentions_for_shot(
                             manifest,
                             target_shot,
                             override_text,
                             video_style=project.config.planning.video_style,
                             mode=project.config.mode,
+                        )
+                        override_had_mentions = ov_changed or (
+                            cleaned_batch_override != override_text
                         )
                         update_shot_spec(target_shot, still_scene=cleaned_batch_override)
                         if newly_rej and not note_text:
@@ -15602,7 +15617,7 @@ def regenerate_project_shots_batch(
                                 video_style=project.config.planning.video_style,
                                 mode=project.config.mode,
                                 append_only=True,
-                                strip_only=bool(override_text),
+                                strip_only=override_had_mentions,
                             )
                         if not newly_rej:
                             target_shot.still.prompt_override = None
@@ -15677,15 +15692,21 @@ def regenerate_project_shots_batch(
                                 target_shot.still.prompt_override = None
                                 target_shot.still.retry_override = None
                             prev_batch_type = target_shot.type
+                            override_had_mentions = False
                             if override_text:
                                 target_shot.still.prompt_override = None
                                 target_shot.still.retry_override = None
-                                cleaned_batch_override, _ = _resolve_character_mentions_for_shot(
-                                    editable,
-                                    target_shot,
-                                    override_text,
-                                    video_style=project.config.planning.video_style,
-                                    mode=project.config.mode,
+                                cleaned_batch_override, ov_changed = (
+                                    _resolve_character_mentions_for_shot(
+                                        editable,
+                                        target_shot,
+                                        override_text,
+                                        video_style=project.config.planning.video_style,
+                                        mode=project.config.mode,
+                                    )
+                                )
+                                override_had_mentions = ov_changed or (
+                                    cleaned_batch_override != override_text
                                 )
                                 update_shot_spec(target_shot, still_scene=cleaned_batch_override)
                                 if sid in newly_rejected_set and not note_text:
@@ -15700,7 +15721,7 @@ def regenerate_project_shots_batch(
                                         video_style=project.config.planning.video_style,
                                         mode=project.config.mode,
                                         append_only=True,
-                                        strip_only=bool(override_text),
+                                        strip_only=override_had_mentions,
                                     )
                                 if sid not in newly_rejected_set:
                                     target_shot.still.prompt_override = None

@@ -915,3 +915,133 @@ def test_r2_songfilm_batch2_hardening(
     composed_m1 = oss_service._compose_prompts_for_manifest(proj_m1, m_m1)
     still_preview_m1 = composed_m1["s01"].composed_still_prompt
     assert "attached location plate defines" not in still_preview_m1.lower()
+
+
+def test_r4_plain_override_note_binding_and_assistant_repair_mention_deferral(
+    client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SF-R4-M1 & SF-R4-M2 regressions:
+    - Plain-text prompt_override (zero @mentions) does NOT suppress @Character binding from note
+      in review_project_still or regenerate_project_shots_batch.
+    - assistant.apply_shot_fix defers @mention resolution to repair_project_still on in-place
+      repairs so Visual Bible traits are injected and replaced cast is not re-added.
+    """
+    from mvdirector import api as mvd_api
+
+    project_id, _ = _seed_band_project(client)
+    proj = oss_service.open_project(project_id)
+    still_rel = "assets/stills/s01_a1.png"
+    with proj.edit_manifest() as editable:
+        sh0 = editable.shot("s01")
+        sh0.type = ShotType.BROLL
+        sh0.characters = []
+        sh0.character = None
+        sh0.lyrics = ""
+        sh0.still.status = AssetStatus.PASSED
+        sh0.still.selected_attempt = 1
+        update_shot_spec(sh0, still_scene="Empty brick rehearsal room with sunlit floor.")
+
+    # SF-R4-M1 (review_project_still): plain-text prompt_override + @Devon in note binds Devon
+    # and promotes BROLL -> PERFORMANCE.
+    oss_service.review_project_still(
+        project_id,
+        "s01",
+        decision="reject",
+        note="Bring @Devon into frame on the right.",
+        prompt_override="Warm golden rim light across the brick rehearsal room.",
+        regenerate_now=False,
+        clear_director_note=False,
+    )
+    sh_rev = oss_service.open_project(project_id).load_manifest().shot("s01")
+    assert sh_rev.type is ShotType.PERFORMANCE
+    assert sh_rev.characters == ["vocalist_b"]
+    assert sh_rev.still.director_note == "Bring Devon into frame on the right."
+    assert sh_rev.still_prompt == "Warm golden rim light across the brick rehearsal room."
+
+    # SF-R4-M1 (regenerate_project_shots_batch): plain-text prompt_override + @Nadia in note
+    # appends vocalist_a onto existing cast [vocalist_b].
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            mvd_api,
+            "generate",
+            lambda p, *a, **kw: SimpleNamespace(manifest=p.load_manifest(), budget_message=None),
+        )
+        oss_service.regenerate_project_shots_batch(
+            project_id,
+            target="still",
+            shot_ids=["s01"],
+            notes_by_shot={"s01": "Add @Nadia singing beside the microphone."},
+            prompt_overrides_by_shot={
+                "s01": "Warm golden rim light in the brick studio with microphone stand."
+            },
+        )
+    sh_batch = oss_service.open_project(project_id).load_manifest().shot("s01")
+    assert sh_batch.characters == ["vocalist_b", "vocalist_a"]
+    assert sh_batch.still.director_note == "Add Nadia singing beside the microphone."
+
+    # SF-R4-M2 (assistant.apply_shot_fix with will_repair_still=True): replacing @Nadia with
+    # @Devon injects Devon's Visual Bible details into repair instruction and does NOT re-add
+    # Nadia from "Replace @Nadia with @Devon."
+    with proj.edit_manifest() as editable:
+        sh = editable.shot("s01")
+        sh.type = ShotType.PERFORMANCE
+        sh.characters = ["vocalist_a"]
+        sh.character = "vocalist_a"
+        sh.still.status = AssetStatus.PASSED
+        sh.still.selected_attempt = 1
+        update_shot_spec(sh, still_scene="Portrait of Nadia under amber studio lamps.")
+
+    captured_repair_chars: list[list[str]] = []
+    captured_repair_inst: list[str] = []
+    captured_repair_override: list[str | None] = []
+
+    def _fake_mvd_repair(
+        scoped_proj: Any,
+        sid: str,
+        *,
+        instruction: str = "",
+        prompt_override: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        m = scoped_proj.load_manifest()
+        s = m.shot(sid)
+        captured_repair_chars.append(list(s.characters))
+        captured_repair_inst.append(instruction)
+        captured_repair_override.append(prompt_override)
+        if prompt_override:
+            update_shot_spec(s, still_scene=prompt_override)
+        s.still.attempts.append(
+            Attempt(
+                number=len(s.still.attempts) + 1,
+                strategy=RetryStrategy.REPAIR_STILL,
+                seed=77,
+                prompt=instruction,
+                path=still_rel,
+            )
+        )
+        scoped_proj.save_manifest(m)
+        return SimpleNamespace(manifest=m, budget_message=None)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mvd_api, "repair_still", _fake_mvd_repair)
+        oss_assistant.apply_shot_fix(
+            project_id,
+            ApplySuggestedFixRequest(
+                shot_id="s01",
+                target_asset="still",
+                still_prompt="Close-up of @Devon leaning over the studio piano.",
+                repair_instruction="Replace @Nadia with @Devon at the keyboard.",
+                regenerate_now=True,
+            ),
+        )
+
+    assert captured_repair_chars == [["vocalist_b"]]
+    assert captured_repair_override == ["Close-up of Devon leaning over the studio piano."]
+    assert len(captured_repair_inst) == 1
+    assert "Replace Nadia with Devon at the keyboard." in captured_repair_inst[0]
+    assert "Character details: Devon:" in captured_repair_inst[0]
+    assert "short fade haircut" in captured_repair_inst[0]
+    assert "Nadia:" not in captured_repair_inst[0]
+    sh_after = oss_service.open_project(project_id).load_manifest().shot("s01")
+    assert sh_after.characters == ["vocalist_b"]
+    assert sh_after.still_prompt == "Close-up of Devon leaning over the studio piano."
