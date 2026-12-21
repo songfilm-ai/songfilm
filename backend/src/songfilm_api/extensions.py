@@ -1084,6 +1084,10 @@ class SongFilmExtensions:
     # ``pipeline_stage_hook`` / ``resolve_stage_kwargs``.
     prompt_event_sink_factory: Callable[..., Any] | None = None
     profile_filter_resolver: ProfileFilterResolver | None = None
+    # Optional extra UI control bullet lines appended to the Co-Director's
+    # ``REAL STUDIO CONTROLS`` prompt section by hosted/enterprise frontends that
+    # expose controls beyond the open-source Studio UI.
+    co_director_extra_controls: tuple[str, ...] = ()
 
 
 _PROTECTED_STAGE_KWARGS: frozenset[str] = frozenset({"project", "self", "cls"})

@@ -12682,8 +12682,11 @@ def update_project_section_markers(
         _invalidate_analysis_artifacts(project)
     else:
         # Immediately apply marker overrides to existing analysis if present so the user sees
-        # updated timings right away before re-planning.
+        # updated timings right away before re-planning. If inputs/lyrics.txt has been edited
+        # since analysis.json was generated (so section headers/line counts no longer match),
+        # invalidate the stale analysis instead of leaving a split-brain preview.
         analysis_path = project.root / "analysis.json"
+        invalidated_stale_analysis = False
         if not analysis_path.is_symlink():
             existing_analysis: Analysis | None = None
             try:
@@ -12697,6 +12700,38 @@ def update_project_section_markers(
                     _sanitize_log_value(project_id),
                     _sanitize_log_value(exc),
                 )
+            if existing_analysis is not None:
+
+                def _section_runs(lines: Sequence[Any]) -> list[tuple[str | None, int]]:
+                    runs: list[tuple[str | None, int]] = []
+                    for ln in lines:
+                        raw_sec = getattr(ln, "section", None)
+                        norm_sec = (
+                            _norm_marker_label(raw_sec)
+                            if isinstance(raw_sec, str) and raw_sec.strip()
+                            else None
+                        )
+                        if runs and runs[-1][0] == norm_sec:
+                            runs[-1] = (norm_sec, runs[-1][1] + 1)
+                        else:
+                            runs.append((norm_sec, 1))
+                    return runs
+
+                lyrics_rel = project.config.inputs.lyrics
+                lyrics_file = project.path(lyrics_rel) if lyrics_rel else None
+                raw_lyrics = _read_optional_text(lyrics_file) or ""
+                lyrics_text = "" if _is_placeholder_lyrics(raw_lyrics) else raw_lyrics
+                parse_fn = getattr(mvd_audio_lyrics, "parse_lyrics", None)
+                if lyrics_text.strip() and callable(parse_fn):
+                    parsed_lines: list[Any] | None = None
+                    with suppress(Exception):
+                        parsed_lines = list(parse_fn(lyrics_text))
+                    if parsed_lines is not None and _section_runs(parsed_lines) != _section_runs(
+                        existing_analysis.lyric_lines
+                    ):
+                        _invalidate_analysis_artifacts(project)
+                        invalidated_stale_analysis = True
+                        existing_analysis = None
             if existing_analysis is not None:
                 try:
                     report_fn = getattr(
@@ -12739,9 +12774,10 @@ def update_project_section_markers(
                         _sanitize_log_value(project_id),
                         _sanitize_log_value(exc),
                     )
-        with suppress(OSError):
-            (project.root / _ANALYSIS_FINGERPRINT_FILE).unlink(missing_ok=True)
-        _delete_remote_objects(project, [_ANALYSIS_FINGERPRINT_FILE])
+        if not invalidated_stale_analysis:
+            with suppress(OSError):
+                (project.root / _ANALYSIS_FINGERPRINT_FILE).unlink(missing_ok=True)
+            _delete_remote_objects(project, [_ANALYSIS_FINGERPRINT_FILE])
     project.storage.push()
     _save_project_meta(project_id)
     return build_project_detail(project_id)

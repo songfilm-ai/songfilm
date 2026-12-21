@@ -16,7 +16,7 @@ import inspect
 import logging
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -127,9 +127,7 @@ _CO_DIRECTOR_SYSTEM = (
     "SongFilm Studio:\n"
     "- Your Song (Inputs): upload/replace audio and optional stems, run Prepare Stems & Lyrics, "
     "run Profile & Match Pacing (Track Auto-Tune), choose Directing Style / Singers mode / "
-    "Singing on Camera share, and polish audio.\n"
-    "- Lyrics & Section Boundaries: edit lyrics and `[Section]` headers, adjust Section "
-    "Boundaries (start/end times per section, then re-plan), and review pre-render shot timing.\n"
+    "Singing on Camera share, edit lyrics and `[Section]` headers, and polish audio.\n"
     "- Shot Plan: edit shot prompts, switch Shot Type (Singing / Performance / Mood shot), adjust "
     "Singing on Camera share and re-plan, and edit the Visual Bible.\n"
     "- Storyboard: lock cast/set/prop references, generate or recreate pictures, Edit Frame in "
@@ -156,6 +154,39 @@ _CO_DIRECTOR_SYSTEM = (
     "`still_prompt` and/or `motion_prompt` (and optional `framing`, `shot_type`, `setting`, "
     "`target_asset`, `suggested_bible_rule`, `repair_instruction`)."
 )
+
+_REAL_STUDIO_CONTROLS_FOOTER = (
+    "Never tell the user to click a button, menu, or override that is not listed above;"
+)
+
+
+def build_co_director_system_prompt(extra_controls: Sequence[str] | None = None) -> str:
+    """Return the Co-Director system prompt, appending any host-registered UI controls.
+
+    Open-source SongFilm lists only controls present in the open-source Studio UI. Hosted or
+    enterprise wrappers can register additional UI control descriptions via
+    ``SongFilmExtensions.co_director_extra_controls`` without modifying open-source prompt files.
+    """
+    raw_controls = (
+        get_extensions().co_director_extra_controls if extra_controls is None else extra_controls
+    )
+    cleaned_lines: list[str] = []
+    for item in raw_controls:
+        if not isinstance(item, str):
+            continue
+        compact = " ".join(item.split()).strip()
+        if not compact:
+            continue
+        cleaned_lines.append(compact if compact.startswith("- ") else f"- {compact}")
+    if not cleaned_lines or _REAL_STUDIO_CONTROLS_FOOTER not in _CO_DIRECTOR_SYSTEM:
+        return _CO_DIRECTOR_SYSTEM
+    extra_block = "\n".join(cleaned_lines) + "\n"
+    return _CO_DIRECTOR_SYSTEM.replace(
+        _REAL_STUDIO_CONTROLS_FOOTER,
+        f"{extra_block}{_REAL_STUDIO_CONTROLS_FOOTER}",
+        1,
+    )
+
 
 _OFF_TOPIC_PATTERNS = re.compile(
     r"\b("
@@ -1853,7 +1884,7 @@ def chat_with_co_director(
                     )
                     llm_reply = _call_complete_json(
                         llm_client,
-                        system=_CO_DIRECTOR_SYSTEM,
+                        system=build_co_director_system_prompt(ext.co_director_extra_controls),
                         content=blocks,
                         schema=_LLMCoDirectorReply,
                         cache_system=True,

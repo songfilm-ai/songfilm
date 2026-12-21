@@ -141,11 +141,23 @@ def test_preserve_stage_after_still_mutation_keeps_stage4_when_videos_exist():
 def test_co_director_system_prompt_grounds_real_controls():
     assert "REAL STUDIO CONTROLS" in assistant._CO_DIRECTOR_SYSTEM
     assert "Your Song (Inputs)" in assistant._CO_DIRECTOR_SYSTEM
-    assert "Lyrics & Section Boundaries" in assistant._CO_DIRECTOR_SYSTEM
-    assert "Section Boundaries" in assistant._CO_DIRECTOR_SYSTEM
+    assert "Section Boundaries" not in assistant._CO_DIRECTOR_SYSTEM
     assert "Song & Lyrics tab" not in assistant._CO_DIRECTOR_SYSTEM
     assert "Stems, Polish & Lyric Sync tab" not in assistant._CO_DIRECTOR_SYSTEM
     assert "Never tell the user to click a button" in assistant._CO_DIRECTOR_SYSTEM
+
+    # Default build returns exact OSS prompt; host extension injects extra controls before footer.
+    assert assistant.build_co_director_system_prompt(()) == assistant._CO_DIRECTOR_SYSTEM
+    extended = assistant.build_co_director_system_prompt(
+        (
+            "   ",
+            "Lyrics & Section Boundaries: adjust Section Boundaries (start/end times per section).",
+        )
+    )
+    assert "- Lyrics & Section Boundaries: adjust Section Boundaries" in extended
+    assert extended.index("- Lyrics & Section Boundaries:") < extended.index(
+        "Never tell the user to click a button"
+    )
 
 
 def test_inputs_persist_vocals_and_section_markers_api(client):
@@ -1121,6 +1133,52 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     )
     assert tag_only.status_code == 200
     assert tag_only.json()["unmatched_section_markers"] == ["Chorus"]
+
+    # 5. Saving section markers after editing lyric headers invalidates stale analysis.json
+    # instead of silently keeping stale section labels alongside unmatched_section_markers=[].
+    edit_create = client.post(
+        "/api/projects", json={"title": "Stale Analysis Markers", "demo_mode": True}
+    )
+    assert edit_create.status_code == 201
+    edit_pid = edit_create.json()["id"]
+    client.patch(
+        f"/api/projects/{edit_pid}/inputs",
+        json={"lyrics": "[Verse 1]\nOriginal verse line\n"},
+    )
+    edit_proj = service.open_project(edit_pid)
+    edit_proj.state.save_analysis(
+        Analysis(
+            duration=60.0,
+            tempo_bpm=120.0,
+            beats=[],
+            bars=[],
+            bar_intensity=[],
+            vocal_windows=[],
+            lyric_lines=[
+                LyricLine(
+                    text="Original verse line",
+                    section="Verse 1",
+                    start=2.0,
+                    end=8.0,
+                    timing_source="aligned",
+                )
+            ],
+        )
+    )
+    # User renames [Verse 1] -> [Chorus] without re-analyzing, then saves Chorus marker.
+    client.patch(
+        f"/api/projects/{edit_pid}/inputs",
+        json={"lyrics": "[Chorus]\nRenamed chorus line\n"},
+    )
+    stale_res = client.patch(
+        f"/api/projects/{edit_pid}/section-markers",
+        json={"section_markers": [{"label": "Chorus", "start": 10.0, "end": 22.0}]},
+    )
+    assert stale_res.status_code == 200, stale_res.text
+    stale_body = stale_res.json()
+    assert stale_body["unmatched_section_markers"] == []
+    assert stale_body["analysis"] is None
+    assert not (edit_proj.root / "analysis.json").exists()
 
 
 def test_clearing_unset_section_markers_keeps_analysis(client):
