@@ -1121,3 +1121,39 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     )
     assert tag_only.status_code == 200
     assert tag_only.json()["unmatched_section_markers"] == ["Chorus"]
+
+
+def test_clearing_unset_section_markers_keeps_analysis(client):
+    create = client.post("/api/projects", json={"title": "Idle Marker Save", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    assert client.post(f"/api/projects/{pid}/plan", json={}).status_code == 200
+    root = service._project_root(pid)
+    assert (root / "analysis.json").is_file()
+
+    # No markers were ever set: an empty save must not delete analysis.json (which would force a
+    # full re-analysis on every idle save).
+    resp = client.patch(f"/api/projects/{pid}/section-markers", json={"section_markers": []})
+    assert resp.status_code == 200
+    assert resp.json()["section_markers"] == []
+    assert (root / "analysis.json").is_file()
+
+    # Removing markers that *were* set still invalidates so automatic timing is recomputed.
+    section = next(
+        ln.section for ln in service.open_project(pid).load_analysis().lyric_lines if ln.section
+    )
+    assert (
+        client.patch(
+            f"/api/projects/{pid}/section-markers",
+            json={"section_markers": [{"label": section, "start": 0.0, "end": 4.0}]},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.patch(
+            f"/api/projects/{pid}/section-markers", json={"section_markers": []}
+        ).status_code
+        == 200
+    )
+    assert not (root / "analysis.json").exists()

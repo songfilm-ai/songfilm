@@ -12668,10 +12668,17 @@ def update_project_section_markers(
     new_counts = Counter(_norm_marker_label(m.label) for m in normalized_markers)
     removed_override = any(prev_counts[k] > new_counts[k] for k in prev_counts)
 
+    if not normalized_markers and not prev_markers:
+        # Clearing markers that were never set is a no-op: invalidating here would delete a
+        # perfectly good analysis.json and force a full re-analysis on an idle save.
+        return build_project_detail(project_id)
+
     project.config.music.section_markers = normalized_markers
     _write_project_config(project.root, project.config)
 
-    if not normalized_markers or removed_override:
+    if removed_override:
+        # Removing (or emptying) an override must restore automatic timing, which only a fresh
+        # analyze can recompute; the in-place re-timing below cannot undo earlier overrides.
         _invalidate_analysis_artifacts(project)
     else:
         # Immediately apply marker overrides to existing analysis if present so the user sees
