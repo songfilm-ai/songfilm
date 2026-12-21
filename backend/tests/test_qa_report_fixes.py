@@ -1512,6 +1512,8 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     sym_lyrics.unlink(missing_ok=True)
     sym_lyrics.symlink_to(sym_proj.root / "project.yaml")
     assert service._resolve_project_file_no_symlink(sym_proj, "inputs/lyrics.txt") is None
+    from mvdirector.models import TrackProfile
+
     sym_proj.state.save_analysis(
         Analysis(
             duration=60.0,
@@ -1520,6 +1522,7 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
             bars=[],
             bar_intensity=[],
             vocal_windows=[],
+            track_profile=TrackProfile(languages=["en"]),
             lyric_lines=[
                 LyricLine(
                     text="Real line",
@@ -1676,10 +1679,31 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     fake_root.rmdir()
     ext_dir.rmdir()
 
+    # Unstripped whitespace paths (e.g. 'inputs/style.md ') must fail closed so validation and
+    # Project.path() can never target different files; symlinked .vocals_from_mix is also rejected.
+    assert service._resolve_project_file_no_symlink(sym_proj, "inputs/style.md ") is None
+    vm_path = sym_proj.root / "inputs" / ".vocals_from_mix"
+    vm_path.unlink(missing_ok=True)
+    vm_path.symlink_to(sym_proj.root / "project.yaml")
+    res_vm_sym = client.post(
+        f"/api/projects/{sym_pid}/inputs",
+        files={"mix": ("mix.wav", tiny_wav, "audio/wav")},
+    )
+    assert res_vm_sym.status_code == 400, res_vm_sym.text
+    assert (sym_proj.root / "project.yaml").read_text(encoding="utf-8") == yaml_with_wt
+    vm_path.unlink()
+
     # Symlinked analysis.json outside root must never be read or returned over HTTP,
-    # nor loaded by _reusable_analysis or Co-Director assistant._build_content_blocks.
+    # nor loaded by _reusable_analysis (with a valid fingerprint marker!) or Co-Director
+    # assistant._build_content_blocks (with track_profile populated in external_analysis.json!).
     from songfilm_api import assistant as oss_assistant
 
+    service._record_analysis_fingerprint(sym_proj)
+    assert service._reusable_analysis(sym_proj) is True
+    blocks_before = oss_assistant._build_content_blocks(
+        sym_proj, None, None, [], "hello", inspect_media=False
+    )
+    assert any("TRACK PROFILE:" in str(b) for b in blocks_before)
     ext_analysis = sym_proj.root.parent / "external_analysis.json"
     ext_analysis.write_text((sym_proj.root / "analysis.json").read_text("utf-8"), encoding="utf-8")
     (sym_proj.root / "analysis.json").unlink()
