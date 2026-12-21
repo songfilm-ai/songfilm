@@ -9346,7 +9346,21 @@ def update_prompts(
             ):
                 target.video.prompt_override = None
                 target.video.retry_override = None
-                update_shot_spec(target, motion_action=item.motion_prompt)
+                from mvdirector.models import sanitize_prompt_text
+
+                relight_edit = sanitize_prompt_text(item.motion_prompt, max_chars=2000)
+                if (
+                    target.driving_video
+                    and (target.driving_video_prompt or "").strip()
+                    and relight_edit
+                ):
+                    # Relit driving-video shots render (and display) driving_video_prompt ahead of
+                    # spec.motion_action, so an edit written to the spec would never take effect.
+                    # A blank edit keeps the relight prompt: clearing it would let mvdirector's
+                    # load-time legacy backfill resurrect it from attempt params.
+                    target.driving_video_prompt = relight_edit
+                else:
+                    update_shot_spec(target, motion_action=item.motion_prompt)
                 video_dirty_shots.add(target.id)
             if item.camera_angle is not None and item.camera_angle != target.camera_angle:
                 target.camera_angle = item.camera_angle

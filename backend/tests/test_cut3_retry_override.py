@@ -231,3 +231,41 @@ def test_echoing_effective_prompts_is_not_an_edit(tmp_path: Path, monkeypatch) -
     assert saved.get("still_approvals") == {"s001": "approved"}
     assert saved.get("video_approvals") == {"s001": "approved"}
     assert saved.get("stage") == "videos_review"
+
+
+def test_motion_edit_on_relit_shot_updates_driving_video_prompt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Relit shots display driving_video_prompt as motion; an edit must change what renders."""
+    pid, project, manifest = _create_project_with_props(tmp_path)
+    shot = manifest.shot("s001")
+    shot.driving_video = "assets/driving/s001.mp4"
+    shot.driving_video_prompt = "Relight with a crisp amber key."
+    project.save_manifest(manifest)
+
+    monkeypatch.setattr(service, "open_project", lambda _pid: project)
+    monkeypatch.setattr(
+        service,
+        "get_project_row",
+        lambda _pid: {
+            "id": pid,
+            "stage": "prompts_review",
+            "still_approvals": {},
+            "video_approvals": {},
+            "prompts_approved": False,
+            "video_prompts_approved": False,
+        },
+    )
+    monkeypatch.setattr(service, "_save_project_meta", lambda *_a, **_kw: None)
+    monkeypatch.setattr(service, "build_project_detail", lambda _pid: {"ok": True})
+
+    req = schemas.UpdatePromptsRequest(
+        shots=[schemas.ShotPromptUpdate(id="s001", motion_prompt="Relight with soft teal dusk.")]
+    )
+    service.update_prompts(pid, req)
+
+    from mvdirector.planning.resolver import effective_shot_motion_action
+
+    reloaded = project.load_manifest().shot("s001")
+    assert reloaded.driving_video_prompt == "Relight with soft teal dusk."
+    assert effective_shot_motion_action(reloaded) == "Relight with soft teal dusk."
