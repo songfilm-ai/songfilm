@@ -12718,7 +12718,10 @@ def update_project_section_markers(
                     return runs
 
                 lyrics_rel = project.config.inputs.lyrics
-                lyrics_file = project.path(lyrics_rel) if lyrics_rel else None
+                lyrics_file: Path | None = None
+                if lyrics_rel:
+                    with suppress(MVDError):
+                        lyrics_file = project.path(lyrics_rel)
                 raw_lyrics = _read_optional_text(lyrics_file) or ""
                 lyrics_text = "" if _is_placeholder_lyrics(raw_lyrics) else raw_lyrics
                 parse_fn = getattr(mvd_audio_lyrics, "parse_lyrics", None)

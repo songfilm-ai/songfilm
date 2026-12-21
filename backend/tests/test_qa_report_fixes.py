@@ -1180,6 +1180,37 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     assert stale_body["analysis"] is None
     assert not (edit_proj.root / "analysis.json").exists()
 
+    # 6. Replacing lyrics with tag-only [Instrumental] after analysis also invalidates stale
+    # analysis.json instead of patching old Chorus timings.
+    edit_proj.state.save_analysis(
+        Analysis(
+            duration=60.0,
+            tempo_bpm=120.0,
+            beats=[],
+            bars=[],
+            bar_intensity=[],
+            vocal_windows=[],
+            lyric_lines=[
+                LyricLine(
+                    text="Renamed chorus line",
+                    section="Chorus",
+                    start=10.0,
+                    end=22.0,
+                    timing_source="aligned",
+                )
+            ],
+        )
+    )
+    client.patch(f"/api/projects/{edit_pid}/inputs", json={"lyrics": "[Instrumental]\n"})
+    cleared_res = client.patch(
+        f"/api/projects/{edit_pid}/section-markers",
+        json={"section_markers": [{"label": "Chorus", "start": 12.0, "end": 24.0}]},
+    )
+    assert cleared_res.status_code == 200, cleared_res.text
+    assert cleared_res.json()["analysis"] is None
+    assert cleared_res.json()["unmatched_section_markers"] == ["Chorus"]
+    assert not (edit_proj.root / "analysis.json").exists()
+
 
 def test_clearing_unset_section_markers_keeps_analysis(client):
     create = client.post("/api/projects", json={"title": "Idle Marker Save", "demo_mode": True})
