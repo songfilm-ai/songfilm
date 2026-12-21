@@ -24,7 +24,11 @@ import { PLATE_ANGLE_LABELS, PLATE_ANGLE_ORDER } from "../lib/continuityAssets";
 import { mergeById, mergeField } from "../lib/mergeDraft";
 import { extractStoryElements } from "../lib/storyMentions";
 import {
+  getEffectiveFraming,
+  getEffectiveMotionAction,
+  getEffectiveStillScene,
   getPrimaryCharacter,
+  type ComposedShotPrompts,
   type ContinuityMode,
   type Framing,
   type Manifest,
@@ -91,9 +95,16 @@ const EDITABLE_CHAPTER_FIELDS: ReadonlyArray<keyof MixChapter> = [
 
 function draftFromManifest(
   manifest: Manifest | null | undefined,
-  fallbackExclusions: string[] = []
+  fallbackExclusions: string[] = [],
+  composedPrompts?: Readonly<Record<string, ComposedShotPrompts>> | null
 ): PromptDraft {
   const char = getPrimaryCharacter(manifest);
+  const normalizedShots = (manifest?.shots || []).map((s) => ({
+    ...s,
+    framing: getEffectiveFraming(s),
+    still_prompt: getEffectiveStillScene(s, composedPrompts),
+    motion_prompt: getEffectiveMotionAction(s, composedPrompts),
+  }));
   return {
     interpretation: manifest?.visual_bible.interpretation ?? null,
     concept: manifest?.visual_bible.concept || "",
@@ -109,7 +120,7 @@ function draftFromManifest(
     settings: manifest?.visual_bible.settings || [],
     chapters: manifest?.chapters || [],
     worldFacts: manifest?.visual_bible.world_facts || [],
-    shots: manifest?.shots || [],
+    shots: normalizedShots,
   };
 }
 
@@ -123,7 +134,11 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
   const isMixMode = (manifest?.mode || project.mode) === "mix";
 
   const serverDraftRef = useRef<PromptDraft>(
-    draftFromManifest(manifest, project.exclusions ?? project.inputs.exclusions ?? [])
+    draftFromManifest(
+      manifest,
+      project.exclusions ?? project.inputs.exclusions ?? [],
+      project.composed_prompts
+    )
   );
   const initialDraft = serverDraftRef.current;
   const [interpretation, setInterpretation] = useState<SongInterpretation | null>(
@@ -188,7 +203,11 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
   // replaces the draft outright, since old edits would land on unrelated shots.
   useEffect(() => {
     if (!manifest) return;
-    const next = draftFromManifest(manifest, project.exclusions ?? project.inputs.exclusions ?? []);
+    const next = draftFromManifest(
+      manifest,
+      project.exclusions ?? project.inputs.exclusions ?? [],
+      project.composed_prompts
+    );
     const nextPlanId = project.plan_id ?? null;
     if (nextPlanId !== planIdRef.current) {
       planIdRef.current = nextPlanId;
@@ -214,7 +233,13 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
     setShots((l) => mergeById(l, prev.shots, next.shots, EDITABLE_SHOT_FIELDS));
     // replaceDraft only calls state setters, which are stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [manifest, project.plan_id, project.exclusions, project.inputs.exclusions]);
+  }, [
+    manifest,
+    project.plan_id,
+    project.exclusions,
+    project.inputs.exclusions,
+    project.composed_prompts,
+  ]);
 
   const storyElements = useMemo(() => extractStoryElements(manifest), [manifest]);
 
@@ -291,20 +316,31 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
           lighting: ch.lighting,
           motion_style: ch.motion_style,
         })),
-        shots: shots.map((s) => ({
-          id: s.id,
-          type: s.type,
-          framing: s.framing,
-          setting: s.setting,
-          wardrobe: isVisualStyle ? undefined : s.wardrobe || undefined,
-          characters: s.characters ?? [],
-          props: s.props ?? [],
-          continuity: s.continuity ?? "cut",
-          plate_angle: s.plate_angle ?? null,
-          camera_path_zoom: s.camera_path_zoom ?? null,
-          still_prompt: s.still_prompt,
-          motion_prompt: s.motion_prompt,
-        })),
+        shots: shots.map((s) => {
+          const baseShot = serverDraftRef.current.shots.find((b) => b.id === s.id);
+          return {
+            id: s.id,
+            type: s.type,
+            ...(baseShot === undefined || s.framing !== baseShot.framing
+              ? { framing: s.framing }
+              : {}),
+            setting: s.setting,
+            wardrobe: isVisualStyle ? undefined : s.wardrobe || undefined,
+            characters: s.characters ?? [],
+            props: s.props ?? [],
+            continuity: s.continuity ?? "cut",
+            ...(baseShot === undefined || (s.plate_angle ?? null) !== (baseShot.plate_angle ?? null)
+              ? { plate_angle: s.plate_angle ?? null }
+              : {}),
+            camera_path_zoom: s.camera_path_zoom ?? null,
+            ...(baseShot === undefined || s.still_prompt !== baseShot.still_prompt
+              ? { still_prompt: s.still_prompt }
+              : {}),
+            ...(baseShot === undefined || s.motion_prompt !== baseShot.motion_prompt
+              ? { motion_prompt: s.motion_prompt }
+              : {}),
+          };
+        }),
         base_plan_id: planIdRef.current ?? undefined,
       });
       setSavedNotice("Visual bible and shot prompts saved to manifest.json.");
@@ -357,7 +393,8 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
       replaceDraft(
         draftFromManifest(
           replanned.manifest,
-          replanned.exclusions ?? replanned.inputs.exclusions ?? []
+          replanned.exclusions ?? replanned.inputs.exclusions ?? [],
+          replanned.composed_prompts
         )
       );
       onUpdated(replanned, false);
@@ -1389,7 +1426,7 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
 
                 <div>
                   <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                    Shot Direction Still Prompt
+                    Scene Description
                   </label>
                   <MentionTextarea
                     rows={2}

@@ -270,12 +270,22 @@ export interface Attempt {
   created_at: string;
 }
 
+export interface RetryOverride {
+  unbind_props?: string[];
+  drop_plate?: boolean;
+  plate_angle?: PlateAngle | null;
+  framing?: Framing | null;
+  face_visibility?: string | null;
+  camera_move?: string | null;
+}
+
 export interface AssetState {
   status: AssetStatus;
   attempts: Attempt[];
   attempts_allowed: number;
   selected_attempt?: number | null;
   prompt_override?: string | null;
+  retry_override?: RetryOverride | null;
   param_overrides: Record<string, unknown>;
   director_note?: string | null;
   accepted_by_reviewer: boolean;
@@ -337,12 +347,14 @@ export interface Shot {
   sfx_gain_db?: number;
   sfx_duck_db?: number;
   driving_video?: string | null;
+  driving_video_prompt?: string | null;
   lock_mouth?: boolean;
   audio_slice: AudioSlice;
   num_frames: number;
   still: AssetState;
   video: AssetState;
   review: Review;
+  spec?: ShotSpec | null;
   is_opening?: boolean;
   still_restarts?: number;
   rejection_count?: number;
@@ -581,6 +593,8 @@ export interface ComposedShotPrompts {
   shot_id: string;
   composed_still_prompt: string;
   composed_motion_prompt: string;
+  effective_still_scene?: string;
+  effective_motion_action?: string;
   resolved_framing?: string | null;
   resolved_camera_move?: string | null;
   clamps?: PromptClampRecord[];
@@ -1305,6 +1319,81 @@ export function getActiveAttempt(state: AssetState): Attempt | null {
     if (found) return found;
   }
   return state.attempts.length > 0 ? state.attempts[state.attempts.length - 1] : null;
+}
+
+const VALID_FRAMING_VALUES: ReadonlySet<string> = new Set([
+  "close_up",
+  "medium_close",
+  "medium",
+  "wide",
+]);
+
+export function getEffectiveFraming(shot: Shot): Framing {
+  const candidates = [shot.still?.retry_override?.framing, shot.spec?.framing, shot.framing];
+  for (const cand of candidates) {
+    if (typeof cand === "string" && VALID_FRAMING_VALUES.has(cand)) {
+      return cand as Framing;
+    }
+  }
+  return shot.framing;
+}
+
+export function getEffectiveStillScene(
+  shot: Shot,
+  composedPrompts?: Readonly<Record<string, ComposedShotPrompts>> | null
+): string {
+  const fromApi = composedPrompts?.[shot.id]?.effective_still_scene;
+  if (fromApi !== undefined && fromApi.length > 0) return fromApi;
+  return shot.still?.prompt_override?.trim() || shot.still_prompt || "";
+}
+
+export function getEffectiveMotionAction(
+  shot: Shot,
+  composedPrompts?: Readonly<Record<string, ComposedShotPrompts>> | null
+): string {
+  const fromApi = composedPrompts?.[shot.id]?.effective_motion_action;
+  if (fromApi !== undefined && fromApi.length > 0) return fromApi;
+  if (shot.video?.prompt_override?.trim()) return shot.video.prompt_override.trim();
+  if (shot.driving_video && shot.driving_video_prompt?.trim()) {
+    return shot.driving_video_prompt.trim();
+  }
+  return shot.motion_prompt || "";
+}
+
+export function mergeRetryOverrides(
+  stillOverride?: RetryOverride | null,
+  videoOverride?: RetryOverride | null
+): RetryOverride | null {
+  if (!stillOverride && !videoOverride) return null;
+  if (!stillOverride) return videoOverride ?? null;
+  if (!videoOverride) return stillOverride;
+  const unbindProps = Array.from(
+    new Set([...(stillOverride.unbind_props ?? []), ...(videoOverride.unbind_props ?? [])])
+  );
+  return {
+    unbind_props: unbindProps,
+    drop_plate: stillOverride.drop_plate,
+    plate_angle: stillOverride.plate_angle ?? null,
+    framing: stillOverride.framing ?? null,
+    face_visibility: stillOverride.face_visibility ?? null,
+    camera_move: videoOverride.camera_move ?? stillOverride.camera_move ?? null,
+  };
+}
+
+export function formatRetryOverrideChips(override?: RetryOverride | null): string[] {
+  if (!override) return [];
+  const chips: string[] = [];
+  if (override.drop_plate) chips.push("Plate dropped");
+  if (override.plate_angle) chips.push(`Plate: ${override.plate_angle}`);
+  if (override.framing) chips.push(`Framing: ${override.framing.replace(/_/g, " ")}`);
+  if (override.face_visibility) {
+    chips.push(`Face: ${override.face_visibility.replace(/_/g, " ")}`);
+  }
+  if (override.camera_move) chips.push(`Camera: ${override.camera_move.replace(/_/g, " ")}`);
+  for (const pid of override.unbind_props ?? []) {
+    if (pid) chips.push(`Unbound prop: ${pid}`);
+  }
+  return chips;
 }
 
 // --- Audio Mix Studio (WeaveShift) -------------------------------------------

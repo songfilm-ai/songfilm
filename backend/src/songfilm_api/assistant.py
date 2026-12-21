@@ -27,6 +27,7 @@ from mvdirector import media
 from mvdirector.errors import LLMQuotaError, MVDError, ProjectLocked
 from mvdirector.llm import ContentBlock, build_llm, image_block, text_block
 from mvdirector.models import (
+    AssetKind,
     AssetState,
     Attempt,
     Framing,
@@ -34,6 +35,7 @@ from mvdirector.models import (
     ProjectMode,
     Shot,
     ShotType,
+    update_shot_spec,
     validate_safe_id,
 )
 from mvdirector.project import Project
@@ -415,10 +417,18 @@ def _summarize_asset_state(label: str, state: AssetState) -> str:
             f"passed={attempt.qc.passed}, score={attempt.qc.score:.2f}, "
             f"checks=[{checks_str}], issues=[{issues}], fix_hints=[{hints}]"
         )
+    override_bits: list[str] = []
+    if state.retry_override is not None and not state.retry_override.is_empty():
+        override_bits.append(
+            f"retry_override={state.retry_override.model_dump_json(exclude_none=True)}"
+        )
+    if (state.prompt_override or "").strip():
+        override_bits.append(f"prompt_override={(state.prompt_override or '').strip()[:160]!r}")
+    override_suffix = f", {', '.join(override_bits)}" if override_bits else ""
     return (
         f"{label}: status={state.status.value}, attempts={len(state.attempts)}, "
         f"active_attempt=#{attempt.number} (strategy={attempt.strategy.value}, "
-        f"seed={attempt.seed}, path={attempt.path}), QC: {qc_summary}"
+        f"seed={attempt.seed}, path={attempt.path}), QC: {qc_summary}{override_suffix}"
     )
 
 
@@ -429,6 +439,8 @@ def _build_content_blocks(
     history: list[ChatMessageOut],
     user_message: str,
     inspect_media: bool,
+    *,
+    project_id: str | None = None,
 ) -> list[ContentBlock]:
     blocks: list[ContentBlock] = []
     context_lines = [
@@ -561,7 +573,23 @@ def _build_content_blocks(
         context_lines.append(f"SHOT LIST OVERVIEW:\n{shot_overview}")
 
     if shot is not None and manifest is not None:
-        spec = VisionJudge.specification(shot, manifest)
+        active_hook = None
+        if project_id:
+            factory = get_extensions().prompt_overlay_hook_factory
+            if factory is not None:
+                active_hook = service._build_preview_overlay_hook(factory, project_id, project)
+        has_video_context = bool(
+            shot.video.attempts
+            or (shot.video.retry_override is not None and not shot.video.retry_override.is_empty())
+            or (shot.video.prompt_override or "").strip()
+            or (shot.driving_video and (shot.driving_video_prompt or "").strip())
+        )
+        spec = VisionJudge.specification(
+            shot,
+            manifest,
+            kind=AssetKind.VIDEO if has_video_context else AssetKind.STILL,
+            overlay_hook=active_hook,
+        )
         context_lines.append(f"\nFOCUSED SHOT SPECIFICATION:\n{spec}")
         if shot.section:
             beat = manifest.visual_bible.find_section_beat(shot.section)
@@ -916,8 +944,15 @@ def _synthesize_local_co_director_reply(
     if target.review.reasons:
         reasons_str = ", ".join(r.value for r in target.review.reasons)
         visual_desc_parts.append(f"- **Review Flags**: `{reasons_str}`")
-    visual_desc_parts.append(f"- **Current Still Prompt**: `{target.still_prompt}`")
-    visual_desc_parts.append(f"- **Current Motion Prompt**: `{target.motion_prompt}`")
+    from mvdirector.planning.resolver import (
+        effective_shot_motion_action,
+        effective_shot_still_scene,
+    )
+
+    visual_desc_parts.append(f"- **Current Still Prompt**: `{effective_shot_still_scene(target)}`")
+    visual_desc_parts.append(
+        f"- **Current Motion Prompt**: `{effective_shot_motion_action(target)}`"
+    )
 
     if still_attempt:
         if still_attempt.qc:
@@ -1379,8 +1414,10 @@ def _synthesize_local_co_director_reply(
         and not has_negative_phrasing
         and not is_diagnostic_command
     ):
-        still_replacements.append((None, cleaned_user_direction))
-        motion_replacements.append((None, cleaned_user_direction))
+        # Prioritize explicit user direction ahead of heuristic clauses so prose bounding never
+        # truncates the user's own refinement.
+        still_replacements.insert(0, (None, cleaned_user_direction))
+        motion_replacements.insert(0, (None, cleaned_user_direction))
         rationale_notes.append(
             f"Integrated your custom visual guidance ({cleaned_user_direction!r})."
         )
@@ -1402,8 +1439,10 @@ def _synthesize_local_co_director_reply(
             )
         )
 
-    updated_still = _rewrite_prompt_cleanly(target.still_prompt, still_replacements)
-    updated_motion = _rewrite_prompt_cleanly(target.motion_prompt, motion_replacements)
+    updated_still = _rewrite_prompt_cleanly(effective_shot_still_scene(target), still_replacements)
+    updated_motion = _rewrite_prompt_cleanly(
+        effective_shot_motion_action(target), motion_replacements
+    )
 
     video_cues = ("video", "clip", "motion", "lipsync", "lip-sync", "flicker", "blink", "crowd")
     if not localized_still_defect and (
@@ -1553,32 +1592,73 @@ def apply_shot_fix(
                     detail=f"Shot '{req.shot_id}' does not have a generated still to repair.",
                 )
 
+            from mvdirector.planning.resolver import (
+                effective_retry_override,
+                effective_shot_motion_action,
+                effective_shot_still_scene,
+            )
+
+            spec_updates: dict[str, Any] = {}
+            cur_eff_still = effective_shot_still_scene(shot)
+            cur_eff_motion = effective_shot_motion_action(shot)
+            eff_still_ov = effective_retry_override(shot, kind=AssetKind.STILL)
+            cur_eff_framing = (
+                eff_still_ov.framing
+                if (eff_still_ov is not None and eff_still_ov.framing is not None)
+                else (
+                    shot.spec.framing
+                    if shot.spec is not None and shot.spec.framing is not None
+                    else shot.framing
+                )
+            )
+            still_text_changed = False
+            cleaned_still: str | None = None
             if req.still_prompt is not None and req.still_prompt.strip():
                 cleaned_still = req.still_prompt.strip()
-                if cleaned_still != shot.still_prompt or shot.still.prompt_override is not None:
+                still_text_changed = cleaned_still != cur_eff_still
+                # Treat unchanged prompt echoes as no-ops so overrides and approvals stay intact;
+                # preserve still.retry_override on in-place still repairs (keep_override=True).
+                if still_text_changed:
+                    shot.still.prompt_override = None
+                    if not will_repair_still:
+                        shot.still.retry_override = None
+                    spec_updates["still_scene"] = cleaned_still
                     still_changed = True
                     video_changed = True
-                shot.still_prompt = cleaned_still
-                shot.still.prompt_override = None
             if req.motion_prompt is not None and req.motion_prompt.strip():
                 cleaned_motion = req.motion_prompt.strip()
-                if cleaned_motion != shot.motion_prompt or shot.video.prompt_override is not None:
+                motion_text_changed = cleaned_motion != cur_eff_motion
+                if motion_text_changed:
+                    if shot.driving_video and (shot.driving_video_prompt or "").strip():
+                        service._apply_user_motion_edit(shot, cleaned_motion)
+                    else:
+                        shot.video.prompt_override = None
+                        shot.video.retry_override = None
+                        spec_updates["motion_action"] = cleaned_motion
                     video_changed = True
-                shot.motion_prompt = cleaned_motion
-                shot.video.prompt_override = None
-            if req.framing is not None and req.framing != shot.framing:
-                shot.framing = req.framing
+            if req.framing is not None and (
+                req.framing != cur_eff_framing or req.framing != shot.framing
+            ):
+                spec_updates["framing"] = req.framing
+                service._prune_retry_override(shot.still, clear_framing=True)
                 still_changed = True
                 video_changed = True
+            if spec_updates:
+                update_shot_spec(shot, **spec_updates)
             if req.shot_type is not None and req.shot_type != shot.type:
                 shot.type = req.shot_type
                 if req.shot_type is ShotType.BROLL:
                     shot.wardrobe = None
+                service._prune_retry_override(
+                    shot.still, clear_framing=True, clear_face_visibility=True
+                )
+                service._prune_retry_override(shot.video, clear_camera_move=True)
                 still_changed = True
                 video_changed = True
             if req.setting is not None and req.setting.strip():
                 cleaned_setting = req.setting.strip()
                 if cleaned_setting != shot.setting:
+                    service._prune_retry_override(shot.still, clear_plate=True)
                     still_changed = True
                     video_changed = True
                 shot.setting = cleaned_setting
@@ -1645,7 +1725,7 @@ def apply_shot_fix(
             project_id=project_id,
             shot_id=req.shot_id,
             instruction=cleaned_repair,
-            prompt_override=req.still_prompt,
+            prompt_override=cleaned_still if still_text_changed else None,
         )
     if req.target_asset == "still" or (req.target_asset == "video" and stills_only):
         return service.review_project_still(
@@ -1751,6 +1831,7 @@ def chat_with_co_director(
                         history=history,
                         user_message=req.message,
                         inspect_media=req.inspect_media,
+                        project_id=project_id,
                     )
                     llm_reply = _call_complete_json(
                         llm_client,

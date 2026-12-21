@@ -43,7 +43,12 @@ import { extractStoryElements, type ShotBindingState } from "../lib/storyMention
 import { isOpeningShot, orderShotsForReview } from "../lib/reviewQueue";
 import { resolveShotLyrics } from "../lib/shotLyrics";
 import {
+  formatRetryOverrideChips,
   getActiveAttempt,
+  getEffectiveMotionAction,
+  getEffectiveStillScene,
+  mergeRetryOverrides,
+  type ComposedShotPrompts,
   type ContinuityMode,
   type Framing,
   type PlateAngle,
@@ -181,10 +186,13 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
 
   const storyElements = useMemo(() => extractStoryElements(manifest), [manifest]);
 
-  const getShotServerPrompt = (shot: Shot): string =>
+  const getShotServerPrompt = (
+    shot: Shot,
+    composedPrompts: Readonly<Record<string, ComposedShotPrompts>> | null | undefined = project.composed_prompts
+  ): string =>
     phase === "stills"
-      ? shot.still.prompt_override || shot.still_prompt
-      : shot.video.prompt_override || shot.motion_prompt;
+      ? getEffectiveStillScene(shot, composedPrompts)
+      : getEffectiveMotionAction(shot, composedPrompts);
 
   const currentServerPrompt = selectedShot ? getShotServerPrompt(selectedShot) : "";
   const shotPhaseKey = selectedShot ? `${selectedShot.id}:${phase}` : "";
@@ -441,7 +449,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       setBindingDraft(null);
       const updatedShot = updated.manifest?.shots.find((s) => s.id === shot.id);
       if (updatedShot) {
-        const nextPrompt = getShotServerPrompt(updatedShot);
+        const nextPrompt = getShotServerPrompt(updatedShot, updated.composed_prompts);
         prevServerPromptRef.current = nextPrompt;
         setPromptDraft(nextPrompt);
       }
@@ -485,7 +493,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       setBindingDraft(null);
       const updatedShot = updated.manifest?.shots.find((s) => s.id === shot.id);
       if (updatedShot) {
-        const nextPrompt = getShotServerPrompt(updatedShot);
+        const nextPrompt = getShotServerPrompt(updatedShot, updated.composed_prompts);
         prevServerPromptRef.current = nextPrompt;
         setPromptDraft(nextPrompt);
       }
@@ -559,7 +567,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       if (updates.prompt !== undefined) {
         const updatedShot = updated.manifest?.shots.find((s) => s.id === selectedShot.id);
         if (updatedShot) {
-          const nextPrompt = getShotServerPrompt(updatedShot);
+          const nextPrompt = getShotServerPrompt(updatedShot, updated.composed_prompts);
           prevServerPromptRef.current = nextPrompt;
           setPromptDraft(nextPrompt);
         }
@@ -1469,6 +1477,40 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                       className="w-full p-2.5 rounded-xl bg-[#12110F] border border-[#2E2B26] text-[#F4EFE6] focus:outline-none focus:border-[#F26430]"
                     />
                   )}
+                  {(() => {
+                    const activeAsset =
+                      phase === "stills" ? selectedShot.still : selectedShot.video;
+                    const effectiveOverride =
+                      phase === "stills"
+                        ? selectedShot.still?.retry_override
+                        : mergeRetryOverrides(
+                            selectedShot.still?.retry_override,
+                            selectedShot.video?.retry_override
+                          );
+                    const retryChips = formatRetryOverrideChips(effectiveOverride);
+                    const hasRetryProse = Boolean(activeAsset?.prompt_override?.trim());
+                    if (retryChips.length === 0 && !hasRetryProse) return null;
+                    return (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-[#F0A500]">
+                          Active Retry Override:
+                        </span>
+                        {retryChips.map((chip) => (
+                          <span
+                            key={chip}
+                            className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#F0A500]/15 text-[#F8C85C] border border-[#F0A500]/35"
+                          >
+                            {chip}
+                          </span>
+                        ))}
+                        {hasRetryProse && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#F26430]/15 text-[#FFB394] border border-[#F26430]/35">
+                            Retry prose active
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="space-y-1.5">

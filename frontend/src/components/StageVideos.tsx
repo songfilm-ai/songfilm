@@ -21,7 +21,16 @@ import { api, projectFileUrl } from "../api";
 import { mergeField } from "../lib/mergeDraft";
 import { isOpeningShot } from "../lib/reviewQueue";
 import { resolveShotLyrics } from "../lib/shotLyrics";
-import { getActiveAttempt, type Manifest, type ProjectDetail, type Shot } from "../types";
+import {
+  formatRetryOverrideChips,
+  getActiveAttempt,
+  getEffectiveMotionAction,
+  mergeRetryOverrides,
+  type ComposedShotPrompts,
+  type Manifest,
+  type ProjectDetail,
+  type Shot,
+} from "../types";
 import { useStudioConfig } from "../studio";
 import { QCBadges, RunEventsDrawer } from "./QCBadges";
 
@@ -31,10 +40,13 @@ interface StageVideosProps {
   onAskCoDirector?: (shotId: string) => void;
 }
 
-function motionPromptMap(manifest: Manifest | null | undefined): Record<string, string> {
+function motionPromptMap(
+  manifest: Manifest | null | undefined,
+  composedPrompts?: Readonly<Record<string, ComposedShotPrompts>> | null
+): Record<string, string> {
   const map: Record<string, string> = {};
   for (const s of manifest?.shots ?? []) {
-    map[s.id] = s.video.prompt_override || s.motion_prompt;
+    map[s.id] = getEffectiveMotionAction(s, composedPrompts);
   }
   return map;
 }
@@ -46,7 +58,9 @@ export const StageVideos: React.FC<StageVideosProps> = ({
 }) => {
   const { slots } = useStudioConfig();
   const manifest = project.manifest;
-  const serverMotionRef = useRef<Record<string, string>>(motionPromptMap(manifest));
+  const serverMotionRef = useRef<Record<string, string>>(
+    motionPromptMap(manifest, project.composed_prompts)
+  );
   const [motionPrompts, setMotionPrompts] = useState<Record<string, string>>(
     serverMotionRef.current
   );
@@ -65,7 +79,7 @@ export const StageVideos: React.FC<StageVideosProps> = ({
   // edits: only prompts the user has not touched adopt the new server value.
   useEffect(() => {
     if (!manifest) return;
-    const next = motionPromptMap(manifest);
+    const next = motionPromptMap(manifest, project.composed_prompts);
     const prev = serverMotionRef.current;
     serverMotionRef.current = next;
     setMotionPrompts((local) => {
@@ -75,7 +89,7 @@ export const StageVideos: React.FC<StageVideosProps> = ({
       }
       return merged;
     });
-  }, [manifest]);
+  }, [manifest, project.composed_prompts]);
 
   // Poll project status while video clips are generating so completed clips & QC badges appear live.
   useEffect(() => {
@@ -120,13 +134,21 @@ export const StageVideos: React.FC<StageVideosProps> = ({
 
   const handleSaveMotionPrompts = async (): Promise<ProjectDetail | null> => {
     setError(null);
+    const dirtyShots = shots
+      .map((s) => {
+        const current = motionPrompts[s.id] ?? getEffectiveMotionAction(s, project.composed_prompts);
+        const baseline =
+          serverMotionRef.current[s.id] ?? getEffectiveMotionAction(s, project.composed_prompts);
+        return current !== baseline ? { id: s.id, motion_prompt: current } : null;
+      })
+      .filter((entry): entry is { id: string; motion_prompt: string } => entry !== null);
+    if (dirtyShots.length === 0) {
+      return project;
+    }
     setSavingPrompts(true);
     try {
       const updated = await api.updatePrompts(project.id, {
-        shots: shots.map((s) => ({
-          id: s.id,
-          motion_prompt: motionPrompts[s.id] ?? s.motion_prompt,
-        })),
+        shots: dirtyShots,
       });
       onUpdated(updated, false);
       return updated;
@@ -194,10 +216,18 @@ export const StageVideos: React.FC<StageVideosProps> = ({
     setError(null);
     setBusyShotId(shot.id);
     try {
+      const currentDraft = (
+        motionPrompts[shot.id] ?? getEffectiveMotionAction(shot, project.composed_prompts)
+      ).trim();
+      const serverBaseline = (
+        serverMotionRef.current[shot.id] ?? getEffectiveMotionAction(shot, project.composed_prompts)
+      ).trim();
+      const promptOverride =
+        currentDraft && currentDraft !== serverBaseline ? currentDraft : undefined;
       const updated = await api.reviewVideo(project.id, shot.id, {
         decision: "reject",
         note: rejectNotes[shot.id] || "Smooth out camera motion and improve lip sync.",
-        prompt_override: motionPrompts[shot.id] || undefined,
+        prompt_override: promptOverride,
         regenerate_now: true,
         draft: draftMode,
       });
@@ -594,12 +624,45 @@ export const StageVideos: React.FC<StageVideosProps> = ({
                   </label>
                   <textarea
                     rows={3}
-                    value={motionPrompts[shot.id] ?? shot.motion_prompt}
+                    value={
+                      motionPrompts[shot.id] ??
+                      getEffectiveMotionAction(shot, project.composed_prompts)
+                    }
                     onChange={(e) =>
                       setMotionPrompts((prev) => ({ ...prev, [shot.id]: e.target.value }))
                     }
                     className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-indigo-500"
                   />
+
+                  {(() => {
+                    const effectiveVideoOv = mergeRetryOverrides(
+                      shot.still?.retry_override,
+                      shot.video?.retry_override
+                    );
+                    const retryChips = formatRetryOverrideChips(effectiveVideoOv);
+                    const hasRetryProse = Boolean(shot.video?.prompt_override?.trim());
+                    if (retryChips.length === 0 && !hasRetryProse) return null;
+                    return (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-300/90">
+                          Retry Override:
+                        </span>
+                        {retryChips.map((chip) => (
+                          <span
+                            key={chip}
+                            className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-200 border border-amber-500/30"
+                          >
+                            {chip}
+                          </span>
+                        ))}
+                        {hasRetryProse && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-fuchsia-500/15 text-fuchsia-200 border border-fuchsia-500/30">
+                            Retry motion prose active
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {composed && (
                     <div>

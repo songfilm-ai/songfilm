@@ -33,6 +33,11 @@ import { mergeById, mergeField } from "../lib/mergeDraft";
 import { extractStoryElements } from "../lib/storyMentions";
 import { resolveShotLyrics } from "../lib/shotLyrics";
 import {
+  formatRetryOverrideChips,
+  getEffectiveFraming,
+  getEffectiveMotionAction,
+  getEffectiveStillScene,
+  type ComposedShotPrompts,
   type ContinuityMode,
   type Framing,
   type Manifest,
@@ -86,8 +91,15 @@ const EDITABLE_SHOT_FIELDS: ReadonlyArray<keyof Shot> = [
 
 function draftFromManifest(
   manifest: Manifest | null | undefined,
-  fallbackExclusions: string[] = []
+  fallbackExclusions: string[] = [],
+  composedPrompts?: Readonly<Record<string, ComposedShotPrompts>> | null
 ): BlueprintDraft {
+  const normalizedShots = (manifest?.shots || []).map((s) => ({
+    ...s,
+    framing: getEffectiveFraming(s),
+    still_prompt: getEffectiveStillScene(s, composedPrompts),
+    motion_prompt: getEffectiveMotionAction(s, composedPrompts),
+  }));
   return {
     concept: manifest?.visual_bible.concept || "",
     style: manifest?.visual_bible.style || "",
@@ -98,7 +110,7 @@ function draftFromManifest(
     characters: extractManifestRoster(manifest),
     settings: manifest?.visual_bible.settings || [],
     worldFacts: manifest?.visual_bible.world_facts || [],
-    shots: manifest?.shots || [],
+    shots: normalizedShots,
   };
 }
 
@@ -114,7 +126,11 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
   const isVisualStyle = project.video_style === "visual";
 
   const serverDraftRef = useRef<BlueprintDraft>(
-    draftFromManifest(manifest, project.exclusions ?? project.inputs.exclusions ?? [])
+    draftFromManifest(
+      manifest,
+      project.exclusions ?? project.inputs.exclusions ?? [],
+      project.composed_prompts
+    )
   );
   const initial = serverDraftRef.current;
 
@@ -168,7 +184,11 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
 
   useEffect(() => {
     if (!manifest) return;
-    const next = draftFromManifest(manifest, project.exclusions ?? project.inputs.exclusions ?? []);
+    const next = draftFromManifest(
+      manifest,
+      project.exclusions ?? project.inputs.exclusions ?? [],
+      project.composed_prompts
+    );
     const nextPlanId = project.plan_id ?? null;
     if (nextPlanId !== planIdRef.current) {
       // A different plan arrived from elsewhere: edits made against the old one would land on
@@ -195,7 +215,13 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
     setShots((l) => mergeById(l, prev.shots, next.shots, EDITABLE_SHOT_FIELDS));
     // replaceDraft only calls state setters, which are stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [manifest, project.plan_id, project.exclusions, project.inputs.exclusions]);
+  }, [
+    manifest,
+    project.plan_id,
+    project.exclusions,
+    project.inputs.exclusions,
+    project.composed_prompts,
+  ]);
 
   const storyElements = useMemo(() => extractStoryElements(manifest), [manifest]);
 
@@ -337,25 +363,37 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
             })),
         },
         base_plan_id: planIdRef.current ?? undefined,
-        shots: shots.map((s) => ({
-          id: s.id,
-          type: s.type,
-          framing: s.framing,
-          setting: s.setting,
-          wardrobe: isVisualStyle || isMix ? undefined : s.wardrobe || undefined,
-          characters: s.characters ?? [],
-          props: s.props ?? [],
-          continuity: s.continuity ?? "cut",
-          plate_angle: s.plate_angle ?? null,
-          still_prompt: s.still_prompt,
-          motion_prompt: s.motion_prompt,
-        })),
+        shots: shots.map((s) => {
+          const baseShot = serverDraftRef.current.shots.find((b) => b.id === s.id);
+          return {
+            id: s.id,
+            type: s.type,
+            ...(baseShot === undefined || s.framing !== baseShot.framing
+              ? { framing: s.framing }
+              : {}),
+            setting: s.setting,
+            wardrobe: isVisualStyle || isMix ? undefined : s.wardrobe || undefined,
+            characters: s.characters ?? [],
+            props: s.props ?? [],
+            continuity: s.continuity ?? "cut",
+            ...(baseShot === undefined || (s.plate_angle ?? null) !== (baseShot.plate_angle ?? null)
+              ? { plate_angle: s.plate_angle ?? null }
+              : {}),
+            ...(baseShot === undefined || s.still_prompt !== baseShot.still_prompt
+              ? { still_prompt: s.still_prompt }
+              : {}),
+            ...(baseShot === undefined || s.motion_prompt !== baseShot.motion_prompt
+              ? { motion_prompt: s.motion_prompt }
+              : {}),
+          };
+        }),
       });
       if (updated.manifest) {
         replaceDraft(
           draftFromManifest(
             updated.manifest,
-            updated.exclusions ?? updated.inputs.exclusions ?? []
+            updated.exclusions ?? updated.inputs.exclusions ?? [],
+            updated.composed_prompts
           )
         );
       }
@@ -1057,6 +1095,14 @@ export const BlueprintView: React.FC<BlueprintViewProps> = ({
                         Sketch
                       </span>
                     )}
+                    {formatRetryOverrideChips(shot.still?.retry_override).map((chip) => (
+                      <span
+                        key={chip}
+                        className="px-2 py-0.5 rounded-md bg-[#F0A500]/15 border border-[#F0A500]/35 text-[10px] font-medium text-[#F8C85C]"
+                      >
+                        {chip}
+                      </span>
+                    ))}
                   </div>
                   {onAskCoDirector && (
                     <button

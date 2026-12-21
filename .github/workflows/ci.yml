@@ -63,6 +63,9 @@ jobs:
       - name: Enforce OSS model-agnostic boundary
         run: python3 scripts/check_oss_model_agnostic.py
 
+      - name: Enforce one-way ShotSpec prompt writers
+        run: python3 scripts/check_prompt_writers.py
+
       - name: Type check
         working-directory: backend
         run: mypy && mypy ../scripts
