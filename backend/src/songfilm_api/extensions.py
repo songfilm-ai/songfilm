@@ -15,18 +15,20 @@ from __future__ import annotations
 
 import contextvars
 import inspect
+import itertools
 import json
 import logging
 import math
+import mimetypes
 import os
 import re
 import shutil
 import stat
 import threading
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, BinaryIO, Literal, Protocol, runtime_checkable
 
@@ -34,14 +36,14 @@ import anyio
 import mvdirector.config as _mvdirector_config
 import yaml
 from fastapi import HTTPException, Request, Response, status
-from fastapi.responses import FileResponse
 from mvdirector.comfy.provider import ComfyEndpointProvider
 from mvdirector.comfy.router import ProfileFilterHook
 from mvdirector.config import CONFIG_FILENAME, ProjectConfig
-from mvdirector.errors import MVDError, ProjectLocked
+from mvdirector.errors import ConfigError, MVDError, ProjectLocked
 from mvdirector.llm import LLMClient
-from mvdirector.models import validate_safe_id
+from mvdirector.models import Analysis, Manifest, validate_safe_id
 from mvdirector.project import Project
+from mvdirector.store import LocalStateStore
 from starlette.types import Receive, Scope, Send
 
 from songfilm_api import audio_polish
@@ -564,12 +566,57 @@ class SQLiteMetadataStore:
             conn.execute("DELETE FROM chat_messages WHERE project_id = ?", (project_id,))
 
 
+class _SafeLocalStateStore(LocalStateStore):
+    """Local state store that refuses symlinked or directory ``manifest.json``/``analysis.json``."""
+
+    @staticmethod
+    def _is_unsafe(path: Path) -> bool:
+        try:
+            return path.is_symlink() or (path.exists() and not path.is_file())
+        except OSError:
+            return True
+
+    def has_manifest(self) -> bool:
+        if self._is_unsafe(self.manifest_path):
+            return False
+        return super().has_manifest()
+
+    def load_manifest(self) -> Manifest:
+        if self._is_unsafe(self.manifest_path):
+            raise ConfigError(
+                "Project manifest path must be a regular file inside the project workspace."
+            )
+        return super().load_manifest()
+
+    def save_manifest(self, manifest: Manifest) -> None:
+        if self._is_unsafe(self.manifest_path):
+            raise ConfigError(
+                "Project manifest path must be a regular file inside the project workspace."
+            )
+        super().save_manifest(manifest)
+
+    def load_analysis(self) -> Analysis:
+        if self._is_unsafe(self.analysis_path):
+            raise ConfigError(
+                "Project analysis path must be a regular file inside the project workspace."
+            )
+        return super().load_analysis()
+
+    def save_analysis(self, analysis: Analysis) -> None:
+        if self._is_unsafe(self.analysis_path):
+            raise ConfigError(
+                "Project analysis path must be a regular file inside the project workspace."
+            )
+        super().save_analysis(analysis)
+
+
 def open_local_project(root: Path, *, read_only: bool = False) -> Project:
     """Open a local ``mvdirector.Project``, tolerating unset ``${ENV}`` vars when read-only."""
+    safe_state = _SafeLocalStateStore(root)
     if not read_only:
-        return Project.open(root)
+        return Project.open(root, state=safe_state)
     try:
-        return Project.open(root)
+        return Project.open(root, state=safe_state)
     except MVDError as exc:
         cfg_path = root / CONFIG_FILENAME
         if not cfg_path.is_file():
@@ -615,7 +662,7 @@ def open_local_project(root: Path, *, read_only: bool = False) -> Project:
             validated = ProjectConfig.model_validate(raw)
         except Exception:
             raise exc from None
-        return Project(root, validated)
+        return Project(root, validated, state=safe_state)
 
 
 def validate_servable_relative_path(relative_path: str) -> str:
@@ -653,21 +700,46 @@ def resolve_local_project_file(root: Path, project: Project, relative_path: str)
     """Validate and resolve a safe readable file inside ``inputs/``, ``assets/``, or ``output/``."""
     safe_rel = validate_servable_relative_path(relative_path)
     resolved_root = root.resolve()
-    target = project.path(safe_rel).resolve()
-    allowed_roots = tuple((resolved_root / prefix).resolve() for prefix in ALLOWED_SERVE_PREFIXES)
+    # Walk every path segment without following symlinks so in-root directory symlinks
+    # (e.g. inputs -> ., output -> .) or file symlinks cannot bypass ALLOWED_SERVE_PREFIXES.
+    cur = resolved_root
+    try:
+        for part in PurePosixPath(safe_rel).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access to this project file is not permitted.",
+                )
+        target = project.path(safe_rel).resolve()
+    except HTTPException:
+        raise
+    except OSError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"File not found: {relative_path}",
+        ) from exc
+    allowed_roots = tuple(resolved_root / prefix.rstrip("/") for prefix in ALLOWED_SERVE_PREFIXES)
     if not any(target.is_relative_to(allowed) for allowed in allowed_roots):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access to this project file is not permitted.",
         )
-    # Block symlinks resolving to hidden dotfiles (internal markers or temp .conv_*/.copy_* files).
+    # Block hidden dotfiles (internal markers or temp .conv_*/.copy_* files).
     rel_parts = target.relative_to(resolved_root).parts
     if any(part.startswith(".") for part in rel_parts):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access to hidden project files is not permitted.",
         )
-    if not target.is_file():
+    try:
+        is_file = target.is_file()
+    except OSError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"File not found: {relative_path}",
+        ) from exc
+    if not is_file:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"File not found: {relative_path}",
@@ -884,9 +956,8 @@ class LocalWorkspaceProvider:
         root = self.project_root(project_id, ctx)
         project = self.open_project(project_id, ctx, read_only=True)
         if audio_polish.is_polish_original_rel_path(project, relative_path):
-            backup = audio_polish.original_backup_path(project)
-            resolved_root = root.resolve()
-            if backup.is_symlink() or not backup.parent.resolve().is_relative_to(resolved_root):
+            backup = audio_polish.safe_original_backup_path(project)
+            if backup is None:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="No original audio to compare: the mix is not polished.",
@@ -898,7 +969,13 @@ class LocalWorkspaceProvider:
                 not_found_detail="No original audio to compare: the mix is not polished.",
             )
         resolved = resolve_local_project_file(root, project, relative_path)
-        return FileResponse(resolved, headers={"X-Content-Type-Options": "nosniff"})
+        guessed_type, _ = mimetypes.guess_type(str(resolved))
+        return _open_local_file_response(
+            resolved,
+            media_type=guessed_type or "application/octet-stream",
+            headers={"X-Content-Type-Options": "nosniff"},
+            not_found_detail=f"File not found: {relative_path}",
+        )
 
 
 class LocalLockProvider:
@@ -1084,6 +1161,25 @@ class SongFilmExtensions:
     # ``pipeline_stage_hook`` / ``resolve_stage_kwargs``.
     prompt_event_sink_factory: Callable[..., Any] | None = None
     profile_filter_resolver: ProfileFilterResolver | None = None
+    # Optional extra UI control bullet lines appended to the Co-Director's
+    # ``REAL STUDIO CONTROLS`` prompt section by hosted/enterprise frontends that
+    # expose controls beyond the open-source Studio UI.
+    co_director_extra_controls: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        raw = self.co_director_extra_controls
+        if raw is None or isinstance(raw, (bytes, bytearray, memoryview, Mapping)):
+            self.co_director_extra_controls = ()
+        elif isinstance(raw, str):
+            self.co_director_extra_controls = (raw,)
+        elif isinstance(raw, tuple):
+            return
+        elif isinstance(raw, Iterable):
+            # Materialize one-shot iterators/generators with a hard cap so repeated
+            # Co-Director turns never lose host controls and infinite iterables never hang.
+            self.co_director_extra_controls = tuple(itertools.islice(raw, 128))
+        else:
+            self.co_director_extra_controls = ()
 
 
 _PROTECTED_STAGE_KWARGS: frozenset[str] = frozenset({"project", "self", "cls"})

@@ -16,7 +16,7 @@ import inspect
 import logging
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -59,7 +59,7 @@ from songfilm_api.schemas import (
 
 log = logging.getLogger(__name__)
 
-_CO_DIRECTOR_SYSTEM = (
+_CO_DIRECTOR_SYSTEM_HEAD = (
     "You are the AI Co-Director inside SongFilm Music Video Studio, powered by mvdirector.\n"
     "Your sole purpose is to collaborate with the director on their music video project:\n"
     "- Brainstorming creative vibes, visual direction, color palettes, lighting, wardrobe, "
@@ -125,18 +125,26 @@ _CO_DIRECTOR_SYSTEM = (
     "REAL STUDIO CONTROLS (NEVER INVENT MISSING CONTROLS):\n"
     "When answering how-to or navigation questions, ONLY refer to controls that actually exist in "
     "SongFilm Studio:\n"
-    "- Your Song (Inputs): upload/replace audio and optional stems, run Prepare Stems & Lyrics, "
-    "run Profile & Match Pacing (Track Auto-Tune), choose Directing Style / Singers mode / "
-    "Singing on Camera share, and polish audio.\n"
-    "- Lyrics & Section Boundaries: edit lyrics and `[Section]` headers, adjust Section "
-    "Boundaries (start/end times per section, then re-plan), and review pre-render shot timing.\n"
-    "- Shot Plan: edit shot prompts, switch Shot Type (Singing / Performance / Mood shot), adjust "
-    "Singing on Camera share and re-plan, and edit the Visual Bible.\n"
-    "- Storyboard: lock cast/set/prop references, generate or recreate pictures, Edit Frame in "
-    "place, toggle shot type, and approve frames.\n"
-    "- Video Clips: toggle Singing vs Performance, pick a lead singer, edit motion prompts, and "
-    "generate or retry clips.\n"
-    "- Finish: build a Draft cut, render Final 1080p, adjust timing/FX/cutaways, and export.\n"
+)
+
+_OSS_STUDIO_CONTROLS: tuple[str, ...] = (
+    "Your Song (Inputs): drop/upload audio and optional stems (auto-prepares stems & lyrics), "
+    "choose a video look (Singer performance / Story / Mood visuals), and under More options "
+    "adjust How much singing on camera, edit lyrics and `[Section]` headers, and run Audio "
+    "Polish (Vocals Casting is in Settings).",
+    "Shot Plan: edit shot prompts, switch shot type (`lipsync` / `performance` / `broll`) "
+    "under Every shot, click Plan again, and review The idea, Look & colors, and Show story "
+    "facts.",
+    "Characters & Places: generate options and lock cast/character, set, and prop references.",
+    "Storyboard: generate or recreate pictures, Edit Frame in place, and approve frames.",
+    "Video Clips: edit motion prompts (Movement description), generate or retry clips, and "
+    "approve clips.",
+    "Finish: build a preview cut, render the final video, adjust color grade/film grain/"
+    "transitions/Audio QC and toggle Lip-sync delay compensation under Color, sound check & "
+    "advanced options (numeric VAE Audio Offset is in Settings), and export.",
+)
+
+_CO_DIRECTOR_SYSTEM_TAIL = (
     "Never tell the user to click a button, menu, or override that is not listed above; if a "
     "requested workflow is not directly supported, state that plainly and suggest the closest real "
     "control above.\n\n"
@@ -156,6 +164,89 @@ _CO_DIRECTOR_SYSTEM = (
     "`still_prompt` and/or `motion_prompt` (and optional `framing`, `shot_type`, `setting`, "
     "`target_asset`, `suggested_bible_rule`, `repair_instruction`)."
 )
+
+_MAX_EXTRA_CONTROL_CHARS = 400
+_MAX_EXTRA_CONTROLS = 32
+_MAX_EXTRA_CONTROL_SCAN = 128
+
+
+def _clean_studio_control_entry(raw: str) -> str:
+    """Normalize a single control line, stripping leading bullets before length capping."""
+    bounded = raw[: _MAX_EXTRA_CONTROL_CHARS * 4]
+    single_line = sanitize_single_line_text(bounded, max_chars=None)
+    if not single_line:
+        return ""
+    stripped = single_line.lstrip("-*• ").strip()
+    if not stripped:
+        return ""
+    if len(stripped) > _MAX_EXTRA_CONTROL_CHARS:
+        stripped = stripped[:_MAX_EXTRA_CONTROL_CHARS].rstrip()
+    return stripped
+
+
+def _format_studio_control_lines(
+    base_controls: Sequence[str],
+    extra_controls: Sequence[str] | Iterable[str] | str | None,
+) -> list[str]:
+    """Normalize, sanitize, and deduplicate studio control bullet lines."""
+    bullets: list[str] = []
+    seen: set[str] = set()
+
+    def _append_control(raw: str) -> bool:
+        stripped = _clean_studio_control_entry(raw)
+        if not stripped:
+            return False
+        key = stripped.casefold()
+        if key in seen:
+            return False
+        seen.add(key)
+        bullets.append(f"- {stripped}")
+        return True
+
+    for base in base_controls:
+        _append_control(base)
+
+    if extra_controls is None or isinstance(
+        extra_controls, (bytes, bytearray, memoryview, Mapping)
+    ):
+        return bullets
+    if isinstance(extra_controls, str):
+        _append_control(extra_controls)
+        return bullets
+    if isinstance(extra_controls, Iterable):
+        accepted = 0
+        for scanned, entry in enumerate(extra_controls):
+            if scanned >= _MAX_EXTRA_CONTROL_SCAN or accepted >= _MAX_EXTRA_CONTROLS:
+                break
+            if isinstance(entry, str) and _append_control(entry):
+                accepted += 1
+    return bullets
+
+
+def build_co_director_system_prompt(
+    extra_controls: Sequence[str] | Iterable[str] | str | None = None,
+) -> str:
+    """Return the Co-Director system prompt, appending any host-registered UI controls.
+
+    Open-source SongFilm lists only controls present in the open-source Studio UI. Hosted or
+    enterprise wrappers can register additional UI control descriptions via
+    ``SongFilmExtensions.co_director_extra_controls`` without modifying open-source prompt files.
+    """
+    raw_controls = (
+        get_extensions().co_director_extra_controls if extra_controls is None else extra_controls
+    )
+    if not raw_controls:
+        return _CO_DIRECTOR_SYSTEM
+    bullets = _format_studio_control_lines(_OSS_STUDIO_CONTROLS, raw_controls)
+    return f"{_CO_DIRECTOR_SYSTEM_HEAD}" + "\n".join(bullets) + f"\n{_CO_DIRECTOR_SYSTEM_TAIL}"
+
+
+_CO_DIRECTOR_SYSTEM = (
+    f"{_CO_DIRECTOR_SYSTEM_HEAD}"
+    + "\n".join(_format_studio_control_lines(_OSS_STUDIO_CONTROLS, ()))
+    + f"\n{_CO_DIRECTOR_SYSTEM_TAIL}"
+)
+
 
 _OFF_TOPIC_PATTERNS = re.compile(
     r"\b("
@@ -466,9 +557,9 @@ def _build_content_blocks(
         f"PROJECT MODE: {project.config.mode.value}",
         f"VIDEO STYLE: {project.config.planning.video_style.value}",
     ]
-    if project.analysis_path.is_file():
-        with contextlib.suppress(MVDError):
-            analysis = project.load_analysis()
+    with contextlib.suppress(MVDError):
+        analysis = service._load_analysis_safe(project)
+        if analysis is not None:
             tp = analysis.track_profile
             if tp is not None:
                 langs = ", ".join(tp.languages) if tp.languages else "unknown"
@@ -1583,7 +1674,12 @@ def apply_shot_fix(
     with get_extensions().lock_provider.acquire(project_id, ctx):
         meta = service.get_project_row(project_id)
         project = service.open_project(project_id)
-        if not project.state.has_manifest():
+        if service._is_unsafe_local_state_file(project, "manifest.json"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Project manifest path must be a regular file inside the project workspace.",
+            )
+        if not service._has_safe_manifest(project):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Project has no manifest yet. Generate prompts first.",
@@ -1879,9 +1975,9 @@ def chat_with_co_director(
     ctx = current_request_context()
     project = service.open_project(project_id, read_only=True)
     manifest: Manifest | None = None
-    if project.state.has_manifest():
+    if service._has_safe_manifest(project):
         with contextlib.suppress(MVDError):
-            manifest = project.load_manifest()
+            manifest = service._load_manifest_safe(project)
 
     target_shot = _resolve_target_shot(manifest, req.shot_id, req.message)
     resolved_shot_id = target_shot.id if target_shot else req.shot_id
@@ -1951,7 +2047,7 @@ def chat_with_co_director(
                     )
                     llm_reply = _call_complete_json(
                         llm_client,
-                        system=_CO_DIRECTOR_SYSTEM,
+                        system=build_co_director_system_prompt(ext.co_director_extra_controls),
                         content=blocks,
                         schema=_LLMCoDirectorReply,
                         cache_system=True,

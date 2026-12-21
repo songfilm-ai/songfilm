@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-21
+
+Minor release: Set A follow-up fixes (#85). Lyric edits no longer leave a stale analysis behind, project file handling refuses symlinked or non-regular paths, and hosts can register extra Co-Director controls. It requires **`mvdirector>=2.4.0,<3.0`** and runs on mvdirector `v2.4.1`. No REST API or on-disk layout changes.
+
+### Added
+
+- **`SongFilmExtensions.co_director_extra_controls`** and `assistant.build_co_director_system_prompt(...)`: hosted or enterprise wrappers can list extra Studio UI controls for the AI Co-Director (deduplicated, sanitized to single lines, capped at 32 entries of 400 characters) without editing the open-source prompt. The open-source prompt now lists only controls that exist in the open-source Studio.
+
+### Fixed
+
+- **Stale analysis after lyric edits:** saving inputs, section markers, prepare/transcription results, or demo samples now compares the edited `inputs/lyrics.txt` (parsed with mvdirector's `parse_lyrics`) with the cached `analysis.lyric_lines`. When the sections or lines differ, `analysis.json` is invalidated instead of showing a split-brain preview. Unchanged lyrics, including files with a UTF-8 BOM, keep the cached analysis.
+- **Path safety:** `manifest.json` / `analysis.json` that are symlinks or directories are refused by the local state store and the Co-Director. Audio Polish validates the mix, backup, and metadata paths (no symlinked parent folders, nothing outside the project) before running DSP or writing files. Demo inputs and workflows refuse symlinked target folders, and uploads, stem packs, tracklists, and style references write atomically to validated paths.
+- Invalid `inputs.lyrics` paths in section-marker updates return a client error instead of an uncaught `MVDError`.
+
 ## [2.3.0] - 2026-12-21
 
 Minor release: fixes from the non-QC beta QA report (#81). Users can now set section boundaries and a singers mode that persists with the project inputs, and Stage 4 review state is preserved through still edits. It requires **`mvdirector>=2.4.0,<3.0`** and runs on mvdirector `v2.4.0`. The REST API gains one endpoint and optional fields only.

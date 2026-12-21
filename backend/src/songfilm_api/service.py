@@ -799,8 +799,8 @@ def _push_storage_files_best_effort(project: Project, rel_paths: Sequence[str]) 
         if not cleaned:
             continue
         with suppress(Exception):
-            candidate = project.root / cleaned
-            if not candidate.is_symlink() and candidate.is_file():
+            candidate = _resolve_project_file_no_symlink(project, cleaned)
+            if candidate is not None and candidate.is_file():
                 push_file(cleaned)
 
 
@@ -817,9 +817,18 @@ def _delete_storage_files_best_effort(project: Project, rel_paths: Sequence[str]
             delete_obj(cleaned)
 
 
+def _safe_unlink_file(path: Path) -> None:
+    """Unlink ``path`` only if it is a regular non-symlink file, ignoring OSError."""
+    with suppress(OSError):
+        if path.is_file() and not path.is_symlink():
+            path.unlink()
+
+
 def _clear_vocals_from_mix_marker(project: Project) -> None:
     """Remove ``inputs/.vocals_from_mix`` locally and remotely so later pulls do not re-separate."""
-    (project.root / "inputs" / ".vocals_from_mix").unlink(missing_ok=True)
+    marker = _resolve_project_file_no_symlink(project, "inputs/.vocals_from_mix")
+    if marker is not None:
+        _safe_unlink_file(marker)
     _delete_storage_files_best_effort(project, ["inputs/.vocals_from_mix"])
 
 
@@ -1255,19 +1264,32 @@ def _seed_studio_workflows(project_root: Path) -> None:
     if not shared_dir.is_dir() or shared_dir.is_symlink():
         return
     dst_dir = project_root / "workflows"
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for src in sorted(shared_dir.iterdir()):
-        if src.is_symlink() or not src.is_file():
-            continue
-        if src.name.startswith("demo_") or not _SAFE_WORKFLOW_FILENAME_RE.match(src.name):
-            continue
+    if dst_dir.is_symlink() or (dst_dir.exists() and not dst_dir.is_dir()):
+        raise ValueError(
+            "Project workflows path must be a regular directory inside the project workspace."
+        )
+    eligible_sources = [
+        src
+        for src in sorted(shared_dir.iterdir())
+        if not src.is_symlink()
+        and src.is_file()
+        and not src.name.startswith("demo_")
+        and _SAFE_WORKFLOW_FILENAME_RE.match(src.name)
+    ]
+    # Validate every target workflow file before creating directories or writing anything.
+    for src in eligible_sources:
         dst = dst_dir / src.name
-        if dst.is_symlink():
-            continue
+        if dst.is_symlink() or (dst.exists() and not dst.is_file()):
+            raise ValueError(
+                f"Project workflow '{src.name}' must be a regular file inside the workspace."
+            )
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for src in eligible_sources:
+        dst = dst_dir / src.name
         if not dst.exists() or (
             _is_unmodified_mvdirector_template(dst) and dst.read_bytes() != src.read_bytes()
         ):
-            shutil.copy2(src, dst)
+            _copy_file_atomic(src, dst)
 
 
 _LOCAL_VRAM_HANDOFF_LOCK = threading.Lock()
@@ -2019,14 +2041,14 @@ def open_project(project_id: str, *, read_only: bool = False) -> Project:
 
 def _vocals_rel(config: ProjectConfig) -> str:
     """Return the configured relative vocals path or the default when unset (instrumental)."""
-    raw = (config.inputs.vocals or "").strip()
-    return raw or DEFAULT_VOCALS_REL
+    raw = config.inputs.vocals
+    return raw if raw else DEFAULT_VOCALS_REL
 
 
 def _lyrics_rel(config: ProjectConfig) -> str:
     """Return the configured relative lyrics path or the default when unset (instrumental)."""
-    raw = (config.inputs.lyrics or "").strip()
-    return raw or DEFAULT_LYRICS_REL
+    raw = config.inputs.lyrics
+    return raw if raw else DEFAULT_LYRICS_REL
 
 
 def _enforce_single_comfy_concurrency(config: ProjectConfig) -> None:
@@ -4008,7 +4030,7 @@ def _build_preview_overlay_hook(
         return factory(project_id)
     analysis: Analysis | None = None
     with suppress(MVDError, OSError, ValueError):
-        analysis = project.load_analysis()
+        analysis = _load_analysis_safe(project)
     return factory(project_id, analysis=analysis)
 
 
@@ -4711,25 +4733,23 @@ def build_project_detail(project_id: str) -> ProjectDetail:
 def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     meta = get_project_row(project_id)
     project = open_project(project_id, read_only=True)
-    root = project.root
     inp = project.config.inputs
 
-    mix_file = project.path(inp.mix)
-    vocals_rel = (inp.vocals or "").strip()
-    vocals_file = project.path(vocals_rel) if vocals_rel else None
-    drums_file = project.path(inp.drums) if inp.drums else (root / "inputs" / "drums.wav")
-    lyrics_rel = (inp.lyrics or "").strip()
-    lyrics_file = project.path(lyrics_rel) if lyrics_rel else None
-    style_file = project.path(inp.style)
+    inputs_dir = project.root / "inputs"
+    mix_file = _resolve_project_file_no_symlink(project, inp.mix) if inp.mix else None
+    vocals_file = _resolve_project_file_no_symlink(project, inp.vocals) if inp.vocals else None
+    drums_rel = inp.drums if inp.drums else "inputs/drums.wav"
+    drums_file = _resolve_project_file_no_symlink(project, drums_rel)
+    lyrics_file = _resolve_project_file_no_symlink(project, inp.lyrics) if inp.lyrics else None
+    style_file = _resolve_project_file_no_symlink(project, inp.style) if inp.style else None
 
-    tracklist_rel: str | None = inp.tracklist.strip() if inp.tracklist else None
     tracklist_file: Path | None = None
     tracklist_path_str: str | None = None
-    if tracklist_rel:
-        with suppress(MVDError):
-            candidate_tl = project.path(tracklist_rel)
-            if candidate_tl.is_file():
-                tracklist_file = candidate_tl
+    if inp.tracklist:
+        candidate_tl = _resolve_project_file_no_symlink(project, inp.tracklist)
+        if candidate_tl is not None and candidate_tl.is_file():
+            tracklist_file = candidate_tl
+            with suppress(MVDError):
                 tracklist_path_str = project.rel(candidate_tl)
     raw_tracklist = _read_optional_text(tracklist_file, encoding="utf-8-sig")
     has_tracklist = tracklist_file is not None
@@ -4752,10 +4772,14 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         else ""
     )
 
-    stems_dir = project.path(inp.stems_dir) if inp.stems_dir.strip() else None
+    stems_dir = (
+        _resolve_project_dir_no_symlink(project, inp.stems_dir, disallow_paths=(inputs_dir,))
+        if inp.stems_dir
+        else None
+    )
     discovered_stems = (
         mvd_stem_pack.discover_stems(stems_dir)
-        if stems_dir is not None and stems_dir != project.root
+        if stems_dir is not None and stems_dir.is_dir()
         else []
     )
     stem_items = [
@@ -4766,15 +4790,25 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
             path=project.rel(stem.path),
         )
         for stem in discovered_stems
+        if not stem.path.is_symlink()
     ]
 
-    polish_state = audio_polish.read_polish_status(project)
+    if mix_file is not None:
+        polish_state = audio_polish.read_polish_status(project)
+    else:
+        polish_state = {
+            "polished": False,
+            "preset": None,
+            "original_lufs": None,
+            "polished_lufs": None,
+            "polished_at": None,
+        }
     exclusions = normalize_exclusions(inp.exclusions)
     inputs_status = InputsStatus(
-        has_mix=mix_file.is_file(),
-        mix_path=project.rel(mix_file) if mix_file.is_file() else None,
+        has_mix=bool(mix_file is not None and mix_file.is_file()),
+        mix_path=project.rel(mix_file) if (mix_file is not None and mix_file.is_file()) else None,
         has_vocals=bool(vocals_file is not None and vocals_file.is_file()),
-        has_drums=drums_file.is_file(),
+        has_drums=bool(drums_file is not None and drums_file.is_file()),
         has_lyrics=bool(lyrics_text.strip()),
         has_style=bool(
             meta["music_style"].strip()
@@ -4783,7 +4817,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
             or exclusions
         ),
         has_tracklist=has_tracklist,
-        tracklist_path=tracklist_path_str or (tracklist_rel if has_tracklist else None),
+        tracklist_path=tracklist_path_str or (inp.tracklist if has_tracklist else None),
         tracklist_text=tracklist_text,
         lyrics_text=lyrics_text,
         style_text=style_text,
@@ -4804,7 +4838,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
 
     analysis: Analysis | None = None
     try:
-        analysis = project.load_analysis()
+        analysis = _load_analysis_safe(project)
     except MVDError:
         analysis = None
 
@@ -4816,7 +4850,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     youtube_chapters_text: str | None = None
     youtube_chapters_warnings: list[str] = []
 
-    if project.state.has_manifest():
+    if _has_safe_manifest(project):
         try:
             _, manifest = mvd_api.load_status(project)
             composed_prompts = _compose_prompts_for_manifest(
@@ -4940,9 +4974,21 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
 
 def _atomic_replace(tmp_path: Path, target_path: Path) -> None:
     try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
         os.replace(tmp_path, target_path)
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    """Copy ``src`` to ``dst`` atomically, creating missing parent directories."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_copy = dst.parent / f".copy_{uuid.uuid4().hex[:8]}_{dst.name}"
+    try:
+        shutil.copyfile(src, tmp_copy)
+        os.replace(tmp_copy, dst)
+    finally:
+        tmp_copy.unlink(missing_ok=True)
 
 
 def _strip_audio_to_wav(
@@ -5101,6 +5147,12 @@ def _sync_style_document(
     project_id: str | None = None,
 ) -> str:
     """Synthesize notes from style reference images (if any) and write inputs/style.md."""
+    style_path = _require_safe_input_path(
+        project,
+        project.config.inputs.style,
+        label="style",
+        disallow_paths=(project.root / "inputs",),
+    )
     style_ref_notes = style_refs.synthesize_style_notes(
         project,
         demo_mode=demo_mode,
@@ -5118,7 +5170,7 @@ def _sync_style_document(
         style_ref_notes,
         exclusions=effective_exclusions,
     )
-    project.write_text(project.config.inputs.style, combined_style)
+    atomic_write(style_path, combined_style)
     return style_ref_notes
 
 
@@ -5158,6 +5210,26 @@ def _infer_tracklist_ext(
     return ".txt"
 
 
+def _resolve_tracklist_target_ext(
+    tracklist_file: UploadFile | None = None,
+    tracklist_text: str | None = None,
+    tracklist_format: str | None = None,
+) -> str | None:
+    """Return the validated target extension for a tracklist write, or None when clearing/no-op."""
+    if tracklist_file is not None and (tracklist_file.filename or "").strip():
+        ext = Path(tracklist_file.filename or "").suffix.lower()
+        if ext not in SUPPORTED_TRACKLIST_SUFFIXES:
+            supported = ", ".join(sorted(SUPPORTED_TRACKLIST_SUFFIXES))
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported tracklist format {ext!r}. Supported: {supported}.",
+            )
+        return ext
+    if tracklist_text is not None and tracklist_text.strip():
+        return _infer_tracklist_ext(tracklist_text, tracklist_format)
+    return None
+
+
 def _save_tracklist_input(
     project: Project,
     root: Path,
@@ -5167,20 +5239,12 @@ def _save_tracklist_input(
     tracklist_format: str | None = None,
 ) -> bool:
     """Validate and persist a tracklist upload or text edit, returning True if config changed."""
-    inputs_dir = root / "inputs"
-    inputs_dir.mkdir(parents=True, exist_ok=True)
+    inputs_dir = _require_safe_inputs_dir(project)
 
     raw_content: str | None = None
-    target_ext: str | None = None
+    target_ext = _resolve_tracklist_target_ext(tracklist_file, tracklist_text, tracklist_format)
 
     if tracklist_file is not None and (tracklist_file.filename or "").strip():
-        ext = Path(tracklist_file.filename or "").suffix.lower()
-        if ext not in SUPPORTED_TRACKLIST_SUFFIXES:
-            supported = ", ".join(sorted(SUPPORTED_TRACKLIST_SUFFIXES))
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unsupported tracklist format {ext!r}. Supported: {supported}.",
-            )
         raw_bytes = tracklist_file.file.read(MAX_TRACKLIST_BYTES + 1)
         if len(raw_bytes) > MAX_TRACKLIST_BYTES:
             limit_mb = max(1, MAX_TRACKLIST_BYTES // (1024 * 1024))
@@ -5194,7 +5258,6 @@ def _save_tracklist_input(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Uploaded tracklist file is empty.",
             )
-        target_ext = ext
     elif tracklist_text is not None:
         if len(tracklist_text.encode("utf-8")) > MAX_TRACKLIST_BYTES:
             limit_mb = max(1, MAX_TRACKLIST_BYTES // (1024 * 1024))
@@ -5204,19 +5267,24 @@ def _save_tracklist_input(
             )
         if not tracklist_text.strip():
             for sfx in SUPPORTED_TRACKLIST_SUFFIXES:
-                (inputs_dir / f"tracklist{sfx}").unlink(missing_ok=True)
+                _safe_unlink_file(inputs_dir / f"tracklist{sfx}")
             if project.config.inputs.tracklist is not None:
                 project.config.inputs.tracklist = None
                 return True
             return False
         raw_content = tracklist_text
-        target_ext = _infer_tracklist_ext(tracklist_text, tracklist_format)
     else:
         return False
 
     assert raw_content is not None and target_ext is not None
+    target_tl = _require_safe_input_path(
+        project,
+        f"inputs/tracklist{target_ext}",
+        label="tracklist",
+        disallow_paths=(inputs_dir,),
+    )
+    inputs_dir.mkdir(parents=True, exist_ok=True)
     tmp_tl = inputs_dir / f".tracklist_{uuid.uuid4().hex[:8]}{target_ext}"
-    target_tl = inputs_dir / f"tracklist{target_ext}"
     try:
         tmp_tl.write_text(raw_content.strip() + "\n", encoding="utf-8")
         load_tracklist(tmp_tl)
@@ -5232,7 +5300,7 @@ def _save_tracklist_input(
 
     for sfx in SUPPORTED_TRACKLIST_SUFFIXES:
         if sfx != target_ext:
-            (inputs_dir / f"tracklist{sfx}").unlink(missing_ok=True)
+            _safe_unlink_file(inputs_dir / f"tracklist{sfx}")
 
     new_rel = f"inputs/tracklist{target_ext}"
     if project.config.inputs.tracklist != new_rel:
@@ -5243,13 +5311,13 @@ def _save_tracklist_input(
 
 def _sync_approvals_for_visual_source(project_id: str, project: Project) -> None:
     """Keep video_approvals and stage gates aligned when mix.visual_source changes."""
-    if not project.manifest_path.is_file():
+    if not _has_safe_manifest(project):
         return
     try:
-        manifest = project.load_manifest()
+        manifest = _load_manifest_safe(project)
     except MVDError:
         return
-    if manifest.mode is not ProjectMode.MIX or not manifest.shots:
+    if manifest is None or manifest.mode is not ProjectMode.MIX or not manifest.shots:
         return
 
     meta = get_project_row(project_id)
@@ -5352,7 +5420,56 @@ def upload_project_inputs(
     )
     project = open_project(project_id)
     root = project.root
-    inputs_dir = root / "inputs"
+    inputs_dir = _require_safe_inputs_dir(project)
+    disallow_dirs = (inputs_dir,)
+    if final_lyrics is not None:
+        _require_safe_lyrics_path(project, disallow_paths=disallow_dirs)
+    mix_target = _require_safe_input_path(
+        project, project.config.inputs.mix, label="mix", disallow_paths=disallow_dirs
+    )
+    vocals_rel = _vocals_rel(project.config)
+    vocals_target = _require_safe_input_path(
+        project, vocals_rel, label="vocals", disallow_paths=disallow_dirs
+    )
+    drums_target = _require_safe_input_path(
+        project, "inputs/drums.wav", label="drums", disallow_paths=disallow_dirs
+    )
+    vocals_marker = _require_safe_input_path(
+        project,
+        "inputs/.vocals_from_mix",
+        label="vocals marker",
+        disallow_paths=disallow_dirs,
+    )
+    if (
+        music_style is not None
+        or director_guidance is not None
+        or bool(style_reference_files)
+        or exclusions is not None
+    ):
+        _require_safe_input_path(
+            project, project.config.inputs.style, label="style", disallow_paths=disallow_dirs
+        )
+    if style_reference_files and any(
+        f is not None and (f.filename or "").strip() for f in style_reference_files
+    ):
+        style_refs.require_safe_style_refs_paths(project)
+    if meta["demo_mode"] and not project.config.inputs.word_timestamps:
+        _require_safe_input_path(
+            project,
+            "inputs/word_timestamps.json",
+            label="word timestamps",
+            disallow_paths=disallow_dirs,
+        )
+    tracklist_target_ext = _resolve_tracklist_target_ext(
+        tracklist_file, tracklist_text, tracklist_format
+    )
+    if tracklist_target_ext is not None:
+        _require_safe_input_path(
+            project,
+            f"inputs/tracklist{tracklist_target_ext}",
+            label="tracklist",
+            disallow_paths=disallow_dirs,
+        )
     inputs_dir.mkdir(parents=True, exist_ok=True)
     config_dirty = False
 
@@ -5395,10 +5512,6 @@ def upload_project_inputs(
         config_dirty = True
     visual_source_changed = project.config.mix.visual_source != visual_source_before
 
-    vocals_marker = inputs_dir / ".vocals_from_mix"
-    mix_target = project.path(project.config.inputs.mix)
-    vocals_rel = _vocals_rel(project.config)
-    vocals_target = project.path(vocals_rel)
     vocals_matched_old_mix = vocals_marker.is_file() or _files_identical(mix_target, vocals_target)
     mix_updated = False
 
@@ -5441,7 +5554,7 @@ def upload_project_inputs(
 
         if staged_mix is not None:
             _atomic_replace(staged_mix, mix_target)
-            (inputs_dir / ".mix_from_stems").unlink(missing_ok=True)
+            _safe_unlink_file(inputs_dir / ".mix_from_stems")
             audio_polish.clear_polish_backup(project)
             # Invalidate stale analysis artifacts so duration checks and planning read the new mix.
             _invalidate_analysis_artifacts(project)
@@ -5449,7 +5562,7 @@ def upload_project_inputs(
         if staged_vocals is not None:
             _atomic_replace(staged_vocals, vocals_target)
             _clear_vocals_from_mix_marker(project)
-            (inputs_dir / ".vocals_from_stems").unlink(missing_ok=True)
+            _safe_unlink_file(inputs_dir / ".vocals_from_stems")
             if not (project.config.inputs.vocals or "").strip():
                 project.config.inputs.vocals = vocals_rel
                 config_dirty = True
@@ -5461,15 +5574,14 @@ def upload_project_inputs(
         ):
             # Fallback: copy mix to vocals when only a full track is uploaded in lip-sync mode
             if mix_target.resolve() != vocals_target.resolve():
-                shutil.copyfile(mix_target, vocals_target)
-            vocals_marker.write_text("1\n", encoding="utf-8")
+                _copy_file_atomic(mix_target, vocals_target)
+            atomic_write(vocals_marker, "1\n")
             if not (project.config.inputs.vocals or "").strip():
                 project.config.inputs.vocals = vocals_rel
                 config_dirty = True
         if staged_drums is not None:
-            drums_target = root / "inputs" / "drums.wav"
             _atomic_replace(staged_drums, drums_target)
-            (inputs_dir / ".drums_from_stems").unlink(missing_ok=True)
+            _safe_unlink_file(inputs_dir / ".drums_from_stems")
             project.config.inputs.drums = "inputs/drums.wav"
             config_dirty = True
     finally:
@@ -5479,22 +5591,28 @@ def upload_project_inputs(
 
     lyrics_changed = False
     if final_lyrics is not None:
-        lyrics_rel = _lyrics_rel(project.config)
-        lyrics_file_path = project.path(lyrics_rel)
+        lyrics_rel, lyrics_file_path = _require_safe_lyrics_path(project)
         prev_lyrics = _read_optional_text(lyrics_file_path) or ""
-        new_lyrics_content = final_lyrics.strip() + "\n"
+        if final_lyrics.strip():
+            new_lyrics_content = final_lyrics.strip() + "\n"
+        else:
+            # Keep empty/already-cleared lyrics idempotent ("" stays "" and "\n" stays "\n") so
+            # unrelated PUT /inputs/text edits never rewrite the file, wipe word_timestamps, or
+            # bust the analysis fingerprint cache.
+            new_lyrics_content = prev_lyrics if not prev_lyrics.strip() else "\n"
         if new_lyrics_content != prev_lyrics:
             project.write_text(lyrics_rel, new_lyrics_content)
             lyrics_changed = True
             if not (project.config.inputs.lyrics or "").strip() and final_lyrics.strip():
                 project.config.inputs.lyrics = lyrics_rel
                 config_dirty = True
+        _invalidate_analysis_if_lyrics_stale(project, final_lyrics)
 
     vocals_uploaded = bool(vocals_file is not None and vocals_file.filename)
     if meta["demo_mode"] and not project.config.inputs.word_timestamps:
         wt_path = inputs_dir / "word_timestamps.json"
         if not wt_path.is_file():
-            wt_path.write_text("[]\n", encoding="utf-8")
+            atomic_write(wt_path, "[]\n")
         project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
         config_dirty = True
     elif (mix_updated or vocals_uploaded or lyrics_changed) and _clear_stale_word_timestamps(
@@ -5565,55 +5683,29 @@ def import_local_mix_into_project(
     )
     project = open_project(project_id)
     root = project.root
-    inputs_dir = root / "inputs"
-    inputs_dir.mkdir(parents=True, exist_ok=True)
-    vocals_marker = inputs_dir / ".vocals_from_mix"
-    mix_target = project.path(project.config.inputs.mix)
+    inputs_dir = _require_safe_inputs_dir(project)
+    disallow_dirs = (inputs_dir,)
+    vocals_marker = _require_safe_input_path(
+        project, "inputs/.vocals_from_mix", label="vocals marker", disallow_paths=disallow_dirs
+    )
+    mix_target = _require_safe_input_path(
+        project, project.config.inputs.mix, label="mix", disallow_paths=disallow_dirs
+    )
     vocals_rel = _vocals_rel(project.config)
-    vocals_target = project.path(vocals_rel)
-    vocals_matched_old_mix = vocals_marker.is_file() or _files_identical(mix_target, vocals_target)
-
-    _convert_audio_to_wav(audio_path, mix_target, sample_rate=44100)
-    (inputs_dir / ".mix_from_stems").unlink(missing_ok=True)
-    audio_polish.clear_polish_backup(project)
-    _invalidate_analysis_artifacts(project)
-
-    config_dirty = False
-    if (
-        project.config.mode is ProjectMode.STANDARD
-        and project.config.planning.video_style is VideoStyle.LIPSYNC
-        and mix_target.is_file()
-        and (not vocals_target.is_file() or vocals_matched_old_mix)
-    ):
-        if mix_target.resolve() != vocals_target.resolve():
-            shutil.copyfile(mix_target, vocals_target)
-        vocals_marker.write_text("1\n", encoding="utf-8")
-        if not (project.config.inputs.vocals or "").strip():
-            project.config.inputs.vocals = vocals_rel
-            config_dirty = True
-
+    vocals_target = _require_safe_input_path(
+        project, vocals_rel, label="vocals", disallow_paths=disallow_dirs
+    )
     if meta["demo_mode"] and not project.config.inputs.word_timestamps:
-        wt_path = inputs_dir / "word_timestamps.json"
-        if not wt_path.is_file():
-            wt_path.write_text("[]\n", encoding="utf-8")
-        project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
-        config_dirty = True
-    elif _clear_stale_word_timestamps(project, demo_mode=meta["demo_mode"]):
-        config_dirty = True
-    _clear_auto_transcribe_marker(project)
-
-    if tracklist_entries:
-        tl_path = inputs_dir / "tracklist.json"
-        tl_path.write_text(
-            json.dumps({"tracks": tracklist_entries}, indent=2) + "\n",
-            encoding="utf-8",
+        _require_safe_input_path(
+            project,
+            "inputs/word_timestamps.json",
+            label="word timestamps",
+            disallow_paths=disallow_dirs,
         )
-        project.config.inputs.tracklist = "inputs/tracklist.json"
-        config_dirty = True
-
-    if config_dirty:
-        _write_project_config(root, project.config)
-
+    if tracklist_entries:
+        _require_safe_input_path(
+            project, "inputs/tracklist.json", label="tracklist", disallow_paths=disallow_dirs
+        )
     new_style = (music_style if music_style is not None else meta["music_style"]).strip()
     base_guidance = (
         director_guidance if director_guidance is not None else meta["director_guidance"]
@@ -5625,8 +5717,53 @@ def import_local_mix_into_project(
         new_guidance = base_guidance
     if len(new_guidance) > MAX_DIRECTOR_GUIDANCE_CHARS:
         new_guidance = new_guidance[:MAX_DIRECTOR_GUIDANCE_CHARS]
+    will_sync_style = new_style != meta["music_style"] or new_guidance != meta["director_guidance"]
+    if will_sync_style:
+        _require_safe_input_path(
+            project, project.config.inputs.style, label="style", disallow_paths=disallow_dirs
+        )
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    vocals_matched_old_mix = vocals_marker.is_file() or _files_identical(mix_target, vocals_target)
 
-    if new_style != meta["music_style"] or new_guidance != meta["director_guidance"]:
+    _convert_audio_to_wav(audio_path, mix_target, sample_rate=44100)
+    _safe_unlink_file(inputs_dir / ".mix_from_stems")
+    audio_polish.clear_polish_backup(project)
+    _invalidate_analysis_artifacts(project)
+
+    config_dirty = False
+    if (
+        project.config.mode is ProjectMode.STANDARD
+        and project.config.planning.video_style is VideoStyle.LIPSYNC
+        and mix_target.is_file()
+        and (not vocals_target.is_file() or vocals_matched_old_mix)
+    ):
+        if mix_target.resolve() != vocals_target.resolve():
+            _copy_file_atomic(mix_target, vocals_target)
+        atomic_write(vocals_marker, "1\n")
+        if not (project.config.inputs.vocals or "").strip():
+            project.config.inputs.vocals = vocals_rel
+            config_dirty = True
+
+    if meta["demo_mode"] and not project.config.inputs.word_timestamps:
+        wt_path = inputs_dir / "word_timestamps.json"
+        if not wt_path.is_file():
+            atomic_write(wt_path, "[]\n")
+        project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
+        config_dirty = True
+    elif _clear_stale_word_timestamps(project, demo_mode=meta["demo_mode"]):
+        config_dirty = True
+    _clear_auto_transcribe_marker(project)
+
+    if tracklist_entries:
+        tl_path = inputs_dir / "tracklist.json"
+        atomic_write(tl_path, json.dumps({"tracks": tracklist_entries}, indent=2) + "\n")
+        project.config.inputs.tracklist = "inputs/tracklist.json"
+        config_dirty = True
+
+    if config_dirty:
+        _write_project_config(root, project.config)
+
+    if will_sync_style:
         _sync_style_document(
             project,
             demo_mode=meta["demo_mode"],
@@ -5738,6 +5875,11 @@ def _sanitize_stem_upload_name(raw_filename: str) -> str:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Unsupported stem file '{raw_filename}'. Allowed formats: {allowed}.",
         )
+    if len(name.encode("utf-8")) > 180:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Stem filename is too long.",
+        )
     return name
 
 
@@ -5789,15 +5931,44 @@ def upload_stem_pack(
     project = open_project(project_id)
     root = project.root
     inp = project.config.inputs
-    stems_dir_rel = inp.stems_dir.strip() or "inputs/stems"
-    stems_dir = project.path(stems_dir_rel)
-    if stems_dir == project.root or stems_dir.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid inputs.stems_dir configuration.",
-        )
+    inputs_dir = _require_safe_inputs_dir(project)
+    stems_dir_rel = inp.stems_dir or "inputs/stems"
+    stems_dir = _require_safe_project_dir(
+        project, stems_dir_rel, label="stems directory", disallow_paths=(inputs_dir,)
+    )
+    disallow_dirs = (inputs_dir, stems_dir)
+    vocals_rel = _vocals_rel(project.config)
+    vocals_target = _require_safe_input_path(
+        project, vocals_rel, label="vocals", disallow_paths=disallow_dirs
+    )
+    drums_target = _require_safe_input_path(
+        project, "inputs/drums.wav", label="drums", disallow_paths=disallow_dirs
+    )
+    mix_target = _require_safe_input_path(
+        project, inp.mix, label="mix", disallow_paths=disallow_dirs
+    )
+    vocals_from_mix_marker = _require_safe_input_path(
+        project, "inputs/.vocals_from_mix", label="vocals marker", disallow_paths=disallow_dirs
+    )
+    vocals_from_stems_marker = _require_safe_input_path(
+        project,
+        "inputs/.vocals_from_stems",
+        label="vocals stem marker",
+        disallow_paths=disallow_dirs,
+    )
+    drums_from_stems_marker = _require_safe_input_path(
+        project,
+        "inputs/.drums_from_stems",
+        label="drums stem marker",
+        disallow_paths=disallow_dirs,
+    )
+    mix_from_stems_marker = _require_safe_input_path(
+        project,
+        "inputs/.mix_from_stems",
+        label="mix stem marker",
+        disallow_paths=disallow_dirs,
+    )
 
-    inputs_dir = root / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
     run_tag = uuid.uuid4().hex[:8]
     staging_dir = inputs_dir / f".stem_upload_{run_tag}"
@@ -5862,17 +6033,13 @@ def upload_stem_pack(
                 clean_stem_tmp.unlink(missing_ok=True)
 
         new_stems = mvd_stem_pack.discover_stems(extract_dir)
-        vocals_rel = _vocals_rel(project.config)
-        vocals_target = project.path(vocals_rel)
-        drums_target = inputs_dir / "drums.wav"
-        mix_target = project.path(inp.mix)
 
         # Pre-mix routed stems inside staging_dir before committing anything to inputs/stems/.
         pack_vocals = mvd_stem_pack.select_vocal_stems(new_stems)
         vocals_replaceable = (
             not vocals_target.is_file()
-            or (inputs_dir / ".vocals_from_mix").is_file()
-            or (inputs_dir / ".vocals_from_stems").is_file()
+            or vocals_from_mix_marker.is_file()
+            or vocals_from_stems_marker.is_file()
         )
         prepared_vocals: Path | None = None
         if pack_vocals and vocals_replaceable:
@@ -5880,15 +6047,12 @@ def upload_stem_pack(
             mvd_stem_pack.mix_stems_to_wav([s.path for s in pack_vocals], prepared_vocals)
 
         pack_drums = mvd_stem_pack.select_drum_stems(new_stems)
-        drums_replaceable = (
-            not drums_target.is_file() or (inputs_dir / ".drums_from_stems").is_file()
-        )
+        drums_replaceable = not drums_target.is_file() or drums_from_stems_marker.is_file()
         prepared_drums: Path | None = None
         if pack_drums and drums_replaceable:
             prepared_drums = staging_dir / ".routed_drums.wav"
             mvd_stem_pack.mix_stems_to_wav([s.path for s in pack_drums], prepared_drums)
 
-        mix_from_stems_marker = inputs_dir / ".mix_from_stems"
         prepared_mix: Path | None = None
         if not mix_target.is_file() or mix_from_stems_marker.is_file():
             if master_mix_staged is not None:
@@ -5900,6 +6064,15 @@ def upload_stem_pack(
                     prepared_mix = staging_dir / ".routed_mix.wav"
                     mvd_stem_pack.mix_stems_to_wav([s.path for s in mix_stems], prepared_mix)
 
+        # Validate target stem paths inside stems_dir before clearing existing stems.
+        for stem in new_stems:
+            dest_stem = stems_dir / stem.path.name
+            if dest_stem.is_symlink() or (dest_stem.exists() and not dest_stem.is_file()):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid or symlinked stem target path.",
+                )
+
         # Commit: replace stems_dir contents and swap routed audio atomically.
         stems_dir.mkdir(parents=True, exist_ok=True)
         _clear_stems_dir_files(stems_dir, project.root)
@@ -5910,30 +6083,30 @@ def upload_stem_pack(
         if prepared_vocals is not None:
             _atomic_replace(prepared_vocals, vocals_target)
             _clear_vocals_from_mix_marker(project)
-            (inputs_dir / ".vocals_from_stems").write_text("1\n", encoding="utf-8")
+            atomic_write(vocals_from_stems_marker, "1\n")
             if not (inp.vocals or "").strip():
                 project.config.inputs.vocals = vocals_rel
                 config_changed = True
-        elif not pack_vocals and (inputs_dir / ".vocals_from_stems").is_file():
-            vocals_target.unlink(missing_ok=True)
-            (inputs_dir / ".vocals_from_stems").unlink(missing_ok=True)
+        elif not pack_vocals and vocals_from_stems_marker.is_file():
+            _safe_unlink_file(vocals_target)
+            _safe_unlink_file(vocals_from_stems_marker)
 
         if prepared_drums is not None:
             _atomic_replace(prepared_drums, drums_target)
-            (inputs_dir / ".drums_from_stems").write_text("1\n", encoding="utf-8")
+            atomic_write(drums_from_stems_marker, "1\n")
             if inp.drums != "inputs/drums.wav":
                 project.config.inputs.drums = "inputs/drums.wav"
                 config_changed = True
-        elif not pack_drums and (inputs_dir / ".drums_from_stems").is_file():
-            drums_target.unlink(missing_ok=True)
-            (inputs_dir / ".drums_from_stems").unlink(missing_ok=True)
+        elif not pack_drums and drums_from_stems_marker.is_file():
+            _safe_unlink_file(drums_target)
+            _safe_unlink_file(drums_from_stems_marker)
             if inp.drums == "inputs/drums.wav":
                 project.config.inputs.drums = None
                 config_changed = True
 
         if prepared_mix is not None:
             _atomic_replace(prepared_mix, mix_target)
-            mix_from_stems_marker.write_text("1\n", encoding="utf-8")
+            atomic_write(mix_from_stems_marker, "1\n")
             audio_polish.clear_polish_backup(project)
             _invalidate_analysis_artifacts(project)
 
@@ -5959,22 +6132,26 @@ def clear_stem_pack(project_id: str) -> ProjectDetail:
     meta = get_project_row(project_id)
     project = open_project(project_id)
     root = project.root
-    stems_dir_rel = project.config.inputs.stems_dir.strip() or "inputs/stems"
-    stems_dir = project.path(stems_dir_rel)
+    inputs_dir = _require_safe_inputs_dir(project)
+    stems_dir_rel = project.config.inputs.stems_dir or "inputs/stems"
+    stems_dir = _require_safe_project_dir(
+        project, stems_dir_rel, label="stems directory", disallow_paths=(inputs_dir,)
+    )
     _clear_stems_dir_files(stems_dir, project.root)
-    inputs_dir = root / "inputs"
     # Remove only audio that was derived from the stem pack; explicit uploads stay.
     derived = {
-        ".mix_from_stems": project.path(project.config.inputs.mix),
-        ".vocals_from_stems": project.path(_vocals_rel(project.config)),
-        ".drums_from_stems": inputs_dir / "drums.wav",
+        ".mix_from_stems": project.config.inputs.mix,
+        ".vocals_from_stems": _vocals_rel(project.config),
+        ".drums_from_stems": "inputs/drums.wav",
     }
     cleared_audio = False
-    for marker_name, audio_path in derived.items():
-        marker = inputs_dir / marker_name
-        if marker.is_file():
-            audio_path.unlink(missing_ok=True)
-            marker.unlink(missing_ok=True)
+    for marker_name, audio_rel in derived.items():
+        marker = _resolve_project_file_no_symlink(project, f"inputs/{marker_name}")
+        if marker is not None and marker.is_file():
+            audio_path = _resolve_project_file_no_symlink(project, audio_rel)
+            if audio_path is not None and audio_path not in (inputs_dir, stems_dir):
+                _safe_unlink_file(audio_path)
+            _safe_unlink_file(marker)
             if marker_name in (".mix_from_stems", ".vocals_from_stems"):
                 cleared_audio = True
             if marker_name == ".mix_from_stems":
@@ -5985,9 +6162,11 @@ def clear_stem_pack(project_id: str) -> ProjectDetail:
         if _clear_stale_word_timestamps(project, demo_mode=meta["demo_mode"]):
             config_dirty = True
         _clear_auto_transcribe_marker(project)
-    if project.config.inputs.drums and not project.path(project.config.inputs.drums).is_file():
-        project.config.inputs.drums = None
-        config_dirty = True
+    if project.config.inputs.drums:
+        drums_path = _resolve_project_file_no_symlink(project, project.config.inputs.drums)
+        if drums_path is None or not drums_path.is_file():
+            project.config.inputs.drums = None
+            config_dirty = True
     if config_dirty:
         _write_project_config(root, project.config)
     project.storage.push()
@@ -6007,6 +6186,11 @@ def upload_style_references(
         current_request_context(),
     )
     project = open_project(project_id)
+    inputs_dir = _require_safe_inputs_dir(project)
+    _require_safe_input_path(
+        project, project.config.inputs.style, label="style", disallow_paths=(inputs_dir,)
+    )
+    style_refs.require_safe_style_refs_paths(project)
     settings = get_settings()
     style_refs.save_style_references(
         project,
@@ -6035,6 +6219,11 @@ def update_style_reference_description(
 ) -> ProjectDetail:
     meta = get_project_row(project_id)
     project = open_project(project_id)
+    inputs_dir = _require_safe_inputs_dir(project)
+    _require_safe_input_path(
+        project, project.config.inputs.style, label="style", disallow_paths=(inputs_dir,)
+    )
+    style_refs.require_safe_style_refs_paths(project)
     style_refs.update_style_reference_description(project, filename, description)
     _sync_style_document(
         project,
@@ -6056,6 +6245,11 @@ def delete_style_reference(
 ) -> ProjectDetail:
     meta = get_project_row(project_id)
     project = open_project(project_id)
+    inputs_dir = _require_safe_inputs_dir(project)
+    _require_safe_input_path(
+        project, project.config.inputs.style, label="style", disallow_paths=(inputs_dir,)
+    )
+    style_refs.require_safe_style_refs_paths(project)
     style_refs.delete_style_reference(project, filename)
     _sync_style_document(
         project,
@@ -6075,8 +6269,28 @@ def populate_demo_sample_inputs(project_id: str) -> ProjectDetail:
     meta = get_project_row(project_id)
     project = open_project(project_id)
     root = project.root
+    inputs_dir = _require_safe_inputs_dir(project)
+    disallow_dirs = (inputs_dir,)
+    stems_dir = _require_safe_project_dir(
+        project,
+        project.config.inputs.stems_dir or "inputs/stems",
+        label="stems directory",
+        disallow_paths=disallow_dirs,
+    )
+    mix_rel = project.config.inputs.mix
+    if mix_rel and mix_rel != "inputs/mix.wav":
+        _require_safe_input_path(project, mix_rel, label="mix", disallow_paths=disallow_dirs)
+    will_sync_style = bool(
+        style_refs.list_style_references(project) or project.config.inputs.exclusions
+    )
+    style_rel = project.config.inputs.style
 
     if project.config.mode is ProjectMode.MIX:
+        mix_targets = ["inputs/mix.wav", "inputs/tracklist.json", "inputs/style.md"]
+        if style_rel != "inputs/style.md" and (will_sync_style or style_rel):
+            mix_targets.append(style_rel)
+        for rel in mix_targets:
+            _require_safe_input_path(project, rel, label="input", disallow_paths=disallow_dirs)
         style_val = (
             meta["music_style"]
             or "Continuous progressive electronic & melodic house DJ mix, 120-126 BPM"
@@ -6086,22 +6300,46 @@ def populate_demo_sample_inputs(project_id: str) -> ProjectDetail:
             or "Uninhabited architectural & atmospheric visual environments with high chapter "
             "contrast and hypnotic loop motion."
         )
-        synthesize_demo_mix_inputs(root, meta["title"], style_val, guidance_val)
+        try:
+            synthesize_demo_mix_inputs(root, meta["title"], style_val, guidance_val)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
         for sfx in SUPPORTED_TRACKLIST_SUFFIXES:
             if sfx != ".json":
-                (root / "inputs" / f"tracklist{sfx}").unlink(missing_ok=True)
+                _safe_unlink_file(root / "inputs" / f"tracklist{sfx}")
         project.config.inputs.tracklist = "inputs/tracklist.json"
         project.config.video.max_clip_seconds = max(
             project.config.video.max_clip_seconds, project.config.mix.clip_seconds
         )
     else:
+        std_targets = [
+            "inputs/mix.wav",
+            "inputs/vocals.wav",
+            "inputs/drums.wav",
+            "inputs/word_timestamps.json",
+            "inputs/lyrics.txt",
+            "inputs/style.md",
+        ]
+        if style_rel != "inputs/style.md" and (will_sync_style or style_rel):
+            std_targets.append(style_rel)
+        for rel in std_targets:
+            _require_safe_input_path(project, rel, label="input", disallow_paths=disallow_dirs)
         style_val = meta["music_style"] or "Cinematic synthwave, moody electronic pop, 120 BPM"
         guidance_val = (
             meta["director_guidance"]
             or "Anamorphic 35mm film look, rain-slicked cyberpunk rooftop and neon transit car, "
             "cyan and amber contrast, dramatic rim lighting."
         )
-        synthesize_demo_inputs(root, meta["title"], style_val, guidance_val)
+        try:
+            synthesize_demo_inputs(root, meta["title"], style_val, guidance_val)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
         _clear_vocals_from_mix_marker(project)
         project.config.inputs.drums = "inputs/drums.wav"
         project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
@@ -6116,18 +6354,16 @@ def populate_demo_sample_inputs(project_id: str) -> ProjectDetail:
             use_llm=False,
             project_id=project_id,
         )
-    inputs_dir = root / "inputs"
     for marker_name in (
         ".vocals_from_mix",
         ".mix_from_stems",
         ".vocals_from_stems",
         ".drums_from_stems",
     ):
-        (inputs_dir / marker_name).unlink(missing_ok=True)
+        _safe_unlink_file(inputs_dir / marker_name)
     audio_polish.clear_polish_backup(project)
     _invalidate_analysis_artifacts(project)
-    stems_dir_rel = project.config.inputs.stems_dir.strip() or "inputs/stems"
-    _clear_stems_dir_files(project.path(stems_dir_rel), project.root)
+    _clear_stems_dir_files(stems_dir, project.root)
     if project.config.mode is ProjectMode.STANDARD:
         project.config.inputs.drums = "inputs/drums.wav"
         project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
@@ -6194,11 +6430,11 @@ def _plan_prepare_input_preservation(
     force_overwrite_existing_inputs: bool = False,
 ) -> _PrepareInputPreservation:
     """Compute overwrite/restore flags so ``mvd prepare`` preserves user-authored style & lyrics."""
-    style_rel = (scoped.config.inputs.style or "").strip() or None
-    style_path = scoped.path(style_rel) if style_rel else None
+    style_rel = scoped.config.inputs.style or None
+    style_path = _resolve_project_file_no_symlink(scoped, style_rel) if style_rel else None
     existing_style = _read_optional_text(style_path) if style_path else None
     lyrics_rel = _lyrics_rel(scoped.config)
-    lyrics_path = scoped.path(lyrics_rel)
+    lyrics_path = _resolve_project_file_no_symlink(scoped, lyrics_rel)
     existing_lyrics = _read_optional_text(lyrics_path) or ""
     has_custom_style = bool(
         (meta.get("music_style") or "").strip()
@@ -6206,11 +6442,14 @@ def _plan_prepare_input_preservation(
         or scoped.config.inputs.exclusions
     )
     needs_lyrics = not existing_lyrics.strip() or _is_placeholder_lyrics(existing_lyrics)
-    mix_rel = (scoped.config.inputs.mix or "").strip()
-    mix_missing = bool(mix_rel) and not scoped.path(mix_rel).is_file()
-    vocals_rel = (scoped.config.inputs.vocals or "").strip()
-    vocals_missing = bool(vocals_rel) and not scoped.path(vocals_rel).is_file()
-    vocals_from_mix = (scoped.root / "inputs" / ".vocals_from_mix").is_file()
+    mix_rel = scoped.config.inputs.mix or ""
+    mix_path = _resolve_project_file_no_symlink(scoped, mix_rel) if mix_rel else None
+    mix_missing = bool(mix_rel) and (mix_path is None or not mix_path.is_file())
+    vocals_rel = scoped.config.inputs.vocals or ""
+    vocals_path = _resolve_project_file_no_symlink(scoped, vocals_rel) if vocals_rel else None
+    vocals_missing = bool(vocals_rel) and (vocals_path is None or not vocals_path.is_file())
+    vocals_from_mix_path = _resolve_project_file_no_symlink(scoped, "inputs/.vocals_from_mix")
+    vocals_from_mix = vocals_from_mix_path is not None and vocals_from_mix_path.is_file()
 
     preserve_style = not overwrite and has_custom_style and existing_style is not None
     preserve_lyrics = not overwrite and not needs_lyrics and bool(existing_lyrics.strip())
@@ -6225,7 +6464,8 @@ def _plan_prepare_input_preservation(
         existing_style is not None and (needs_lyrics or mix_missing or vocals_missing)
     )
     if force_overwrite_existing_inputs and (
-        (style_path is not None and style_path.is_file()) or lyrics_path.is_file()
+        (style_path is not None and style_path.is_file())
+        or (lyrics_path is not None and lyrics_path.is_file())
     ):
         effective_overwrite = True
 
@@ -6243,16 +6483,22 @@ def _plan_prepare_input_preservation(
 
 def _restore_preserved_prepare_inputs(scoped: Project, plan: _PrepareInputPreservation) -> None:
     """Restore pre-existing custom ``lyrics.txt`` and ``style.md`` after ``mvd prepare``."""
-    if plan.preserve_lyrics:
+    if (
+        plan.preserve_lyrics
+        and _resolve_project_file_no_symlink(scoped, plan.lyrics_rel) is not None
+    ):
         restored_lyrics = scoped.write_text(plan.lyrics_rel, plan.existing_lyrics)
         lyrics_marker = restored_lyrics.parent / f".{restored_lyrics.name}.inferred.json"
-        with suppress(OSError):
-            lyrics_marker.unlink(missing_ok=True)
-    if plan.preserve_style and plan.style_rel and plan.existing_style is not None:
+        _safe_unlink_file(lyrics_marker)
+    if (
+        plan.preserve_style
+        and plan.style_rel
+        and plan.existing_style is not None
+        and _resolve_project_file_no_symlink(scoped, plan.style_rel) is not None
+    ):
         restored_style = scoped.write_text(plan.style_rel, plan.existing_style)
         inferred_marker = restored_style.parent / f".{restored_style.name}.inferred.json"
-        with suppress(OSError):
-            inferred_marker.unlink(missing_ok=True)
+        _safe_unlink_file(inferred_marker)
 
 
 @serialized
@@ -6283,7 +6529,8 @@ def prepare_project_audio(
                 "song projects. Mix mode analyzes the full mix directly without vocal stems."
             ),
         )
-    inputs_dir = project.root / "inputs"
+    inputs_dir = _require_safe_inputs_dir(project)
+    _require_safe_prepare_inputs(project, disallow_paths=(inputs_dir,))
     inputs_dir.mkdir(parents=True, exist_ok=True)
     tmp_audio = inputs_dir / f".prepare_{uuid.uuid4().hex[:8]}{ext_suffix}"
     clean_mix_tmp = inputs_dir / f".prepare_clean_{uuid.uuid4().hex[:8]}.wav"
@@ -6307,30 +6554,45 @@ def prepare_project_audio(
         demo_vocals_rel: str | None = None
         demo_lyrics_rel: str | None = None
         with scoped_project(project, op) as scoped:
+            scoped_inputs_dir = _require_safe_inputs_dir(scoped)
+            _require_safe_prepare_inputs(scoped, disallow_paths=(scoped_inputs_dir,))
             if meta["demo_mode"]:
-                mix_dest = scoped.path(scoped.config.inputs.mix)
+                mix_dest = _require_safe_input_path(
+                    scoped,
+                    scoped.config.inputs.mix,
+                    label="mix",
+                    disallow_paths=(scoped_inputs_dir,),
+                )
                 vocals_rel = _vocals_rel(scoped.config)
-                lyrics_rel = _lyrics_rel(scoped.config)
-                vocals_dest = scoped.path(vocals_rel)
+                lyrics_rel, lyrics_path = _require_safe_lyrics_path(
+                    scoped, disallow_paths=(scoped_inputs_dir,)
+                )
+                vocals_dest = _require_safe_input_path(
+                    scoped, vocals_rel, label="vocals", disallow_paths=(scoped_inputs_dir,)
+                )
                 _convert_audio_to_wav(tmp_audio, mix_dest)
                 if overwrite or not vocals_dest.is_file():
                     if mix_dest.resolve() != vocals_dest.resolve():
-                        shutil.copyfile(mix_dest, vocals_dest)
-                    (inputs_dir / ".vocals_from_mix").write_text("1\n", encoding="utf-8")
+                        _copy_file_atomic(mix_dest, vocals_dest)
+                    atomic_write(scoped_inputs_dir / ".vocals_from_mix", "1\n")
                 if scoped.config.inputs.word_timestamps:
-                    wt_path = scoped.path(scoped.config.inputs.word_timestamps)
-                    wt_path.write_text("[]\n", encoding="utf-8")
-                lyrics_path = scoped.path(lyrics_rel)
+                    wt_path = _require_safe_input_path(
+                        scoped,
+                        scoped.config.inputs.word_timestamps,
+                        label="word timestamps",
+                        disallow_paths=(scoped_inputs_dir,),
+                    )
+                    atomic_write(wt_path, "[]\n")
                 existing_lyrics = _read_optional_text(lyrics_path) or ""
                 if (
                     overwrite
                     or not existing_lyrics.strip()
                     or _is_placeholder_lyrics(existing_lyrics)
                 ):
-                    lyrics_path.write_text(
+                    scoped.write_text(
+                        lyrics_rel,
                         "[Intro]\n[Verse 1]\nNeon reflections across the midnight rain\n"
                         "[Chorus]\nHolding the frequency until the morning light\n",
-                        encoding="utf-8",
                     )
                 if not (scoped.config.inputs.vocals or "").strip():
                     demo_vocals_rel = vocals_rel
@@ -6409,19 +6671,20 @@ def upload_tracklist(
         )
 
     project = open_project(project_id)
-    inputs_dir = project.root / "inputs"
+    inputs_dir = _require_safe_inputs_dir(project)
+    target_path = _require_safe_input_path(
+        project, f"inputs/tracklist{ext_suffix}", label="tracklist", disallow_paths=(inputs_dir,)
+    )
     inputs_dir.mkdir(parents=True, exist_ok=True)
     tmp_path = inputs_dir / f".tracklist_{uuid.uuid4().hex[:8]}{ext_suffix}"
-    target_path = inputs_dir / f"tracklist{ext_suffix}"
 
     try:
         _save_upload_stream(tracklist_file, tmp_path, max_bytes=MAX_TRACKLIST_BYTES)
         # Validate parseability before replacing any existing tracklist.
         mvd_tracklist.load_tracklist(tmp_path)
         for existing in inputs_dir.glob("tracklist.*"):
-            if existing.is_file() and existing != target_path:
-                with suppress(OSError):
-                    existing.unlink()
+            if existing != target_path:
+                _safe_unlink_file(existing)
         _atomic_replace(tmp_path, target_path)
     except MVDError as exc:
         with suppress(OSError):
@@ -6451,12 +6714,10 @@ def clear_tracklist(project_id: str) -> ProjectDetail:
     """Remove any uploaded tracklist file and clear ``inputs.tracklist``."""
     _ = get_project_row(project_id)
     project = open_project(project_id)
-    inputs_dir = project.root / "inputs"
+    inputs_dir = _require_safe_inputs_dir(project)
     if inputs_dir.is_dir():
         for existing in inputs_dir.glob("tracklist.*"):
-            if existing.is_file():
-                with suppress(OSError):
-                    existing.unlink()
+            _safe_unlink_file(existing)
     cfg = project.config
     cfg.inputs.tracklist = None
     _write_project_config(project.root, cfg)
@@ -6515,7 +6776,22 @@ def prepare_project_from_audio(
             ),
         )
 
-    mix_path = project.path(project.config.inputs.mix)
+    inputs_dir = _require_safe_inputs_dir(project)
+    _require_safe_prepare_inputs(project, disallow_paths=(inputs_dir,))
+    if separate_drums and not project.config.inputs.drums:
+        _require_safe_input_path(
+            project, "inputs/drums.wav", label="drums", disallow_paths=(inputs_dir,)
+        )
+    if meta["demo_mode"] and not project.config.inputs.word_timestamps:
+        _require_safe_input_path(
+            project,
+            "inputs/word_timestamps.json",
+            label="word timestamps",
+            disallow_paths=(inputs_dir,),
+        )
+    mix_path = _require_safe_input_path(
+        project, project.config.inputs.mix, label="mix", disallow_paths=(inputs_dir,)
+    )
     if not mix_path.is_file():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -6546,6 +6822,8 @@ def prepare_project_from_audio(
     new_music_style: str = meta["music_style"]
     new_guidance: str = meta["director_guidance"]
     with scoped_project(project, op) as scoped:
+        scoped_inputs_dir = _require_safe_inputs_dir(scoped)
+        _require_safe_prepare_inputs(scoped, disallow_paths=(scoped_inputs_dir,))
         prep_plan = _plan_prepare_input_preservation(
             scoped,
             meta,
@@ -6699,8 +6977,10 @@ def prepare_project_from_audio(
                         if prep_plan.preserve_lyrics
                         else (_read_optional_text(res.lyrics_path) or "")
                     )
-                    vocals_rel = (scoped.config.inputs.vocals or "").strip()
-                    vocals_path = scoped.path(vocals_rel) if vocals_rel else None
+                    vocals_rel = scoped.config.inputs.vocals or ""
+                    vocals_path = (
+                        _resolve_project_file_no_symlink(scoped, vocals_rel) if vocals_rel else None
+                    )
                     vocal_register_hint = _measure_vocal_register_hint(vocals_path)
                     if prep_plan.preserve_lyrics:
                         audio_intel = analyze_audio_with_llm(
@@ -6729,6 +7009,15 @@ def prepare_project_from_audio(
                         atomic_write(res.lyrics_path, audio_intel.lyrics.strip() + "\n")
         finally:
             _restore_preserved_prepare_inputs(scoped, prep_plan)
+            if not prep_plan.preserve_lyrics:
+                prep_lyrics_rel = _lyrics_rel(scoped.config)
+                prep_lyrics_file = _resolve_project_file_no_symlink(scoped, prep_lyrics_rel)
+                if prep_lyrics_file is not None:
+                    _invalidate_analysis_if_lyrics_stale(
+                        scoped,
+                        _read_optional_text(prep_lyrics_file) or "",
+                        skip_if_untouched_empty=True,
+                    )
 
         _clear_vocals_from_mix_marker(scoped)
         if (
@@ -6791,6 +7080,18 @@ def tune_project(
     """Profile track characteristics and preview or apply tuning via mvdirector.api.tune."""
     meta = get_project_row(project_id)
     project = open_project(project_id)
+
+    inputs_dir = _require_safe_inputs_dir(project)
+    disallow_dirs = (inputs_dir,)
+    _require_safe_input_path(
+        project, project.config.inputs.style, label="style", disallow_paths=disallow_dirs
+    )
+    _require_safe_lyrics_path(project, disallow_paths=disallow_dirs)
+    if _is_unsafe_local_state_file(project, "analysis.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project analysis path must be a regular file inside the project workspace.",
+        )
 
     has_custom_style = bool(
         meta["music_style"].strip()
@@ -7020,12 +7321,24 @@ def update_project_mode(
         cfg.qc.lipsync_backend = lipsync_backend  # type: ignore[assignment]
 
     if demo_mode:
-        cfg.comfy.workflows = ensure_demo_workflows(root)
+        try:
+            cfg.comfy.workflows = ensure_demo_workflows(root)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
         cfg.llm.enabled = False
         cfg.comfy.poll_interval = 0.0
         cfg.qc.on_missing_dependency = "skip"
     else:
-        _seed_studio_workflows(root)
+        try:
+            _seed_studio_workflows(root)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
         if cfg.comfy.workflows == DEMO_WORKFLOWS_MAP or any(
             v.startswith("demo_") for v in cfg.comfy.workflows.values()
         ):
@@ -7042,8 +7355,8 @@ def update_project_mode(
         _apply_lipsync_gating(cfg)
         cfg.qc.on_missing_dependency = "fail"
         if cfg.inputs.word_timestamps == "inputs/word_timestamps.json":
-            wt_file = root / "inputs" / "word_timestamps.json"
-            wt_text = _read_optional_text(wt_file)
+            wt_file = _resolve_project_file_no_symlink(project, "inputs/word_timestamps.json")
+            wt_text = _read_optional_text(wt_file) if wt_file is not None else None
             if wt_text is None or wt_text.strip() == "[]":
                 cfg.inputs.word_timestamps = None
         prev_llm_provider = cfg.llm.provider
@@ -7437,6 +7750,11 @@ def run_brief_draft(
     ctx = current_request_context()
     meta = get_project_row(project_id)
     project = open_project(project_id)
+    inputs_dir = _require_safe_inputs_dir(project)
+    _require_safe_lyrics_path(project, disallow_paths=(inputs_dir,))
+    _require_safe_input_path(
+        project, project.config.inputs.style, label="style", disallow_paths=(inputs_dir,)
+    )
     if exclusions is not None:
         cleaned_exclusions = normalize_exclusions(list(exclusions))
         if cleaned_exclusions != project.config.inputs.exclusions:
@@ -7455,6 +7773,11 @@ def run_brief_draft(
     new_guidance: str = meta["director_guidance"]
     final_exclusions: list[str] = list(project.config.inputs.exclusions)
     with scoped_project(project, op) as scoped:
+        scoped_inputs_dir = _require_safe_inputs_dir(scoped)
+        lyrics_rel, _ = _require_safe_lyrics_path(scoped, disallow_paths=(scoped_inputs_dir,))
+        _require_safe_input_path(
+            scoped, scoped.config.inputs.style, label="style", disallow_paths=(scoped_inputs_dir,)
+        )
         if scoped.config.llm.enabled and not meta["demo_mode"]:
             _release_local_comfy_for_llm(scoped)
             brief_kwargs = resolve_stage_kwargs(
@@ -7471,6 +7794,7 @@ def run_brief_draft(
                 target=mvd_api.brief,
             )
             res = mvd_api.brief(scoped, **brief_kwargs)
+            _invalidate_analysis_if_lyrics_stale(scoped, _read_optional_text(res.lyrics_path) or "")
             style_text = res.style_path.read_text(encoding="utf-8")
             _, parsed_guidance = _parse_inferred_style(style_text)
             parsed_exclusions = mvd_prompts.parse_exclusions_from_style(style_text)
@@ -7509,8 +7833,8 @@ def run_brief_draft(
                 "[Outro]\n"
             )
             guidance = f"Visual Concept: {idea.strip()}. Aesthetic & Vibe: {vibe_text}."
-            lyrics_rel = _lyrics_rel(scoped.config)
             scoped.write_text(lyrics_rel, lyrics)
+            _invalidate_analysis_if_lyrics_stale(scoped, lyrics)
             if not (scoped.config.inputs.lyrics or "").strip():
                 pending_lyrics_rel = lyrics_rel
             _sync_style_document(
@@ -7602,6 +7926,351 @@ def _invalidate_analysis_artifacts(project: Project) -> None:
         if callable(save_analysis):
             with suppress(AttributeError, TypeError, ValueError):
                 save_analysis(None)
+
+
+def _resolve_project_file_no_symlink(project: Project, raw_rel: str) -> Path | None:
+    """Resolve ``raw_rel`` inside ``project.root`` rejecting symlinks, dirs, and special files."""
+    if not raw_rel or raw_rel != raw_rel.strip():
+        return None
+    cleaned = raw_rel
+    if "\x00" in cleaned or cleaned.startswith(("/", "~")):
+        return None
+    rel_path = Path(cleaned)
+    if rel_path.is_absolute() or not rel_path.parts or ".." in rel_path.parts:
+        return None
+    try:
+        cur = project.root
+        parts = rel_path.parts
+        for part in parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+                return None
+        leaf = cur / parts[-1]
+        if leaf.is_symlink():
+            return None
+        path_fn = getattr(project, "path", None)
+        if callable(path_fn):
+            resolved = path_fn(cleaned)
+        else:
+            resolved = leaf.resolve()
+            if not resolved.is_relative_to(project.root.resolve()):
+                return None
+        if resolved == project.root or resolved == project.root.resolve():
+            return None
+        if resolved.exists() and not resolved.is_file():
+            return None
+        return resolved
+    except (MVDError, OSError):
+        return None
+
+
+def _require_safe_inputs_dir(project: Project) -> Path:
+    """Validate ``project.root / 'inputs'`` is neither a symlink nor a non-directory file."""
+    inputs_dir = project.root / "inputs"
+    if inputs_dir.is_symlink() or (inputs_dir.exists() and not inputs_dir.is_dir()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or symlinked project inputs directory.",
+        )
+    return inputs_dir
+
+
+def _require_safe_input_path(
+    project: Project,
+    raw_rel: str,
+    *,
+    label: str = "input",
+    disallow_paths: Sequence[Path] = (),
+) -> Path:
+    """Resolve ``raw_rel`` inside ``project.root`` rejecting symlinks/dirs/special files."""
+    resolved = _resolve_project_file_no_symlink(project, raw_rel)
+    if resolved is None or any(resolved == bad for bad in disallow_paths):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid or symlinked {label} file path.",
+        )
+    return resolved
+
+
+def _require_safe_lyrics_path(
+    project: Project,
+    *,
+    disallow_paths: Sequence[Path] = (),
+) -> tuple[str, Path]:
+    """Resolve ``_lyrics_rel(project.config)`` rejecting symlinks/directories with HTTP 400."""
+    lyrics_rel = _lyrics_rel(project.config)
+    lyrics_path = _require_safe_input_path(
+        project, lyrics_rel, label="lyrics", disallow_paths=disallow_paths
+    )
+    return lyrics_rel, lyrics_path
+
+
+def _resolve_project_dir_no_symlink(
+    project: Project,
+    raw_rel: str,
+    *,
+    disallow_paths: Sequence[Path] = (),
+) -> Path | None:
+    """Resolve a project-relative directory rejecting symlinks, non-dirs, and escapes."""
+    if not raw_rel or raw_rel != raw_rel.strip():
+        return None
+    if "\x00" in raw_rel or raw_rel.startswith(("/", "~")):
+        return None
+    rel_path = Path(raw_rel)
+    if rel_path.is_absolute() or not rel_path.parts or ".." in rel_path.parts:
+        return None
+    try:
+        cur = project.root
+        for part in rel_path.parts:
+            cur = cur / part
+            if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+                return None
+        resolved = project.path(raw_rel)
+    except (MVDError, OSError):
+        return None
+    if (
+        resolved == project.root
+        or resolved == project.root.resolve()
+        or any(resolved == bad for bad in disallow_paths)
+    ):
+        return None
+    return resolved
+
+
+def _require_safe_project_dir(
+    project: Project,
+    raw_rel: str,
+    *,
+    label: str = "directory",
+    disallow_paths: Sequence[Path] = (),
+) -> Path:
+    """Resolve a project-relative directory rejecting symlinks/non-dirs with HTTP 400."""
+    resolved = _resolve_project_dir_no_symlink(project, raw_rel, disallow_paths=disallow_paths)
+    if resolved is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid or symlinked {label} path.",
+        )
+    return resolved
+
+
+def _inferred_marker_rel(raw_rel: str) -> str:
+    """Return project-relative path of the ``mvd prepare`` inferred sidecar for ``raw_rel``."""
+    rel_path = Path(raw_rel)
+    return (rel_path.parent / f".{rel_path.name}.inferred.json").as_posix()
+
+
+def _require_safe_prepare_inputs(
+    project: Project,
+    *,
+    disallow_paths: Sequence[Path] = (),
+) -> None:
+    """Validate all input files read or written by prepare flows before touching disk."""
+    lyrics_rel, _ = _require_safe_lyrics_path(project, disallow_paths=disallow_paths)
+    _require_safe_input_path(
+        project,
+        _inferred_marker_rel(lyrics_rel),
+        label="inferred lyrics marker",
+        disallow_paths=disallow_paths,
+    )
+    style_rel = project.config.inputs.style
+    _require_safe_input_path(project, style_rel, label="style", disallow_paths=disallow_paths)
+    _require_safe_input_path(
+        project,
+        _inferred_marker_rel(style_rel),
+        label="inferred style marker",
+        disallow_paths=disallow_paths,
+    )
+    _require_safe_input_path(
+        project, project.config.inputs.mix, label="mix", disallow_paths=disallow_paths
+    )
+    _require_safe_input_path(
+        project, _vocals_rel(project.config), label="vocals", disallow_paths=disallow_paths
+    )
+    _require_safe_input_path(
+        project, "inputs/.vocals_from_mix", label="vocals marker", disallow_paths=disallow_paths
+    )
+    _require_safe_project_dir(
+        project,
+        project.config.inputs.stems_dir or "inputs/stems",
+        label="stems directory",
+        disallow_paths=disallow_paths,
+    )
+    if project.config.inputs.drums:
+        _require_safe_input_path(
+            project, project.config.inputs.drums, label="drums", disallow_paths=disallow_paths
+        )
+    if project.config.inputs.word_timestamps:
+        _require_safe_input_path(
+            project,
+            project.config.inputs.word_timestamps,
+            label="word timestamps",
+            disallow_paths=disallow_paths,
+        )
+
+
+def _require_safe_analysis_inputs(
+    project: Project,
+    *,
+    demo_mode: bool,
+    effective_mode: ProjectMode | None = None,
+) -> None:
+    """Validate all inputs read or written by analyze/plan flows before touching disk or DB."""
+    inputs_dir = _require_safe_inputs_dir(project)
+    disallow_dirs = (inputs_dir,)
+    mode = effective_mode or project.config.mode
+    _require_safe_input_path(
+        project, project.config.inputs.mix, label="mix", disallow_paths=disallow_dirs
+    )
+    _require_safe_input_path(
+        project, project.config.inputs.style, label="style", disallow_paths=disallow_dirs
+    )
+    _require_safe_project_dir(
+        project,
+        project.config.inputs.stems_dir or "inputs/stems",
+        label="stems directory",
+        disallow_paths=disallow_dirs,
+    )
+    if mode is ProjectMode.MIX:
+        if project.config.inputs.tracklist:
+            _require_safe_input_path(
+                project,
+                project.config.inputs.tracklist,
+                label="tracklist",
+                disallow_paths=disallow_dirs,
+            )
+    else:
+        _require_safe_lyrics_path(project, disallow_paths=disallow_dirs)
+        if project.config.inputs.vocals:
+            _require_safe_input_path(
+                project,
+                project.config.inputs.vocals,
+                label="vocals",
+                disallow_paths=disallow_dirs,
+            )
+        if project.config.inputs.drums:
+            _require_safe_input_path(
+                project,
+                project.config.inputs.drums,
+                label="drums",
+                disallow_paths=disallow_dirs,
+            )
+        if project.config.inputs.word_timestamps:
+            _require_safe_input_path(
+                project,
+                project.config.inputs.word_timestamps,
+                label="word timestamps",
+                disallow_paths=disallow_dirs,
+            )
+        if demo_mode:
+            _require_safe_input_path(
+                project,
+                "inputs/word_timestamps.json",
+                label="word timestamps",
+                disallow_paths=disallow_dirs,
+            )
+    if _is_unsafe_local_state_file(project, "analysis.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project analysis path must be a regular file inside the project workspace.",
+        )
+
+
+def _lyric_line_signature(lines: Sequence[Any]) -> list[tuple[str | None, str]]:
+    """Canonical ``(normalized_section, collapsed_text)`` signature for staleness checks."""
+    sig: list[tuple[str | None, str]] = []
+    for ln in lines:
+        raw_sec = getattr(ln, "section", None)
+        norm_sec = (
+            " ".join(raw_sec.split()).casefold()
+            if isinstance(raw_sec, str) and raw_sec.strip()
+            else None
+        )
+        norm_text = " ".join(str(getattr(ln, "text", "") or "").split())
+        sig.append((norm_sec, norm_text))
+    return sig
+
+
+def _is_unsafe_local_state_file(project: Project, filename: str) -> bool:
+    """Return True when a local state file (analysis/manifest) is a symlink or non-regular file."""
+    if not isinstance(project.state, LocalStateStore):
+        return False
+    target = project.root / filename
+    try:
+        return target.is_symlink() or (target.exists() and not target.is_file())
+    except OSError:
+        return True
+
+
+def _has_safe_manifest(project: Project) -> bool:
+    """True when ``manifest.json`` is present and not a local symlink or directory."""
+    if _is_unsafe_local_state_file(project, "manifest.json"):
+        return False
+    return project.state.has_manifest()
+
+
+def _load_manifest_safe(project: Project) -> Manifest | None:
+    """Load ``manifest.json`` while refusing local symlinked or directory manifest paths."""
+    if not _has_safe_manifest(project):
+        return None
+    return project.load_manifest()
+
+
+def _load_analysis_safe(project: Project) -> Analysis | None:
+    """Load ``analysis.json`` while refusing local symlinked ``analysis.json`` files."""
+    if _is_unsafe_local_state_file(project, "analysis.json"):
+        return None
+    return project.load_analysis()
+
+
+def _invalidate_analysis_if_lyrics_stale(
+    project: Project,
+    lyrics_text: str,
+    *,
+    existing_analysis: Any | None = None,
+    skip_if_untouched_empty: bool = False,
+) -> bool:
+    """Invalidate cached ``analysis.json`` when ``lyrics_text`` diverges from analyzed lyric lines.
+
+    Preserves cached analysis when both existing analysis and current lyrics have no sung lines
+    (e.g., instrumental/visual/mix projects) or when the parsed line signature is unchanged.
+    """
+    analysis_obj = existing_analysis
+    if analysis_obj is None:
+        try:
+            analysis_obj = _load_analysis_safe(project)
+        except Exception:  # noqa: BLE001 - corrupt analysis handled on next analyze
+            return False
+    if analysis_obj is None:
+        return False
+
+    if skip_if_untouched_empty and lyrics_text == "":
+        return False
+
+    cleaned = "" if _is_placeholder_lyrics(lyrics_text) else lyrics_text
+    existing_sig = _lyric_line_signature(getattr(analysis_obj, "lyric_lines", []) or [])
+    if not cleaned.strip():
+        current_sig: list[tuple[str | None, str]] | None = []
+    else:
+        parse_fn = getattr(mvd_audio_lyrics, "parse_lyrics", None)
+        if not callable(parse_fn):
+            return False
+        try:
+            parsed_lines = list(parse_fn(cleaned))
+        except Exception as exc:  # noqa: BLE001 - fail closed on parser error
+            logger.warning(
+                "Could not parse lyrics while checking analysis staleness for project %s (%s)",
+                _sanitize_log_value(project.root.name),
+                _sanitize_log_value(exc),
+            )
+            current_sig = None
+        else:
+            current_sig = _lyric_line_signature(parsed_lines)
+
+    if current_sig is None or current_sig != existing_sig:
+        _invalidate_analysis_artifacts(project)
+        return True
+    return False
 
 
 #: Text inputs are hashed by content (style.md is rewritten, unchanged, on every plan);
@@ -7768,24 +8437,22 @@ def _analysis_fingerprint(
         cfg.inputs.tracklist,
     ):
         if rel:
-            with suppress(MVDError, OSError, ValueError):
-                _collect_if_contained(project.path(rel))
-    if cfg.inputs.stems_dir.strip():
-        with suppress(MVDError, OSError, ValueError):
-            stems = project.path(cfg.inputs.stems_dir)
-            if (
-                not stems.is_symlink()
-                and stems.is_dir()
-                and stems != project.root
-                and stems.resolve().is_relative_to(resolved_root)
-            ):
-                for p in stems.rglob("*"):
-                    _collect_if_contained(p)
+            resolved_input = _resolve_project_file_no_symlink(project, rel)
+            if resolved_input is not None:
+                _collect_if_contained(resolved_input)
+    if cfg.inputs.stems_dir:
+        stems = _resolve_project_dir_no_symlink(
+            project, cfg.inputs.stems_dir, disallow_paths=(project.root / "inputs",)
+        )
+        if stems is not None and stems.is_dir():
+            for p in stems.rglob("*"):
+                _collect_if_contained(p)
     style_path: Path | None = None
     if cfg.inputs.style:
-        with suppress(MVDError, OSError, ValueError):
-            style_path = project.path(cfg.inputs.style).resolve()
-    default_style_path = (resolved_root / "inputs" / "style.md").resolve()
+        resolved_style = _resolve_project_file_no_symlink(project, cfg.inputs.style)
+        if resolved_style is not None:
+            style_path = resolved_style.resolve()
+    default_style_path = resolved_root / "inputs" / "style.md"
     files: dict[str, Any] = {}
     for path in sorted(paths):
         if path.is_symlink() or not path.is_relative_to(resolved_root):
@@ -7853,7 +8520,7 @@ def _reusable_analysis(project: Project, *, ignore_style: bool = False) -> bool:
     if not marker.is_file() or marker.is_symlink():
         return False
     try:
-        if project.load_analysis() is None:
+        if _load_analysis_safe(project) is None:
             return False
         doc = json.loads(marker.read_text(encoding="utf-8"))
         if not isinstance(doc, Mapping):
@@ -7954,14 +8621,14 @@ def _plan_fingerprint(
     resolved_root = project.root.resolve()
 
     def _file_content_digest(rel: str | None) -> Any:
-        if not rel or not rel.strip():
+        if not rel:
             return None
         try:
-            candidate = project.path(rel)
-            if candidate.is_symlink():
+            candidate = _resolve_project_file_no_symlink(project, rel)
+            if candidate is None or not candidate.is_file():
                 return None
             resolved = candidate.resolve()
-            if not resolved.is_relative_to(resolved_root) or not resolved.is_file():
+            if not resolved.is_relative_to(resolved_root):
                 return None
             st = resolved.stat()
             if st.st_size <= _ANALYSIS_HASH_MAX_BYTES:
@@ -8044,13 +8711,13 @@ def _reusable_plan(
     style_ref_notes: str = "",
 ) -> bool:
     """True when ``manifest.json`` was produced from the current planning inputs and config."""
-    if not project.state.has_manifest():
+    if not _has_safe_manifest(project):
         return False
     marker = project.root / _PLAN_FINGERPRINT_FILE
     if not marker.is_file() or marker.is_symlink():
         return False
     try:
-        if project.load_manifest() is None:
+        if _load_manifest_safe(project) is None:
             return False
         raw_marker = json.loads(marker.read_text(encoding="utf-8"))
         if not isinstance(raw_marker, dict):
@@ -8141,9 +8808,13 @@ def _stem_lyric_sync_milestone_payload(
     project: Project,
     analysis: Analysis | None,
 ) -> dict[str, Any]:
-    vocals_path = project.path(_vocals_rel(project.config))
-    marker = project.root / "inputs" / ".vocals_from_mix"
-    has_isolated_vocals = vocals_path.is_file() and not marker.is_file()
+    vocals_path = _resolve_project_file_no_symlink(project, _vocals_rel(project.config))
+    marker = _resolve_project_file_no_symlink(project, "inputs/.vocals_from_mix")
+    has_isolated_vocals = (
+        vocals_path is not None
+        and vocals_path.is_file()
+        and not (marker is not None and marker.is_file())
+    )
     has_vocals = bool(has_isolated_vocals or (analysis is not None and analysis.vocal_windows))
     word_count = 0
     if analysis is not None:
@@ -8380,9 +9051,21 @@ def _analyze_and_plan_prompts_locked(
             detail="Draft a story treatment first before directing shots.",
         )
 
-    if project.state.has_manifest():
+    _require_safe_analysis_inputs(
+        project,
+        demo_mode=bool(meta["demo_mode"]),
+        effective_mode=effective_mode,
+    )
+    if _is_unsafe_local_state_file(project, "manifest.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project manifest path must be a regular file inside the project workspace.",
+        )
+    backup_path = _require_safe_input_path(project, "manifest.backup.json", label="manifest backup")
+
+    if _has_safe_manifest(project):
         try:
-            existing = project.load_manifest()
+            existing = _load_manifest_safe(project)
         except MVDError:
             existing = None
         has_attempts = bool(
@@ -8402,8 +9085,8 @@ def _analyze_and_plan_prompts_locked(
                     "Pass force=true to re-plan and overwrite."
                 ),
             )
-        if project.manifest_path.is_file():
-            shutil.copyfile(project.manifest_path, root / "manifest.backup.json")
+        if not project.manifest_path.is_symlink() and project.manifest_path.is_file():
+            _copy_file_atomic(project.manifest_path, backup_path)
 
     config_changed = False
     mode_changed = False
@@ -8543,25 +9226,15 @@ def _ensure_isolated_vocals_for_lipsync(
         or effective_style is not VideoStyle.LIPSYNC
     ):
         return False
-    resolved_root = project.root.resolve()
-    inputs_dir = project.root / "inputs"
-    marker = inputs_dir / ".vocals_from_mix"
-    if (
-        marker.is_symlink()
-        or not marker.is_file()
-        or not marker.resolve().is_relative_to(resolved_root)
-    ):
+    marker = _resolve_project_file_no_symlink(project, "inputs/.vocals_from_mix")
+    if marker is None or not marker.is_file():
         return False
-    mix_path = project.path(project.config.inputs.mix)
-    if (
-        mix_path.is_symlink()
-        or not mix_path.is_file()
-        or not mix_path.resolve().is_relative_to(resolved_root)
-    ):
+    mix_path = _resolve_project_file_no_symlink(project, project.config.inputs.mix)
+    if mix_path is None or not mix_path.is_file():
         return False
     vocals_rel = _vocals_rel(project.config)
-    vocals_target = project.path(vocals_rel)
-    if vocals_target.is_symlink():
+    vocals_target = _resolve_project_file_no_symlink(project, vocals_rel)
+    if vocals_target is None:
         return False
     _set_live_progress_stage(
         project_id, label="Separating lead vocals from the mix", completed_items=0
@@ -8631,26 +9304,28 @@ def _clear_stale_word_timestamps(project: Project, *, demo_mode: bool) -> bool:
 
     Returns True when ``project.config.inputs.word_timestamps`` was modified and must be saved.
     """
-    wt_rel = (project.config.inputs.word_timestamps or "").strip()
+    wt_rel = project.config.inputs.word_timestamps
     if not wt_rel:
         return False
-    wt_path = project.path(wt_rel)
+    wt_path = _resolve_project_file_no_symlink(project, wt_rel)
+    if wt_path is None or wt_path == project.root / "inputs":
+        if demo_mode:
+            return False
+        project.config.inputs.word_timestamps = None
+        return True
     if demo_mode:
-        if not wt_path.is_symlink():
-            wt_path.write_text("[]\n", encoding="utf-8")
+        atomic_write(wt_path, "[]\n")
         return False
-    with suppress(OSError):
-        wt_path.unlink(missing_ok=True)
+    _safe_unlink_file(wt_path)
     project.config.inputs.word_timestamps = None
     return True
 
 
 def _clear_auto_transcribe_marker(project: Project) -> None:
     """Remove the auto-transcription attempt cache when source audio changes."""
-    marker = project.root / "inputs" / _AUTO_TRANSCRIBE_MARKER
-    if not marker.is_symlink():
-        with suppress(OSError):
-            marker.unlink(missing_ok=True)
+    marker = _resolve_project_file_no_symlink(project, f"inputs/{_AUTO_TRANSCRIBE_MARKER}")
+    if marker is not None:
+        _safe_unlink_file(marker)
 
 
 def _sha256_file_streaming(path: Path) -> str:
@@ -8660,17 +9335,6 @@ def _sha256_file_streaming(path: Path) -> str:
         while chunk := fh.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _safe_contained_file(path: Path, resolved_root: Path) -> Path | None:
-    """Return ``path`` only when it is an existing non-symlink file inside ``resolved_root``."""
-    if path.is_symlink() or not path.is_file():
-        return None
-    try:
-        resolved = path.resolve()
-    except OSError:
-        return None
-    return path if resolved.is_relative_to(resolved_root) else None
 
 
 def _ensure_transcribed_lyrics_for_vocal_track(
@@ -8690,35 +9354,36 @@ def _ensure_transcribed_lyrics_for_vocal_track(
     if demo_mode or project.config.mode is ProjectMode.MIX or effective_style is VideoStyle.VISUAL:
         return False
 
-    resolved_root = project.root.resolve()
     lyrics_rel = _lyrics_rel(project.config)
-    raw_lyrics_path = project.root / lyrics_rel
-    if raw_lyrics_path.is_symlink():
+    lyrics_path = _resolve_project_file_no_symlink(project, lyrics_rel)
+    if lyrics_path is None or lyrics_path == project.root / "inputs":
         return False
-    try:
-        lyrics_path = project.path(lyrics_rel)
-        if lyrics_path.is_symlink() or not lyrics_path.resolve().is_relative_to(resolved_root):
-            return False
-    except (ConfigError, OSError):
+    wt_rel = project.config.inputs.word_timestamps or "inputs/word_timestamps.json"
+    wt_path = _resolve_project_file_no_symlink(project, wt_rel)
+    if wt_path is None or wt_path == project.root / "inputs":
         return False
 
     existing_lyrics = _read_optional_text(lyrics_path) or ""
     if existing_lyrics.strip() and not _is_placeholder_lyrics(existing_lyrics):
         return False
 
-    vocals_path: Path | None = None
-    mix_path: Path | None = None
-    with suppress(ConfigError, OSError):
-        vocals_path = _safe_contained_file(project.path(_vocals_rel(project.config)), resolved_root)
-    with suppress(ConfigError, OSError):
-        mix_path = _safe_contained_file(project.path(project.config.inputs.mix), resolved_root)
+    vocals_path = _resolve_project_file_no_symlink(project, _vocals_rel(project.config))
+    if vocals_path is not None and not vocals_path.is_file():
+        vocals_path = None
+    mix_path = (
+        _resolve_project_file_no_symlink(project, project.config.inputs.mix)
+        if project.config.inputs.mix
+        else None
+    )
+    if mix_path is not None and not mix_path.is_file():
+        mix_path = None
     audio_path = vocals_path or mix_path
     if audio_path is None:
         return False
 
-    marker_path = project.root / "inputs" / _AUTO_TRANSCRIBE_MARKER
+    marker_path = _resolve_project_file_no_symlink(project, f"inputs/{_AUTO_TRANSCRIBE_MARKER}")
     audio_sha = _sha256_file_streaming(audio_path)
-    if _safe_contained_file(marker_path, resolved_root) is not None:
+    if marker_path is not None and marker_path.is_file():
         with suppress(OSError, json.JSONDecodeError, TypeError):
             prev = json.loads(marker_path.read_text(encoding="utf-8"))
             if isinstance(prev, dict) and prev.get("audio_sha256") == audio_sha:
@@ -8736,7 +9401,12 @@ def _ensure_transcribed_lyrics_for_vocal_track(
         or settings.whisper_model
         or _default_transcription_model()
     )
-    _, style_hint = mvd_tuning.read_optional_project_inputs(project)
+    style_path = (
+        _resolve_project_file_no_symlink(project, project.config.inputs.style)
+        if project.config.inputs.style
+        else None
+    )
+    style_hint = _read_optional_text(style_path) or ""
     effective_prepare, _ = mvd_tuning.tune_prepare_config(
         prep_cfg,
         lyrics_text="",
@@ -8791,7 +9461,7 @@ def _ensure_transcribed_lyrics_for_vocal_track(
             )
             return False
 
-    if not marker_path.is_symlink():
+    if marker_path is not None:
         atomic_write(
             marker_path,
             json.dumps(
@@ -8868,16 +9538,24 @@ def _ensure_transcribed_lyrics_for_vocal_track(
     if not formatted_lyrics or formatted_lyrics.casefold() == "[instrumental]":
         return False
 
+    if (
+        _resolve_project_file_no_symlink(project, lyrics_rel) is None
+        or _resolve_project_file_no_symlink(project, wt_rel) is None
+    ):
+        return False
     lyrics_payload = formatted_lyrics + "\n"
-    written_lyrics = project.write_text(lyrics_rel, lyrics_payload)
-    project.write_text(
-        project.rel(mvd_prepare.inferred_lyrics_marker(written_lyrics)),
-        mvd_prepare.inferred_lyrics_marker_text(
-            lyrics_payload, source="llm" if used_llm else "heuristic"
-        ),
-    )
+    project.write_text(lyrics_rel, lyrics_payload)
+    inferred_marker_rel = _inferred_marker_rel(lyrics_rel)
+    wrote_inferred_marker = False
+    if _resolve_project_file_no_symlink(project, inferred_marker_rel) is not None:
+        project.write_text(
+            inferred_marker_rel,
+            mvd_prepare.inferred_lyrics_marker_text(
+                lyrics_payload, source="llm" if used_llm else "heuristic"
+            ),
+        )
+        wrote_inferred_marker = True
 
-    wt_rel = (project.config.inputs.word_timestamps or "").strip() or "inputs/word_timestamps.json"
     wt_payload = (
         json.dumps([w.model_dump() for w in transcript.words], indent=2, ensure_ascii=False) + "\n"
     )
@@ -8893,16 +9571,15 @@ def _ensure_transcribed_lyrics_for_vocal_track(
     if config_dirty:
         _write_project_config(project.root, project.config)
 
-    _push_storage_files_best_effort(
-        project,
-        [
-            lyrics_rel,
-            project.rel(mvd_prepare.inferred_lyrics_marker(written_lyrics)),
-            wt_rel,
-            f"inputs/{_AUTO_TRANSCRIBE_MARKER}",
-            CONFIG_FILENAME,
-        ],
-    )
+    pushed_files = [lyrics_rel]
+    if wrote_inferred_marker:
+        pushed_files.append(inferred_marker_rel)
+    pushed_files.append(wt_rel)
+    if marker_path is not None:
+        pushed_files.append(f"inputs/{_AUTO_TRANSCRIBE_MARKER}")
+    pushed_files.append(CONFIG_FILENAME)
+    _push_storage_files_best_effort(project, pushed_files)
+    _invalidate_analysis_if_lyrics_stale(project, lyrics_payload)
 
     logger.info(
         "Auto-transcribed %d word(s) into %s for project %s (sectioned via %s)",
@@ -8926,14 +9603,20 @@ def _apply_mode_input_defaults(project: Project, meta: dict[str, Any]) -> bool:
             project.config.video.max_clip_seconds = project.config.mix.clip_seconds
             changed = True
         if project.config.inputs.tracklist:
-            tl_path = project.path(project.config.inputs.tracklist)
-            if not tl_path.is_file():
+            tl_path = _resolve_project_file_no_symlink(project, project.config.inputs.tracklist)
+            if tl_path is None or not tl_path.is_file():
                 project.config.inputs.tracklist = None
                 changed = True
     elif meta["demo_mode"]:
-        wt_path = project.root / "inputs" / "word_timestamps.json"
+        inputs_dir = _require_safe_inputs_dir(project)
+        wt_path = _require_safe_input_path(
+            project,
+            "inputs/word_timestamps.json",
+            label="word timestamps",
+            disallow_paths=(inputs_dir,),
+        )
         if not wt_path.is_file():
-            wt_path.write_text("[]\n", encoding="utf-8")
+            atomic_write(wt_path, "[]\n")
         if project.config.inputs.word_timestamps != "inputs/word_timestamps.json":
             project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
             changed = True
@@ -8959,14 +9642,20 @@ def analyze_audio_only(project_id: str) -> ProjectDetail:
     with get_extensions().lock_provider.acquire(project_id, ctx):
         meta = get_project_row(project_id)
         project = open_project(project_id)
-        if project.state.has_manifest():
+        if _is_unsafe_local_state_file(project, "manifest.json"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Project manifest path must be a regular file inside the project workspace.",
+            )
+        if _has_safe_manifest(project):
             return build_project_detail(project_id)
-        mix_path = project.path(project.config.inputs.mix)
-        if mix_path.is_symlink() or not mix_path.is_file():
+        mix_path = _resolve_project_file_no_symlink(project, project.config.inputs.mix)
+        if mix_path is None or not mix_path.is_file():
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Upload a song before analyzing it.",
             )
+        _require_safe_analysis_inputs(project, demo_mode=bool(meta["demo_mode"]))
         if _apply_mode_input_defaults(project, meta):
             _write_project_config(project.root, project.config)
             project.storage.push()
@@ -9042,7 +9731,7 @@ def _run_analysis_stage(
             project_id, label="Reusing your earlier audio analysis", completed_items=0
         )
         with suppress(MVDError):
-            analysis_obj = scoped.load_analysis()
+            analysis_obj = _load_analysis_safe(scoped)
     else:
         _set_live_progress_stage(
             project_id,
@@ -13212,66 +13901,86 @@ def update_project_section_markers(
         _invalidate_analysis_artifacts(project)
     else:
         # Immediately apply marker overrides to existing analysis if present so the user sees
-        # updated timings right away before re-planning.
+        # updated timings right away before re-planning. If inputs/lyrics.txt has been edited
+        # since analysis.json was generated (so section headers/line counts no longer match),
+        # invalidate the stale analysis instead of leaving a split-brain preview.
         analysis_path = project.root / "analysis.json"
-        if not analysis_path.is_symlink():
-            existing_analysis: Analysis | None = None
-            try:
-                existing_analysis = project.load_analysis()
-            except MVDError:
+        invalidated_stale_analysis = False
+        existing_analysis: Analysis | None = None
+        try:
+            existing_analysis = _load_analysis_safe(project)
+        except MVDError:
+            existing_analysis = None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Could not load existing analysis for section marker overrides in project %s (%s)",
+                _sanitize_log_value(project_id),
+                _sanitize_log_value(exc),
+            )
+        if existing_analysis is not None:
+            lyrics_rel = project.config.inputs.lyrics
+            lyrics_file = (
+                _resolve_project_file_no_symlink(project, lyrics_rel) if lyrics_rel else None
+            )
+            raw_lyrics = _read_optional_text(lyrics_file) or ""
+            if _invalidate_analysis_if_lyrics_stale(
+                project,
+                raw_lyrics,
+                existing_analysis=existing_analysis,
+                skip_if_untouched_empty=True,
+            ):
+                invalidated_stale_analysis = True
                 existing_analysis = None
+        if existing_analysis is not None:
+            try:
+                report_fn = getattr(
+                    mvd_audio_lyrics, "apply_section_marker_overrides_with_report", None
+                )
+                apply_fn = getattr(mvd_audio_lyrics, "apply_section_marker_overrides", None)
+                updated_lines: Any = None
+                if callable(report_fn) and existing_analysis.lyric_lines:
+                    updated_lines, _ = report_fn(
+                        existing_analysis.lyric_lines,
+                        [(m.label, m.start, m.end) for m in normalized_markers],
+                        existing_analysis.duration,
+                    )
+                elif callable(apply_fn) and existing_analysis.lyric_lines:
+                    updated_lines = apply_fn(
+                        existing_analysis.lyric_lines,
+                        [(m.label, m.start, m.end) for m in normalized_markers],
+                        existing_analysis.duration,
+                    )
+                if updated_lines is not None and updated_lines != existing_analysis.lyric_lines:
+                    # Clear pre-edit alignment warnings that may no longer agree with
+                    # manually overridden section timings until the next analyze run.
+                    updated_analysis = existing_analysis.model_copy(
+                        update={
+                            "lyric_lines": updated_lines,
+                            "alignment_warnings": [],
+                        }
+                    )
+                    save_analysis = getattr(project.state, "save_analysis", None)
+                    if callable(save_analysis):
+                        save_analysis(updated_analysis)
+                    if (
+                        (
+                            not callable(save_analysis)
+                            or not isinstance(project.state, LocalStateStore)
+                        )
+                        and not analysis_path.is_symlink()
+                        and not analysis_path.is_dir()
+                    ):
+                        atomic_write(analysis_path, updated_analysis.model_dump_json(indent=2))
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "Could not load existing analysis for section marker overrides in project "
+                    "Could not apply section marker overrides to existing analysis for project "
                     "%s (%s)",
                     _sanitize_log_value(project_id),
                     _sanitize_log_value(exc),
                 )
-            if existing_analysis is not None:
-                try:
-                    report_fn = getattr(
-                        mvd_audio_lyrics, "apply_section_marker_overrides_with_report", None
-                    )
-                    apply_fn = getattr(mvd_audio_lyrics, "apply_section_marker_overrides", None)
-                    updated_lines: Any = None
-                    if callable(report_fn) and existing_analysis.lyric_lines:
-                        updated_lines, _ = report_fn(
-                            existing_analysis.lyric_lines,
-                            [(m.label, m.start, m.end) for m in normalized_markers],
-                            existing_analysis.duration,
-                        )
-                    elif callable(apply_fn) and existing_analysis.lyric_lines:
-                        updated_lines = apply_fn(
-                            existing_analysis.lyric_lines,
-                            [(m.label, m.start, m.end) for m in normalized_markers],
-                            existing_analysis.duration,
-                        )
-                    if updated_lines is not None and updated_lines != existing_analysis.lyric_lines:
-                        # Clear pre-edit alignment warnings that may no longer agree with
-                        # manually overridden section timings until the next analyze run.
-                        updated_analysis = existing_analysis.model_copy(
-                            update={
-                                "lyric_lines": updated_lines,
-                                "alignment_warnings": [],
-                            }
-                        )
-                        save_analysis = getattr(project.state, "save_analysis", None)
-                        if not callable(save_analysis) or not isinstance(
-                            project.state, LocalStateStore
-                        ):
-                            atomic_write(analysis_path, updated_analysis.model_dump_json(indent=2))
-                        if callable(save_analysis):
-                            save_analysis(updated_analysis)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Could not apply section marker overrides to existing analysis for project "
-                        "%s (%s)",
-                        _sanitize_log_value(project_id),
-                        _sanitize_log_value(exc),
-                    )
-        with suppress(OSError):
-            (project.root / _ANALYSIS_FINGERPRINT_FILE).unlink(missing_ok=True)
-        _delete_remote_objects(project, [_ANALYSIS_FINGERPRINT_FILE])
+        if not invalidated_stale_analysis:
+            _safe_unlink_file(project.root / _ANALYSIS_FINGERPRINT_FILE)
+            _delete_remote_objects(project, [_ANALYSIS_FINGERPRINT_FILE])
     project.storage.push()
     _save_project_meta(project_id)
     return build_project_detail(project_id)
@@ -18002,7 +18711,8 @@ def start_autopilot(
         existing_ap = meta.get("autopilot")
 
         project = open_project(project_id, read_only=True)
-        if not project.path(project.config.inputs.mix).is_file():
+        ap_mix = _resolve_project_file_no_symlink(project, project.config.inputs.mix)
+        if ap_mix is None or not ap_mix.is_file():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Upload or prepare an audio track before starting Autopilot.",
@@ -18031,8 +18741,14 @@ def start_autopilot(
             and prev_checkpoint != "treatment"
             and "casting" not in normalized_checkpoints
         )
+        if _is_unsafe_local_state_file(project, "manifest.json"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Project manifest path must be a regular file inside the project workspace.",
+            )
         pause_event = _get_pause_event(project_id, reset=True)
-        total_shots = len(project.load_manifest().shots) if project.state.has_manifest() else 0
+        existing_manifest = _load_manifest_safe(project)
+        total_shots = len(existing_manifest.shots) if existing_manifest is not None else 0
         job = AutopilotJob(
             status="queued",
             draft=draft,
@@ -18138,11 +18854,15 @@ def resume_project_autopilot(
         if was_checkpoint_mode and not remaining_checkpoints:
             remaining_checkpoints = ["screening_room"]
 
+        if _is_unsafe_local_state_file(project, "manifest.json"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Project manifest path must be a regular file inside the project workspace.",
+            )
         pause_event = _get_pause_event(project_id, reset=True)
+        resumed_manifest = _load_manifest_safe(project)
         total_shots = (
-            len(project.load_manifest().shots)
-            if project.state.has_manifest()
-            else prev_job.total_shots
+            len(resumed_manifest.shots) if resumed_manifest is not None else prev_job.total_shots
         )
         job = AutopilotJob(
             status="queued",
@@ -19209,12 +19929,22 @@ def get_qc_report(project_id: str, *, by_profile: bool = True) -> QcReportOut:
     """Return markdown and structured per-profile QC summary for a planned project."""
     _ = get_project_row(project_id)
     project = open_project(project_id, read_only=True)
-    if not project.state.has_manifest():
+    if _is_unsafe_local_state_file(project, "manifest.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project manifest path must be a regular file inside the project workspace.",
+        )
+    if not _has_safe_manifest(project):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Plan the project before generating a QC report.",
         )
-    manifest = project.load_manifest()
+    manifest = _load_manifest_safe(project)
+    if manifest is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before generating a QC report.",
+        )
     markdown = mvd_api.qc_report(project, markdown=True, by_profile=by_profile)
     by_profile_dict = (
         {pid: tally.to_dict() for pid, tally in mvd_report.summarize_by_profile(manifest).items()}
@@ -19233,7 +19963,12 @@ def calibrate_project_qc(project_id: str, *, by_profile: bool = False) -> Calibr
     """Suggest QC threshold adjustments from reviewer approvals/rejections."""
     _ = get_project_row(project_id)
     project = open_project(project_id, read_only=True)
-    if not project.state.has_manifest():
+    if _is_unsafe_local_state_file(project, "manifest.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project manifest path must be a regular file inside the project workspace.",
+        )
+    if not _has_safe_manifest(project):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Plan the project before calibrating QC thresholds.",
@@ -19251,6 +19986,12 @@ def calibrate_project_qc(project_id: str, *, by_profile: bool = False) -> Calibr
 def _measure_audio_qc_safe(
     project: Project, audio_path: Path | None = None
 ) -> BroadcastAudioReportOut | None:
+    if _is_unsafe_local_state_file(project, "analysis.json"):
+        return None
+    if audio_path is None:
+        safe_mix = _resolve_project_file_no_symlink(project, project.config.inputs.mix)
+        if safe_mix is None or not safe_mix.is_file():
+            return None
     try:
         report = mvd_api.audio_qc(project, audio_path=audio_path)
     except (MVDError, OSError, ValueError):
@@ -19270,6 +20011,15 @@ def run_audio_qc(project_id: str) -> BroadcastAudioReportOut:
     """Run streaming ITU-R BS.1770-4 LUFS, 4x True Peak, and splice-click QA on the project mix."""
     _ = get_project_row(project_id)
     project = open_project(project_id, read_only=True)
+    inputs_dir = _require_safe_inputs_dir(project)
+    _require_safe_input_path(
+        project, project.config.inputs.mix, label="mix", disallow_paths=(inputs_dir,)
+    )
+    if _is_unsafe_local_state_file(project, "analysis.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project analysis path must be a regular file inside the project workspace.",
+        )
     report = mvd_api.audio_qc(project)
     problems = report.problems()
     return BroadcastAudioReportOut(
@@ -19290,12 +20040,13 @@ def polish_project_audio(
     """Non-destructively polish ``inputs/mix.wav`` using two-pass EBU R128 mastering."""
     _ = get_project_row(project_id)
     project = open_project(project_id)
+    # Validate targets upfront so symlinked mix/backup/meta never trigger wasted DSP work.
+    mix_path, _backup, _meta = audio_polish.require_safe_polish_targets(project)
     # On a re-polish the live mix is already polished; "before" must describe the original.
-    backup = audio_polish.original_backup_path(project)
-    original = backup if backup.is_file() and not backup.is_symlink() else None
-    before = _measure_audio_qc_safe(project, audio_path=original)
+    original = audio_polish.safe_original_backup_path(project)
+    before = _measure_audio_qc_safe(project, audio_path=original or mix_path)
     spec = audio_polish.polish_project_mix(project, preset)
-    after = _measure_audio_qc_safe(project)
+    after = _measure_audio_qc_safe(project, audio_path=mix_path)
     audio_polish.record_polish_loudness(
         project,
         before.integrated_lufs if before else None,
@@ -19349,12 +20100,12 @@ def _load_project_analysis_and_manifest(
 ) -> tuple[Analysis | None, Manifest | None]:
     analysis: Analysis | None = None
     try:
-        analysis = project.load_analysis()
+        analysis = _load_analysis_safe(project)
     except MVDError:
         analysis = None
 
     manifest: Manifest | None = None
-    if project.state.has_manifest():
+    if _has_safe_manifest(project):
         try:
             _, manifest = mvd_api.load_status(project)
         except MVDError:
