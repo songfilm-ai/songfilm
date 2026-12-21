@@ -503,15 +503,31 @@ export const StagePrompts: React.FC<StagePromptsProps> = ({
             </div>
             <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-3.5">
               <div className="text-[10px] uppercase tracking-wider text-slate-400">
-                {isMixMode ? "Visual Source" : "Vocal Activity Windows"}
+                {isMixMode ? "Visual Source" : "Vocal Coverage & Singing"}
               </div>
               <div className="text-lg font-bold text-fuchsia-300 mt-0.5">
                 {isMixMode
                   ? project.mix_config?.visual_source === "stills"
                     ? "Hero Stills"
                     : "Video Loops"
-                  : `${analysis.vocal_windows.length} sung span(s)`}
+                  : (() => {
+                      const sungSec = analysis.vocal_windows.reduce(
+                        (acc, w) => acc + Math.max(0, w.end - w.start),
+                        0
+                      );
+                      const pct =
+                        analysis.duration > 0
+                          ? Math.min(100, Math.round((sungSec / analysis.duration) * 100))
+                          : 0;
+                      const singingCount = shots.filter((s) => s.type === "lipsync").length;
+                      return `${Math.round(sungSec)}s sung (${pct}%) · ${singingCount}/${shots.length} singing`;
+                    })()}
               </div>
+              {!isMixMode && (
+                <div className="text-[10px] text-slate-400 mt-0.5">
+                  {analysis.vocal_windows.length} continuous vocal window(s)
+                </div>
+              )}
             </div>
           </div>
 

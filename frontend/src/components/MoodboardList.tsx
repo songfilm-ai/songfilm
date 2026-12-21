@@ -27,6 +27,7 @@ export const MoodboardList: React.FC<MoodboardListProps> = ({
   const [savingPath, setSavingPath] = useState<string | null>(null);
   const [savedPath, setSavedPath] = useState<string | null>(null);
   const [deletingPath, setDeletingPath] = useState<string | null>(null);
+  const [previewPath, setPreviewPath] = useState<string | null>(null);
 
   useEffect(() => {
     setDrafts((prev) => {
@@ -42,6 +43,27 @@ export const MoodboardList: React.FC<MoodboardListProps> = ({
     // Re-sync when project or its uploaded refs/descriptions change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.id, project.updated_at]);
+
+  useEffect(() => {
+    setPreviewPath(null);
+  }, [project.id]);
+
+  useEffect(() => {
+    if (previewPath && !styleRefs.includes(previewPath)) {
+      setPreviewPath(null);
+    }
+  }, [previewPath, styleRefs]);
+
+  useEffect(() => {
+    if (!previewPath) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPreviewPath(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [previewPath]);
 
   if (styleRefs.length === 0) return null;
 
@@ -73,6 +95,7 @@ export const MoodboardList: React.FC<MoodboardListProps> = ({
     setDeletingPath(refPath);
     try {
       const updated = await api.deleteStyleReference(project.id, filename);
+      setPreviewPath((cur) => (cur === refPath ? null : cur));
       onUpdated(updated);
     } catch (err) {
       onError?.(err instanceof Error ? err.message : "Failed to remove style reference");
@@ -97,15 +120,22 @@ export const MoodboardList: React.FC<MoodboardListProps> = ({
           >
             <div
               className={`relative shrink-0 rounded-lg overflow-hidden border border-[#3A3630] bg-[#12110F] ${
-                compact ? "w-20 h-20" : "w-24 h-24 sm:w-28 sm:h-28"
+                compact ? "w-28 h-20" : "w-36 h-24 sm:w-40 sm:h-24"
               }`}
             >
-              <img
-                src={projectFileUrl(project.id, refPath, project.updated_at)}
-                alt={`Moodboard image ${idx + 1}`}
-                className="w-full h-full object-cover"
-              />
-              <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-semibold text-[#F4EFE6]">
+              <button
+                type="button"
+                onClick={() => setPreviewPath(refPath)}
+                title="Click to enlarge reference image"
+                className="w-full h-full block cursor-zoom-in focus:outline-none focus:ring-2 focus:ring-[#F0A500]"
+              >
+                <img
+                  src={projectFileUrl(project.id, refPath, project.updated_at)}
+                  alt={`Moodboard image ${idx + 1}`}
+                  className="w-full h-full object-contain"
+                />
+              </button>
+              <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-semibold text-[#F4EFE6] pointer-events-none">
                 Image {idx + 1}
               </span>
               <button
@@ -177,6 +207,35 @@ export const MoodboardList: React.FC<MoodboardListProps> = ({
           </div>
         );
       })}
+
+      {previewPath && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reference image preview"
+          onClick={() => setPreviewPath(null)}
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-4xl max-h-[88vh] flex flex-col items-center gap-2"
+          >
+            <button
+              type="button"
+              aria-label="Close image preview"
+              onClick={() => setPreviewPath(null)}
+              className="absolute -top-3 -right-3 p-1.5 rounded-full bg-[#1D1B18] border border-[#3A3630] text-[#F4EFE6] hover:bg-[#2E2B26] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            <img
+              src={projectFileUrl(project.id, previewPath, project.updated_at)}
+              alt="Enlarged style reference"
+              className="max-w-full max-h-[82vh] object-contain rounded-xl border border-[#3A3630] bg-[#12110F]"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

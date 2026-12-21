@@ -256,6 +256,42 @@ class UpdateStyleReferenceRequest(StrictSchema):
     description: str = Field(default="", max_length=2000)
 
 
+class SectionMarkerItem(StrictSchema):
+    """User-defined section boundary ({label, start, end} in seconds)."""
+
+    label: str = Field(min_length=1, max_length=120)
+    start: float = Field(ge=0.0, le=86400.0, allow_inf_nan=False)
+    end: float = Field(gt=0.0, le=86400.0, allow_inf_nan=False)
+
+    @field_validator("label")
+    @classmethod
+    def _clean_label(cls, value: str) -> str:
+        stripped = "".join(ch for ch in value if ch not in "\u200e\u200f\u061c")
+        cleaned = sanitize_single_line_text(stripped, max_chars=120)
+        if not cleaned:
+            raise ValueError("Section marker label must not be blank.")
+        return cleaned
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _reject_bool_time(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Section marker timestamps must be numbers, not booleans.")
+        return value
+
+    @model_validator(mode="after")
+    def _check_bounds(self) -> SectionMarkerItem:
+        if self.end <= self.start:
+            raise ValueError(
+                f"Section marker {self.label!r} must have end ({self.end}) > start ({self.start})."
+            )
+        return self
+
+
+class UpdateSectionMarkersRequest(StrictSchema):
+    section_markers: list[SectionMarkerItem] = Field(default_factory=list, max_length=64)
+
+
 class UpdateTextInputsRequest(StrictSchema):
     lyrics: str = Field(default="", max_length=50000)
     music_style: str = Field(default="", max_length=2000)
@@ -267,6 +303,8 @@ class UpdateTextInputsRequest(StrictSchema):
     auto_tune: bool | None = None
     mix_config: MixConfigUpdate | None = None
     video_style: VideoStyle | None = None
+    vocals: Literal["auto", "solo", "multi"] | None = None
+    max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -277,6 +315,11 @@ class UpdateTextInputsRequest(StrictSchema):
     @classmethod
     def _clean_exclusions(cls, value: Any) -> list[str] | None:
         return None if value is None else validate_exclusions_list(value)
+
+    @field_validator("max_lipsync_share", mode="before")
+    @classmethod
+    def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_for_number(value, info)
 
 
 class PatchInputsRequest(StrictSchema):
@@ -290,6 +333,8 @@ class PatchInputsRequest(StrictSchema):
     auto_tune: bool | None = None
     mix_config: MixConfigUpdate | None = None
     video_style: VideoStyle | None = None
+    vocals: Literal["auto", "solo", "multi"] | None = None
+    max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -300,6 +345,11 @@ class PatchInputsRequest(StrictSchema):
     @classmethod
     def _clean_exclusions(cls, value: Any) -> list[str] | None:
         return None if value is None else validate_exclusions_list(value)
+
+    @field_validator("max_lipsync_share", mode="before")
+    @classmethod
+    def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_for_number(value, info)
 
 
 class PrepareProjectRequest(StrictSchema):
@@ -2187,6 +2237,8 @@ class ProjectDetail(BaseModel):
     autopilot: AutopilotJob | None = None
     max_lipsync_share: float | None = 0.45
     video_style: VideoStyle = VideoStyle.LIPSYNC
+    section_markers: list[SectionMarkerItem] = Field(default_factory=list)
+    unmatched_section_markers: list[str] = Field(default_factory=list)
     pipeline_settings: PipelineSettings = Field(default_factory=PipelineSettings)
     workflow_capabilities: WorkflowCapabilitiesOut = Field(default_factory=WorkflowCapabilitiesOut)
     comfy_url: str = ""

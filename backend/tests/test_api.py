@@ -999,7 +999,8 @@ def test_audio_validation_vocals_refresh_and_still_reject_resets_video_approval(
     assert rej_still.status_code == 200
     rej_data = rej_still.json()
     assert rej_data["video_approvals"][first_shot_id] == "pending"
-    assert rej_data["stage"] == "stills_review"
+    # Existing video clips remain accessible on Stage 4 rather than locking the user out.
+    assert rej_data["stage"] == "videos_review"
     shot0 = rej_data["manifest"]["shots"][0]
     assert shot0["still_prompt"] == custom_prompt
     assert shot0["still"]["prompt_override"] is None

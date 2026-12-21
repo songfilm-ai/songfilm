@@ -23,6 +23,7 @@ export {
 } from "./lib/studioFeatures";
 export {
   addExclusionItems,
+  dedupeExclusionsList,
   parseExclusionsInput,
   removeExclusionItem,
 } from "./lib/exclusions";

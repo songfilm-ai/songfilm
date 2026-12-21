@@ -24,44 +24,73 @@ function normalizeExclusionItem(raw: string): string {
   return stripTrailingExclusionPunct(collapsed).trim();
 }
 
-export function parseExclusionsInput(raw: string): string[] {
-  if (!raw || !raw.trim()) return [];
-  const parts = raw.split(/[,;\n\r]+/);
-  const result: string[] = [];
-  const seen = new Set<string>();
-  for (const part of parts) {
-    const cleaned = normalizeExclusionItem(part);
-    if (!cleaned) continue;
-    const key = cleaned.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      result.push(cleaned);
+const EXCLUSION_CONJUNCTIONS = new Set(["and", "or", "&"]);
+
+/**
+ * Split a whitespace-normalized lowercase exclusion phrase on interior conjunctions
+ * ("and", "or", "&") in strictly linear time without backtracking regexes.
+ */
+function splitExclusionParts(normalizedLower: string): string[] {
+  const tokens = normalizedLower.split(" ").filter(Boolean);
+  const parts: string[] = [];
+  let current: string[] = [];
+  const lastIdx = tokens.length - 1;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (
+      EXCLUSION_CONJUNCTIONS.has(token) &&
+      current.length > 0 &&
+      !EXCLUSION_CONJUNCTIONS.has(current[current.length - 1]) &&
+      i < lastIdx &&
+      !EXCLUSION_CONJUNCTIONS.has(tokens[i + 1])
+    ) {
+      parts.push(current.join(" "));
+      current = [];
+    } else {
+      current.push(token);
     }
   }
-  return result;
+  if (current.length > 0) {
+    parts.push(current.join(" "));
+  }
+  return parts;
 }
 
-export function addExclusionItems(existing: readonly string[], raw: string): string[] {
-  const incoming = parseExclusionsInput(raw);
-  const next: string[] = [];
+export function dedupeExclusionsList(items: readonly string[]): string[] {
+  const normalized: string[] = [];
   const seen = new Set<string>();
-  for (const item of existing) {
+  for (const item of items) {
     const cleaned = normalizeExclusionItem(item);
     if (!cleaned) continue;
     const key = cleaned.toLowerCase();
     if (!seen.has(key)) {
       seen.add(key);
-      next.push(cleaned);
+      normalized.push(cleaned);
     }
   }
-  for (const item of incoming) {
-    const key = item.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      next.push(item);
+  const atomic = new Set<string>(
+    normalized
+      .map((item) => item.toLowerCase())
+      .filter((key) => splitExclusionParts(key).length === 1)
+  );
+  if (atomic.size === 0) return normalized;
+  return normalized.filter((item) => {
+    const parts = splitExclusionParts(item.toLowerCase());
+    if (parts.length >= 2 && parts.every((part) => atomic.has(part))) {
+      return false;
     }
-  }
-  return next;
+    return true;
+  });
+}
+
+export function parseExclusionsInput(raw: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  return dedupeExclusionsList(raw.split(/[,;\n\r]+/));
+}
+
+export function addExclusionItems(existing: readonly string[], raw: string): string[] {
+  const incoming = parseExclusionsInput(raw);
+  return dedupeExclusionsList([...existing, ...incoming]);
 }
 
 export function removeExclusionItem(existing: readonly string[], index: number): string[] {

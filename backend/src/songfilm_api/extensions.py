@@ -92,6 +92,7 @@ WorkloadKind = Literal["reference", "plates", "still", "video", "upscale"]
 LLMPurpose = Literal["co_director", "style_refs"]
 OperationKind = Literal[
     "prepare",
+    "analyze",
     "brief",
     "plan",
     "reference",

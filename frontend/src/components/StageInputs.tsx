@@ -255,6 +255,14 @@ export const StageInputs: React.FC<StageInputsProps> = ({
     try {
       let updated: ProjectDetail;
       const mixPatch = projectMode === "mix" ? buildMixConfigPatch() : undefined;
+      const isUnlimitedLipsync =
+        projectMode === "standard" && lipsyncSharePreset === "unlimited";
+      const parsedLipsyncShare: number | null | undefined =
+        projectMode !== "standard"
+          ? undefined
+          : isUnlimitedLipsync
+            ? null
+            : Number(lipsyncSharePreset);
       if (!mixFile && !vocalsFile && !drumsFile && !tracklistFile) {
         updated = await api.updateTextInputs(project.id, {
           lyrics,
@@ -266,6 +274,12 @@ export const StageInputs: React.FC<StageInputsProps> = ({
           auto_tune: autoTune,
           mix_config: mixPatch,
           video_style: projectMode === "standard" ? videoStyle : undefined,
+          vocals: projectMode === "standard" ? vocalsMode : undefined,
+          max_lipsync_share:
+            parsedLipsyncShare === null ||
+            (typeof parsedLipsyncShare === "number" && Number.isFinite(parsedLipsyncShare))
+              ? parsedLipsyncShare
+              : undefined,
         });
       } else {
         const form = new FormData();
@@ -279,7 +293,18 @@ export const StageInputs: React.FC<StageInputsProps> = ({
         form.append("director_guidance", guidance);
         form.append("exclusions", JSON.stringify(exclusions));
         form.append("mode", projectMode);
-        if (projectMode === "standard") form.append("video_style", videoStyle);
+        if (projectMode === "standard") {
+          form.append("video_style", videoStyle);
+          form.append("vocals_mode", vocalsMode);
+          if (isUnlimitedLipsync) {
+            form.append("clear_max_lipsync_share", "true");
+          } else if (
+            typeof parsedLipsyncShare === "number" &&
+            Number.isFinite(parsedLipsyncShare)
+          ) {
+            form.append("max_lipsync_share", String(parsedLipsyncShare));
+          }
+        }
         updated = await api.uploadInputs(project.id, form);
         if (mixPatch) {
           updated = await api.updateMode(project.id, {
@@ -969,13 +994,13 @@ export const StageInputs: React.FC<StageInputsProps> = ({
             <h3 className="text-xs font-bold text-white flex items-center gap-1.5">
               <Wand2 className="w-4 h-4 text-indigo-400" />
               {projectMode === "mix"
-                ? "Track Profiling & Auto-Tuning (mvd tune)"
-                : "Single-File Stem Preparation (mvd prepare) & Track Auto-Tuning (mvd tune)"}
+                ? "Track Profiling & Auto-Match Pacing (mvd tune)"
+                : "Single-File Stem Preparation (mvd prepare) & Auto-Match Pacing (mvd tune)"}
             </h3>
             <p className="text-[11px] text-slate-400 mt-0.5">
               {projectMode === "mix"
-                ? "Inspect your audio track profile and automatically tune mvdirector parameters before planning."
-                : "Only have a master mix? Run Prepare to separate vocals/drums and transcribe word-timestamped lyrics, or run Auto-Tune to adapt shot pacing, duet diarization, and lip-sync thresholds to this song."}
+                ? "Inspect your audio track profile and match shot pacing parameters before planning."
+                : "Only have a master mix? Run Prepare Stems & Lyrics to separate vocals/drums and transcribe word-timestamped lyrics, or run Profile & Match Pacing to adapt cut pace, duet turns, and lip-sync thresholds (does not pitch-correct audio)."}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1008,7 +1033,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
               className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
             >
               <Sliders className="w-3.5 h-3.5 text-amber-400" />
-              {tuning ? "Profiling..." : "Profile & Preview Auto-Tune"}
+              {tuning ? "Profiling Pacing..." : "Profile & Match Pacing"}
             </button>
           </div>
         </div>

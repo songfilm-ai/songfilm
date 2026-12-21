@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   addExclusionItems,
+  dedupeExclusionsList,
   parseExclusionsInput,
   removeExclusionItem,
 } from "../.test-dist/exclusions.js";
@@ -37,5 +38,28 @@ test("addExclusionItems and parseExclusionsInput run in linear time on long repe
   const trailing = `no logos${".".repeat(50_000)}`;
   const start = performance.now();
   assert.deepEqual(addExclusionItems([dotted, trailing], ",".repeat(50_000)), [dotted, "no logos"]);
+  assert.ok(performance.now() - start < 50);
+});
+
+test("dedupeExclusionsList drops covered compounds, keeps edge conjunctions, and stays linear on spaces", () => {
+  assert.deepEqual(
+    dedupeExclusionsList(["neon signs and billboards", "neon signs", "billboards", "fog"]),
+    ["neon signs", "billboards", "fog"]
+  );
+  assert.deepEqual(dedupeExclusionsList(["and more", "more"]), ["and more", "more"]);
+  assert.deepEqual(dedupeExclusionsList(["rock and", "rock"]), ["rock and", "rock"]);
+  assert.deepEqual(dedupeExclusionsList(["and or neon", "and", "neon"]), [
+    "and or neon",
+    "and",
+    "neon",
+  ]);
+  assert.deepEqual(dedupeExclusionsList(["neon and or fog", "neon and", "fog"]), [
+    "neon and or fog",
+    "neon and",
+    "fog",
+  ]);
+  const hugeSpaces = `alpha${" ".repeat(50_000)}beta`;
+  const start = performance.now();
+  assert.deepEqual(dedupeExclusionsList([hugeSpaces]), ["alpha beta"]);
   assert.ok(performance.now() - start < 50);
 });
