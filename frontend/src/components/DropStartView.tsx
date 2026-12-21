@@ -155,6 +155,15 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   videoStyleRef.current = videoStyle;
   performersAlwaysOnScreenRef.current = performersAlwaysOnScreen;
 
+  useEffect(
+    () => () => {
+      busyOpRef.current += 1;
+      busyOpActiveRef.current = false;
+      autoSaveSeqRef.current += 1;
+    },
+    []
+  );
+
   useEffect(() => {
     activeProjectIdRef.current = project?.id ?? null;
     autoSaveSeqRef.current += 1;
@@ -375,12 +384,12 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     const opToken = beginBusyOp("Getting your song ready...");
     if (opToken === null) return;
     let activeTargetId: string | null = project?.id ?? null;
-    autoSaveSeqRef.current += 1;
     try {
       await autoSaveChainRef.current;
       if (!isCurrentOp(opToken, activeTargetId)) {
         return;
       }
+      autoSaveSeqRef.current += 1;
       const inferredMode: ProjectMode = tracklists.length > 0 ? "mix" : modeRef.current;
       let current = await ensureProject(titleFromFilename(files[0].name), opToken, inferredMode);
       if (!current) {
@@ -390,27 +399,30 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
 
       if (zips.length > 0 || audios.length > 1) {
         current = await api.uploadStemPack(current.id, [...zips, ...audios]);
-        if (isCurrentOp(opToken, current.id)) {
-          setStatusMsg(
-            `Ingested ${current.inputs.stems?.length ?? 0} stems and routed lead vocals, drums, and master mix automatically.`
-          );
+        if (!isCurrentOp(opToken, current.id)) {
+          return;
         }
+        setStatusMsg(
+          `Ingested ${current.inputs.stems?.length ?? 0} stems and routed lead vocals, drums, and master mix automatically.`
+        );
       } else if (audios.length === 1) {
         current = await api.prepareAudio(current.id, audios[0], true);
-        if (isCurrentOp(opToken, current.id)) {
-          setStatusMsg(`"${audios[0].name}" is ready. Next, choose a look (step 2).`);
+        if (!isCurrentOp(opToken, current.id)) {
+          return;
         }
+        setStatusMsg(`"${audios[0].name}" is ready. Next, choose a look (step 2).`);
       }
 
       if (tracklists.length > 0) {
         current = await api.uploadTracklist(current.id, tracklists[0]);
-        if (isCurrentOp(opToken, current.id)) {
-          modeRef.current = "mix";
-          setMode("mix");
-          setStatusMsg(
-            `Imported WeaveShift / setlist "${tracklists[0].name}" — switched to Long-Form Mix Mode.`
-          );
+        if (!isCurrentOp(opToken, current.id)) {
+          return;
         }
+        modeRef.current = "mix";
+        setMode("mix");
+        setStatusMsg(
+          `Imported WeaveShift / setlist "${tracklists[0].name}" — switched to Long-Form Mix Mode.`
+        );
       }
 
       if (!isCurrentOp(opToken, current.id)) {
@@ -600,6 +612,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
 
   const persistTextInputs = async (
     target: ProjectDetail,
+    opToken: number,
     exclusionsOverride?: string[],
     vibeOverride?: string,
     alwaysOnScreenOverride?: boolean,
@@ -621,7 +634,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       exclusions: exclusionsOverride ?? exclusionsRef.current,
       ...(brollUpdate !== undefined ? { max_broll_share: brollUpdate } : {}),
     });
-    if (activeProjectIdRef.current === target.id) {
+    if (isCurrentOp(opToken, target.id)) {
       lastSavedBrollRef.current = updated.max_broll_share ?? null;
     }
     return updated;
@@ -716,6 +729,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   };
 
   const handleReviewStepByStep = async () => {
+    if (busyOpActiveRef.current) return;
     if (!project || !project.inputs.has_mix) {
       setCtaError(
         `Add ${mode === "mix" ? "your mix" : "a song"} first (step 1), or click “Try a sample song”.`
@@ -748,7 +762,15 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
         activeMode,
         activeStyle
       );
-      await persistTextInputs(project, undefined, undefined, undefined, activeMode, activeStyle);
+      await persistTextInputs(
+        project,
+        opToken,
+        undefined,
+        undefined,
+        undefined,
+        activeMode,
+        activeStyle
+      );
       if (!isCurrentOp(opToken, targetId)) {
         return;
       }
@@ -779,6 +801,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   };
 
   const handleOneClickAutopilot = async () => {
+    if (busyOpActiveRef.current) return;
     if (!project || !project.inputs.has_mix) {
       setCtaError(
         `Add ${mode === "mix" ? "your mix" : "a song"} first (step 1), or click “Try a sample song”.`
@@ -797,7 +820,15 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       }
       const activeMode = modeRef.current;
       const activeStyle = videoStyleRef.current;
-      await persistTextInputs(project, undefined, undefined, undefined, activeMode, activeStyle);
+      await persistTextInputs(
+        project,
+        opToken,
+        undefined,
+        undefined,
+        undefined,
+        activeMode,
+        activeStyle
+      );
       if (!isCurrentOp(opToken, targetId)) {
         return;
       }
