@@ -129,15 +129,19 @@ _CO_DIRECTOR_SYSTEM_HEAD = (
 
 _OSS_STUDIO_CONTROLS: tuple[str, ...] = (
     "Your Song (Inputs): drop/upload audio and optional stems (auto-prepares stems & lyrics), "
-    "choose a video look (Singer performance / Story / Mood visuals), adjust Singing on Camera "
-    "share, edit lyrics and `[Section]` headers, and polish audio (Vocals Casting is in Settings).",
-    "Shot Plan: edit shot prompts, switch Shot Type (Singing / Performance / Mood shot), re-plan, "
-    "and edit the Visual Bible.",
+    "choose a video look (Singer performance / Story / Mood visuals), and under More options "
+    "adjust How much singing on camera, edit lyrics and `[Section]` headers, and run Audio "
+    "Polish (Vocals Casting is in Settings).",
+    "Shot Plan: edit shot prompts, switch shot type (`lipsync` / `performance` / `broll`) "
+    "under Every shot, click Plan again, and review The idea, Look & colors, and Show story "
+    "facts.",
     "Characters & Places: generate options and lock cast/character, set, and prop references.",
     "Storyboard: generate or recreate pictures, Edit Frame in place, and approve frames.",
-    "Video Clips: edit motion prompts, generate or retry clips, and approve clips.",
+    "Video Clips: edit motion prompts (Movement description), generate or retry clips, and "
+    "approve clips.",
     "Finish: build a preview cut, render the final video, adjust color grade/film grain/"
-    "transitions/lip-sync delay/audio QC, and export.",
+    "transitions/Audio QC and toggle Lip-sync delay compensation under Color, sound check & "
+    "advanced options (numeric VAE Audio Offset is in Settings), and export.",
 )
 
 _CO_DIRECTOR_SYSTEM_TAIL = (
@@ -163,6 +167,21 @@ _CO_DIRECTOR_SYSTEM_TAIL = (
 
 _MAX_EXTRA_CONTROL_CHARS = 400
 _MAX_EXTRA_CONTROLS = 32
+_MAX_EXTRA_CONTROL_SCAN = 128
+
+
+def _clean_studio_control_entry(raw: str) -> str:
+    """Normalize a single control line, stripping leading bullets before length capping."""
+    bounded = raw[: _MAX_EXTRA_CONTROL_CHARS * 4]
+    single_line = sanitize_single_line_text(bounded, max_chars=None)
+    if not single_line:
+        return ""
+    stripped = single_line.lstrip("-*• ").strip()
+    if not stripped:
+        return ""
+    if len(stripped) > _MAX_EXTRA_CONTROL_CHARS:
+        stripped = stripped[:_MAX_EXTRA_CONTROL_CHARS].rstrip()
+    return stripped
 
 
 def _format_studio_control_lines(
@@ -170,35 +189,37 @@ def _format_studio_control_lines(
     extra_controls: Sequence[str] | Iterable[str] | str | None,
 ) -> list[str]:
     """Normalize, sanitize, and deduplicate studio control bullet lines."""
-    items: list[str] = list(base_controls)
-    if extra_controls is not None:
-        if isinstance(extra_controls, str):
-            items.append(extra_controls)
-        elif isinstance(extra_controls, (bytes, bytearray)):
-            pass
-        elif isinstance(extra_controls, Iterable):
-            extra_added = 0
-            for entry in extra_controls:
-                if extra_added >= _MAX_EXTRA_CONTROLS:
-                    break
-                if isinstance(entry, str):
-                    items.append(entry)
-                    extra_added += 1
-
     bullets: list[str] = []
     seen: set[str] = set()
-    for raw in items:
-        cleaned = sanitize_single_line_text(raw, max_chars=_MAX_EXTRA_CONTROL_CHARS)
-        if not cleaned:
-            continue
-        stripped = cleaned.lstrip("-*• ").strip()
+
+    def _append_control(raw: str) -> bool:
+        stripped = _clean_studio_control_entry(raw)
         if not stripped:
-            continue
+            return False
         key = stripped.casefold()
         if key in seen:
-            continue
+            return False
         seen.add(key)
         bullets.append(f"- {stripped}")
+        return True
+
+    for base in base_controls:
+        _append_control(base)
+
+    if extra_controls is None or isinstance(
+        extra_controls, (bytes, bytearray, memoryview, Mapping)
+    ):
+        return bullets
+    if isinstance(extra_controls, str):
+        _append_control(extra_controls)
+        return bullets
+    if isinstance(extra_controls, Iterable):
+        accepted = 0
+        for scanned, entry in enumerate(extra_controls):
+            if scanned >= _MAX_EXTRA_CONTROL_SCAN or accepted >= _MAX_EXTRA_CONTROLS:
+                break
+            if isinstance(entry, str) and _append_control(entry):
+                accepted += 1
     return bullets
 
 

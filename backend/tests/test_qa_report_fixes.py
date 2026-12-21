@@ -178,7 +178,38 @@ def test_co_director_system_prompt_grounds_real_controls():
     assert "- Custom Timing Panel: edit offsets." in from_bare_str
     assert "\n- C\n- u\n" not in from_bare_str
 
-    # Misconfigured None extension value falls back cleanly without raising TypeError.
+    # bytes, bytearray, memoryview, dict/Mapping, and infinite non-string iterables fail safely
+    # without crashing, hanging, or leaking mapping keys as fake controls.
+    import itertools
+
+    for bad_controls in (
+        b"Section Boundaries",
+        bytearray(b"Section Boundaries"),
+        memoryview(b"Section Boundaries"),
+        {"Section Boundaries": "Adjust start/end times"},
+        itertools.repeat(None),
+    ):
+        assert assistant.build_co_director_system_prompt(bad_controls) == (  # type: ignore[arg-type]
+            assistant._CO_DIRECTOR_SYSTEM
+        )
+
+    # Blank/bullet-only junk must not starve valid controls; accepted cap (32) and char cap (400)
+    # apply after stripping leading bullets; duplicates of built-in OSS controls are ignored.
+    padded_controls = (
+        ["   ", "-", "•  "] * 15
+        + [f"Extra Control {i}: {'x' * 500}" for i in range(40)]
+        + [assistant._OSS_STUDIO_CONTROLS[0]]
+    )
+    capped_prompt = assistant.build_co_director_system_prompt(padded_controls)
+    assert "- Extra Control 0:" in capped_prompt
+    assert "- Extra Control 31:" in capped_prompt
+    assert "- Extra Control 32:" not in capped_prompt
+    for line in capped_prompt.splitlines():
+        if line.startswith("- Extra Control 0:"):
+            assert len(line) <= 2 + assistant._MAX_EXTRA_CONTROL_CHARS
+    assert capped_prompt.count("Your Song (Inputs):") == 1
+
+    # Misconfigured None or one-shot generator extension values work reliably across repeated turns.
     from songfilm_api.extensions import SongFilmExtensions, get_extensions, set_extensions
 
     prev_ext = get_extensions()
@@ -190,13 +221,16 @@ def test_co_director_system_prompt_grounds_real_controls():
 
         set_extensions(
             SongFilmExtensions(
-                co_director_extra_controls=(
-                    "Section Boundaries: adjust per-section start/end bounds.",
+                co_director_extra_controls=(  # type: ignore[arg-type]
+                    c for c in ("Section Boundaries: adjust per-section start/end bounds.",)
                 )
             )
         )
-        from_ext = assistant.build_co_director_system_prompt()
-        assert "- Section Boundaries: adjust per-section start/end bounds." in from_ext
+        # Turn 1 and Turn 2 both keep the host-registered control (generator materialized once).
+        turn1 = assistant.build_co_director_system_prompt()
+        turn2 = assistant.build_co_director_system_prompt()
+        assert "- Section Boundaries: adjust per-section start/end bounds." in turn1
+        assert turn2 == turn1
     finally:
         set_extensions(prev_ext)
 
@@ -1250,11 +1284,15 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
             ],
         )
     )
-    # User renames [Verse 1] -> [Chorus] without re-analyzing, then saves Chorus marker.
-    client.patch(
+    # User renames [Verse 1] -> [Chorus] without re-analyzing: PATCH /inputs invalidates
+    # analysis.json immediately (no split-brain ProjectDetail), and Chorus marker stays clean.
+    rename_inputs_res = client.patch(
         f"/api/projects/{edit_pid}/inputs",
         json={"lyrics": "[Chorus]\nRenamed chorus line\n"},
     )
+    assert rename_inputs_res.status_code == 200, rename_inputs_res.text
+    assert rename_inputs_res.json()["analysis"] is None
+    assert not (edit_proj.root / "analysis.json").exists()
     stale_res = client.patch(
         f"/api/projects/{edit_pid}/section-markers",
         json={"section_markers": [{"label": "Chorus", "start": 10.0, "end": 22.0}]},
@@ -1373,6 +1411,105 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     assert after_clear_markers.status_code == 200, after_clear_markers.text
     assert after_clear_markers.json()["analysis"] is None
     assert after_clear_markers.json()["unmatched_section_markers"] == ["Chorus"]
+
+    # 9. Instrumental/visual/mix projects with untouched 0-byte inputs/lyrics.txt and cached
+    # analysis.json (lyric_lines=[]) MUST preserve analysis.json on unrelated PUT /inputs/text
+    # edits (e.g., director_guidance) sending lyrics="".
+    inst_create = client.post(
+        "/api/projects",
+        json={"title": "Instrumental Visual Project", "demo_mode": True, "video_style": "visual"},
+    )
+    assert inst_create.status_code == 201
+    inst_pid = inst_create.json()["id"]
+    inst_proj = service.open_project(inst_pid)
+    inst_proj.state.save_analysis(
+        Analysis(
+            duration=90.0,
+            tempo_bpm=128.0,
+            beats=[0.5, 1.0],
+            bars=[0.0, 2.0],
+            bar_intensity=[0.5],
+            vocal_windows=[],
+            lyric_lines=[],
+        )
+    )
+    guidance_res = client.put(
+        f"/api/projects/{inst_pid}/inputs/text",
+        json={"lyrics": "", "director_guidance": "Moody ocean twilight palette"},
+    )
+    assert guidance_res.status_code == 200, guidance_res.text
+    assert guidance_res.json()["analysis"] is not None
+    assert guidance_res.json()["analysis"]["tempo_bpm"] == 128.0
+    assert (inst_proj.root / "analysis.json").is_file()
+
+    # 10. Pre-existing cleared lyrics ("\n") with stale analysis.json still invalidates on both
+    # PATCH /inputs {"lyrics": ""} and direct PATCH /section-markers (no lyric resurrection).
+    edit_proj.write_text("inputs/lyrics.txt", "\n")
+    edit_proj.state.save_analysis(
+        Analysis(
+            duration=60.0,
+            tempo_bpm=120.0,
+            beats=[],
+            bars=[],
+            bar_intensity=[],
+            vocal_windows=[],
+            lyric_lines=[
+                LyricLine(
+                    text="Ghost line",
+                    section="Chorus",
+                    start=5.0,
+                    end=15.0,
+                    timing_source="aligned",
+                )
+            ],
+        )
+    )
+    res_stale_nl = client.patch(
+        f"/api/projects/{edit_pid}/section-markers",
+        json={"section_markers": [{"label": "Chorus", "start": 10.0, "end": 20.0}]},
+    )
+    assert res_stale_nl.status_code == 200, res_stale_nl.text
+    assert res_stale_nl.json()["analysis"] is None
+    assert res_stale_nl.json()["unmatched_section_markers"] == ["Chorus"]
+
+    # 11. In-root symlink on inputs/lyrics.txt (e.g., -> ../project.yaml) is rejected before
+    # Path.resolve(), so update_project_section_markers never reads project.yaml as lyrics.
+    sym_create = client.post(
+        "/api/projects", json={"title": "Symlink Lyrics Guard", "demo_mode": True}
+    )
+    assert sym_create.status_code == 201
+    sym_pid = sym_create.json()["id"]
+    sym_proj = service.open_project(sym_pid)
+    sym_lyrics = sym_proj.root / "inputs" / "lyrics.txt"
+    sym_lyrics.unlink(missing_ok=True)
+    sym_lyrics.symlink_to(sym_proj.root / "project.yaml")
+    assert service._resolve_project_file_no_symlink(sym_proj, "inputs/lyrics.txt") is None
+    sym_proj.state.save_analysis(
+        Analysis(
+            duration=60.0,
+            tempo_bpm=120.0,
+            beats=[],
+            bars=[],
+            bar_intensity=[],
+            vocal_windows=[],
+            lyric_lines=[
+                LyricLine(
+                    text="Real line",
+                    section="Chorus",
+                    start=5.0,
+                    end=15.0,
+                    timing_source="aligned",
+                )
+            ],
+        )
+    )
+    sym_res = client.patch(
+        f"/api/projects/{sym_pid}/section-markers",
+        json={"section_markers": [{"label": "Chorus", "start": 8.0, "end": 18.0}]},
+    )
+    assert sym_res.status_code == 200, sym_res.text
+    assert sym_res.json()["analysis"] is not None
+    assert sym_res.json()["analysis"]["lyric_lines"][0]["start"] == 8.0
 
 
 def test_clearing_unset_section_markers_keeps_analysis(client):

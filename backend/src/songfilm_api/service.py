@@ -5039,17 +5039,20 @@ def upload_project_inputs(
         lyrics_rel = _lyrics_rel(project.config)
         lyrics_file_path = project.path(lyrics_rel)
         prev_lyrics = _read_optional_text(lyrics_file_path) or ""
-        new_lyrics_content = final_lyrics.strip() + "\n"
+        if final_lyrics.strip():
+            new_lyrics_content = final_lyrics.strip() + "\n"
+        else:
+            # Preserve an untouched 0-byte lyrics file on instrumental/visual/mix projects so
+            # unrelated PUT /inputs/text edits (e.g., director_guidance) do not look like a lyric
+            # change or wipe cached audio analysis.
+            new_lyrics_content = "" if not prev_lyrics.strip() else "\n"
         if new_lyrics_content != prev_lyrics:
             project.write_text(lyrics_rel, new_lyrics_content)
             lyrics_changed = True
             if not (project.config.inputs.lyrics or "").strip() and final_lyrics.strip():
                 project.config.inputs.lyrics = lyrics_rel
                 config_dirty = True
-            if not final_lyrics.strip() or _is_placeholder_lyrics(new_lyrics_content):
-                # Explicitly clearing lyrics (or resetting to placeholder) invalidates any cached
-                # analysis.json so stale deleted lyric lines are never served or re-timed.
-                _invalidate_analysis_artifacts(project)
+        _invalidate_analysis_if_lyrics_stale(project, final_lyrics)
 
     vocals_uploaded = bool(vocals_file is not None and vocals_file.filename)
     if meta["demo_mode"] and not project.config.inputs.word_timestamps:
@@ -6291,6 +6294,10 @@ def prepare_project_from_audio(
         finally:
             _restore_preserved_prepare_inputs(scoped, prep_plan)
 
+        if not prep_plan.preserve_lyrics:
+            prepared_lyrics = _read_optional_text(res.lyrics_path) or ""
+            _invalidate_analysis_if_lyrics_stale(scoped, prepared_lyrics)
+
         _clear_vocals_from_mix_marker(scoped)
         if (
             prep_plan.preserve_style
@@ -7032,6 +7039,7 @@ def run_brief_draft(
                 target=mvd_api.brief,
             )
             res = mvd_api.brief(scoped, **brief_kwargs)
+            _invalidate_analysis_if_lyrics_stale(scoped, _read_optional_text(res.lyrics_path) or "")
             style_text = res.style_path.read_text(encoding="utf-8")
             _, parsed_guidance = _parse_inferred_style(style_text)
             parsed_exclusions = mvd_prompts.parse_exclusions_from_style(style_text)
@@ -7072,6 +7080,7 @@ def run_brief_draft(
             guidance = f"Visual Concept: {idea.strip()}. Aesthetic & Vibe: {vibe_text}."
             lyrics_rel = _lyrics_rel(scoped.config)
             scoped.write_text(lyrics_rel, lyrics)
+            _invalidate_analysis_if_lyrics_stale(scoped, lyrics)
             if not (scoped.config.inputs.lyrics or "").strip():
                 pending_lyrics_rel = lyrics_rel
             _sync_style_document(
@@ -7163,6 +7172,96 @@ def _invalidate_analysis_artifacts(project: Project) -> None:
         if callable(save_analysis):
             with suppress(AttributeError, TypeError, ValueError):
                 save_analysis(None)
+
+
+def _resolve_project_file_no_symlink(project: Project, raw_rel: str) -> Path | None:
+    """Resolve ``raw_rel`` inside ``project.root`` rejecting symlinks at any path component."""
+    cleaned = raw_rel.strip()
+    if not cleaned or "\x00" in cleaned or cleaned.startswith(("/", "~")):
+        return None
+    rel_path = Path(cleaned)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        return None
+    cur = project.root
+    for part in rel_path.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    with suppress(MVDError):
+        return project.path(cleaned)
+    return None
+
+
+def _lyric_line_signature(lines: Sequence[Any]) -> list[tuple[str | None, str]]:
+    """Canonical ``(normalized_section, collapsed_text)`` signature for staleness checks."""
+    sig: list[tuple[str | None, str]] = []
+    for ln in lines:
+        raw_sec = getattr(ln, "section", None)
+        norm_sec = (
+            " ".join(raw_sec.split()).casefold()
+            if isinstance(raw_sec, str) and raw_sec.strip()
+            else None
+        )
+        norm_text = " ".join(str(getattr(ln, "text", "") or "").split())
+        sig.append((norm_sec, norm_text))
+    return sig
+
+
+def _invalidate_analysis_if_lyrics_stale(
+    project: Project,
+    lyrics_text: str,
+    *,
+    existing_analysis: Any | None = None,
+    skip_if_untouched_empty: bool = False,
+) -> bool:
+    """Invalidate cached ``analysis.json`` when ``lyrics_text`` diverges from analyzed lyric lines.
+
+    Preserves cached analysis when both existing analysis and current lyrics have no sung lines
+    (e.g., instrumental/visual/mix projects) or when the parsed line signature is unchanged.
+    """
+    analysis_obj = existing_analysis
+    if analysis_obj is None:
+        analysis_path = project.root / "analysis.json"
+        load_analysis = getattr(project.state, "load_analysis", None)
+        try:
+            if callable(load_analysis) and (
+                not isinstance(project.state, LocalStateStore) or analysis_path.is_file()
+            ):
+                analysis_obj = load_analysis()
+            elif analysis_path.is_file():
+                analysis_obj = project.load_analysis()
+        except Exception:  # noqa: BLE001 - corrupt analysis handled on next analyze
+            return False
+    if analysis_obj is None:
+        return False
+
+    if skip_if_untouched_empty and lyrics_text == "":
+        return False
+
+    cleaned = "" if _is_placeholder_lyrics(lyrics_text) else lyrics_text
+    existing_sig = _lyric_line_signature(getattr(analysis_obj, "lyric_lines", []) or [])
+    if not cleaned.strip():
+        current_sig: list[tuple[str | None, str]] | None = []
+    else:
+        parse_fn = getattr(mvd_audio_lyrics, "parse_lyrics", None)
+        if not callable(parse_fn):
+            return False
+        try:
+            parsed_lines = list(parse_fn(cleaned))
+        except Exception as exc:  # noqa: BLE001 - fail closed on parser error
+            logger.warning(
+                "Could not parse lyrics while checking analysis staleness for project %s (%s)",
+                _sanitize_log_value(project.root.name),
+                _sanitize_log_value(exc),
+            )
+            current_sig = None
+        else:
+            current_sig = _lyric_line_signature(parsed_lines)
+
+    if current_sig is None or current_sig != existing_sig:
+        _invalidate_analysis_artifacts(project)
+        return True
+    return False
 
 
 #: Text inputs are hashed by content (style.md is rewritten, unchanged, on every plan);
@@ -12705,40 +12804,19 @@ def update_project_section_markers(
                     _sanitize_log_value(exc),
                 )
             if existing_analysis is not None:
-
-                def _lyric_line_signature(lines: Sequence[Any]) -> list[tuple[str | None, str]]:
-                    sig: list[tuple[str | None, str]] = []
-                    for ln in lines:
-                        raw_sec = getattr(ln, "section", None)
-                        norm_sec = (
-                            _norm_marker_label(raw_sec)
-                            if isinstance(raw_sec, str) and raw_sec.strip()
-                            else None
-                        )
-                        norm_text = " ".join(str(getattr(ln, "text", "") or "").split())
-                        sig.append((norm_sec, norm_text))
-                    return sig
-
                 lyrics_rel = (project.config.inputs.lyrics or "").strip()
-                lyrics_file: Path | None = None
-                if lyrics_rel:
-                    with suppress(MVDError):
-                        cand_lyrics = project.path(lyrics_rel)
-                        if not cand_lyrics.is_symlink():
-                            lyrics_file = cand_lyrics
+                lyrics_file = (
+                    _resolve_project_file_no_symlink(project, lyrics_rel) if lyrics_rel else None
+                )
                 raw_lyrics = _read_optional_text(lyrics_file) or ""
-                lyrics_text = "" if _is_placeholder_lyrics(raw_lyrics) else raw_lyrics
-                parse_fn = getattr(mvd_audio_lyrics, "parse_lyrics", None)
-                if lyrics_text.strip() and callable(parse_fn):
-                    parsed_lines: list[Any] | None = None
-                    with suppress(Exception):
-                        parsed_lines = list(parse_fn(lyrics_text))
-                    if parsed_lines is not None and _lyric_line_signature(
-                        parsed_lines
-                    ) != _lyric_line_signature(existing_analysis.lyric_lines):
-                        _invalidate_analysis_artifacts(project)
-                        invalidated_stale_analysis = True
-                        existing_analysis = None
+                if _invalidate_analysis_if_lyrics_stale(
+                    project,
+                    raw_lyrics,
+                    existing_analysis=existing_analysis,
+                    skip_if_untouched_empty=True,
+                ):
+                    invalidated_stale_analysis = True
+                    existing_analysis = None
             if existing_analysis is not None:
                 try:
                     report_fn = getattr(

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextvars
 import inspect
+import itertools
 import json
 import logging
 import math
@@ -23,7 +24,7 @@ import re
 import shutil
 import stat
 import threading
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1088,6 +1089,21 @@ class SongFilmExtensions:
     # ``REAL STUDIO CONTROLS`` prompt section by hosted/enterprise frontends that
     # expose controls beyond the open-source Studio UI.
     co_director_extra_controls: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        raw = self.co_director_extra_controls
+        if raw is None or isinstance(raw, (bytes, bytearray, memoryview, Mapping)):
+            self.co_director_extra_controls = ()
+        elif isinstance(raw, str):
+            self.co_director_extra_controls = (raw,)
+        elif isinstance(raw, tuple):
+            return
+        elif isinstance(raw, Iterable):
+            # Materialize one-shot iterators/generators with a hard cap so repeated
+            # Co-Director turns never lose host controls and infinite iterables never hang.
+            self.co_director_extra_controls = tuple(itertools.islice(raw, 128))
+        else:
+            self.co_director_extra_controls = ()
 
 
 _PROTECTED_STAGE_KWARGS: frozenset[str] = frozenset({"project", "self", "cls"})
