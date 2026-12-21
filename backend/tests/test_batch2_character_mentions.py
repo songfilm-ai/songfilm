@@ -805,3 +805,113 @@ def test_r2_songfilm_batch2_hardening(
         require_primary_reference=False,
     )
     assert not any(p == "reference_image" for p, _ in hands_r2v_pairs)
+
+    # SF-R3-H2: Legacy BROLL shot with stale shot.characters neither resurrects ghost cast
+    # on append_only @mention nor skips Visual Bible trait injection in repair_project_still.
+    stale_broll = m_h6.shot("s02").model_copy(deep=True)
+    stale_broll.type = ShotType.BROLL
+    stale_broll.characters = ["vocalist_a"]
+    stale_broll.character = "vocalist_a"
+    _, changed_sb = oss_service._resolve_character_mentions_for_shot(
+        m_h6, stale_broll, "Add @Devon by the window", append_only=True
+    )
+    assert changed_sb is True
+    assert stale_broll.characters == ["vocalist_b"]
+    assert stale_broll.character == "vocalist_b"
+
+    with proj.edit_manifest() as ed_m2:
+        sh2_stale = ed_m2.shot("s02")
+        sh2_stale.type = ShotType.BROLL
+        sh2_stale.characters = ["vocalist_a"]
+        sh2_stale.character = "vocalist_a"
+        sh2_stale.still.attempts = [
+            Attempt(
+                number=1,
+                path="assets/stills/s02_001.png",
+                prompt="Empty studio",
+                seed=1,
+                strategy=RetryStrategy.INITIAL,
+                qc=QCReport(passed=True, score=0.9),
+            )
+        ]
+        sh2_stale.still.selected_attempt = 1
+        sh2_stale.still.status = AssetStatus.PASSED
+
+    captured_r3: list[str] = []
+
+    def _cap_repair(scoped_proj: Any, shot_id: str, *, instruction: str = "", **_kw: Any) -> Any:
+        captured_r3.append(instruction)
+        return SimpleNamespace(manifest=scoped_proj.load_manifest(), budget_message=None)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mvd_api, "repair_still", _cap_repair)
+        oss_service.repair_project_still(project_id, "s02", instruction="Add @Nadia by the window")
+    assert captured_r3 and "(Character details:" in captured_r3[0]
+    assert "braided dark hair" in captured_r3[0]
+
+    # SF-R3-M2: repair_project_still with prompt_override + instruction mentioning removed cast
+    # must NOT re-add removed cast, AND @cid expansion must stay <= MAX_REVIEW_NOTE_CHARS.
+    with proj.edit_manifest() as ed_m3:
+        ed_m3.characters["a"] = Character(
+            name="Alexandra Montgomery-Vance",
+            appearance="Tall vocalist with silver earrings",
+        )
+        sh1_m2 = ed_m3.shot("s01")
+        sh1_m2.characters = ["vocalist_b"]
+        sh1_m2.character = "vocalist_b"
+        sh1_m2.still.attempts = [
+            Attempt(
+                number=1,
+                path="assets/stills/s01_a1.png",
+                prompt="Devon portrait",
+                seed=1,
+                strategy=RetryStrategy.INITIAL,
+                qc=QCReport(passed=True, score=0.9),
+            )
+        ]
+        sh1_m2.still.selected_attempt = 1
+        sh1_m2.still.status = AssetStatus.PASSED
+
+    captured_m2_chars: list[list[str]] = []
+    captured_m2_inst: list[str] = []
+
+    def _cap_repair_m2(scoped_proj: Any, shot_id: str, *, instruction: str = "", **_kw: Any) -> Any:
+        captured_m2_chars.append(list(scoped_proj.load_manifest().shot(shot_id).characters))
+        captured_m2_inst.append(instruction)
+        return SimpleNamespace(manifest=scoped_proj.load_manifest(), budget_message=None)
+
+    expand_inst = ("x" * 1990) + " @a @Devon"
+    assert len(expand_inst) == MAX_REVIEW_NOTE_CHARS
+    with monkeypatch.context() as mp:
+        mp.setattr(mvd_api, "repair_still", _cap_repair_m2)
+        oss_service.repair_project_still(
+            project_id,
+            "s01",
+            instruction=expand_inst,
+            prompt_override="Portrait of @Nadia beside the stage microphone.",
+        )
+    assert captured_m2_chars == [["vocalist_a"]]
+    assert captured_m2_inst and len(captured_m2_inst[0]) <= MAX_REVIEW_NOTE_CHARS
+
+    # SF-R3-M1: _compose_prompts_for_manifest drops stale plate_attached=True on tight inserts
+    proj_m1 = oss_service.open_project(project_id)
+    (proj_m1.root / "workflows").mkdir(parents=True, exist_ok=True)
+    (proj_m1.root / "workflows" / "h6.api.json").write_text(json.dumps(h6_graph), "utf-8")
+    (proj_m1.root / "workflows" / "h6.bindings.json").write_text(
+        (wf_dir / "h6.bindings.json").read_text("utf-8"), "utf-8"
+    )
+    proj_m1.config.comfy.workflows["still"] = "h6.bindings.json"
+    m_m1 = proj_m1.load_manifest()
+    sh_insert = m_m1.shot("s01")
+    sh_insert.type = ShotType.PERFORMANCE
+    sh_insert.characters = ["vocalist_a"]
+    sh_insert.setting = "Brick Studio"
+    update_shot_spec(
+        sh_insert,
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+        still_scene="Macro detail of hands strumming acoustic guitar strings.",
+    )
+    composed_m1 = oss_service._compose_prompts_for_manifest(proj_m1, m_m1)
+    still_preview_m1 = composed_m1["s01"].composed_still_prompt
+    assert "attached location plate defines" not in still_preview_m1.lower()

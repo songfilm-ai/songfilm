@@ -3463,7 +3463,7 @@ def _resolve_character_mentions_for_shot(
     if strip_only or explicit_type is ShotType.BROLL:
         return cleaned, False
 
-    existing_cast = list(shot.characters)
+    existing_cast = list(shot.characters) if shot.type.shows_singer else []
     if (
         not existing_cast
         and shot.character
@@ -3585,7 +3585,7 @@ def _preview_bound_reference_pairs(
     """Mirror ``ShotRunner._collect_reference_paths`` ``(param, role)`` pairs."""
     if tpl is None:
         return []
-    from mvdirector.generation.runner import _WIDE_ACTION_POSE_RE
+    from mvdirector.generation.runner import _WIDE_ACTION_POSE_RE, is_tight_object_insert
     from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
     from mvdirector.planning import prompts as mvd_prompts
     from mvdirector.planning.compiled import resolve_shot_staging
@@ -3608,7 +3608,9 @@ def _preview_bound_reference_pairs(
 
     staging = resolve_shot_staging(manifest, shot, overlay_hook=overlay_hook)
     raw_still = effective_shot_still_scene(shot).strip()
-    is_tight_insert = bool(staging.is_tight_insert)
+    is_tight_insert = is_tight_object_insert(
+        manifest, shot, raw_still, staging=staging, overlay_hook=overlay_hook
+    )
 
     effective_plate_attached = plate_attached
     if effective_plate_attached and is_tight_insert:
@@ -4068,15 +4070,21 @@ def _compose_prompts_for_manifest(
 
         still_pairs = _order_preview_ref_pairs(still_tpl, still_pairs)
         bound_refs = [role for _, role in still_pairs]
+        effective_plate_attached = (
+            any(role == "set_image" for role in bound_refs)
+            if still_tpl is not None and shot.type.shows_singer
+            else plate_attached
+        )
+        effective_ref_attached = any(role.startswith("reference") for role in bound_refs)
         still_profile = still_tpl.bindings.profile if still_tpl is not None else None
         still_dialect = still_profile.prompt_dialect if still_profile is not None else None
         still_caps = still_profile.capabilities if still_profile is not None else None
         still_ctx = ResolveContext(
             dialect=still_dialect,
             capabilities=still_caps,
-            plate_attached=plate_attached,
+            plate_attached=effective_plate_attached,
             props_attached=props_attached,
-            reference_attached=bool(bound_refs),
+            reference_attached=effective_ref_attached,
             pin_character_details=pin_character_details,
             extra_learned_rules=tuple(project.config.planning.learned_rules),
         )
@@ -14223,10 +14231,16 @@ def repair_project_still(
             latest_manifest = scoped.load_manifest()
             target_for_mentions = latest_manifest.shot(shot_id)
             before_mention_dump = target_for_mentions.model_dump(mode="json")
-            before_chars = set(target_for_mentions.characters)
             before_type_for_mentions = target_for_mentions.type
+            before_chars = (
+                set(target_for_mentions.characters)
+                if before_type_for_mentions.shows_singer
+                else set()
+            )
             bindings_changed = False
+            override_had_mentions = False
             if cleaned_override is not None and "@" in cleaned_override:
+                before_ov_text = cleaned_override
                 cleaned_override, ov_changed = _resolve_character_mentions_for_shot(
                     latest_manifest,
                     target_for_mentions,
@@ -14234,10 +14248,13 @@ def repair_project_still(
                     video_style=scoped.config.planning.video_style,
                     mode=scoped.config.mode,
                 )
+                override_had_mentions = ov_changed or (cleaned_override != before_ov_text)
                 bindings_changed = bindings_changed or ov_changed
             if "@" in cleaned_instruction:
                 # Inpaint instructions refine an existing still, so append newly tagged
-                # performers rather than dropping existing cast on the shot.
+                # performers rather than dropping existing cast on the shot. When
+                # prompt_override already replaced cast via @mentions, only strip @ from
+                # instruction so phrasing like "Replace @Devon with @Nadia" cannot re-add Devon.
                 cleaned_instruction, inst_changed = _resolve_character_mentions_for_shot(
                     latest_manifest,
                     target_for_mentions,
@@ -14245,8 +14262,18 @@ def repair_project_still(
                     video_style=scoped.config.planning.video_style,
                     mode=scoped.config.mode,
                     append_only=True,
+                    strip_only=override_had_mentions,
                 )
                 bindings_changed = bindings_changed or inst_changed
+                from mvdirector.review.policy import MAX_REVIEW_NOTE_CHARS
+
+                if len(cleaned_instruction) > MAX_REVIEW_NOTE_CHARS:
+                    cleaned_instruction = cleaned_instruction[:MAX_REVIEW_NOTE_CHARS].rstrip(
+                        " ,;:-"
+                    )
+            if target_for_mentions.type != before_type_for_mentions:
+                _prune_retry_override(target_for_mentions.video, clear_camera_move=True)
+                bindings_changed = True
             newly_added = [cid for cid in target_for_mentions.characters if cid not in before_chars]
             solo_promoted = (
                 not latest_manifest.characters
