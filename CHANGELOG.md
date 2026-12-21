@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-21
+
+Minor release: fixes from the non-QC beta QA report (#81). Users can now set section boundaries and a singers mode that persists with the project inputs, and Stage 4 review state is preserved through still edits. It requires **`mvdirector>=2.4.0,<3.0`** and runs on mvdirector `v2.4.0`. The REST API gains one endpoint and optional fields only.
+
+### Added
+
+- **Section boundaries:** `PATCH /api/projects/{id}/section-markers` stores up to 64 `{label, start, end}` markers in `music.section_markers` and immediately re-times matching lyric lines in `analysis.json`. `ProjectDetail` gains `section_markers` and `unmatched_section_markers` (markers with no matching `[Section]` header, outside the track, or out of lyric order).
+- **Singers mode & singing share:** `vocals` (`auto` / `solo` / `multi`) and `max_lipsync_share` (0–1) on the inputs PATCH and the multipart `/inputs` upload (`vocals_mode`, `max_lipsync_share`, `clear_max_lipsync_share`).
+- Co-Director answers are limited to controls that actually exist in Studio.
+
+### Changed
+
+- `vocals` and `max_lipsync_share` persist across `POST`/`PUT`/`PATCH /inputs` (explicit `null` / `clear_max_lipsync_share` restores unlimited), and boolean values are rejected. `prepare_project_from_audio` no longer writes runtime credentials or demo overrides into `project.yaml`.
+- Exclusion lists drop compound entries (`cash and jewelry`) whose parts are already listed, in the backend and the Studio UI, using a linear-time splitter (no polynomial regex).
+- Studio copy: "Profile & Match Pacing", "Prepare Stems & Lyrics"; band-roster presets use neutral vocalist roles.
+
+### Fixed
+
+- Saving an empty section-marker list when none were set no longer deletes `analysis.json` and forces a full re-analysis.
+- Still edits no longer drop the project out of `videos_review` / `video_prompts_review` once clips exist.
+
 ## [2.2.0] - 2026-12-21
 
 Minor release: Studio adopts mvdirector `2.3.0`'s Prompt Compiler (Cuts 1–3). Shot edits write the typed `ShotSpec`, previews come from the same compiled attempt the renderer uses, and structured retry overrides are visible in Studio. It requires **`mvdirector>=2.3.0,<3.0`** and runs on mvdirector `v2.3.0`. The REST API gains optional response fields only; existing projects migrate on load.
