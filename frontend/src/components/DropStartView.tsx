@@ -134,6 +134,8 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   const [ctaError, setCtaError] = useState<string | null>(null);
   const activeProjectIdRef = useRef<string | null>(project?.id ?? null);
   const justCreatedProjectIdRef = useRef<string | null>(null);
+  const busyOpRef = useRef(0);
+  const busyOpActiveRef = useRef(false);
   const autoSaveSeqRef = useRef(0);
   const autoSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const activeAutoSavesByProjectRef = useRef<Map<string, number>>(new Map());
@@ -162,6 +164,10 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       setLyrics((prev) => mergeIncomingLyrics(prev, project.inputs.lyrics_text));
       return;
     }
+    busyOpRef.current += 1;
+    busyOpActiveRef.current = false;
+    setBusyLabel(null);
+    setPendingCta(null);
     setMode(project?.mode ?? "standard");
     setVideoStyle(project?.video_style ?? "lipsync");
     const hydrated = hydrateStyleFields(project);
@@ -247,16 +253,44 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     };
   }, [defaultDemoMode, settingsVersion]);
 
+  const beginBusyOp = (
+    label: string,
+    cta: "review" | "autopilot" | null = null
+  ): number | null => {
+    if (busyOpActiveRef.current) return null;
+    busyOpActiveRef.current = true;
+    const token = ++busyOpRef.current;
+    setBusyLabel(label);
+    if (cta !== null) setPendingCta(cta);
+    return token;
+  };
+
+  const endBusyOp = (token: number, clearCta = false) => {
+    if (busyOpRef.current === token) {
+      busyOpActiveRef.current = false;
+      setBusyLabel(null);
+      if (clearCta) setPendingCta(null);
+    }
+  };
+
   const ensureProject = async (
     fallbackTitle: string,
     initialMode?: ProjectMode,
     forceDemoMode?: boolean
-  ): Promise<ProjectDetail> => {
+  ): Promise<ProjectDetail | null> => {
     if (project) return project;
+    const initMode = initialMode ?? modeRef.current;
+    const initStyle = videoStyleRef.current;
+    const initLyrics = lyricsRef.current;
+    const initMusicStyle = musicStyleRef.current.trim();
+    const initVibe = vibeRef.current.trim();
+    const initExclusions = exclusionsRef.current;
+    const initAlwaysOnScreen = performersAlwaysOnScreenRef.current;
     let demoMode = forceDemoMode !== undefined ? forceDemoMode : defaultDemoMode;
     if (forceDemoMode === undefined && demoMode) {
       try {
         const studio = await api.getStudioSettings();
+        if (activeProjectIdRef.current !== null) return null;
         const mediaUrl = String(
           studio.provider_configs?.[studio.media_engine_id]?.base_url ?? ""
         ).trim();
@@ -266,16 +300,33 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       } catch {
         // Fall back to defaultDemoMode if studio settings cannot be read.
       }
+      if (activeProjectIdRef.current !== null) return null;
     }
-    const created = await api.createProject({
+    let created = await api.createProject({
       title: fallbackTitle,
-      music_style: musicStyle.trim(),
-      director_guidance: vibe.trim(),
-      exclusions,
+      music_style: initMusicStyle,
+      director_guidance: initVibe,
+      exclusions: initExclusions,
       demo_mode: demoMode,
-      mode: initialMode ?? mode,
-      video_style: videoStyle,
+      mode: initMode,
+      video_style: initStyle,
     });
+    if (activeProjectIdRef.current !== null) return null;
+    if (initMode === "standard" && initStyle !== "visual" && initAlwaysOnScreen) {
+      try {
+        created = await api.updateTextInputs(created.id, {
+          lyrics: initLyrics,
+          music_style: initMusicStyle,
+          director_guidance: initVibe,
+          exclusions: initExclusions,
+          max_broll_share: 0,
+        });
+      } catch {
+        // Non-blocking: local checkbox stays checked and explicit submit retries.
+      }
+      if (activeProjectIdRef.current !== null) return null;
+    }
+    lastSavedBrollRef.current = created.max_broll_share ?? null;
     activeProjectIdRef.current = created.id;
     justCreatedProjectIdRef.current = created.id;
     onProjectCreated(created);
@@ -316,16 +367,21 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       return;
     }
 
-    const initialProjectId = project?.id ?? null;
-    setBusyLabel("Getting your song ready...");
+    const opToken = beginBusyOp("Getting your song ready...");
+    if (opToken === null) return;
+    let activeTargetId: string | null = project?.id ?? null;
     autoSaveSeqRef.current += 1;
     try {
       await autoSaveChainRef.current;
-      if (activeProjectIdRef.current !== initialProjectId) {
+      if (activeProjectIdRef.current !== activeTargetId) {
         return;
       }
-      const inferredMode: ProjectMode = tracklists.length > 0 ? "mix" : mode;
+      const inferredMode: ProjectMode = tracklists.length > 0 ? "mix" : modeRef.current;
       let current = await ensureProject(titleFromFilename(files[0].name), inferredMode);
+      if (!current) {
+        return;
+      }
+      activeTargetId = current.id;
 
       if (zips.length > 0 || audios.length > 1) {
         current = await api.uploadStemPack(current.id, [...zips, ...audios]);
@@ -394,24 +450,31 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       lastSavedBrollRef.current = current.max_broll_share ?? null;
       onUpdated(current);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not process dropped files");
+      if (activeProjectIdRef.current === activeTargetId) {
+        setError(err instanceof Error ? err.message : "Could not process dropped files");
+      }
     } finally {
-      setBusyLabel(null);
+      endBusyOp(opToken);
     }
   };
 
   const handleLoadSample = async () => {
-    const initialProjectId = project?.id ?? null;
+    const opToken = beginBusyOp("Loading the sample song...");
+    if (opToken === null) return;
+    let activeTargetId: string | null = project?.id ?? null;
     setError(null);
     setStatusMsg(null);
-    setBusyLabel("Loading the sample song...");
     autoSaveSeqRef.current += 1;
     try {
       await autoSaveChainRef.current;
-      if (activeProjectIdRef.current !== initialProjectId) {
+      if (activeProjectIdRef.current !== activeTargetId) {
         return;
       }
       const current = await ensureProject("Demo Track", undefined, defaultDemoMode);
+      if (!current) {
+        return;
+      }
+      activeTargetId = current.id;
       const updated = await api.loadSampleInputs(current.id);
       if (activeProjectIdRef.current !== current.id) {
         return;
@@ -421,25 +484,32 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       setStatusMsg("Sample song loaded. Next, choose a look (step 2).");
       onUpdated(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load sample track");
+      if (activeProjectIdRef.current === activeTargetId) {
+        setError(err instanceof Error ? err.message : "Could not load sample track");
+      }
     } finally {
-      setBusyLabel(null);
+      endBusyOp(opToken);
     }
   };
 
   const handleDraftIdea = async () => {
     if (!ideaPrompt.trim()) return;
-    const initialProjectId = project?.id ?? null;
+    const opToken = beginBusyOp("Drafting lyrics & visual brief from idea...");
+    if (opToken === null) return;
+    let activeTargetId: string | null = project?.id ?? null;
     setError(null);
     setStatusMsg(null);
-    setBusyLabel("Drafting lyrics & visual brief from idea...");
     autoSaveSeqRef.current += 1;
     try {
       await autoSaveChainRef.current;
-      if (activeProjectIdRef.current !== initialProjectId) {
+      if (activeProjectIdRef.current !== activeTargetId) {
         return;
       }
       const current = await ensureProject(ideaPrompt.trim().slice(0, 60));
+      if (!current) {
+        return;
+      }
+      activeTargetId = current.id;
       const updated = await api.draftBrief(current.id, {
         idea: ideaPrompt.trim(),
         vibe: [musicStyleRef.current.trim(), vibeRef.current.trim()].filter(Boolean).join(" — ") || undefined,
@@ -457,25 +527,32 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       setStatusMsg("Drafted lyrics and director brief from concept!");
       onUpdated(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to draft brief");
+      if (activeProjectIdRef.current === activeTargetId) {
+        setError(err instanceof Error ? err.message : "Failed to draft brief");
+      }
     } finally {
-      setBusyLabel(null);
+      endBusyOp(opToken);
     }
   };
 
   const handleUploadStyleRefs = async (files: FileList | File[] | null) => {
     const selected = files ? Array.from(files) : [];
     if (selected.length === 0) return;
-    const initialProjectId = project?.id ?? null;
+    const opToken = beginBusyOp("Uploading moodboard references...");
+    if (opToken === null) return;
+    let activeTargetId: string | null = project?.id ?? null;
     setError(null);
-    setBusyLabel("Uploading moodboard references...");
     autoSaveSeqRef.current += 1;
     try {
       await autoSaveChainRef.current;
-      if (activeProjectIdRef.current !== initialProjectId) {
+      if (activeProjectIdRef.current !== activeTargetId) {
         return;
       }
       const current = await ensureProject("Untitled Film");
+      if (!current) {
+        return;
+      }
+      activeTargetId = current.id;
       const updated = await api.uploadStyleReferences(current.id, selected);
       if (activeProjectIdRef.current !== current.id) {
         return;
@@ -483,9 +560,11 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       lastSavedBrollRef.current = updated.max_broll_share ?? null;
       onUpdated(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not upload style images");
+      if (activeProjectIdRef.current === activeTargetId) {
+        setError(err instanceof Error ? err.message : "Could not upload style images");
+      }
     } finally {
-      setBusyLabel(null);
+      endBusyOp(opToken);
     }
   };
 
@@ -493,7 +572,9 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     target: ProjectDetail,
     alwaysOnScreenOverride?: boolean,
     savedBrollOverride?: number | null,
-    clearOnVisual = true
+    clearOnVisual = true,
+    modeOverride?: ProjectMode,
+    styleOverride?: VideoStyle
   ): number | null | undefined => {
     const savedBroll =
       savedBrollOverride !== undefined
@@ -501,8 +582,10 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
         : activeProjectIdRef.current === target.id
           ? lastSavedBrollRef.current
           : (target.max_broll_share ?? null);
-    if (modeRef.current !== "standard") return undefined;
-    if (videoStyleRef.current === "visual") {
+    const effectiveMode = modeOverride ?? modeRef.current;
+    const effectiveStyle = styleOverride ?? videoStyleRef.current;
+    if (effectiveMode !== "standard") return undefined;
+    if (effectiveStyle === "visual") {
       return clearOnVisual && savedBroll === 0 ? null : undefined;
     }
     const effectiveAlways = alwaysOnScreenOverride ?? performersAlwaysOnScreenRef.current;
@@ -514,9 +597,18 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     target: ProjectDetail,
     exclusionsOverride?: string[],
     vibeOverride?: string,
-    alwaysOnScreenOverride?: boolean
+    alwaysOnScreenOverride?: boolean,
+    modeOverride?: ProjectMode,
+    styleOverride?: VideoStyle
   ): Promise<ProjectDetail> => {
-    const brollUpdate = resolveMaxBrollShareUpdate(target, alwaysOnScreenOverride);
+    const brollUpdate = resolveMaxBrollShareUpdate(
+      target,
+      alwaysOnScreenOverride,
+      undefined,
+      true,
+      modeOverride,
+      styleOverride
+    );
     const updated = await api.updateTextInputs(target.id, {
       lyrics: lyricsRef.current,
       music_style: musicStyleRef.current.trim(),
@@ -535,7 +627,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     vibeOverride?: string,
     alwaysOnScreenOverride?: boolean
   ) => {
-    if (!project || busyLabel) return;
+    if (!project || busyLabel || busyOpActiveRef.current) return;
     if (exclusionsOverride !== undefined) exclusionsRef.current = exclusionsOverride;
     if (vibeOverride !== undefined) vibeRef.current = vibeOverride;
     if (alwaysOnScreenOverride !== undefined) {
@@ -625,30 +717,37 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       );
       return;
     }
+    const opToken = beginBusyOp("Saving your choices...", "review");
+    if (opToken === null) return;
     const targetId = project.id;
     setCtaError(null);
-    setBusyLabel("Saving your choices...");
-    setPendingCta("review");
     autoSaveSeqRef.current += 1;
     try {
       await autoSaveChainRef.current;
       if (activeProjectIdRef.current !== targetId) {
         return;
       }
-      if (modeRef.current !== project.mode) {
-        await api.updateMode(targetId, { demo_mode: project.demo_mode, mode: modeRef.current });
+      const activeMode = modeRef.current;
+      const activeStyle = videoStyleRef.current;
+      if (activeMode !== project.mode) {
+        await api.updateMode(targetId, { demo_mode: project.demo_mode, mode: activeMode });
         if (activeProjectIdRef.current !== targetId) {
           return;
         }
       }
-      const brollUpdate = resolveMaxBrollShareUpdate(project);
-      await persistTextInputs(project);
+      const brollUpdate = resolveMaxBrollShareUpdate(
+        project,
+        undefined,
+        undefined,
+        true,
+        activeMode,
+        activeStyle
+      );
+      await persistTextInputs(project, undefined, undefined, undefined, activeMode, activeStyle);
       if (activeProjectIdRef.current !== targetId) {
         return;
       }
       setBusyLabel("Listening to your song and planning the shots...");
-      const activeMode = modeRef.current;
-      const activeStyle = videoStyleRef.current;
       const maxShare =
         activeMode === "standard" && activeStyle === "lipsync"
           ? lipsyncShare === "unlimited"
@@ -666,10 +765,11 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       }
       onUpdated(planned, "prompts");
     } catch (err) {
-      setCtaError(err instanceof Error ? err.message : "Planning failed");
+      if (activeProjectIdRef.current === targetId) {
+        setCtaError(err instanceof Error ? err.message : "Planning failed");
+      }
     } finally {
-      setBusyLabel(null);
-      setPendingCta(null);
+      endBusyOp(opToken, true);
     }
   };
 
@@ -680,34 +780,37 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       );
       return;
     }
+    const opToken = beginBusyOp("Starting your video...", "autopilot");
+    if (opToken === null) return;
     const targetId = project.id;
     setCtaError(null);
-    setBusyLabel("Starting your video...");
-    setPendingCta("autopilot");
     autoSaveSeqRef.current += 1;
     try {
       await autoSaveChainRef.current;
       if (activeProjectIdRef.current !== targetId) {
         return;
       }
-      await persistTextInputs(project);
+      const activeMode = modeRef.current;
+      const activeStyle = videoStyleRef.current;
+      await persistTextInputs(project, undefined, undefined, undefined, activeMode, activeStyle);
       if (activeProjectIdRef.current !== targetId) {
         return;
       }
       const started = await api.startAutopilot(targetId, {
         draft: true,
-        video_style: videoStyleRef.current,
-        mode: modeRef.current,
+        video_style: activeStyle,
+        mode: activeMode,
       });
       if (activeProjectIdRef.current !== targetId) {
         return;
       }
       onUpdated(started, "autopilot");
     } catch (err) {
-      setCtaError(err instanceof Error ? err.message : "Could not start making the video");
+      if (activeProjectIdRef.current === targetId) {
+        setCtaError(err instanceof Error ? err.message : "Could not start making the video");
+      }
     } finally {
-      setBusyLabel(null);
-      setPendingCta(null);
+      endBusyOp(opToken, true);
     }
   };
 
@@ -833,6 +936,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
             onDrop={(e) => {
               e.preventDefault();
               setDragActive(false);
+              if (busy) return;
               void handleSmartFiles(e.dataTransfer.files);
             }}
             className={`rounded-2xl border-2 border-dashed p-6 text-center space-y-4 transition ${
@@ -975,9 +1079,10 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                   key={opt.id}
                   type="button"
                   role="radio"
+                  disabled={busy}
                   aria-checked={videoStyle === opt.id}
                   onClick={() => setVideoStyle(opt.id)}
-                  className={`p-3.5 rounded-xl border text-left transition cursor-pointer space-y-1.5 ${
+                  className={`p-3.5 rounded-xl border text-left transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed space-y-1.5 ${
                     videoStyle === opt.id
                       ? opt.activeCls
                       : "bg-[#12110F] border-[#2E2B26] text-[#D8D1C6] hover:border-[#47423A]"
@@ -1075,8 +1180,9 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                   <div className="inline-flex items-center gap-1 rounded-full bg-[#1D1B18] border border-[#2E2B26] p-0.5 ml-2">
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={() => setMode("standard")}
-                      className={`px-3 py-0.5 rounded-full text-[11px] font-bold transition cursor-pointer ${
+                      className={`px-3 py-0.5 rounded-full text-[11px] font-bold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                         !isMix ? "bg-[#F26430] text-[#12110F] shadow-sm" : "text-[#A8A095] hover:text-[#F4EFE6]"
                       }`}
                     >
@@ -1084,8 +1190,9 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={() => setMode("mix")}
-                      className={`px-3 py-0.5 rounded-full text-[11px] font-bold transition cursor-pointer ${
+                      className={`px-3 py-0.5 rounded-full text-[11px] font-bold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                         isMix ? "bg-[#1FB6A6] text-[#12110F] shadow-sm" : "text-[#A8A095] hover:text-[#F4EFE6]"
                       }`}
                     >
@@ -1266,12 +1373,19 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                           <ImagePlus className="w-3.5 h-3.5 text-[#2DD4BF]" />
                           Reference images ({styleRefs.length}/{maxStyleRefs})
                         </span>
-                        <label className="text-[#F26430] hover:text-[#FF7847] cursor-pointer font-semibold">
+                        <label
+                          className={
+                            busy
+                              ? "text-[#7D766D] cursor-not-allowed font-semibold opacity-50"
+                              : "text-[#F26430] hover:text-[#FF7847] cursor-pointer font-semibold"
+                          }
+                        >
                           + Add
                           <input
                             type="file"
                             accept="image/png,image/jpeg,image/webp"
                             multiple
+                            disabled={busy}
                             className="hidden"
                             onChange={(e) => {
                               const selected = Array.from(e.target.files ?? []);
