@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -84,6 +85,32 @@ POLISH_PRESETS: dict[AudioPolishPreset, PolishPresetSpec] = {
 }
 
 
+def _safe_polish_inputs_dir(project: Project) -> Path | None:
+    """Return the parent directory of ``inputs.mix`` only when no component is a symlink."""
+    raw_mix = project.config.inputs.mix or ""
+    if (
+        not raw_mix
+        or raw_mix != raw_mix.strip()
+        or "\x00" in raw_mix
+        or raw_mix.startswith(("/", "~"))
+    ):
+        return None
+    rel_path = Path(raw_mix)
+    if rel_path.is_absolute() or not rel_path.parts or ".." in rel_path.parts:
+        return None
+    cur = project.root
+    try:
+        for part in rel_path.parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+                return None
+        if not cur.resolve().is_relative_to(project.root.resolve()):
+            return None
+        return cur
+    except OSError:
+        return None
+
+
 def _inputs_dir(project: Project) -> Path:
     return project.path(project.config.inputs.mix).parent
 
@@ -98,10 +125,23 @@ def polish_meta_path(project: Project) -> Path:
 
 def clear_polish_backup(project: Project) -> None:
     """Remove polish backup & metadata locally and from remote storage if supported."""
-    backup = original_backup_path(project)
-    meta = polish_meta_path(project)
-    backup.unlink(missing_ok=True)
-    meta.unlink(missing_ok=True)
+    inputs_dir = _safe_polish_inputs_dir(project)
+    if inputs_dir is None:
+        return
+    resolved_root = project.root.resolve()
+    backup = inputs_dir / _ORIGINAL_BACKUP_NAME
+    meta = inputs_dir / _POLISH_META_NAME
+    rel_paths: list[str] = []
+    rel_parent = inputs_dir.relative_to(project.root)
+    for name, path in ((_ORIGINAL_BACKUP_NAME, backup), (_POLISH_META_NAME, meta)):
+        is_unsafe = False
+        with suppress(OSError):
+            if path.is_symlink() or path.is_dir():
+                is_unsafe = True
+            elif path.is_file() and path.resolve().is_relative_to(resolved_root):
+                path.unlink()
+        if not is_unsafe:
+            rel_paths.append((rel_parent / name).as_posix())
 
     storage = getattr(project, "storage", None)
     if storage is None:
@@ -110,13 +150,6 @@ def clear_polish_backup(project: Project) -> None:
     delete_object = getattr(storage, "delete_object", None)
     if not callable(delete_objects) and not callable(delete_object):
         return
-
-    rel_paths: list[str] = []
-    for path in (backup, meta):
-        try:
-            rel_paths.append(project.rel(path))
-        except (MVDError, OSError, ValueError):
-            continue
     if not rel_paths:
         return
 
@@ -166,8 +199,6 @@ def is_polish_original_rel_path(project: Project, relative_path: str) -> bool:
 
 def read_polish_status(project: Project) -> dict[str, Any]:
     """Return persisted polish metadata if the mix is currently polished."""
-    backup = original_backup_path(project)
-    meta_file = polish_meta_path(project)
     empty = {
         "polished": False,
         "preset": None,
@@ -176,15 +207,23 @@ def read_polish_status(project: Project) -> dict[str, Any]:
         "polished_lufs": None,
         "polished_at": None,
     }
+    inputs_dir = _safe_polish_inputs_dir(project)
+    if inputs_dir is None:
+        return empty
+    backup = inputs_dir / _ORIGINAL_BACKUP_NAME
+    meta_file = inputs_dir / _POLISH_META_NAME
     resolved_root = project.root.resolve()
-    if (
-        backup.is_symlink()
-        or meta_file.is_symlink()
-        or not backup.is_file()
-        or not meta_file.is_file()
-        or not backup.resolve().is_relative_to(resolved_root)
-        or not meta_file.resolve().is_relative_to(resolved_root)
-    ):
+    try:
+        if (
+            backup.is_symlink()
+            or meta_file.is_symlink()
+            or not backup.is_file()
+            or not meta_file.is_file()
+            or not backup.resolve().is_relative_to(resolved_root)
+            or not meta_file.resolve().is_relative_to(resolved_root)
+        ):
+            return empty
+    except OSError:
         return empty
     try:
         raw = json.loads(meta_file.read_text(encoding="utf-8"))

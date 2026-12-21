@@ -805,10 +805,12 @@ def test_update_section_markers_updates_remote_state_store_without_local_analysi
     assert saved_analyses == []
     assert not analysis_path.exists()
 
-    # 3. Symlink guard: refuse to read or overwrite through an analysis.json symlink.
+    # 3. Symlink guard under remote StateStore: remote state still updates cleanly (consistent
+    # with GET /projects/{pid}), while the local analysis.json symlink target is NEVER overwritten.
     outside_target = tmp_path / "outside_analysis.json"
     outside_target.write_text('{"sentinel": true}', encoding="utf-8")
     stored_box["analysis"] = initial_analysis
+    saved_analyses.clear()
     analysis_path.symlink_to(outside_target)
     try:
         resp_sym = client.patch(
@@ -816,7 +818,11 @@ def test_update_section_markers_updates_remote_state_store_without_local_analysi
             json={"section_markers": [{"label": section_label, "start": 3.0, "end": 9.0}]},
         )
         assert resp_sym.status_code == 200, resp_sym.text
-        assert saved_analyses == []
+        assert len(saved_analyses) == 1
+        updated_lines = [
+            line for line in saved_analyses[0].lyric_lines if line.section == section_label
+        ]
+        assert updated_lines and all(3.0 <= line.start <= 9.0 for line in updated_lines)
         assert outside_target.read_text(encoding="utf-8") == '{"sentinel": true}'
     finally:
         analysis_path.unlink(missing_ok=True)
@@ -1986,3 +1992,233 @@ def test_r9_prepare_inferred_markers_tracklist_import_and_stem_pack_symlink_guar
     assert res_stem_dir.status_code == 400, res_stem_dir.text
     assert existing_stem.is_file()
     colliding_dir.rmdir()
+
+
+def test_r10_sample_stems_detail_polish_whitespace_transcribe_and_style_ref_guards(
+    client, tmp_path, monkeypatch
+):
+    import io
+    import wave
+    from pathlib import Path
+
+    from mvdirector.models import VideoStyle
+
+    from songfilm_api import audio_polish
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x00\x00" * 1600)
+    wav_data = buf.getvalue()
+
+    create = client.post("/api/projects", json={"title": "R10 Guards", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    root = service._project_root(pid)
+    inputs_dir = root / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. populate_demo_sample_inputs rejects symlinked inputs/stems before writing/wiping
+    # in-root directories, and tolerates directory markers (.mix_from_stems/) without HTTP 500.
+    wf_dir = root / "workflows"
+    wf_dir.mkdir(exist_ok=True)
+    wf_sentinel = wf_dir / "keep.json"
+    wf_sentinel.write_text('{"keep": true}', encoding="utf-8")
+    stems_link = inputs_dir / "stems"
+    stems_link.symlink_to(wf_dir)
+    res_sample_sym = client.post(f"/api/projects/{pid}/inputs/sample")
+    assert res_sample_sym.status_code == 400, res_sample_sym.text
+    assert wf_sentinel.is_file() and wf_sentinel.read_text(encoding="utf-8") == '{"keep": true}'
+    assert not (inputs_dir / "mix.wav").exists()
+    stems_link.unlink()
+
+    # 2. GET /api/projects/{pid} handles outside-root and in-root inputs/stems symlinks cleanly.
+    outside_stems = tmp_path / "outside_stems_r10"
+    outside_stems.mkdir()
+    (outside_stems / "vocals.wav").write_bytes(wav_data)
+    stems_link.symlink_to(outside_stems)
+    get_out = client.get(f"/api/projects/{pid}")
+    assert get_out.status_code == 200, get_out.text
+    assert get_out.json()["inputs"]["stems"] == []
+    stems_link.unlink()
+
+    (inputs_dir / "mix.wav").write_bytes(wav_data)
+    stems_link.symlink_to(inputs_dir)
+    get_in = client.get(f"/api/projects/{pid}")
+    assert get_in.status_code == 200, get_in.text
+    assert get_in.json()["inputs"]["stems"] == []
+    stems_link.unlink()
+
+    # Directory .mix_from_stems and directory .mix_original.wav must never cause HTTP 500
+    # or skip analysis.json invalidation during sample population or mix upload.
+    (root / "analysis.json").write_text('{"stale": true}', encoding="utf-8")
+    dir_mfs = inputs_dir / ".mix_from_stems"
+    dir_mfs.mkdir()
+    dir_orig = inputs_dir / ".mix_original.wav"
+    dir_orig.mkdir()
+    res_sample_dirs = client.post(f"/api/projects/{pid}/inputs/sample")
+    assert res_sample_dirs.status_code == 200, res_sample_dirs.text
+    assert not (root / "analysis.json").exists()
+    assert dir_mfs.is_dir() and dir_orig.is_dir()
+    dir_mfs.rmdir()
+
+    (root / "analysis.json").write_text('{"stale": true}', encoding="utf-8")
+    res_mix_dir_orig = client.post(
+        f"/api/projects/{pid}/inputs",
+        files={"mix": ("mix.wav", wav_data, "audio/wav")},
+    )
+    assert res_mix_dir_orig.status_code == 200, res_mix_dir_orig.text
+    assert not (root / "analysis.json").exists()
+    dir_orig.rmdir()
+
+    # 3. clear_polish_backup never fails on escaping inputs.mix symlink or deletes symlink targets.
+    outside_mix = tmp_path / "outside_mix.wav"
+    outside_mix.write_bytes(wav_data)
+    (inputs_dir / "mix.wav").unlink(missing_ok=True)
+    (inputs_dir / "mix.wav").symlink_to(outside_mix)
+    (inputs_dir / ".mix_original.wav").symlink_to(root / "project.yaml")
+    proj = service.open_project(pid)
+    audio_polish.clear_polish_backup(proj)
+    assert (root / "project.yaml").is_file()
+    (inputs_dir / ".mix_original.wav").unlink()
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / "mix.wav").write_bytes(wav_data)
+
+    # 4. Pre-stripping config paths must NOT bypass unstripped-whitespace guards on lyrics/vocals.
+    proj_ws = service.open_project(pid)
+    orig_lyrics_cfg = proj_ws.config.inputs.lyrics
+    orig_style_cfg = proj_ws.config.inputs.style
+    proj_ws.config.inputs.lyrics = "inputs/lyrics.txt "
+    proj_ws.config.inputs.style = "inputs/style.md "
+    service._write_project_config(root, proj_ws.config)
+    res_ws_patch = client.patch(
+        f"/api/projects/{pid}/inputs",
+        json={"lyrics": "[Chorus]\nTrailing space must fail\n"},
+    )
+    assert res_ws_patch.status_code == 400, res_ws_patch.text
+    get_ws = client.get(f"/api/projects/{pid}")
+    assert get_ws.status_code == 200
+    assert get_ws.json()["inputs"]["lyrics_text"] == ""
+    assert get_ws.json()["inputs"]["style_text"] == ""
+    # Whitespace-only inputs.lyrics must fail upfront on POST /prepare before writing project.yaml.
+    proj_ws.config.inputs.lyrics = "   "
+    proj_ws.config.inputs.style = orig_style_cfg
+    proj_ws.config.inputs.word_timestamps = None
+    service._write_project_config(root, proj_ws.config)
+    yaml_before_ws_prep = (root / "project.yaml").read_text(encoding="utf-8")
+    res_ws_prep = client.post(f"/api/projects/{pid}/prepare", json={})
+    assert res_ws_prep.status_code == 400, res_ws_prep.text
+    assert (root / "project.yaml").read_text(encoding="utf-8") == yaml_before_ws_prep
+    proj_ws.config.inputs.lyrics = orig_lyrics_cfg
+    service._write_project_config(root, proj_ws.config)
+
+    # 6. _ensure_transcribed_lyrics_for_vocal_track never follows in-root vocals/mix symlinks
+    # and never writes .auto_transcribe_attempted.json outside project.root via symlinked inputs/.
+    live_proj = service.open_project(pid)
+    (inputs_dir / "lyrics.txt").write_text("", encoding="utf-8")
+    (inputs_dir / "vocals.wav").unlink(missing_ok=True)
+    (inputs_dir / "vocals.wav").symlink_to(root / "project.yaml")
+    (inputs_dir / "mix.wav").unlink(missing_ok=True)
+    (inputs_dir / "mix.wav").symlink_to(root / "project.yaml")
+    assert (
+        service._ensure_transcribed_lyrics_for_vocal_track(
+            live_proj,
+            demo_mode=False,
+            effective_style=VideoStyle.LIPSYNC,
+            project_id=pid,
+        )
+        is False
+    )
+    (inputs_dir / "vocals.wav").unlink()
+    (inputs_dir / "mix.wav").unlink()
+    (inputs_dir / "mix.wav").write_bytes(wav_data)
+
+    # Also verify symlinked inputs/ and directory .auto_transcribe_attempted.json never write
+    # outside root or raise IsADirectoryError when remote transcription returns empty words.
+    from mvdirector.audio.lyrics import Transcript
+
+    outside_marker_dir = tmp_path / "outside_transcribe_dir"
+    outside_marker_dir.mkdir()
+    tr_proj_create = client.post(
+        "/api/projects", json={"title": "R10 Transcribe Marker", "demo_mode": False}
+    )
+    assert tr_proj_create.status_code == 201
+    tr_pid = tr_proj_create.json()["id"]
+    tr_proj = service.open_project(tr_pid)
+    (tr_proj.root / "lyrics.txt").write_text("", encoding="utf-8")
+    (tr_proj.root / "mix.wav").write_bytes(wav_data)
+    tr_proj.config.inputs.lyrics = "lyrics.txt"
+    tr_proj.config.inputs.mix = "mix.wav"
+    tr_proj.config.inputs.vocals = None
+    tr_inputs = tr_proj.root / "inputs"
+    if tr_inputs.exists():
+        import shutil as _shutil
+
+        _shutil.rmtree(tr_inputs)
+    tr_inputs.symlink_to(outside_marker_dir)
+    hook = service.get_extensions().execution_hook
+    monkeypatch.setattr(
+        hook, "transcribe_audio", lambda **_kw: Transcript(words=[], segments=[]), raising=False
+    )
+    assert (
+        service._ensure_transcribed_lyrics_for_vocal_track(
+            tr_proj,
+            demo_mode=False,
+            effective_style=VideoStyle.LIPSYNC,
+            project_id=tr_pid,
+        )
+        is False
+    )
+    assert list(outside_marker_dir.iterdir()) == []
+    tr_inputs.unlink()
+    tr_inputs.mkdir()
+    (tr_inputs / service._AUTO_TRANSCRIBE_MARKER).mkdir()
+    assert (
+        service._ensure_transcribed_lyrics_for_vocal_track(
+            tr_proj,
+            demo_mode=False,
+            effective_style=VideoStyle.LIPSYNC,
+            project_id=tr_pid,
+        )
+        is False
+    )
+    assert (tr_inputs / service._AUTO_TRANSCRIBE_MARKER).is_dir()
+
+    # 7. Style-reference endpoints reject symlinked inputs/style.md BEFORE mutating style refs.
+    from PIL import Image
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (16, 16), color=(64, 128, 192)).save(img_buf, format="PNG")
+    png_16x16 = img_buf.getvalue()
+    up_ok = client.post(
+        f"/api/projects/{pid}/inputs/style-references",
+        files=[("files", ("ref.png", png_16x16, "image/png"))],
+    )
+    assert up_ok.status_code == 200, up_ok.text
+    ref_files_before = [Path(p).name for p in service.style_refs.list_style_references(live_proj)]
+    assert ref_files_before
+    style_path = inputs_dir / "style.md"
+    style_path.unlink(missing_ok=True)
+    style_path.symlink_to(root / "project.yaml")
+    del_blocked = client.delete(
+        f"/api/projects/{pid}/inputs/style-references/{ref_files_before[0]}"
+    )
+    assert del_blocked.status_code == 400, del_blocked.text
+    assert [
+        Path(p).name for p in service.style_refs.list_style_references(live_proj)
+    ] == ref_files_before
+    style_path.unlink()
+
+    # 8. _clear_stale_word_timestamps creates missing parent dir atomically instead of 500.
+    live_proj.config.inputs.word_timestamps = "inputs/nested_wt/word_timestamps.json"
+    assert service._clear_stale_word_timestamps(live_proj, demo_mode=True) is False
+    assert (inputs_dir / "nested_wt" / "word_timestamps.json").read_text(encoding="utf-8") == "[]\n"
+
+    # 9. _safe_unlink_file suppresses OSError even if is_file() raises PermissionError.
+    def _raise_perm(_self) -> bool:
+        raise PermissionError("EACCES")
+
+    monkeypatch.setattr(Path, "is_file", _raise_perm)
+    service._safe_unlink_file(inputs_dir / "nonexistent_perm.txt")
