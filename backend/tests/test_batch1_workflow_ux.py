@@ -294,10 +294,10 @@ def test_max_broll_share_persists_across_text_patch_and_multipart_inputs(
     assert put_res.json()["max_broll_share"] == 0.0
 
     # Multipart boundary checks: reject NaN, Inf, and out-of-range values
-    for bad in ("nan", "inf", "-0.01", "1.01"):
+    for bad_val in ("nan", "inf", "-0.01", "1.01"):
         bad_form = client.post(
             f"/api/projects/{project_id}/inputs",
-            data={"max_broll_share": bad},
+            data={"max_broll_share": bad_val},
         )
         assert bad_form.status_code == 422
 
@@ -424,6 +424,8 @@ def test_r2_batch_text_limits_mix_mode_guard_and_broll_to_lipsync_singers(
         notes_by_shot={"s001": "n" * 1800},
         prompt_overrides_by_shot={"s001": "p" * 3500},
     )
+    assert req_ok.notes_by_shot is not None
+    assert req_ok.prompt_overrides_by_shot is not None
     assert len(req_ok.notes_by_shot["s001"]) == 1800
     assert len(req_ok.prompt_overrides_by_shot["s001"]) == 3500
     with pytest.raises(ValidationError):
