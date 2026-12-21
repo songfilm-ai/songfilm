@@ -141,23 +141,108 @@ def test_preserve_stage_after_still_mutation_keeps_stage4_when_videos_exist():
 def test_co_director_system_prompt_grounds_real_controls():
     assert "REAL STUDIO CONTROLS" in assistant._CO_DIRECTOR_SYSTEM
     assert "Your Song (Inputs)" in assistant._CO_DIRECTOR_SYSTEM
-    assert "Section Boundaries" not in assistant._CO_DIRECTOR_SYSTEM
-    assert "Song & Lyrics tab" not in assistant._CO_DIRECTOR_SYSTEM
-    assert "Stems, Polish & Lyric Sync tab" not in assistant._CO_DIRECTOR_SYSTEM
+    assert "Characters & Places" in assistant._CO_DIRECTOR_SYSTEM
+    for nonexistent in (
+        "Section Boundaries",
+        "Directing Style",
+        "toggle Singing vs Performance",
+        "pick a lead singer",
+        "adjust timing/FX/cutaways",
+        "Song & Lyrics tab",
+        "Stems, Polish & Lyric Sync tab",
+    ):
+        assert nonexistent not in assistant._CO_DIRECTOR_SYSTEM
     assert "Never tell the user to click a button" in assistant._CO_DIRECTOR_SYSTEM
 
-    # Default build returns exact OSS prompt; host extension injects extra controls before footer.
+    # Default build returns exact OSS prompt; host extension injects sanitized extra controls.
     assert assistant.build_co_director_system_prompt(()) == assistant._CO_DIRECTOR_SYSTEM
     extended = assistant.build_co_director_system_prompt(
         (
             "   ",
-            "Lyrics & Section Boundaries: adjust Section Boundaries (start/end times per section).",
+            "-",
+            "-   ",
+            "Lyrics & Section Boundaries:\n\x00\u202e adjust Section Boundaries (start/end times).",
+            "- Lyrics & Section Boundaries: adjust Section Boundaries (start/end times).",
         )
     )
-    assert "- Lyrics & Section Boundaries: adjust Section Boundaries" in extended
+    assert "- Lyrics & Section Boundaries: adjust Section Boundaries (start/end times)." in extended
+    assert extended.count("Lyrics & Section Boundaries:") == 1
+    assert "- -" not in extended
+    assert "\x00" not in extended and "\u202e" not in extended
     assert extended.index("- Lyrics & Section Boundaries:") < extended.index(
         "Never tell the user to click a button"
     )
+
+    # Bare string (e.g., forgotten comma in a 1-tuple) must NEVER explode into 1-char bullets.
+    from_bare_str = assistant.build_co_director_system_prompt("Custom Timing Panel: edit offsets.")
+    assert "- Custom Timing Panel: edit offsets." in from_bare_str
+    assert "\n- C\n- u\n" not in from_bare_str
+
+    # Misconfigured None extension value falls back cleanly without raising TypeError.
+    from songfilm_api.extensions import SongFilmExtensions, get_extensions, set_extensions
+
+    prev_ext = get_extensions()
+    try:
+        ext_none = SongFilmExtensions()
+        ext_none.co_director_extra_controls = None  # type: ignore[assignment]
+        set_extensions(ext_none)
+        assert assistant.build_co_director_system_prompt() == assistant._CO_DIRECTOR_SYSTEM
+
+        set_extensions(
+            SongFilmExtensions(
+                co_director_extra_controls=(
+                    "Section Boundaries: adjust per-section start/end bounds.",
+                )
+            )
+        )
+        from_ext = assistant.build_co_director_system_prompt()
+        assert "- Section Boundaries: adjust per-section start/end bounds." in from_ext
+    finally:
+        set_extensions(prev_ext)
+
+
+def test_chat_with_co_director_forwards_extension_extra_controls_to_llm(client, monkeypatch):
+    from dataclasses import replace
+
+    from songfilm_api.extensions import get_extensions, set_extensions
+
+    create = client.post("/api/projects", json={"title": "CoDirector Hook E2E", "demo_mode": False})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+
+    captured: dict[str, str] = {}
+
+    class _FakeLLM:
+        def complete_json(self, system: str, content, schema, **_kwargs):
+            del content
+            captured["system"] = system
+            return schema(on_topic=True, reply="Use Section Boundaries to adjust timing.")
+
+    prev_ext = get_extensions()
+    monkeypatch.setattr(assistant, "build_llm", lambda _cfg: _FakeLLM())
+    try:
+        set_extensions(
+            replace(
+                prev_ext,
+                co_director_extra_controls=(
+                    "Lyrics & Section Boundaries: adjust per-section start/end bounds.",
+                ),
+            )
+        )
+        res = client.post(
+            f"/api/projects/{pid}/assistant/chat",
+            json={"message": "How do I adjust chorus lyric timing for my song?"},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        reply_text = (body.get("message") or {}).get("content") or body.get("reply") or ""
+        assert "Section Boundaries" in reply_text
+        assert (
+            "- Lyrics & Section Boundaries: adjust per-section start/end bounds."
+            in captured["system"]
+        )
+    finally:
+        set_extensions(prev_ext)
 
 
 def test_inputs_persist_vocals_and_section_markers_api(client):
@@ -1210,6 +1295,84 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     assert cleared_res.json()["analysis"] is None
     assert cleared_res.json()["unmatched_section_markers"] == ["Chorus"]
     assert not (edit_proj.root / "analysis.json").exists()
+
+    # 7. Text-only lyric edits (same [Chorus] header & line count, different words) also
+    # invalidate stale analysis.json instead of stamping stale words as manual.
+    client.patch(
+        f"/api/projects/{edit_pid}/inputs",
+        json={"lyrics": "[Chorus]\nShort\nVery long second line with many words\n"},
+    )
+    edit_proj.state.save_analysis(
+        Analysis(
+            duration=60.0,
+            tempo_bpm=120.0,
+            beats=[],
+            bars=[],
+            bar_intensity=[],
+            vocal_windows=[],
+            lyric_lines=[
+                LyricLine(
+                    text="Short",
+                    section="Chorus",
+                    start=10.0,
+                    end=12.0,
+                    timing_source="aligned",
+                ),
+                LyricLine(
+                    text="Very long second line with many words",
+                    section="Chorus",
+                    start=12.0,
+                    end=22.0,
+                    timing_source="aligned",
+                ),
+            ],
+        )
+    )
+    client.patch(
+        f"/api/projects/{edit_pid}/inputs",
+        json={"lyrics": "[Chorus]\nRewritten long first line with new lyrics\nDone\n"},
+    )
+    text_edit_res = client.patch(
+        f"/api/projects/{edit_pid}/section-markers",
+        json={"section_markers": [{"label": "Chorus", "start": 11.0, "end": 23.0}]},
+    )
+    assert text_edit_res.status_code == 200, text_edit_res.text
+    assert text_edit_res.json()["analysis"] is None
+    assert text_edit_res.json()["unmatched_section_markers"] == []
+    assert not (edit_proj.root / "analysis.json").exists()
+
+    # 8. Explicitly clearing lyrics to "" via PATCH /inputs invalidates stale analysis.json
+    # immediately so deleted lyrics are never resurrected as manual section timings.
+    edit_proj.state.save_analysis(
+        Analysis(
+            duration=60.0,
+            tempo_bpm=120.0,
+            beats=[],
+            bars=[],
+            bar_intensity=[],
+            vocal_windows=[],
+            lyric_lines=[
+                LyricLine(
+                    text="Rewritten long first line with new lyrics",
+                    section="Chorus",
+                    start=11.0,
+                    end=23.0,
+                    timing_source="aligned",
+                )
+            ],
+        )
+    )
+    clear_inputs_res = client.patch(f"/api/projects/{edit_pid}/inputs", json={"lyrics": ""})
+    assert clear_inputs_res.status_code == 200, clear_inputs_res.text
+    assert clear_inputs_res.json()["analysis"] is None
+    assert not (edit_proj.root / "analysis.json").exists()
+    after_clear_markers = client.patch(
+        f"/api/projects/{edit_pid}/section-markers",
+        json={"section_markers": [{"label": "Chorus", "start": 12.0, "end": 24.0}]},
+    )
+    assert after_clear_markers.status_code == 200, after_clear_markers.text
+    assert after_clear_markers.json()["analysis"] is None
+    assert after_clear_markers.json()["unmatched_section_markers"] == ["Chorus"]
 
 
 def test_clearing_unset_section_markers_keeps_analysis(client):

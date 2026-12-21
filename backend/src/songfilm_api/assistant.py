@@ -16,7 +16,7 @@ import inspect
 import logging
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -59,7 +59,7 @@ from songfilm_api.schemas import (
 
 log = logging.getLogger(__name__)
 
-_CO_DIRECTOR_SYSTEM = (
+_CO_DIRECTOR_SYSTEM_HEAD = (
     "You are the AI Co-Director inside SongFilm Music Video Studio, powered by mvdirector.\n"
     "Your sole purpose is to collaborate with the director on their music video project:\n"
     "- Brainstorming creative vibes, visual direction, color palettes, lighting, wardrobe, "
@@ -125,16 +125,22 @@ _CO_DIRECTOR_SYSTEM = (
     "REAL STUDIO CONTROLS (NEVER INVENT MISSING CONTROLS):\n"
     "When answering how-to or navigation questions, ONLY refer to controls that actually exist in "
     "SongFilm Studio:\n"
-    "- Your Song (Inputs): upload/replace audio and optional stems, run Prepare Stems & Lyrics, "
-    "run Profile & Match Pacing (Track Auto-Tune), choose Directing Style / Singers mode / "
-    "Singing on Camera share, edit lyrics and `[Section]` headers, and polish audio.\n"
-    "- Shot Plan: edit shot prompts, switch Shot Type (Singing / Performance / Mood shot), adjust "
-    "Singing on Camera share and re-plan, and edit the Visual Bible.\n"
-    "- Storyboard: lock cast/set/prop references, generate or recreate pictures, Edit Frame in "
-    "place, toggle shot type, and approve frames.\n"
-    "- Video Clips: toggle Singing vs Performance, pick a lead singer, edit motion prompts, and "
-    "generate or retry clips.\n"
-    "- Finish: build a Draft cut, render Final 1080p, adjust timing/FX/cutaways, and export.\n"
+)
+
+_OSS_STUDIO_CONTROLS: tuple[str, ...] = (
+    "Your Song (Inputs): drop/upload audio and optional stems (auto-prepares stems & lyrics), "
+    "choose a video look (Singer performance / Story / Mood visuals), adjust Singing on Camera "
+    "share, edit lyrics and `[Section]` headers, and polish audio (Vocals Casting is in Settings).",
+    "Shot Plan: edit shot prompts, switch Shot Type (Singing / Performance / Mood shot), re-plan, "
+    "and edit the Visual Bible.",
+    "Characters & Places: generate options and lock cast/character, set, and prop references.",
+    "Storyboard: generate or recreate pictures, Edit Frame in place, and approve frames.",
+    "Video Clips: edit motion prompts, generate or retry clips, and approve clips.",
+    "Finish: build a preview cut, render the final video, adjust color grade/film grain/"
+    "transitions/lip-sync delay/audio QC, and export.",
+)
+
+_CO_DIRECTOR_SYSTEM_TAIL = (
     "Never tell the user to click a button, menu, or override that is not listed above; if a "
     "requested workflow is not directly supported, state that plainly and suggest the closest real "
     "control above.\n\n"
@@ -155,12 +161,50 @@ _CO_DIRECTOR_SYSTEM = (
     "`target_asset`, `suggested_bible_rule`, `repair_instruction`)."
 )
 
-_REAL_STUDIO_CONTROLS_FOOTER = (
-    "Never tell the user to click a button, menu, or override that is not listed above;"
-)
+_MAX_EXTRA_CONTROL_CHARS = 400
+_MAX_EXTRA_CONTROLS = 32
 
 
-def build_co_director_system_prompt(extra_controls: Sequence[str] | None = None) -> str:
+def _format_studio_control_lines(
+    base_controls: Sequence[str],
+    extra_controls: Sequence[str] | Iterable[str] | str | None,
+) -> list[str]:
+    """Normalize, sanitize, and deduplicate studio control bullet lines."""
+    items: list[str] = list(base_controls)
+    if extra_controls is not None:
+        if isinstance(extra_controls, str):
+            items.append(extra_controls)
+        elif isinstance(extra_controls, (bytes, bytearray)):
+            pass
+        elif isinstance(extra_controls, Iterable):
+            extra_added = 0
+            for entry in extra_controls:
+                if extra_added >= _MAX_EXTRA_CONTROLS:
+                    break
+                if isinstance(entry, str):
+                    items.append(entry)
+                    extra_added += 1
+
+    bullets: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        cleaned = sanitize_single_line_text(raw, max_chars=_MAX_EXTRA_CONTROL_CHARS)
+        if not cleaned:
+            continue
+        stripped = cleaned.lstrip("-*• ").strip()
+        if not stripped:
+            continue
+        key = stripped.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        bullets.append(f"- {stripped}")
+    return bullets
+
+
+def build_co_director_system_prompt(
+    extra_controls: Sequence[str] | Iterable[str] | str | None = None,
+) -> str:
     """Return the Co-Director system prompt, appending any host-registered UI controls.
 
     Open-source SongFilm lists only controls present in the open-source Studio UI. Hosted or
@@ -170,22 +214,17 @@ def build_co_director_system_prompt(extra_controls: Sequence[str] | None = None)
     raw_controls = (
         get_extensions().co_director_extra_controls if extra_controls is None else extra_controls
     )
-    cleaned_lines: list[str] = []
-    for item in raw_controls:
-        if not isinstance(item, str):
-            continue
-        compact = " ".join(item.split()).strip()
-        if not compact:
-            continue
-        cleaned_lines.append(compact if compact.startswith("- ") else f"- {compact}")
-    if not cleaned_lines or _REAL_STUDIO_CONTROLS_FOOTER not in _CO_DIRECTOR_SYSTEM:
+    if not raw_controls:
         return _CO_DIRECTOR_SYSTEM
-    extra_block = "\n".join(cleaned_lines) + "\n"
-    return _CO_DIRECTOR_SYSTEM.replace(
-        _REAL_STUDIO_CONTROLS_FOOTER,
-        f"{extra_block}{_REAL_STUDIO_CONTROLS_FOOTER}",
-        1,
-    )
+    bullets = _format_studio_control_lines(_OSS_STUDIO_CONTROLS, raw_controls)
+    return f"{_CO_DIRECTOR_SYSTEM_HEAD}" + "\n".join(bullets) + f"\n{_CO_DIRECTOR_SYSTEM_TAIL}"
+
+
+_CO_DIRECTOR_SYSTEM = (
+    f"{_CO_DIRECTOR_SYSTEM_HEAD}"
+    + "\n".join(_format_studio_control_lines(_OSS_STUDIO_CONTROLS, ()))
+    + f"\n{_CO_DIRECTOR_SYSTEM_TAIL}"
+)
 
 
 _OFF_TOPIC_PATTERNS = re.compile(

@@ -5046,6 +5046,10 @@ def upload_project_inputs(
             if not (project.config.inputs.lyrics or "").strip() and final_lyrics.strip():
                 project.config.inputs.lyrics = lyrics_rel
                 config_dirty = True
+            if not final_lyrics.strip() or _is_placeholder_lyrics(new_lyrics_content):
+                # Explicitly clearing lyrics (or resetting to placeholder) invalidates any cached
+                # analysis.json so stale deleted lyric lines are never served or re-timed.
+                _invalidate_analysis_artifacts(project)
 
     vocals_uploaded = bool(vocals_file is not None and vocals_file.filename)
     if meta["demo_mode"] and not project.config.inputs.word_timestamps:
@@ -12702,8 +12706,8 @@ def update_project_section_markers(
                 )
             if existing_analysis is not None:
 
-                def _section_runs(lines: Sequence[Any]) -> list[tuple[str | None, int]]:
-                    runs: list[tuple[str | None, int]] = []
+                def _lyric_line_signature(lines: Sequence[Any]) -> list[tuple[str | None, str]]:
+                    sig: list[tuple[str | None, str]] = []
                     for ln in lines:
                         raw_sec = getattr(ln, "section", None)
                         norm_sec = (
@@ -12711,17 +12715,17 @@ def update_project_section_markers(
                             if isinstance(raw_sec, str) and raw_sec.strip()
                             else None
                         )
-                        if runs and runs[-1][0] == norm_sec:
-                            runs[-1] = (norm_sec, runs[-1][1] + 1)
-                        else:
-                            runs.append((norm_sec, 1))
-                    return runs
+                        norm_text = " ".join(str(getattr(ln, "text", "") or "").split())
+                        sig.append((norm_sec, norm_text))
+                    return sig
 
-                lyrics_rel = project.config.inputs.lyrics
+                lyrics_rel = (project.config.inputs.lyrics or "").strip()
                 lyrics_file: Path | None = None
                 if lyrics_rel:
                     with suppress(MVDError):
-                        lyrics_file = project.path(lyrics_rel)
+                        cand_lyrics = project.path(lyrics_rel)
+                        if not cand_lyrics.is_symlink():
+                            lyrics_file = cand_lyrics
                 raw_lyrics = _read_optional_text(lyrics_file) or ""
                 lyrics_text = "" if _is_placeholder_lyrics(raw_lyrics) else raw_lyrics
                 parse_fn = getattr(mvd_audio_lyrics, "parse_lyrics", None)
@@ -12729,9 +12733,9 @@ def update_project_section_markers(
                     parsed_lines: list[Any] | None = None
                     with suppress(Exception):
                         parsed_lines = list(parse_fn(lyrics_text))
-                    if parsed_lines is not None and _section_runs(parsed_lines) != _section_runs(
-                        existing_analysis.lyric_lines
-                    ):
+                    if parsed_lines is not None and _lyric_line_signature(
+                        parsed_lines
+                    ) != _lyric_line_signature(existing_analysis.lyric_lines):
                         _invalidate_analysis_artifacts(project)
                         invalidated_stale_analysis = True
                         existing_analysis = None
