@@ -13043,7 +13043,7 @@ def generate_project_stills(
                         )
                         if regenerated:
                             any_regenerated = True
-                        if regenerated or (in_scope and shot.id not in partial_still_approvals):
+                        if regenerated or shot.id not in partial_still_approvals:
                             partial_still_approvals[shot.id] = "pending"
                             partial_video_approvals[shot.id] = "pending"
                             partial_still_updates[shot.id] = "pending"
@@ -13087,7 +13087,7 @@ def generate_project_stills(
             regenerated = len(shot.still.attempts) > before_still_attempts.get(shot.id, 0)
             if regenerated:
                 any_regenerated = True
-            if regenerated or (in_scope and shot.id not in still_approvals):
+            if regenerated or shot.id not in still_approvals:
                 still_approvals[shot.id] = "pending"
                 video_approvals[shot.id] = "pending"
                 still_updates[shot.id] = "pending"
