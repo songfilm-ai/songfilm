@@ -1442,8 +1442,9 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
     assert guidance_res.json()["analysis"]["tempo_bpm"] == 128.0
     assert (inst_proj.root / "analysis.json").is_file()
 
-    # 10. Pre-existing cleared lyrics ("\n") with stale analysis.json still invalidates on both
-    # PATCH /inputs {"lyrics": ""} and direct PATCH /section-markers (no lyric resurrection).
+    # 10. Pre-existing cleared lyrics ("\n") stays idempotent on unrelated PUT /inputs/text edits
+    # (preserving cached instrumental analysis & fingerprint), while still invalidating stale
+    # sung analysis.json on both PATCH /inputs {"lyrics": ""} and direct PATCH /section-markers.
     edit_proj.write_text("inputs/lyrics.txt", "\n")
     edit_proj.state.save_analysis(
         Analysis(
@@ -1453,27 +1454,54 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
             bars=[],
             bar_intensity=[],
             vocal_windows=[],
-            lyric_lines=[
-                LyricLine(
-                    text="Ghost line",
-                    section="Chorus",
-                    start=5.0,
-                    end=15.0,
-                    timing_source="aligned",
-                )
-            ],
+            lyric_lines=[],
         )
     )
-    res_stale_nl = client.patch(
-        f"/api/projects/{edit_pid}/section-markers",
-        json={"section_markers": [{"label": "Chorus", "start": 10.0, "end": 20.0}]},
+    idempotent_res = client.put(
+        f"/api/projects/{edit_pid}/inputs/text",
+        json={"lyrics": "", "director_guidance": "Warm sunset film look"},
     )
-    assert res_stale_nl.status_code == 200, res_stale_nl.text
-    assert res_stale_nl.json()["analysis"] is None
-    assert res_stale_nl.json()["unmatched_section_markers"] == ["Chorus"]
+    assert idempotent_res.status_code == 200, idempotent_res.text
+    assert idempotent_res.json()["analysis"] is not None
+    assert (edit_proj.root / "inputs" / "lyrics.txt").read_text("utf-8") == "\n"
+
+    for trigger in ("patch_inputs", "patch_section_markers"):
+        edit_proj.write_text("inputs/lyrics.txt", "\n")
+        edit_proj.state.save_analysis(
+            Analysis(
+                duration=60.0,
+                tempo_bpm=120.0,
+                beats=[],
+                bars=[],
+                bar_intensity=[],
+                vocal_windows=[],
+                lyric_lines=[
+                    LyricLine(
+                        text="Ghost line",
+                        section="Chorus",
+                        start=5.0,
+                        end=15.0,
+                        timing_source="aligned",
+                    )
+                ],
+            )
+        )
+        if trigger == "patch_inputs":
+            res_stale_nl = client.patch(f"/api/projects/{edit_pid}/inputs", json={"lyrics": ""})
+            assert res_stale_nl.status_code == 200, res_stale_nl.text
+            assert res_stale_nl.json()["analysis"] is None
+        else:
+            res_stale_nl = client.patch(
+                f"/api/projects/{edit_pid}/section-markers",
+                json={"section_markers": [{"label": "Chorus", "start": 10.0, "end": 20.0}]},
+            )
+            assert res_stale_nl.status_code == 200, res_stale_nl.text
+            assert res_stale_nl.json()["analysis"] is None
+            assert res_stale_nl.json()["unmatched_section_markers"] == ["Chorus"]
 
     # 11. In-root symlink on inputs/lyrics.txt (e.g., -> ../project.yaml) is rejected before
-    # Path.resolve(), so update_project_section_markers never reads project.yaml as lyrics.
+    # Path.resolve() across both update_project_section_markers and build_project_detail, AND
+    # a symlinked analysis.json is never followed by _invalidate_analysis_if_lyrics_stale.
     sym_create = client.post(
         "/api/projects", json={"title": "Symlink Lyrics Guard", "demo_mode": True}
     )
@@ -1508,8 +1536,20 @@ def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(cli
         json={"section_markers": [{"label": "Chorus", "start": 8.0, "end": 18.0}]},
     )
     assert sym_res.status_code == 200, sym_res.text
-    assert sym_res.json()["analysis"] is not None
-    assert sym_res.json()["analysis"]["lyric_lines"][0]["start"] == 8.0
+    sym_body = sym_res.json()
+    assert sym_body["analysis"] is not None
+    assert sym_body["analysis"]["lyric_lines"][0]["start"] == 8.0
+    assert sym_body["inputs"]["lyrics_text"] == ""
+    assert sym_body["unmatched_section_markers"] == []
+
+    # Symlinked analysis.json outside root must never be read or followed on lyric edits.
+    ext_analysis = sym_proj.root.parent / "external_analysis.json"
+    ext_analysis.write_text((sym_proj.root / "analysis.json").read_text("utf-8"), encoding="utf-8")
+    (sym_proj.root / "analysis.json").unlink()
+    (sym_proj.root / "analysis.json").symlink_to(ext_analysis)
+    assert service._invalidate_analysis_if_lyrics_stale(sym_proj, "[Chorus]\nEdited\n") is False
+    assert (sym_proj.root / "analysis.json").is_symlink()
+    ext_analysis.unlink(missing_ok=True)
 
 
 def test_clearing_unset_section_markers_keeps_analysis(client):

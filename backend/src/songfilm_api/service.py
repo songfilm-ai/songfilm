@@ -4287,7 +4287,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     vocals_file = project.path(vocals_rel) if vocals_rel else None
     drums_file = project.path(inp.drums) if inp.drums else (root / "inputs" / "drums.wav")
     lyrics_rel = (inp.lyrics or "").strip()
-    lyrics_file = project.path(lyrics_rel) if lyrics_rel else None
+    lyrics_file = _resolve_project_file_no_symlink(project, lyrics_rel) if lyrics_rel else None
     style_file = project.path(inp.style)
 
     tracklist_rel: str | None = inp.tracklist.strip() if inp.tracklist else None
@@ -5042,10 +5042,10 @@ def upload_project_inputs(
         if final_lyrics.strip():
             new_lyrics_content = final_lyrics.strip() + "\n"
         else:
-            # Preserve an untouched 0-byte lyrics file on instrumental/visual/mix projects so
-            # unrelated PUT /inputs/text edits (e.g., director_guidance) do not look like a lyric
-            # change or wipe cached audio analysis.
-            new_lyrics_content = "" if not prev_lyrics.strip() else "\n"
+            # Keep empty/already-cleared lyrics idempotent ("" stays "" and "\n" stays "\n") so
+            # unrelated PUT /inputs/text edits never rewrite the file, wipe word_timestamps, or
+            # bust the analysis fingerprint cache.
+            new_lyrics_content = prev_lyrics if not prev_lyrics.strip() else "\n"
         if new_lyrics_content != prev_lyrics:
             project.write_text(lyrics_rel, new_lyrics_content)
             lyrics_changed = True
@@ -6293,10 +6293,12 @@ def prepare_project_from_audio(
                         atomic_write(res.lyrics_path, audio_intel.lyrics.strip() + "\n")
         finally:
             _restore_preserved_prepare_inputs(scoped, prep_plan)
-
-        if not prep_plan.preserve_lyrics:
-            prepared_lyrics = _read_optional_text(res.lyrics_path) or ""
-            _invalidate_analysis_if_lyrics_stale(scoped, prepared_lyrics)
+            if not prep_plan.preserve_lyrics:
+                prep_lyrics_rel = (scoped.config.inputs.lyrics or "").strip() or "inputs/lyrics.txt"
+                prep_lyrics_file = _resolve_project_file_no_symlink(scoped, prep_lyrics_rel)
+                _invalidate_analysis_if_lyrics_stale(
+                    scoped, _read_optional_text(prep_lyrics_file) or ""
+                )
 
         _clear_vocals_from_mix_marker(scoped)
         if (
@@ -7223,12 +7225,13 @@ def _invalidate_analysis_if_lyrics_stale(
     if analysis_obj is None:
         analysis_path = project.root / "analysis.json"
         load_analysis = getattr(project.state, "load_analysis", None)
+        local_analysis_ok = not analysis_path.is_symlink() and analysis_path.is_file()
         try:
             if callable(load_analysis) and (
-                not isinstance(project.state, LocalStateStore) or analysis_path.is_file()
+                not isinstance(project.state, LocalStateStore) or local_analysis_ok
             ):
                 analysis_obj = load_analysis()
-            elif analysis_path.is_file():
+            elif local_analysis_ok:
                 analysis_obj = project.load_analysis()
         except Exception:  # noqa: BLE001 - corrupt analysis handled on next analyze
             return False
@@ -8550,6 +8553,7 @@ def _ensure_transcribed_lyrics_for_vocal_track(
             CONFIG_FILENAME,
         ],
     )
+    _invalidate_analysis_if_lyrics_stale(project, lyrics_payload)
 
     logger.info(
         "Auto-transcribed %d word(s) into %s for project %s (sectioned via %s)",
