@@ -4427,6 +4427,16 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     reference_candidates = _list_candidate_files(project, project.reference_dir)
     turnaround_qc = _collect_turnaround_qc(project, reference_candidates, manifest)
 
+    section_marker_items = [
+        SectionMarkerItem(label=m.label, start=m.start, end=m.end)
+        for m in (getattr(project.config.music, "section_markers", None) or [])
+    ]
+    unmatched_section_markers = _unmatched_section_marker_labels(
+        section_marker_items,
+        analysis,
+        lyrics_text,
+    )
+
     return ProjectDetail(
         id=meta["id"],
         title=meta["title"],
@@ -4453,10 +4463,8 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         ),
         max_lipsync_share=project.config.planning.max_lipsync_share,
         video_style=project.config.planning.video_style,
-        section_markers=[
-            SectionMarkerItem(label=m.label, start=m.start, end=m.end)
-            for m in (getattr(project.config.music, "section_markers", None) or [])
-        ],
+        section_markers=section_marker_items,
+        unmatched_section_markers=unmatched_section_markers,
         pipeline_settings=_extract_pipeline_settings(project.config),
         workflow_capabilities=_inspect_workflow_capabilities(project),
         comfy_url=project.config.comfy.base_url,
@@ -12591,6 +12599,40 @@ def _preserve_stage_after_still_mutation(
     return "stills_review", False
 
 
+def _unmatched_section_marker_labels(
+    markers: Sequence[SectionMarkerItem],
+    analysis: Analysis | None,
+    lyrics_text: str,
+) -> list[str]:
+    """Return marker labels that do not match any lyric ``[Section]`` run."""
+    if not markers:
+        return []
+    # Prefer current lyrics_text (which may have been edited without re-running analyze)
+    # and fall back to analysis.lyric_lines only when lyrics_text is empty or unparseable.
+    lines: list[Any] = []
+    parsed_from_text = False
+    if lyrics_text.strip():
+        parse_fn = getattr(mvd_audio_lyrics, "parse_lyrics", None)
+        if callable(parse_fn):
+            with suppress(Exception):
+                lines = list(parse_fn(lyrics_text))
+                parsed_from_text = True
+    if not parsed_from_text and analysis is not None and analysis.lyric_lines:
+        lines = list(analysis.lyric_lines)
+    report_fn = getattr(mvd_audio_lyrics, "apply_section_marker_overrides_with_report", None)
+    if callable(report_fn):
+        duration = (
+            float(analysis.duration) if (analysis is not None and analysis.duration > 0) else 0.0
+        )
+        _, unmatched = report_fn(
+            lines,
+            [(m.label, m.start, m.end) for m in markers],
+            duration,
+        )
+        return list(unmatched)
+    return []
+
+
 @serialized
 def update_project_section_markers(
     project_id: str,
@@ -12650,15 +12692,31 @@ def update_project_section_markers(
                 )
             if existing_analysis is not None:
                 try:
+                    report_fn = getattr(
+                        mvd_audio_lyrics, "apply_section_marker_overrides_with_report", None
+                    )
                     apply_fn = getattr(mvd_audio_lyrics, "apply_section_marker_overrides", None)
-                    if callable(apply_fn) and existing_analysis.lyric_lines:
+                    updated_lines: Any = None
+                    if callable(report_fn) and existing_analysis.lyric_lines:
+                        updated_lines, _ = report_fn(
+                            existing_analysis.lyric_lines,
+                            [(m.label, m.start, m.end) for m in normalized_markers],
+                            existing_analysis.duration,
+                        )
+                    elif callable(apply_fn) and existing_analysis.lyric_lines:
                         updated_lines = apply_fn(
                             existing_analysis.lyric_lines,
                             [(m.label, m.start, m.end) for m in normalized_markers],
                             existing_analysis.duration,
                         )
+                    if updated_lines is not None and updated_lines != existing_analysis.lyric_lines:
+                        # Clear pre-edit alignment warnings that may no longer agree with
+                        # manually overridden section timings until the next analyze run.
                         updated_analysis = existing_analysis.model_copy(
-                            update={"lyric_lines": updated_lines}
+                            update={
+                                "lyric_lines": updated_lines,
+                                "alignment_warnings": [],
+                            }
                         )
                         save_analysis = getattr(project.state, "save_analysis", None)
                         if not callable(save_analysis) or not isinstance(

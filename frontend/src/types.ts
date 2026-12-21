@@ -118,7 +118,7 @@ export interface LyricLine {
   section?: string | null;
   start?: number | null;
   end?: number | null;
-  timing_source: "aligned" | "estimated" | "none";
+  timing_source: "aligned" | "estimated" | "manual" | "none";
 }
 
 export interface VocalTurn {
@@ -1059,6 +1059,7 @@ export interface ProjectDetail {
   max_lipsync_share?: number | null;
   video_style?: VideoStyle;
   section_markers?: SectionMarkerItem[];
+  unmatched_section_markers?: string[];
   pipeline_settings?: PipelineSettings;
   workflow_capabilities?: WorkflowCapabilities;
   comfy_url?: string;

@@ -394,14 +394,33 @@ def test_remote_delete_objects_called_on_mix_replace_and_section_marker_clear(
 
     monkeypatch.setattr(service, "open_project", _spy_open)
 
-    # 1. Applying section markers updates analysis via state.save_analysis and deletes fingerprint
+    # 1. Applying a matching section marker updates analysis via state.save_analysis and deletes
+    # the cached fingerprint; adding an unmatched marker reports it without redundant writes.
+    first_section = next(
+        (ln.section for ln in service.open_project(pid).load_analysis().lyric_lines if ln.section),
+        "Verse 1",
+    )
     sm_add = client.patch(
         f"/api/projects/{pid}/section-markers",
-        json={"section_markers": [{"label": "Intro", "start": 0.0, "end": 4.0}]},
+        json={"section_markers": [{"label": first_section, "start": 0.0, "end": 4.0}]},
     )
     assert sm_add.status_code == 200
-    assert len(saved_analyses) >= 1
+    assert sm_add.json()["unmatched_section_markers"] == []
+    assert len(saved_analyses) == 1
     assert any(service._ANALYSIS_FINGERPRINT_FILE in batch for batch in deleted_batches)
+
+    sm_unmatched = client.patch(
+        f"/api/projects/{pid}/section-markers",
+        json={
+            "section_markers": [
+                {"label": first_section, "start": 0.0, "end": 4.0},
+                {"label": "Nonexistent Section", "start": 5.0, "end": 8.0},
+            ]
+        },
+    )
+    assert sm_unmatched.status_code == 200
+    assert sm_unmatched.json()["unmatched_section_markers"] == ["Nonexistent Section"]
+    assert len(saved_analyses) == 1
 
     # 2. Clearing section markers invalidates analysis.json + fingerprint locally and remotely
     deleted_batches.clear()
@@ -953,3 +972,152 @@ def test_still_mutation_fallbacks_use_fresh_meta_and_reset_video_prompts_approve
     meta = service.get_project_row(pid)
     assert meta["stage"] == "stills_review"
     assert meta["video_prompts_approved"] is True
+
+
+def test_section_markers_clear_stale_alignment_warnings_and_report_unmatched(client):
+    from mvdirector.models import AlignmentWarning, Analysis, LyricLine, TimeSpan
+
+    create = client.post("/api/projects", json={"title": "Marker Audit Test", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+
+    # Seed analysis.json with aligned lines (including an intra-section pause) + a stale warning.
+    project = service.open_project(pid)
+    seeded_analysis = Analysis(
+        duration=60.0,
+        tempo_bpm=120.0,
+        beats=[0.5 * i for i in range(120)],
+        bars=[2.0 * i for i in range(30)],
+        bar_intensity=[0.5] * 30,
+        vocal_windows=[TimeSpan(start=10.0, end=25.0)],
+        lyric_lines=[
+            LyricLine(
+                text="Short line",
+                section="Chorus",
+                start=10.0,
+                end=12.0,
+                timing_source="aligned",
+            ),
+            LyricLine(
+                text="Longer second line with more words",
+                section="Chorus",
+                start=14.0,
+                end=20.0,
+                timing_source="aligned",
+            ),
+        ],
+        alignment_warnings=[
+            AlignmentWarning(
+                kind="unvoiced_lyric",
+                start=10.0,
+                end=12.0,
+                detail="Pre-edit timing drift warning",
+            )
+        ],
+    )
+    project.state.save_analysis(seeded_analysis)
+
+    # 1. Matched marker shifts affinely (preserving 2.0s pause), marks timing_source="manual",
+    # clears stale alignment_warnings, and returns unmatched_section_markers=[].
+    res = client.patch(
+        f"/api/projects/{pid}/section-markers",
+        json={"section_markers": [{"label": "Chorus", "start": 10.5, "end": 20.5}]},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["unmatched_section_markers"] == []
+    assert body["analysis"]["alignment_warnings"] == []
+    lines = body["analysis"]["lyric_lines"]
+    assert lines[0]["start"] == 10.5 and lines[0]["end"] == 12.5
+    assert lines[1]["start"] == 14.5 and lines[1]["end"] == 20.5
+    assert all(ln["timing_source"] == "manual" for ln in lines)
+
+    # 2. Unmatched marker label (e.g. "Bridge" missing from lyrics) is reported explicitly.
+    res_unmatched = client.patch(
+        f"/api/projects/{pid}/section-markers",
+        json={
+            "section_markers": [
+                {"label": "Chorus", "start": 10.5, "end": 20.5},
+                {"label": "Bridge", "start": 30.0, "end": 42.0},
+            ]
+        },
+    )
+    assert res_unmatched.status_code == 200, res_unmatched.text
+    assert res_unmatched.json()["unmatched_section_markers"] == ["Bridge"]
+
+    # 3. Project with plain lyrics (no [Section] headers) reports every marker as unmatched.
+    plain_create = client.post("/api/projects", json={"title": "Plain Lyrics", "demo_mode": True})
+    plain_pid = plain_create.json()["id"]
+    client.patch(
+        f"/api/projects/{plain_pid}/inputs",
+        json={"lyrics": "Line without any section header\nSecond plain line\n"},
+    )
+    plain_res = client.patch(
+        f"/api/projects/{plain_pid}/section-markers",
+        json={"section_markers": [{"label": "Chorus", "start": 5.0, "end": 15.0}]},
+    )
+    assert plain_res.status_code == 200, plain_res.text
+    assert plain_res.json()["unmatched_section_markers"] == ["Chorus"]
+
+    # 4. Editing lyrics_text on an already-analyzed project immediately updates
+    # unmatched_section_markers without waiting for a full re-analyze.
+    plain_proj = service.open_project(plain_pid)
+    plain_proj.state.save_analysis(
+        Analysis(
+            duration=60.0,
+            tempo_bpm=120.0,
+            beats=[],
+            bars=[],
+            bar_intensity=[],
+            vocal_windows=[],
+            lyric_lines=[
+                LyricLine(
+                    text="Line without any section header",
+                    section=None,
+                    start=5.0,
+                    end=15.0,
+                    timing_source="aligned",
+                )
+            ],
+        )
+    )
+    added_hdr = client.patch(
+        f"/api/projects/{plain_pid}/inputs",
+        json={"lyrics": "[Chorus]\nLine with section header now\n"},
+    )
+    assert added_hdr.status_code == 200
+    assert added_hdr.json()["unmatched_section_markers"] == []
+
+    stripped_hdr = client.patch(
+        f"/api/projects/{plain_pid}/inputs",
+        json={"lyrics": "Header removed again\n"},
+    )
+    assert stripped_hdr.status_code == 200
+    assert stripped_hdr.json()["unmatched_section_markers"] == ["Chorus"]
+
+    # Tag-only/instrumental lyrics validly parse to [] and must not fall back to stale analysis.
+    plain_proj.state.save_analysis(
+        Analysis(
+            duration=60.0,
+            tempo_bpm=120.0,
+            beats=[],
+            bars=[],
+            bar_intensity=[],
+            vocal_windows=[],
+            lyric_lines=[
+                LyricLine(
+                    text="Old line",
+                    section="Chorus",
+                    start=5.0,
+                    end=15.0,
+                    timing_source="aligned",
+                )
+            ],
+        )
+    )
+    tag_only = client.patch(
+        f"/api/projects/{plain_pid}/inputs",
+        json={"lyrics": "[Instrumental]\n"},
+    )
+    assert tag_only.status_code == 200
+    assert tag_only.json()["unmatched_section_markers"] == ["Chorus"]

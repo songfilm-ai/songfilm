@@ -2238,6 +2238,7 @@ class ProjectDetail(BaseModel):
     max_lipsync_share: float | None = 0.45
     video_style: VideoStyle = VideoStyle.LIPSYNC
     section_markers: list[SectionMarkerItem] = Field(default_factory=list)
+    unmatched_section_markers: list[str] = Field(default_factory=list)
     pipeline_settings: PipelineSettings = Field(default_factory=PipelineSettings)
     workflow_capabilities: WorkflowCapabilitiesOut = Field(default_factory=WorkflowCapabilitiesOut)
     comfy_url: str = ""
