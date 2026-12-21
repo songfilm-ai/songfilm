@@ -2797,3 +2797,75 @@ def test_r13_serve_file_manifest_backup_seed_workflows_tune_and_audio_qc_guards(
     (t_inputs / "mix.wav").symlink_to(t_inputs / "vocals.wav")
     assert client.get(f"/api/projects/{t_pid}/audio-qc").status_code == 400
     assert service._measure_audio_qc_safe(service.open_project(t_pid)) is None
+
+
+def test_r14_manifest_symlink_across_endpoints_seed_workflows_atomic_and_enametoolong(
+    client, tmp_path
+):
+    import json
+
+    # Prepare a valid external manifest file from a donor project.
+    donor = client.post("/api/projects", json={"title": "R14 Donor", "demo_mode": True})
+    assert donor.status_code == 201
+    donor_id = donor.json()["id"]
+    assert client.post(f"/api/projects/{donor_id}/inputs/sample").status_code == 200
+    assert client.post(f"/api/projects/{donor_id}/plan", json={"force": True}).status_code == 200
+    donor_manifest = service._project_root(donor_id) / "manifest.json"
+    donor_data = json.loads(donor_manifest.read_text(encoding="utf-8"))
+    donor_shot_id = donor_data["shots"][0]["id"]
+    external_manifest = tmp_path / "outside_r14_manifest.json"
+    external_manifest.write_bytes(donor_manifest.read_bytes())
+
+    # Target project with symlinked manifest.json -> outside_r14_manifest.json.
+    target = client.post("/api/projects", json={"title": "R14 Target", "demo_mode": True})
+    assert target.status_code == 201
+    pid = target.json()["id"]
+    root = service._project_root(pid)
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    (root / "manifest.json").unlink(missing_ok=True)
+    (root / "manifest.json").symlink_to(external_manifest)
+
+    # 1. Assistant chat must NOT leak external symlinked manifest details; apply-fix -> 400.
+    chat_res = client.post(
+        f"/api/projects/{pid}/assistant/chat",
+        json={"message": "Review my video shots"},
+    )
+    assert chat_res.status_code == 200, chat_res.text
+    assert donor_shot_id not in chat_res.text
+
+    fix_res = client.post(
+        f"/api/projects/{pid}/assistant/apply-fix",
+        json={"shot_id": donor_shot_id, "still_prompt": "Hijack"},
+    )
+    assert fix_res.status_code == 400, fix_res.text
+    assert (root / "manifest.json").is_symlink()
+
+    # 2. analyze_audio_only, start_autopilot, get_qc_report, calibrate_project_qc -> 400.
+    assert client.post(f"/api/projects/{pid}/analyze").status_code == 400
+    assert client.post(f"/api/projects/{pid}/autopilot", json={}).status_code == 400
+    assert client.get(f"/api/projects/{pid}/qc-report").status_code == 400
+    assert client.post(f"/api/projects/{pid}/qc/calibrate", json={}).status_code == 400
+
+    # 3. _sync_approvals_for_visual_source never reads symlinked manifest.json.
+    service._sync_approvals_for_visual_source(pid, service.open_project(pid))
+    assert service.get_project_row(pid)["video_approvals"] == {}
+    (root / "manifest.json").unlink()
+
+    # 4. _seed_studio_workflows validates ALL target files upfront (zero partial writes).
+    shared_wf = service.get_settings().data_dir / "workflows"
+    shared_wf.mkdir(parents=True, exist_ok=True)
+    (shared_wf / "a_first_r14.bindings.json").write_text('{"a": 1}\n', encoding="utf-8")
+    (shared_wf / "z_second_r14.bindings.json").write_text('{"z": 2}\n', encoding="utf-8")
+    p_wf = client.post("/api/projects", json={"title": "R14 Atomic WF", "demo_mode": True})
+    wf_pid = p_wf.json()["id"]
+    wf_root = service._project_root(wf_pid)
+    (wf_root / "workflows" / "a_first_r14.bindings.json").unlink(missing_ok=True)
+    (wf_root / "workflows" / "z_second_r14.bindings.json").unlink(missing_ok=True)
+    (wf_root / "workflows" / "z_second_r14.bindings.json").symlink_to(wf_root / "project.yaml")
+    mode_res = client.patch(f"/api/projects/{wf_pid}/mode", json={"demo_mode": False})
+    assert mode_res.status_code == 400, mode_res.text
+    assert not (wf_root / "workflows" / "a_first_r14.bindings.json").exists()
+
+    # 5. Overlong filename (ENAMETOOLONG) returns 404 rather than 500.
+    long_res = client.get(f"/api/projects/{pid}/files/inputs/{'a' * 300}")
+    assert long_res.status_code == 404, long_res.text

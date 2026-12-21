@@ -1674,7 +1674,12 @@ def apply_shot_fix(
     with get_extensions().lock_provider.acquire(project_id, ctx):
         meta = service.get_project_row(project_id)
         project = service.open_project(project_id)
-        if not project.state.has_manifest():
+        if service._is_unsafe_local_state_file(project, "manifest.json"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Project manifest path must be a regular file inside the project workspace.",
+            )
+        if not service._has_safe_manifest(project):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Project has no manifest yet. Generate prompts first.",
@@ -1872,9 +1877,9 @@ def chat_with_co_director(
     ctx = current_request_context()
     project = service.open_project(project_id, read_only=True)
     manifest: Manifest | None = None
-    if project.state.has_manifest():
+    if service._has_safe_manifest(project):
         with contextlib.suppress(MVDError):
-            manifest = project.load_manifest()
+            manifest = service._load_manifest_safe(project)
 
     target_shot = _resolve_target_shot(manifest, req.shot_id, req.message)
     resolved_shot_id = target_shot.id if target_shot else req.shot_id

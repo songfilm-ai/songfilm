@@ -1268,21 +1268,28 @@ def _seed_studio_workflows(project_root: Path) -> None:
         raise ValueError(
             "Project workflows path must be a regular directory inside the project workspace."
         )
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for src in sorted(shared_dir.iterdir()):
-        if src.is_symlink() or not src.is_file():
-            continue
-        if src.name.startswith("demo_") or not _SAFE_WORKFLOW_FILENAME_RE.match(src.name):
-            continue
+    eligible_sources = [
+        src
+        for src in sorted(shared_dir.iterdir())
+        if not src.is_symlink()
+        and src.is_file()
+        and not src.name.startswith("demo_")
+        and _SAFE_WORKFLOW_FILENAME_RE.match(src.name)
+    ]
+    # Validate every target workflow file before creating directories or writing anything.
+    for src in eligible_sources:
         dst = dst_dir / src.name
-        if dst.is_symlink() or dst.is_dir():
+        if dst.is_symlink() or (dst.exists() and not dst.is_file()):
             raise ValueError(
                 f"Project workflow '{src.name}' must be a regular file inside the workspace."
             )
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for src in eligible_sources:
+        dst = dst_dir / src.name
         if not dst.exists() or (
             _is_unmodified_mvdirector_template(dst) and dst.read_bytes() != src.read_bytes()
         ):
-            shutil.copy2(src, dst)
+            _copy_file_atomic(src, dst)
 
 
 _LOCAL_VRAM_HANDOFF_LOCK = threading.Lock()
@@ -4413,38 +4420,33 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
 
     if _has_safe_manifest(project):
         try:
-            manifest = _load_manifest_safe(project)
-            if manifest is not None:
-                composed_prompts = _compose_prompts_for_manifest(
-                    project, manifest, project_id=project_id
+            _, manifest = mvd_api.load_status(project)
+            composed_prompts = _compose_prompts_for_manifest(
+                project, manifest, project_id=project_id
+            )
+            qc_markdown = mvd_api.qc_report(project, markdown=True, by_profile=True)
+            if manifest.mode is ProjectMode.MIX and manifest.chapters:
+                assembled_rel = meta.get("assembled_video_path") or ""
+                is_draft_cut = not assembled_rel or "_draft." in assembled_rel
+                cached_segments_count = mix_assemble.cached_segment_count(
+                    project, manifest, draft=is_draft_cut
                 )
-                qc_markdown = mvd_api.qc_report(project, markdown=True, by_profile=True)
-                if manifest.mode is ProjectMode.MIX and manifest.chapters:
-                    assembled_rel = meta.get("assembled_video_path") or ""
-                    is_draft_cut = not assembled_rel or "_draft." in assembled_rel
-                    cached_segments_count = mix_assemble.cached_segment_count(
-                        project, manifest, draft=is_draft_cut
-                    )
-                    yt_text, yt_warns = format_youtube_chapters(
-                        manifest.chapters, manifest.duration
-                    )
-                    youtube_chapters_text = yt_text
-                    youtube_chapters_warnings = yt_warns
+                yt_text, yt_warns = format_youtube_chapters(manifest.chapters, manifest.duration)
+                youtube_chapters_text = yt_text
+                youtube_chapters_warnings = yt_warns
 
-                    final_raw = meta.get("final_render")
-                    candidate_outputs: list[str] = []
-                    if isinstance(final_raw, dict) and isinstance(
-                        final_raw.get("output_path"), str
-                    ):
-                        candidate_outputs.append(final_raw["output_path"])
-                    if assembled_rel:
-                        candidate_outputs.append(assembled_rel)
-                    for out_rel in candidate_outputs:
-                        with suppress(MVDError):
-                            sidecar = mix_assemble.chapters_sidecar_path(project.path(out_rel))
-                            if sidecar.is_file():
-                                chapters_sidecar_path = project.rel(sidecar)
-                                break
+                final_raw = meta.get("final_render")
+                candidate_outputs: list[str] = []
+                if isinstance(final_raw, dict) and isinstance(final_raw.get("output_path"), str):
+                    candidate_outputs.append(final_raw["output_path"])
+                if assembled_rel:
+                    candidate_outputs.append(assembled_rel)
+                for out_rel in candidate_outputs:
+                    with suppress(MVDError):
+                        sidecar = mix_assemble.chapters_sidecar_path(project.path(out_rel))
+                        if sidecar.is_file():
+                            chapters_sidecar_path = project.rel(sidecar)
+                            break
         except MVDError:
             manifest = None
 
@@ -4876,13 +4878,13 @@ def _save_tracklist_input(
 
 def _sync_approvals_for_visual_source(project_id: str, project: Project) -> None:
     """Keep video_approvals and stage gates aligned when mix.visual_source changes."""
-    if not project.manifest_path.is_file():
+    if not _has_safe_manifest(project):
         return
     try:
-        manifest = project.load_manifest()
+        manifest = _load_manifest_safe(project)
     except MVDError:
         return
-    if manifest.mode is not ProjectMode.MIX or not manifest.shots:
+    if manifest is None or manifest.mode is not ProjectMode.MIX or not manifest.shots:
         return
 
     meta = get_project_row(project_id)
@@ -8627,12 +8629,7 @@ def _analyze_and_plan_prompts_locked(
                 ),
             )
         if not project.manifest_path.is_symlink() and project.manifest_path.is_file():
-            tmp_backup = root / f".manifest.backup.{uuid.uuid4().hex[:8]}.tmp"
-            try:
-                tmp_backup.write_bytes(project.manifest_path.read_bytes())
-                _atomic_replace(tmp_backup, backup_path)
-            finally:
-                tmp_backup.unlink(missing_ok=True)
+            _copy_file_atomic(project.manifest_path, backup_path)
 
     config_changed = False
     mode_changed = False
@@ -9181,7 +9178,12 @@ def analyze_audio_only(project_id: str) -> ProjectDetail:
     with get_extensions().lock_provider.acquire(project_id, ctx):
         meta = get_project_row(project_id)
         project = open_project(project_id)
-        if project.state.has_manifest():
+        if _is_unsafe_local_state_file(project, "manifest.json"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Project manifest path must be a regular file inside the project workspace.",
+            )
+        if _has_safe_manifest(project):
             return build_project_detail(project_id)
         mix_path = _resolve_project_file_no_symlink(project, project.config.inputs.mix)
         if mix_path is None or not mix_path.is_file():
@@ -17452,8 +17454,14 @@ def start_autopilot(
             and prev_checkpoint != "treatment"
             and "casting" not in normalized_checkpoints
         )
+        if _is_unsafe_local_state_file(project, "manifest.json"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Project manifest path must be a regular file inside the project workspace.",
+            )
         pause_event = _get_pause_event(project_id, reset=True)
-        total_shots = len(project.load_manifest().shots) if project.state.has_manifest() else 0
+        existing_manifest = _load_manifest_safe(project)
+        total_shots = len(existing_manifest.shots) if existing_manifest is not None else 0
         job = AutopilotJob(
             status="queued",
             draft=draft,
@@ -17559,11 +17567,15 @@ def resume_project_autopilot(
         if was_checkpoint_mode and not remaining_checkpoints:
             remaining_checkpoints = ["screening_room"]
 
+        if _is_unsafe_local_state_file(project, "manifest.json"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Project manifest path must be a regular file inside the project workspace.",
+            )
         pause_event = _get_pause_event(project_id, reset=True)
+        resumed_manifest = _load_manifest_safe(project)
         total_shots = (
-            len(project.load_manifest().shots)
-            if project.state.has_manifest()
-            else prev_job.total_shots
+            len(resumed_manifest.shots) if resumed_manifest is not None else prev_job.total_shots
         )
         job = AutopilotJob(
             status="queued",
@@ -18630,12 +18642,18 @@ def get_qc_report(project_id: str, *, by_profile: bool = True) -> QcReportOut:
     """Return markdown and structured per-profile QC summary for a planned project."""
     _ = get_project_row(project_id)
     project = open_project(project_id, read_only=True)
-    if not project.state.has_manifest():
+    if _is_unsafe_local_state_file(project, "manifest.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project manifest path must be a regular file inside the project workspace.",
+        )
+    if not _has_safe_manifest(project):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Plan the project before generating a QC report.",
         )
-    manifest = project.load_manifest()
+    manifest = _load_manifest_safe(project)
+    assert manifest is not None
     markdown = mvd_api.qc_report(project, markdown=True, by_profile=by_profile)
     by_profile_dict = (
         {pid: tally.to_dict() for pid, tally in mvd_report.summarize_by_profile(manifest).items()}
@@ -18654,7 +18672,12 @@ def calibrate_project_qc(project_id: str, *, by_profile: bool = False) -> Calibr
     """Suggest QC threshold adjustments from reviewer approvals/rejections."""
     _ = get_project_row(project_id)
     project = open_project(project_id, read_only=True)
-    if not project.state.has_manifest():
+    if _is_unsafe_local_state_file(project, "manifest.json"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project manifest path must be a regular file inside the project workspace.",
+        )
+    if not _has_safe_manifest(project):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Plan the project before calibrating QC thresholds.",
@@ -18793,7 +18816,7 @@ def _load_project_analysis_and_manifest(
     manifest: Manifest | None = None
     if _has_safe_manifest(project):
         try:
-            manifest = _load_manifest_safe(project)
+            _, manifest = mvd_api.load_status(project)
         except MVDError:
             manifest = None
     return analysis, manifest
