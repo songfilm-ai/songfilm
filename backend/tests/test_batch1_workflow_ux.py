@@ -405,3 +405,68 @@ def test_generate_project_stills_scoped_run_preserves_disjoint_concurrent_approv
     assert detail.still_approvals["s001"] == "pending"
     assert detail.still_approvals["s002"] == "approved"
     assert proj.load_manifest().shot("s002").still.attempts[-1].number == 2
+
+
+def test_r2_batch_text_limits_mix_mode_guard_and_broll_to_lipsync_singers(
+    client: TestClient,
+) -> None:
+    """R2 regressions: ENT-B1 (2000/4000 caps), SF-H5 (MIX rejects singer), SF-M8 (singers sync)."""
+    import pytest
+    from pydantic import ValidationError
+
+    from songfilm_api.schemas import BatchRegenerateShotsRequest
+
+    # ENT-B1: BatchRegenerateShotsRequest accepts ShotDecisionRequest-sized notes (<=2000) and
+    # prompt overrides (<=4000) so offloaded single-shot reviews never crash with ValidationError.
+    req_ok = BatchRegenerateShotsRequest(
+        target="still",
+        shot_ids=["s001"],
+        notes_by_shot={"s001": "n" * 1800},
+        prompt_overrides_by_shot={"s001": "p" * 3500},
+    )
+    assert len(req_ok.notes_by_shot["s001"]) == 1800
+    assert len(req_ok.prompt_overrides_by_shot["s001"]) == 3500
+    with pytest.raises(ValidationError):
+        BatchRegenerateShotsRequest(
+            target="still",
+            shot_ids=["s001"],
+            notes_by_shot={"s001": "n" * 2001},
+        )
+    with pytest.raises(ValidationError):
+        BatchRegenerateShotsRequest(
+            target="still",
+            shot_ids=["s001"],
+            prompt_overrides_by_shot={"s001": "p" * 4001},
+        )
+
+    # SF-M8: Switching broll -> lipsync with characters in the SAME request populates singers
+    project_id, _ = _seed_project_with_approved_stills(client)
+    proj = service.open_project(project_id)
+    with proj.edit_manifest() as m:
+        m.characters = {
+            "a": m.character,
+            "b": m.character.model_copy(update={"name": "CoSinger"}),
+        }
+        s2 = m.shot("s002")
+        s2.type = ShotType.BROLL
+        s2.characters = []
+        s2.singers = []
+    res = client.put(
+        f"/api/projects/{project_id}/prompts",
+        json={"shots": [{"id": "s002", "type": "lipsync", "characters": ["a", "b"]}]},
+    )
+    assert res.status_code == 200, res.text
+    s2_out = next(s for s in res.json()["manifest"]["shots"] if s["id"] == "s002")
+    assert s2_out["type"] == "lipsync"
+    assert s2_out["characters"] == ["a", "b"]
+    assert s2_out["singers"] == ["a", "b"]
+
+    # SF-H5: ProjectMode.MIX rejects non-broll shot types even when video_style is lipsync
+    from fastapi import HTTPException
+    from mvdirector.models import ProjectMode, VideoStyle
+
+    with pytest.raises(HTTPException) as exc_info:
+        service.validate_shot_type_for_style(
+            ShotType.LIPSYNC, VideoStyle.LIPSYNC, mode=ProjectMode.MIX
+        )
+    assert exc_info.value.status_code == 400

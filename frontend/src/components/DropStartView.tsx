@@ -185,6 +185,11 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   }, [project?.id]);
 
   useEffect(() => {
+    if (project && justCreatedProjectIdRef.current === project.id) return;
+    setPerformersAlwaysOnScreen(project?.max_broll_share === 0);
+  }, [project?.id, project?.max_broll_share]);
+
+  useEffect(() => {
     if (project?.stage !== "inputs") return;
     const hasVocals = Boolean(project.inputs.has_vocals);
     if (!userTouchedPhraseDpRef.current) {
@@ -421,21 +426,26 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     }
   };
 
-  const resolveMaxBrollShareUpdate = (target: ProjectDetail): number | null | undefined => {
+  const resolveMaxBrollShareUpdate = (
+    target: ProjectDetail,
+    alwaysOnScreenOverride?: boolean
+  ): number | null | undefined => {
     if (mode !== "standard") return undefined;
     if (videoStyle === "visual") {
       return target.max_broll_share === 0 ? null : undefined;
     }
-    if (performersAlwaysOnScreen) return 0;
+    const effectiveAlways = alwaysOnScreenOverride ?? performersAlwaysOnScreen;
+    if (effectiveAlways) return 0;
     return target.max_broll_share === 0 ? null : undefined;
   };
 
   const persistTextInputs = async (
     target: ProjectDetail,
     exclusionsOverride?: string[],
-    vibeOverride?: string
+    vibeOverride?: string,
+    alwaysOnScreenOverride?: boolean
   ): Promise<ProjectDetail> => {
-    const brollUpdate = resolveMaxBrollShareUpdate(target);
+    const brollUpdate = resolveMaxBrollShareUpdate(target, alwaysOnScreenOverride);
     return api.updateTextInputs(target.id, {
       lyrics,
       music_style: musicStyle.trim(),
@@ -447,7 +457,8 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
 
   const handleAutoSaveTextInputs = async (
     exclusionsOverride?: string[],
-    vibeOverride?: string
+    vibeOverride?: string,
+    alwaysOnScreenOverride?: boolean
   ) => {
     if (!project || busyLabel) return;
     const saved = hydrateStyleFields(project);
@@ -455,6 +466,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     const savedExclusions = project.inputs.exclusions ?? project.exclusions ?? [];
     const nextExclusions = exclusionsOverride ?? exclusions;
     const nextVibe = vibeOverride ?? vibe;
+    const brollUpdate = resolveMaxBrollShareUpdate(project, alwaysOnScreenOverride);
     const exclusionsSame =
       nextExclusions.length === savedExclusions.length &&
       nextExclusions.every((item, idx) => item === savedExclusions[idx]);
@@ -462,14 +474,20 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       musicStyle.trim() === saved.musicStyle &&
       nextVibe.trim() === saved.vibe &&
       lyrics === savedLyrics &&
-      exclusionsSame
+      exclusionsSame &&
+      brollUpdate === undefined
     ) {
       return;
     }
     const targetId = project.id;
     const seq = ++autoSaveSeqRef.current;
     try {
-      const updated = await persistTextInputs(project, nextExclusions, nextVibe);
+      const updated = await persistTextInputs(
+        project,
+        nextExclusions,
+        nextVibe,
+        alwaysOnScreenOverride
+      );
       if (activeProjectIdRef.current === targetId && autoSaveSeqRef.current === seq) {
         onUpdated(updated);
       }
@@ -1071,7 +1089,11 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                               type="checkbox"
                               data-testid="dropstart-performers-always-on-screen"
                               checked={performersAlwaysOnScreen}
-                              onChange={(e) => setPerformersAlwaysOnScreen(e.target.checked)}
+                              onChange={(e) => {
+                                const nextChecked = e.target.checked;
+                                setPerformersAlwaysOnScreen(nextChecked);
+                                void handleAutoSaveTextInputs(undefined, undefined, nextChecked);
+                              }}
                               className="rounded border-[#3A3630] bg-[#1D1B18] accent-[#F26430]"
                             />
                             <span>Performers always on screen (no empty cutaways)</span>

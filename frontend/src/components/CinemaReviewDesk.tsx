@@ -411,25 +411,32 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
   };
 
   const persistShotBindingsIfDirty = async (shot: Shot) => {
-    if (!bindingDraft) return;
-    const sameChars =
-      bindingDraft.characters.length === (shot.characters ?? []).length &&
-      bindingDraft.characters.every((c, idx) => c === (shot.characters ?? [])[idx]);
-    const sameProps =
-      bindingDraft.props.length === (shot.props ?? []).length &&
-      bindingDraft.props.every((p, idx) => p === (shot.props ?? [])[idx]);
-    const sameSet = bindingDraft.setting === shot.setting;
-    if (sameChars && sameProps && sameSet) return;
-    await api.updatePrompts(project.id, {
+    const bindingsChanged = Boolean(
+      bindingDraft &&
+        (bindingDraft.characters.length !== (shot.characters ?? []).length ||
+          bindingDraft.characters.some((c, idx) => c !== (shot.characters ?? [])[idx]) ||
+          bindingDraft.props.length !== (shot.props ?? []).length ||
+          bindingDraft.props.some((p, idx) => p !== (shot.props ?? [])[idx]) ||
+          bindingDraft.setting !== shot.setting)
+    );
+    const typeChanged = Boolean(typeDraft && typeDraft !== shot.type);
+    if (!bindingsChanged && !typeChanged) return;
+    const saved = await api.updatePrompts(project.id, {
       shots: [
         {
           id: shot.id,
-          characters: bindingDraft.characters,
-          props: bindingDraft.props,
-          setting: bindingDraft.setting,
+          ...(typeChanged && typeDraft ? { type: typeDraft } : {}),
+          ...(bindingsChanged && bindingDraft
+            ? {
+                characters: bindingDraft.characters,
+                props: bindingDraft.props,
+                setting: bindingDraft.setting,
+              }
+            : {}),
         },
       ],
     });
+    onUpdated(saved, false);
   };
 
   const handleRepairShot = async (shot: Shot) => {
@@ -449,6 +456,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       setRepairInstruction("");
       setRejectNote("");
       setBindingDraft(null);
+      setTypeDraft(null);
       const updatedShot = updated.manifest?.shots.find((s) => s.id === shot.id);
       if (updatedShot) {
         const nextPrompt = getShotServerPrompt(updatedShot, updated.composed_prompts);
@@ -493,6 +501,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       setRepairInstruction("");
       setRejectNote("");
       setBindingDraft(null);
+      setTypeDraft(null);
       const updatedShot = updated.manifest?.shots.find((s) => s.id === shot.id);
       if (updatedShot) {
         const nextPrompt = getShotServerPrompt(updatedShot, updated.composed_prompts);
@@ -533,7 +542,8 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
 
   const [bulkSwitchingType, setBulkSwitchingType] = useState(false);
   const [typeDraft, setTypeDraft] = useState<ShotType | null>(null);
-  const isLipsyncStyle = project.video_style === "lipsync";
+  const isMixMode = (manifest?.mode || project.mode) === "mix";
+  const isLipsyncStyle = project.video_style === "lipsync" && !isMixMode;
 
   useEffect(() => {
     setTypeDraft(null);
@@ -1517,7 +1527,8 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                           if (
                             element.kind === "character" &&
                             selectedShot.type === "broll" &&
-                            project.video_style !== "visual"
+                            project.video_style !== "visual" &&
+                            !isMixMode
                           ) {
                             const autoNext: ShotType =
                               isLipsyncStyle && (selectedShot.lyrics || "").trim()
@@ -1570,14 +1581,18 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                                 Char: {cid}
                                 <button
                                   type="button"
-                                  onClick={() =>
+                                  onClick={() => {
+                                    const remaining = activeBindings.characters.filter(
+                                      (x) => x !== cid
+                                    );
                                     setBindingDraft({
                                       ...activeBindings,
-                                      characters: activeBindings.characters.filter(
-                                        (x) => x !== cid
-                                      ),
-                                    })
-                                  }
+                                      characters: remaining,
+                                    });
+                                    if (selectedShot.type === "broll" && remaining.length === 0) {
+                                      setTypeDraft(null);
+                                    }
+                                  }}
                                   aria-label={`Unbind character ${cid}`}
                                   className="hover:text-white cursor-pointer"
                                 >

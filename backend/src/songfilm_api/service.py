@@ -9091,8 +9091,18 @@ def _run_plan_stages(
     return build_project_detail(project_id)
 
 
-def validate_shot_type_for_style(shot_type: ShotType, video_style: VideoStyle) -> None:
-    """Enforce mvdirector 0.7+ video_style shot-type invariants."""
+def validate_shot_type_for_style(
+    shot_type: ShotType,
+    video_style: VideoStyle,
+    *,
+    mode: ProjectMode | None = None,
+) -> None:
+    """Enforce mvdirector 0.7+ video_style and mode shot-type invariants."""
+    if mode is ProjectMode.MIX and shot_type is not ShotType.BROLL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Visual Mix projects only allow 'broll' shots.",
+        )
     if video_style is VideoStyle.VISUAL and shot_type is not ShotType.BROLL:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -9556,7 +9566,11 @@ def update_prompts(
                 )
             )
             if item.type is not None:
-                validate_shot_type_for_style(item.type, project.config.planning.video_style)
+                validate_shot_type_for_style(
+                    item.type,
+                    project.config.planning.video_style,
+                    mode=project.config.mode,
+                )
             if item.type is not None and item.type != target.type:
                 old_shows_singer = target.type.shows_singer
                 target.type = item.type
@@ -9620,6 +9634,10 @@ def update_prompts(
                         target.singers = [cid for cid in target.singers if cid in allowed_chars]
                     if had_singers and not target.singers and target.character:
                         target.singers = [target.character]
+                    elif (
+                        target.type is ShotType.LIPSYNC and target.characters and not target.singers
+                    ):
+                        target.singers = list(target.characters)
                     if target.character_wardrobes:
                         target.character_wardrobes = {
                             cid: w
@@ -13020,7 +13038,7 @@ def generate_project_stills(
                         )
                         if regenerated:
                             any_regenerated = True
-                        if regenerated or shot.id not in partial_still_approvals:
+                        if regenerated or (in_scope and shot.id not in partial_still_approvals):
                             partial_still_approvals[shot.id] = "pending"
                             partial_video_approvals[shot.id] = "pending"
                             partial_still_updates[shot.id] = "pending"
@@ -13064,7 +13082,7 @@ def generate_project_stills(
             regenerated = len(shot.still.attempts) > before_still_attempts.get(shot.id, 0)
             if regenerated:
                 any_regenerated = True
-            if regenerated or shot.id not in still_approvals:
+            if regenerated or (in_scope and shot.id not in still_approvals):
                 still_approvals[shot.id] = "pending"
                 video_approvals[shot.id] = "pending"
                 still_updates[shot.id] = "pending"
@@ -13639,9 +13657,6 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
     return build_project_detail(project_id)
 
 
-_NEW_STILL_SELECT_LOCK_WAIT_SECONDS = 15.0
-
-
 def _select_new_still_attempt_if_needed(
     project: Project,
     shot_id: str,
@@ -13670,6 +13685,8 @@ def _select_new_still_attempt_if_needed(
         diff = compute_shot_field_diff(before_dump, shot.model_dump(mode="json"))
         if diff:
             _apply_fast_shot_patch(project, {shot_id: diff})
+            if not callable(getattr(getattr(project, "state", None), "patch_shots", None)):
+                project.storage.push()
             return True
     return False
 
@@ -14664,13 +14681,15 @@ def review_project_video(
 
 
 _MAX_BATCH_REGEN_SHOTS = 200
-_MAX_BATCH_SHOT_TEXT_CHARS = 1000
+_MAX_BATCH_NOTE_CHARS = 2000
+_MAX_BATCH_PROMPT_OVERRIDE_CHARS = 4000
 
 
 def _normalize_batch_shot_text_map(
     raw_map: Mapping[str, str] | None,
     *,
     label: str,
+    max_chars: int = _MAX_BATCH_NOTE_CHARS,
 ) -> dict[str, str]:
     if raw_map is None:
         return {}
@@ -14698,13 +14717,10 @@ def _normalize_batch_shot_text_map(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"{label} must not contain NUL bytes.",
             )
-        if len(raw_text) > _MAX_BATCH_SHOT_TEXT_CHARS:
+        if len(raw_text) > max_chars:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"{label} for shot '{sid}' must be at most "
-                    f"{_MAX_BATCH_SHOT_TEXT_CHARS} characters."
-                ),
+                detail=f"{label} for shot '{sid}' must be at most {max_chars} characters.",
             )
         cleaned[sid] = raw_text.strip()
     return cleaned
@@ -14777,9 +14793,13 @@ def validate_batch_regenerate_inputs(
             seen.add(sid)
             deduped_ids.append(sid)
 
-    cleaned_notes = _normalize_batch_shot_text_map(notes_by_shot, label="Review note")
+    cleaned_notes = _normalize_batch_shot_text_map(
+        notes_by_shot, label="Review note", max_chars=_MAX_BATCH_NOTE_CHARS
+    )
     cleaned_overrides = _normalize_batch_shot_text_map(
-        prompt_overrides_by_shot, label="Prompt override"
+        prompt_overrides_by_shot,
+        label="Prompt override",
+        max_chars=_MAX_BATCH_PROMPT_OVERRIDE_CHARS,
     )
 
     ctx = current_request_context()

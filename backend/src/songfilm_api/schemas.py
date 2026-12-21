@@ -1068,9 +1068,10 @@ class BatchRegenerateShotsRequest(StrictSchema):
             validate_safe_id(key, "shot id")
             if "\x00" in raw_text:
                 raise ValueError(f"{info.field_name} values must not contain NUL bytes.")
-            if len(raw_text) > 1000:
+            max_chars = 4000 if info.field_name == "prompt_overrides_by_shot" else 2000
+            if len(raw_text) > max_chars:
                 raise ValueError(
-                    f"{info.field_name} entry for '{key}' must be at most 1000 characters."
+                    f"{info.field_name} entry for '{key}' must be at most {max_chars} characters."
                 )
             cleaned[key] = raw_text
         return cleaned

@@ -1608,7 +1608,9 @@ def apply_shot_fix(
 
             if req.shot_type is not None:
                 service.validate_shot_type_for_style(
-                    req.shot_type, project.config.planning.video_style
+                    req.shot_type,
+                    project.config.planning.video_style,
+                    mode=project.config.mode,
                 )
             if will_repair_still and shot.still.active_attempt() is None:
                 raise HTTPException(

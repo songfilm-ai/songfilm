@@ -366,7 +366,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
     }
   };
 
-  const isLipsyncStyle = project.video_style === "lipsync";
+  const isLipsyncStyle = project.video_style === "lipsync" && !isMixMode;
 
   const persistShotBindingsIfDirty = async (shot: Shot): Promise<ProjectDetail | null> => {
     const ov = bindingOverrides[shot.id];
@@ -424,19 +424,22 @@ export const StageStills: React.FC<StageStillsProps> = ({
     }
   };
 
+  const bulkPerformanceToSingingTargets = useMemo(() => {
+    if (!isLipsyncStyle) return [];
+    return visibleShots.filter((s) => s.type === "performance");
+  }, [isLipsyncStyle, visibleShots]);
+
   const handleBulkSetPerformanceToSinging = async () => {
     if (!isLipsyncStyle || bulkUpdatingType || generatingStills) return;
-    const targets = visibleShots.filter(
-      (s) => s.type === "performance" && Boolean((s.lyrics || "").trim())
-    );
-    const fallbackTargets =
-      targets.length > 0 ? targets : visibleShots.filter((s) => s.type === "performance");
-    if (fallbackTargets.length === 0) return;
+    if (bulkPerformanceToSingingTargets.length === 0) return;
     setError(null);
     setBulkUpdatingType(true);
     try {
       const updated = await api.updatePrompts(project.id, {
-        shots: fallbackTargets.map((s) => ({ id: s.id, type: "lipsync" as ShotType })),
+        shots: bulkPerformanceToSingingTargets.map((s) => ({
+          id: s.id,
+          type: "lipsync" as ShotType,
+        })),
       });
       onUpdated(updated, false);
     } catch (err) {
@@ -622,18 +625,18 @@ export const StageStills: React.FC<StageStillsProps> = ({
 
           {hasAnyStills &&
             isLipsyncStyle &&
-            visibleShots.some((s) => s.type === "performance") && (
+            bulkPerformanceToSingingTargets.length > 0 && (
               <button
                 type="button"
                 disabled={bulkUpdatingType || generatingStills}
                 onClick={() => void handleBulkSetPerformanceToSinging()}
-                title="Switch all visible Performance shots to Singing (keeps existing still approvals)"
+                title="Switch eligible visible Performance shots to Singing (keeps existing still approvals)"
                 className="px-3.5 py-2.5 rounded-xl bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/40 text-sky-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
               >
                 <ArrowLeftRight className="w-3.5 h-3.5" />
                 {bulkUpdatingType
                   ? "Updating…"
-                  : `Set Performance → Singing (${visibleShots.filter((s) => s.type === "performance").length})`}
+                  : `Set Performance → Singing (${bulkPerformanceToSingingTargets.length})`}
               </button>
             )}
 
@@ -1305,7 +1308,8 @@ export const StageStills: React.FC<StageStillsProps> = ({
                           if (
                             element.kind === "character" &&
                             shot.type === "broll" &&
-                            project.video_style !== "visual"
+                            project.video_style !== "visual" &&
+                            !isMixMode
                           ) {
                             const autoNext: ShotType =
                               isLipsyncStyle && (shot.lyrics || "").trim()
