@@ -12555,6 +12555,38 @@ def _resolve_interactive_redo_attempts(project: Project, *, regenerate_now: bool
     return 2
 
 
+def _apply_fast_shot_patch(
+    project: Project,
+    shot_updates: Mapping[str, Mapping[str, Any]],
+    *,
+    added_escalated: Sequence[str] = (),
+) -> None:
+    """Persist shot-scoped updates via ``merge_shot_updates`` with graceful version fallback."""
+    if not shot_updates and not added_escalated:
+        return
+    params = inspect.signature(project.merge_shot_updates).parameters
+    supports_escalated = "add_escalated_types" in params
+    supports_return_manifest = "return_manifest" in params
+    if added_escalated and not supports_escalated:
+        if shot_updates:
+            kwargs: dict[str, Any] = {"push_assets": False}
+            if supports_return_manifest:
+                kwargs["return_manifest"] = False
+            cast(Any, project.merge_shot_updates)(shot_updates, **kwargs)
+        with project.edit_manifest() as editable:
+            for raw_stype in added_escalated:
+                stype = ShotType(raw_stype)
+                if stype not in editable.escalated_types:
+                    editable.escalated_types.append(stype)
+        return
+    merge_kwargs: dict[str, Any] = {"push_assets": False}
+    if supports_return_manifest:
+        merge_kwargs["return_manifest"] = False
+    if added_escalated:
+        merge_kwargs["add_escalated_types"] = list(added_escalated)
+    cast(Any, project.merge_shot_updates)(shot_updates, **merge_kwargs)
+
+
 def review_project_still(
     project_id: str,
     shot_id: str,
@@ -12642,6 +12674,7 @@ def review_project_still(
             from mvdirector.review import policy as review_policy
 
             before_dump = manifest.shot(shot_id).model_dump(mode="json")
+            before_escalated = set(manifest.escalated_types)
             review_policy.reject(
                 manifest,
                 shot_id,
@@ -12650,6 +12683,9 @@ def review_project_still(
                 project.config,
                 attempts=interactive_attempts,
             )
+            added_escalated = [
+                t.value for t in manifest.escalated_types if t not in before_escalated
+            ]
             target_shot = manifest.shot(shot_id)
             target_shot.still.prompt_override = None
             if prompt_override is not None and prompt_override.strip():
@@ -12657,12 +12693,11 @@ def review_project_still(
                 if clear_director_note or not note.strip():
                     target_shot.still.director_note = None
             diff = compute_shot_field_diff(before_dump, target_shot.model_dump(mode="json"))
-            if diff:
-                project.merge_shot_updates(
-                    {shot_id: diff},
-                    push_assets=False,
-                    return_manifest=False,
-                )
+            _apply_fast_shot_patch(
+                project,
+                {shot_id: diff} if diff else {},
+                added_escalated=added_escalated,
+            )
         else:
             reject_kwargs: dict[str, Any] = {"target": AssetKind.STILL}
             if supports_attempts and interactive_attempts is not None:
@@ -13703,6 +13738,7 @@ def review_project_video(
             from mvdirector.review import policy as review_policy
 
             before_dump = manifest.shot(shot_id).model_dump(mode="json")
+            before_escalated = set(manifest.escalated_types)
             review_policy.reject(
                 manifest,
                 shot_id,
@@ -13711,6 +13747,9 @@ def review_project_video(
                 project.config,
                 attempts=interactive_attempts,
             )
+            added_escalated = [
+                t.value for t in manifest.escalated_types if t not in before_escalated
+            ]
             target_shot = manifest.shot(shot_id)
             target_shot.video.prompt_override = None
             if prompt_override is not None and prompt_override.strip():
@@ -13718,12 +13757,11 @@ def review_project_video(
                 if clear_director_note or not note.strip():
                     target_shot.video.director_note = None
             diff = compute_shot_field_diff(before_dump, target_shot.model_dump(mode="json"))
-            if diff:
-                project.merge_shot_updates(
-                    {shot_id: diff},
-                    push_assets=False,
-                    return_manifest=False,
-                )
+            _apply_fast_shot_patch(
+                project,
+                {shot_id: diff} if diff else {},
+                added_escalated=added_escalated,
+            )
         else:
             reject_kwargs: dict[str, Any] = {"target": AssetKind.VIDEO}
             if supports_attempts and interactive_attempts is not None:
@@ -14164,6 +14202,7 @@ def regenerate_project_shots_batch(
                 before_dumps = {
                     sid: manifest.shot(sid).model_dump(mode="json") for sid in deduped_ids
                 }
+                before_escalated = set(manifest.escalated_types)
                 for sid in deduped_ids:
                     note_text = cleaned_notes.get(sid, "")
                     override_text = cleaned_overrides.get(sid, "")
@@ -14193,6 +14232,9 @@ def regenerate_project_shots_batch(
                     video_approvals[sid] = "pending"
                     still_approval_updates[sid] = "rejected"
                     video_approval_updates[sid] = "pending"
+                added_escalated = [
+                    t.value for t in manifest.escalated_types if t not in before_escalated
+                ]
                 patch_updates = {
                     sid: diff
                     for sid in deduped_ids
@@ -14202,12 +14244,11 @@ def regenerate_project_shots_batch(
                         )
                     )
                 }
-                if patch_updates:
-                    project.merge_shot_updates(
-                        patch_updates,
-                        push_assets=False,
-                        return_manifest=False,
-                    )
+                _apply_fast_shot_patch(
+                    project,
+                    patch_updates,
+                    added_escalated=added_escalated,
+                )
             else:
                 newly_rejected: list[str] = []
                 shots_to_edit: list[str] = []
@@ -14292,6 +14333,7 @@ def regenerate_project_shots_batch(
                 before_dumps = {
                     sid: manifest.shot(sid).model_dump(mode="json") for sid in deduped_ids
                 }
+                before_escalated = set(manifest.escalated_types)
                 for sid in deduped_ids:
                     shot_obj = manifest.shot(sid)
                     note_text = cleaned_notes.get(sid, "")
@@ -14326,6 +14368,9 @@ def regenerate_project_shots_batch(
                         shot_obj.review.note = note_text
                     video_approvals[sid] = "rejected"
                     video_approval_updates[sid] = "rejected"
+                added_escalated = [
+                    t.value for t in manifest.escalated_types if t not in before_escalated
+                ]
                 patch_updates = {
                     sid: diff
                     for sid in deduped_ids
@@ -14335,12 +14380,11 @@ def regenerate_project_shots_batch(
                         )
                     )
                 }
-                if patch_updates:
-                    project.merge_shot_updates(
-                        patch_updates,
-                        push_assets=False,
-                        return_manifest=False,
-                    )
+                _apply_fast_shot_patch(
+                    project,
+                    patch_updates,
+                    added_escalated=added_escalated,
+                )
             else:
                 newly_rejected_video: list[str] = []
                 video_shots_to_edit: list[str] = []

@@ -1615,11 +1615,7 @@ def apply_shot_fix(
                 before_dump, manifest.shot(req.shot_id).model_dump(mode="json")
             )
             if diff:
-                project.merge_shot_updates(
-                    {req.shot_id: diff},
-                    push_assets=False,
-                    return_manifest=False,
-                )
+                service._apply_fast_shot_patch(project, {req.shot_id: diff})
         else:
             with project.acquire_run_lock(wait_seconds=10.0):
                 manifest = project.load_manifest()

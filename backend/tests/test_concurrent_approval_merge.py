@@ -79,3 +79,75 @@ def test_regenerate_batch_preserves_concurrent_approval_on_unrelated_shot(
     # Shot A resets to pending for review, while Shot B's concurrent approval MUST survive!
     assert body["still_approvals"][shot_a] == "pending"
     assert body["still_approvals"][shot_b] == "approved"
+
+
+def test_fast_patch_reject_persists_escalated_shot_types(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fast-patch rejection must forward newly escalated ShotTypes to merge_shot_updates."""
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": "Escalated Patch Track",
+            "music_style": "Ambient synth",
+            "director_guidance": "Minimal geometric studio lighting",
+            "demo_mode": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    pid = str(created.json()["id"])
+
+    prep = client.post(
+        f"/api/projects/{pid}/prepare",
+        files={"file": ("track.wav", _wav_bytes(6.0), "audio/wav")},
+    )
+    assert prep.status_code == 200, prep.text
+    planned = client.post(f"/api/projects/{pid}/plan", json={})
+    assert planned.status_code == 200, planned.text
+    shots = [str(s["id"]) for s in planned.json()["manifest"]["shots"]]
+    shot_a = shots[0]
+
+    assert client.post(f"/api/projects/{pid}/prompts/approve").status_code == 200
+    stills_res = client.post(f"/api/projects/{pid}/stills/generate", json={"draft": True})
+    assert stills_res.status_code == 200
+
+    # Attach a stub patch_shots to LocalStateStore so service enters the fast-patch branch,
+    # while still persisting via the fallback path (returning False, None) and recording args.
+    from mvdirector.store import LocalStateStore
+
+    seen_escalated: list[list[str]] = []
+
+    def _spy_patch_shots(
+        self: Any,
+        shot_field_updates: Any,
+        *,
+        total_generations_delta: int = 0,
+        refresh_reviews_for: Any = None,
+        add_escalated_types: Any = None,
+        config: Any = None,
+        return_manifest: bool = True,
+    ) -> tuple[bool, Any]:
+        del self, shot_field_updates, total_generations_delta, refresh_reviews_for, config
+        del return_manifest
+        if add_escalated_types:
+            seen_escalated.append(list(add_escalated_types))
+        return False, None
+
+    monkeypatch.setattr(LocalStateStore, "patch_shots", _spy_patch_shots, raising=False)
+
+    # Reject without regenerating immediately so escalated_types can be inspected directly.
+    rej = client.post(
+        f"/api/projects/{pid}/stills/{shot_a}/review",
+        json={"decision": "reject", "note": "Need wider framing", "regenerate_now": False},
+    )
+    assert rej.status_code == 200, rej.text
+    detail = rej.json()
+    shot_type = detail["manifest"]["shots"][0]["type"]
+    assert shot_type in detail["manifest"]["escalated_types"]
+    import inspect
+
+    from mvdirector.project import Project
+
+    if "add_escalated_types" in inspect.signature(Project.merge_shot_updates).parameters:
+        assert seen_escalated == [[shot_type]]
