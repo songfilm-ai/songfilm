@@ -377,6 +377,8 @@ export const api = {
       auto_tune?: boolean;
       mix_config?: MixConfigUpdate;
       video_style?: VideoStyle;
+      vocals?: "auto" | "solo" | "multi";
+      max_lipsync_share?: number | null;
     }
   ): Promise<ProjectDetail> {
     return request<ProjectDetail>(`/api/projects/${encodeURIComponent(projectId)}/inputs/text`, {
@@ -398,12 +400,27 @@ export const api = {
       auto_tune?: boolean;
       mix_config?: MixConfigUpdate;
       video_style?: VideoStyle;
+      vocals?: "auto" | "solo" | "multi";
+      max_lipsync_share?: number | null;
     }
   ): Promise<ProjectDetail> {
     return request<ProjectDetail>(`/api/projects/${encodeURIComponent(projectId)}/inputs`, {
       method: "PATCH",
       body: JSON.stringify(data),
     });
+  },
+
+  updateSectionMarkers(
+    projectId: string,
+    sectionMarkers: Array<{ label: string; start: number; end: number }>
+  ): Promise<ProjectDetail> {
+    return request<ProjectDetail>(
+      `/api/projects/${encodeURIComponent(projectId)}/section-markers`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ section_markers: sectionMarkers }),
+      }
+    );
   },
 
   uploadStemPack(projectId: string, files: File[]): Promise<ProjectDetail> {

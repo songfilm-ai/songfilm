@@ -91,7 +91,9 @@ def test_choosing_a_rejected_still_resets_the_clip_and_needs_approval(client: Te
     assert shot["video"]["selected_attempt"] is None
     assert body["still_approvals"][shot_id] == "pending"
     assert body["video_approvals"][shot_id] == "pending"
-    assert body["stage"] == "stills_review"
+    # Other shots still have rendered videos, so Stage 4 remains unlocked.
+    assert body["stage"] == "videos_review"
+    assert body["video_prompts_approved"] is True
     assert shot_id in body["still_chosen_at"]
 
     # The chosen take can then be approved as usual.
@@ -200,8 +202,8 @@ def test_choosing_active_exhausted_take_promotes_resets_video_approval_and_pushe
     assert shot_out["still"]["selected_attempt"] == active_num
     assert shot_out["still"]["accepted_by_reviewer"] is True
     assert shot_out["video"]["status"] == "pending"
-    assert body["video_prompts_approved"] is False
-    assert body["stage"] == "stills_review"
+    assert body["video_prompts_approved"] is True
+    assert body["stage"] == "videos_review"
     assert shot_id in body["still_chosen_at"]
     # storage.push() was called both inside edit_manifest() and after _record_still_choice().
     assert len(push_calls) >= 2
@@ -217,11 +219,11 @@ def test_replan_clears_stale_still_choices_and_video_choice_keeps_video_prompt_a
     assert v_res.status_code == 200, v_res.text
     assert v_res.json()["video_prompts_approved"] is True
 
-    # Choosing a still take records .songfilm_still_choices.json and clears video_prompts_approved.
+    # Choosing a still take records .songfilm_still_choices.json and keeps Stage 4 when clips exist.
     s_take = _add_rejected_take(project, shot_id, "still")
     s_res = _choose(client, pid, shot_id, "still", s_take)
     assert s_res.status_code == 200, s_res.text
-    assert s_res.json()["video_prompts_approved"] is False
+    assert s_res.json()["video_prompts_approved"] is True
     assert shot_id in s_res.json()["still_chosen_at"]
 
     # A full re-plan removes stale still_chosen_at timestamps.

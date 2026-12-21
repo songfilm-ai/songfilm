@@ -1032,6 +1032,12 @@ export interface WorkflowCapabilities {
   available_workflows: string[];
 }
 
+export interface SectionMarkerItem {
+  label: string;
+  start: number;
+  end: number;
+}
+
 export interface ProjectDetail {
   id: string;
   title: string;
@@ -1052,6 +1058,7 @@ export interface ProjectDetail {
   autopilot?: AutopilotJob | null;
   max_lipsync_share?: number | null;
   video_style?: VideoStyle;
+  section_markers?: SectionMarkerItem[];
   pipeline_settings?: PipelineSettings;
   workflow_capabilities?: WorkflowCapabilities;
   comfy_url?: string;

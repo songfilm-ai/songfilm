@@ -1,0 +1,955 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Regression tests for non-QC QA fixes in songfilm_api."""
+
+from __future__ import annotations
+
+from mvdirector.models import (
+    AssetState,
+    AssetStatus,
+    Attempt,
+    AudioSlice,
+    Character,
+    Framing,
+    Manifest,
+    RetryStrategy,
+    Shot,
+    ShotType,
+    VisualBible,
+)
+
+from songfilm_api import assistant, service
+from songfilm_api.schemas import PatchInputsRequest, SectionMarkerItem
+
+
+def _sample_manifest(with_video_attempt: bool = False) -> Manifest:
+    video_state = AssetState(
+        status=AssetStatus.PASSED if with_video_attempt else AssetStatus.PENDING,
+        attempts=(
+            [
+                Attempt(
+                    number=1,
+                    path="assets/videos/s001_a01.mp4",
+                    seed=1,
+                    strategy=RetryStrategy.INITIAL,
+                    prompt="Camera holds steady",
+                )
+            ]
+            if with_video_attempt
+            else []
+        ),
+    )
+    return Manifest(
+        title="Test",
+        fps=24,
+        duration=6.0,
+        visual_bible=VisualBible(style="moody neon night"),
+        characters={"lead": Character(name="Lead", appearance="singer")},
+        shots=[
+            Shot(
+                id="s001",
+                index=0,
+                type=ShotType.LIPSYNC,
+                framing=Framing.CLOSE_UP,
+                start=0.0,
+                end=3.0,
+                num_frames=73,
+                audio_slice=AudioSlice(
+                    path="assets/audio/s001.wav", start=0.0, end=3.0, head_handle=0.0
+                ),
+                setting="alley",
+                still_prompt="Close-up in alley",
+                video=video_state,
+            )
+        ],
+    )
+
+
+def test_patch_inputs_accepts_vocals_and_max_lipsync_share():
+    req = PatchInputsRequest(vocals="multi", max_lipsync_share=0.75)
+    assert req.vocals == "multi"
+    assert req.max_lipsync_share == 0.75
+
+
+def test_inputs_reject_bool_for_max_lipsync_share():
+    import pytest
+    from pydantic import ValidationError
+
+    from songfilm_api.schemas import UpdateTextInputsRequest
+
+    with pytest.raises(ValidationError, match="boolean"):
+        PatchInputsRequest(max_lipsync_share=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="boolean"):
+        PatchInputsRequest(max_lipsync_share=False)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="boolean"):
+        UpdateTextInputsRequest(max_lipsync_share=True)  # type: ignore[arg-type]
+
+
+def test_section_marker_item_rejects_inverted_bounds_and_over_24h():
+    import pytest
+
+    item = SectionMarkerItem(label="Chorus 1", start=12.0, end=30.0)
+    assert item.label == "Chorus 1"
+    with pytest.raises(ValueError, match="end"):
+        SectionMarkerItem(label="Chorus 1", start=30.0, end=12.0)
+    with pytest.raises(ValueError):
+        SectionMarkerItem(label="Outro", start=0.0, end=86400.1)
+    with pytest.raises(ValueError):
+        SectionMarkerItem(label="Outro", start=0.0, end=1e308)
+
+
+def test_preserve_stage_after_still_mutation_keeps_stage4_when_videos_exist():
+    # Without videos: video_prompts_review regresses to stills_review
+    stage, vpa = service._preserve_stage_after_still_mutation(
+        "video_prompts_review", True, _sample_manifest(with_video_attempt=False)
+    )
+    assert stage == "stills_review"
+    assert vpa is False
+
+    # With existing videos: never regress Stage 4
+    stage, vpa = service._preserve_stage_after_still_mutation(
+        "videos_review", True, _sample_manifest(with_video_attempt=True)
+    )
+    assert stage == "videos_review"
+    assert vpa is True
+
+    # Even if stage was video_prompts_review while clips already exist: preserve Stage 4
+    stage, vpa = service._preserve_stage_after_still_mutation(
+        "video_prompts_review", True, _sample_manifest(with_video_attempt=True)
+    )
+    assert stage == "video_prompts_review"
+    assert vpa is True
+
+    # Stale assembly steps back to videos_review so Stage 4 stays open without stale assembled flag
+    stage, vpa = service._preserve_stage_after_still_mutation(
+        "assembled", True, _sample_manifest(with_video_attempt=True)
+    )
+    assert stage == "videos_review"
+    assert vpa is True
+
+    # Early stages with video_prompts_approved=False must NOT jump to videos_review even with clips
+    for early_stage in ("stills_review", "prompts_review", "inputs"):
+        stage, vpa = service._preserve_stage_after_still_mutation(
+            early_stage, False, _sample_manifest(with_video_attempt=True)
+        )
+        assert stage == "stills_review"
+        assert vpa is False
+
+
+def test_co_director_system_prompt_grounds_real_controls():
+    assert "REAL STUDIO CONTROLS" in assistant._CO_DIRECTOR_SYSTEM
+    assert "Your Song (Inputs)" in assistant._CO_DIRECTOR_SYSTEM
+    assert "Lyrics & Section Boundaries" in assistant._CO_DIRECTOR_SYSTEM
+    assert "Section Boundaries" in assistant._CO_DIRECTOR_SYSTEM
+    assert "Song & Lyrics tab" not in assistant._CO_DIRECTOR_SYSTEM
+    assert "Stems, Polish & Lyric Sync tab" not in assistant._CO_DIRECTOR_SYSTEM
+    assert "Never tell the user to click a button" in assistant._CO_DIRECTOR_SYSTEM
+
+
+def test_inputs_persist_vocals_and_section_markers_api(client):
+    create = client.post("/api/projects", json={"title": "Sync Test", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+
+    # B1: vocals & max_lipsync_share persist through PATCH /inputs
+    patch_res = client.patch(
+        f"/api/projects/{pid}/inputs",
+        json={
+            "lyrics": "[Intro]\nHello\n[Chorus]\nSing loud\n",
+            "vocals": "multi",
+            "max_lipsync_share": 0.7,
+        },
+    )
+    assert patch_res.status_code == 200
+    body = patch_res.json()
+    assert body["pipeline_settings"]["vocals"] == "multi"
+    assert body["max_lipsync_share"] == 0.7
+
+    # Reload via GET keeps vocals == "multi"
+    refreshed = client.get(f"/api/projects/{pid}").json()
+    assert refreshed["pipeline_settings"]["vocals"] == "multi"
+    assert refreshed["max_lipsync_share"] == 0.7
+
+    # Clearing max_lipsync_share to null ("unlimited") via PATCH, PUT, and multipart FormData
+    clear_patch = client.patch(
+        f"/api/projects/{pid}/inputs",
+        json={"max_lipsync_share": None},
+    )
+    assert clear_patch.status_code == 200
+    assert clear_patch.json()["max_lipsync_share"] is None
+
+    # Set back to 0.6, then clear via PUT /inputs/text
+    set_again = client.put(
+        f"/api/projects/{pid}/inputs/text",
+        json={
+            "lyrics": "[Intro]\nHello\n",
+            "music_style": "indie",
+            "director_guidance": "",
+            "max_lipsync_share": 0.6,
+        },
+    )
+    assert set_again.status_code == 200
+    assert set_again.json()["max_lipsync_share"] == 0.6
+
+    # Omitting max_lipsync_share keeps 0.6 intact
+    omit_patch = client.patch(
+        f"/api/projects/{pid}/inputs",
+        json={"music_style": "indie rock"},
+    )
+    assert omit_patch.status_code == 200
+    assert omit_patch.json()["max_lipsync_share"] == 0.6
+
+    clear_put = client.put(
+        f"/api/projects/{pid}/inputs/text",
+        json={
+            "lyrics": "[Intro]\nHello\n",
+            "music_style": "indie rock",
+            "director_guidance": "",
+            "max_lipsync_share": None,
+        },
+    )
+    assert clear_put.status_code == 200
+    assert clear_put.json()["max_lipsync_share"] is None
+
+    # Set via FormData, then clear via FormData clear_max_lipsync_share=true
+    form_set = client.post(
+        f"/api/projects/{pid}/inputs",
+        data={"lyrics_text": "[Intro]\nHello\n", "max_lipsync_share": "0.55"},
+    )
+    assert form_set.status_code == 200
+    assert form_set.json()["max_lipsync_share"] == 0.55
+
+    form_clear = client.post(
+        f"/api/projects/{pid}/inputs",
+        data={"lyrics_text": "[Intro]\nHello\n", "clear_max_lipsync_share": "true"},
+    )
+    assert form_clear.status_code == 200
+    assert form_clear.json()["max_lipsync_share"] is None
+
+    # Reject booleans for max_lipsync_share at API boundary
+    bad_bool = client.patch(
+        f"/api/projects/{pid}/inputs",
+        json={"max_lipsync_share": True},
+    )
+    assert bad_bool.status_code == 422
+
+    # B12: PATCH /section-markers persists and returns section_markers
+    sm_res = client.patch(
+        f"/api/projects/{pid}/section-markers",
+        json={
+            "section_markers": [
+                {"label": "Intro", "start": 0.0, "end": 10.0},
+                {"label": "Chorus", "start": 10.0, "end": 28.5},
+            ]
+        },
+    )
+    assert sm_res.status_code == 200
+    markers = sm_res.json()["section_markers"]
+    assert len(markers) == 2
+    assert markers[0]["label"] == "Intro"
+    assert markers[1]["end"] == 28.5
+
+
+def test_prepare_project_from_audio_never_leaks_credentials_or_demo_overrides(client, monkeypatch):
+    from mvdirector.audio.prepare import PrepareResult
+
+    # Configure studio-level media credentials that _apply_studio_runtime_credentials injects.
+    settings_res = client.patch(
+        "/api/settings",
+        json={
+            "allowed_comfy_hosts": ["192.168.1.88"],
+            "comfy_url": "http://192.168.1.88:8188",
+            "comfy_auth_type": "bearer",
+            "comfy_token": "super-secret-media-token",
+            "comfy_org_api_key": "super-secret-org-key",
+            "llm_provider": "openai_compatible",
+            "llm_model": "mock-llm",
+            "llm_base_url": "http://127.0.0.1:1234/v1",
+            "openai_compatible_api_key": "super-secret-llm-key",
+        },
+    )
+    assert settings_res.status_code == 200, settings_res.text
+
+    # 1. Live Mode: clearing inputs.lyrics makes prepare persist lyrics path after exiting scope.
+    live_proj = client.post(
+        "/api/projects",
+        json={"title": "Live Prepare Creds Guard", "demo_mode": False},
+    )
+    assert live_proj.status_code == 201, live_proj.text
+    live_pid = live_proj.json()["id"]
+    assert client.post(f"/api/projects/{live_pid}/inputs/sample").status_code == 200
+
+    live_root = service._project_root(live_pid)
+    proj_obj = service.open_project(live_pid)
+    proj_obj.config.inputs.lyrics = None
+    service._write_project_config(live_root, proj_obj.config)
+    (live_root / "inputs" / "lyrics.txt").unlink(missing_ok=True)
+
+    def _fake_live_prepare(prep_proj, **_kwargs):
+        lyrics_path = prep_proj.root / "inputs" / "lyrics.txt"
+        style_path = prep_proj.root / "inputs" / "style.md"
+        lyrics_path.write_text("[Verse 1]\nGenerated lyric line\n", encoding="utf-8")
+        style_path.write_text("Moody indie synthwave\n", encoding="utf-8")
+        return PrepareResult(
+            mix_path=prep_proj.root / "inputs" / "mix.wav",
+            vocals_path=prep_proj.root / "inputs" / "vocals.wav",
+            drums_path=None,
+            lyrics_path=lyrics_path,
+            style_path=style_path,
+            word_timestamps_path=None,
+            tempo_bpm=118.0,
+            duration=12.0,
+            vocal_windows=2,
+            transcribed_words=4,
+            inferred_with_llm=False,
+        )
+
+    monkeypatch.setattr(service.mvd_api, "prepare", _fake_live_prepare)
+    monkeypatch.setattr(service, "analyze_audio_with_llm", lambda **_kw: None)
+
+    out_live = service.prepare_project_from_audio(live_pid, overwrite=True, separate_drums=False)
+    assert out_live.tempo_bpm == 118.0
+
+    live_yaml = (live_root / "project.yaml").read_text(encoding="utf-8")
+    assert "inputs/lyrics.txt" in live_yaml
+    assert "super-secret-media-token" not in live_yaml
+    assert "super-secret-org-key" not in live_yaml
+    assert "super-secret-llm-key" not in live_yaml
+    assert "Authorization" not in live_yaml
+    reloaded_live = service.open_project(live_pid)
+    assert reloaded_live.config.comfy.headers == {}
+    assert reloaded_live.config.comfy.api_key_comfy_org is None
+
+    # 2. Demo Mode: Demo overrides (llm.enabled=False, vision_enabled=False, audio_listen='never')
+    # must NOT overwrite user-configured project.yaml settings.
+    demo_proj = client.post(
+        "/api/projects",
+        json={"title": "Demo Prepare Override Guard", "demo_mode": True},
+    )
+    assert demo_proj.status_code == 201, demo_proj.text
+    demo_pid = demo_proj.json()["id"]
+    assert client.post(f"/api/projects/{demo_pid}/inputs/sample").status_code == 200
+
+    demo_root = service._project_root(demo_pid)
+    demo_obj = service.open_project(demo_pid)
+    demo_obj.config.inputs.lyrics = None
+    demo_obj.config.llm.enabled = True
+    demo_obj.config.qc.vision_enabled = True
+    demo_obj.config.planning.audio_listen = "always"
+    service._write_project_config(demo_root, demo_obj.config)
+    (demo_root / "inputs" / "lyrics.txt").unlink(missing_ok=True)
+
+    service.prepare_project_from_audio(demo_pid, overwrite=True, separate_drums=False)
+    reloaded_demo = service.open_project(demo_pid)
+    assert reloaded_demo.config.inputs.lyrics == "inputs/lyrics.txt"
+    assert reloaded_demo.config.llm.enabled is True
+    assert reloaded_demo.config.qc.vision_enabled is True
+    assert reloaded_demo.config.planning.audio_listen == "always"
+
+
+def test_remote_delete_objects_called_on_mix_replace_and_section_marker_clear(
+    client, monkeypatch, tmp_path
+):
+    import numpy as np
+    import soundfile as sf
+
+    create = client.post("/api/projects", json={"title": "Remote Invalidate", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    assert client.post(f"/api/projects/{pid}/plan", json={}).status_code == 200
+
+    root = service._project_root(pid)
+    assert (root / "analysis.json").is_file()
+
+    deleted_batches: list[list[str]] = []
+    saved_analyses: list[object] = []
+    orig_open = service.open_project
+
+    def _spy_open(project_id: str, *, read_only: bool = False):
+        proj = orig_open(project_id, read_only=read_only)
+        orig_storage = proj.storage
+
+        class _SpyStorage:
+            def pull(self) -> None:
+                orig_storage.pull()
+
+            def push(self) -> None:
+                orig_storage.push()
+
+            def delete_objects(self, rel_paths: list[str]) -> None:
+                deleted_batches.append(list(rel_paths))
+
+        orig_save_analysis = proj.state.save_analysis
+
+        def _spy_save_analysis(analysis_obj):
+            saved_analyses.append(analysis_obj)
+            orig_save_analysis(analysis_obj)
+
+        proj.storage = _SpyStorage()  # type: ignore[assignment]
+        proj.state.save_analysis = _spy_save_analysis  # type: ignore[method-assign]
+        return proj
+
+    monkeypatch.setattr(service, "open_project", _spy_open)
+
+    # 1. Applying section markers updates analysis via state.save_analysis and deletes fingerprint
+    sm_add = client.patch(
+        f"/api/projects/{pid}/section-markers",
+        json={"section_markers": [{"label": "Intro", "start": 0.0, "end": 4.0}]},
+    )
+    assert sm_add.status_code == 200
+    assert len(saved_analyses) >= 1
+    assert any(service._ANALYSIS_FINGERPRINT_FILE in batch for batch in deleted_batches)
+
+    # 2. Clearing section markers invalidates analysis.json + fingerprint locally and remotely
+    deleted_batches.clear()
+    sm_clear = client.patch(
+        f"/api/projects/{pid}/section-markers",
+        json={"section_markers": []},
+    )
+    assert sm_clear.status_code == 200
+    assert not (root / "analysis.json").exists()
+    assert ["analysis.json", service._ANALYSIS_FINGERPRINT_FILE] in deleted_batches
+
+    # 3. Mix replacement via upload_project_inputs calls remote delete_objects
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
+    assert (root / "analysis.json").is_file()
+    deleted_batches.clear()
+    wav_path = tmp_path / "new_mix.wav"
+    sr = 22050
+    t = np.linspace(0.0, 2.0, sr * 2, endpoint=False, dtype=np.float32)
+    sf.write(wav_path, 0.2 * np.sin(2 * np.pi * 220.0 * t), sr)
+    with wav_path.open("rb") as fh:
+        up = client.post(
+            f"/api/projects/{pid}/inputs",
+            files={"mix": ("new_mix.wav", fh, "audio/wav")},
+        )
+    assert up.status_code == 200, up.text
+    assert not (root / "analysis.json").exists()
+    assert ["analysis.json", service._ANALYSIS_FINGERPRINT_FILE] in deleted_batches
+
+    # 4. import_local_mix_into_project also calls remote delete_objects
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
+    assert (root / "analysis.json").is_file()
+    deleted_batches.clear()
+    service.import_local_mix_into_project(pid, wav_path)
+    assert not (root / "analysis.json").exists()
+    assert ["analysis.json", service._ANALYSIS_FINGERPRINT_FILE] in deleted_batches
+
+
+def test_update_section_markers_returns_400_when_mvdirector_lacks_support(client, monkeypatch):
+    from mvdirector import config as mvd_config
+
+    create = client.post("/api/projects", json={"title": "Legacy MVD", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+
+    monkeypatch.setattr(mvd_config, "SectionMarkerOverride", None)
+    resp = client.patch(
+        f"/api/projects/{pid}/section-markers",
+        json={"section_markers": [{"label": "Intro", "start": 0.0, "end": 5.0}]},
+    )
+    assert resp.status_code == 400
+
+
+def test_regenerate_shots_batch_pushes_partial_stills_on_mid_batch_exception(client, monkeypatch):
+    import pytest
+
+    create = client.post("/api/projects", json={"title": "Batch Push Test", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    for path, body in (
+        ("inputs/sample", None),
+        ("plan", {}),
+        ("prompts/approve", None),
+        ("stills/generate", {}),
+        ("stills/approve-all", None),
+    ):
+        res = client.post(f"/api/projects/{pid}/{path}", json=body)
+        assert res.status_code == 200, (path, res.text)
+
+    manifest = service.open_project(pid).load_manifest()
+    target_ids = [s.id for s in manifest.shots[:2]]
+    assert len(target_ids) >= 2
+
+    push_calls: list[str] = []
+    orig_open = service.open_project
+
+    def _spy_open(project_id: str, *, read_only: bool = False):
+        proj = orig_open(project_id, read_only=read_only)
+        orig_push = proj.storage.push
+
+        def _counting_push() -> None:
+            push_calls.append(project_id)
+            orig_push()
+
+        proj.storage.push = _counting_push  # type: ignore[method-assign]
+        return proj
+
+    def _fail_mid_batch(scoped_proj, kinds, **_kwargs):
+        del kinds
+        # Record a partial attempt on shot 0, then fail before shot 1 finishes.
+        with scoped_proj.edit_manifest() as editable:
+            s0 = editable.shot(target_ids[0])
+            next_num = max((a.number for a in s0.still.attempts), default=0) + 1
+            s0.still.attempts.append(
+                Attempt(
+                    number=next_num,
+                    path=f"assets/stills/{target_ids[0]}_a{next_num:02d}.png",
+                    seed=42,
+                    strategy="initial",
+                    prompt=s0.still_prompt,
+                )
+            )
+        push_calls.clear()
+        raise RuntimeError("simulated mid-batch GPU failure")
+
+    monkeypatch.setattr(service, "open_project", _spy_open)
+    monkeypatch.setattr(service.mvd_api, "generate", _fail_mid_batch)
+
+    with pytest.raises(RuntimeError, match="simulated mid-batch GPU failure"):
+        service.regenerate_project_shots_batch(
+            pid,
+            target="still",
+            shot_ids=target_ids,
+        )
+
+    assert len(push_calls) >= 1
+    meta = service.get_project_row(pid)
+    assert meta["still_approvals"][target_ids[0]] == "pending"
+    assert meta["still_approvals"][target_ids[1]] == "rejected"
+
+
+def test_update_section_markers_invokes_policy_hook(client, monkeypatch):
+    from fastapi import HTTPException
+
+    create = client.post("/api/projects", json={"title": "Policy Marker Test", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+
+    recorded: list[tuple[str, dict[str, object]]] = []
+    deny = False
+    hook = service.get_extensions().execution_hook
+
+    def _spy_check_policy(action: str, payload, ctx) -> None:
+        del ctx
+        recorded.append((action, dict(payload)))
+        if deny and action == "upload_inputs" and payload.get("kind") == "section_markers":
+            raise HTTPException(status_code=403, detail="policy denied")
+
+    monkeypatch.setattr(hook, "check_policy", _spy_check_policy)
+
+    ok = client.patch(
+        f"/api/projects/{pid}/section-markers",
+        json={"section_markers": [{"label": "Intro", "start": 0.0, "end": 5.0}]},
+    )
+    assert ok.status_code == 200
+    assert ("upload_inputs", {"project_id": pid, "kind": "section_markers"}) in recorded
+
+    deny = True
+    blocked = client.patch(
+        f"/api/projects/{pid}/section-markers",
+        json={"section_markers": [{"label": "Chorus", "start": 5.0, "end": 12.0}]},
+    )
+    assert blocked.status_code == 403
+    reloaded = service.open_project(pid)
+    assert len(reloaded.config.music.section_markers) == 1
+    assert reloaded.config.music.section_markers[0].label == "Intro"
+
+
+def test_update_section_markers_updates_remote_state_store_without_local_analysis(
+    client, monkeypatch, tmp_path
+):
+    from mvdirector.errors import ConfigError
+
+    create = client.post("/api/projects", json={"title": "Remote State Test", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    assert client.post(f"/api/projects/{pid}/plan", json={}).status_code == 200
+
+    root = service._project_root(pid)
+    analysis_path = root / "analysis.json"
+    initial_analysis = service.open_project(pid).load_analysis()
+    assert initial_analysis.lyric_lines
+
+    # Remove local analysis.json so only the remote/DB-backed StateStore holds it.
+    analysis_path.unlink()
+    assert not analysis_path.exists()
+
+    stored_box: dict[str, object] = {"analysis": initial_analysis}
+    saved_analyses: list[object] = []
+    deleted_batches: list[list[str]] = []
+    orig_open = service.open_project
+
+    class _RemoteStateStore:
+        """Non-LocalStateStore stub simulating a DB-backed StateStore."""
+
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def load_analysis(self):
+            current = stored_box["analysis"]
+            if current is None:
+                raise ConfigError("No analysis stored yet.")
+            return current
+
+        def save_analysis(self, analysis_obj) -> None:
+            stored_box["analysis"] = analysis_obj
+            saved_analyses.append(analysis_obj)
+
+        def load_manifest(self):
+            return self._inner.load_manifest()
+
+        def save_manifest(self, manifest) -> None:
+            self._inner.save_manifest(manifest)
+
+        def has_manifest(self) -> bool:
+            return self._inner.has_manifest()
+
+    def _remote_open(project_id: str, *, read_only: bool = False):
+        proj = orig_open(project_id, read_only=read_only)
+        orig_storage = proj.storage
+
+        class _SpyStorage:
+            def pull(self) -> None:
+                orig_storage.pull()
+
+            def push(self) -> None:
+                orig_storage.push()
+
+            def delete_objects(self, rel_paths: list[str]) -> None:
+                deleted_batches.append(list(rel_paths))
+
+        proj.state = _RemoteStateStore(proj.state)  # type: ignore[assignment]
+        proj.storage = _SpyStorage()  # type: ignore[assignment]
+        return proj
+
+    monkeypatch.setattr(service, "open_project", _remote_open)
+
+    # 1. With analysis only in remote StateStore (absent on disk), overrides still apply & persist.
+    section_label = initial_analysis.lyric_lines[0].section or "Verse 1"
+    resp = client.patch(
+        f"/api/projects/{pid}/section-markers",
+        json={"section_markers": [{"label": section_label, "start": 2.0, "end": 8.0}]},
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(saved_analyses) == 1
+    saved_lines = [line for line in saved_analyses[0].lyric_lines if line.section == section_label]
+    assert saved_lines
+    assert all(2.0 <= line.start <= 8.0 for line in saved_lines)
+    assert analysis_path.is_file()
+    assert any(service._ANALYSIS_FINGERPRINT_FILE in batch for batch in deleted_batches)
+
+    # 2. When no analysis exists yet (MVDError from load_analysis), request succeeds cleanly.
+    stored_box["analysis"] = None
+    saved_analyses.clear()
+    analysis_path.unlink(missing_ok=True)
+    resp_empty = client.patch(
+        f"/api/projects/{pid}/section-markers",
+        json={"section_markers": [{"label": section_label, "start": 1.0, "end": 6.0}]},
+    )
+    assert resp_empty.status_code == 200, resp_empty.text
+    assert saved_analyses == []
+    assert not analysis_path.exists()
+
+    # 3. Symlink guard: refuse to read or overwrite through an analysis.json symlink.
+    outside_target = tmp_path / "outside_analysis.json"
+    outside_target.write_text('{"sentinel": true}', encoding="utf-8")
+    stored_box["analysis"] = initial_analysis
+    analysis_path.symlink_to(outside_target)
+    try:
+        resp_sym = client.patch(
+            f"/api/projects/{pid}/section-markers",
+            json={"section_markers": [{"label": section_label, "start": 3.0, "end": 9.0}]},
+        )
+        assert resp_sym.status_code == 200, resp_sym.text
+        assert saved_analyses == []
+        assert outside_target.read_text(encoding="utf-8") == '{"sentinel": true}'
+    finally:
+        analysis_path.unlink(missing_ok=True)
+
+
+def test_clear_stem_pack_sample_inputs_and_prepare_audio_invalidate_analysis(
+    client, monkeypatch, tmp_path
+):
+    import numpy as np
+    import soundfile as sf
+
+    create = client.post(
+        "/api/projects", json={"title": "Invalidate All Mix Paths", "demo_mode": True}
+    )
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    assert client.post(f"/api/projects/{pid}/plan", json={}).status_code == 200
+
+    root = service._project_root(pid)
+    assert (root / "analysis.json").is_file()
+
+    deleted_batches: list[list[str]] = []
+    orig_open = service.open_project
+
+    def _spy_open(project_id: str, *, read_only: bool = False):
+        proj = orig_open(project_id, read_only=read_only)
+        orig_storage = proj.storage
+
+        class _SpyStorage:
+            def pull(self) -> None:
+                orig_storage.pull()
+
+            def push(self) -> None:
+                orig_storage.push()
+
+            def delete_objects(self, rel_paths: list[str]) -> None:
+                deleted_batches.append(list(rel_paths))
+
+        proj.storage = _SpyStorage()  # type: ignore[assignment]
+        return proj
+
+    monkeypatch.setattr(service, "open_project", _spy_open)
+
+    # 1. clear_stem_pack invalidates analysis when .mix_from_stems removes inputs/mix.wav.
+    (root / "inputs" / ".mix_from_stems").write_text("1\n", encoding="utf-8")
+    deleted_batches.clear()
+    res_clear = client.delete(f"/api/projects/{pid}/inputs/stems")
+    assert res_clear.status_code == 200, res_clear.text
+    assert not (root / "analysis.json").exists()
+    assert not (root / service._ANALYSIS_FINGERPRINT_FILE).exists()
+    assert ["analysis.json", service._ANALYSIS_FINGERPRINT_FILE] in deleted_batches
+
+    # 2. populate_demo_sample_inputs invalidates stale analysis artifacts.
+    assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
+    assert (root / "analysis.json").is_file()
+    deleted_batches.clear()
+    res_sample = client.post(f"/api/projects/{pid}/inputs/sample")
+    assert res_sample.status_code == 200, res_sample.text
+    assert not (root / "analysis.json").exists()
+    assert not (root / service._ANALYSIS_FINGERPRINT_FILE).exists()
+    assert ["analysis.json", service._ANALYSIS_FINGERPRINT_FILE] in deleted_batches
+
+    # 3. prepare_project_audio invalidates stale analysis artifacts.
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
+    assert (root / "analysis.json").is_file()
+    wav_path = tmp_path / "prepare_mix.wav"
+    sr = 22050
+    t = np.linspace(0.0, 2.0, sr * 2, endpoint=False, dtype=np.float32)
+    sf.write(wav_path, 0.2 * np.sin(2 * np.pi * 330.0 * t), sr)
+    deleted_batches.clear()
+    with wav_path.open("rb") as fh:
+        res_prep = client.post(
+            f"/api/projects/{pid}/prepare",
+            files={"file": ("prepare_mix.wav", fh, "audio/wav")},
+            data={"overwrite": "true"},
+        )
+    assert res_prep.status_code == 200, res_prep.text
+    assert not (root / "analysis.json").exists()
+    assert not (root / service._ANALYSIS_FINGERPRINT_FILE).exists()
+    assert ["analysis.json", service._ANALYSIS_FINGERPRINT_FILE] in deleted_batches
+
+
+def test_generate_project_stills_zero_mutation_preserves_later_stages(client, monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    create = client.post("/api/projects", json={"title": "Zero Mutation Guard", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    for path, body in (
+        ("inputs/sample", None),
+        ("plan", {}),
+        ("prompts/approve", None),
+        ("stills/generate", {}),
+        ("stills/approve-all", None),
+    ):
+        res = client.post(f"/api/projects/{pid}/{path}", json=body)
+        assert res.status_code == 200, (path, res.text)
+
+    def _fail_without_mutation(scoped_proj, kinds, **_kwargs):
+        del scoped_proj, kinds
+        raise RuntimeError("simulated zero-mutation GPU failure")
+
+    monkeypatch.setattr(service.mvd_api, "generate", _fail_without_mutation)
+
+    # 1. Zero-mutation failure in assembled must NOT demote to videos_review.
+    service._save_project_meta(pid, stage="assembled", video_prompts_approved=True)
+    with pytest.raises(RuntimeError, match="zero-mutation"):
+        service.generate_project_stills(pid)
+    meta = service.get_project_row(pid)
+    assert meta["stage"] == "assembled"
+    assert meta["video_prompts_approved"] is True
+
+    # 2. Zero-mutation failure in video_prompts_review (no videos) must NOT demote to stills_review.
+    service._save_project_meta(pid, stage="video_prompts_review", video_prompts_approved=False)
+    with pytest.raises(RuntimeError, match="zero-mutation"):
+        service.generate_project_stills(pid)
+    meta = service.get_project_row(pid)
+    assert meta["stage"] == "video_prompts_review"
+    assert meta["video_prompts_approved"] is False
+
+    # 3. Zero-mutation success (no-op) in assembled preserves assembled; in prompts_review advances.
+    def _noop_generate(scoped_proj, kinds, **_kwargs):
+        del kinds
+        return SimpleNamespace(manifest=scoped_proj.load_manifest())
+
+    monkeypatch.setattr(service.mvd_api, "generate", _noop_generate)
+    service._save_project_meta(pid, stage="assembled", video_prompts_approved=True)
+    service.generate_project_stills(pid)
+    meta = service.get_project_row(pid)
+    assert meta["stage"] == "assembled"
+    assert meta["video_prompts_approved"] is True
+
+    service._save_project_meta(pid, stage="prompts_review", video_prompts_approved=False)
+    service.generate_project_stills(pid)
+    meta = service.get_project_row(pid)
+    assert meta["stage"] == "stills_review"
+    assert meta["video_prompts_approved"] is False
+
+    # 4. Real mutation on failure DOES step assembled back to videos_review.
+    manifest = service.open_project(pid).load_manifest()
+    first_id = manifest.shots[0].id
+
+    def _mutate_then_fail(scoped_proj, kinds, **_kwargs):
+        del kinds
+        with scoped_proj.edit_manifest() as editable:
+            shot = editable.shot(first_id)
+            next_num = max((a.number for a in shot.still.attempts), default=0) + 1
+            shot.still.attempts.append(
+                Attempt(
+                    number=next_num,
+                    path=f"assets/stills/{first_id}_a{next_num:02d}.png",
+                    seed=7,
+                    strategy="initial",
+                    prompt=shot.still_prompt,
+                )
+            )
+        raise RuntimeError("simulated mid-run failure after mutation")
+
+    monkeypatch.setattr(service.mvd_api, "generate", _mutate_then_fail)
+    service._save_project_meta(pid, stage="assembled", video_prompts_approved=True)
+    with pytest.raises(RuntimeError, match="after mutation"):
+        service.generate_project_stills(pid)
+    meta = service.get_project_row(pid)
+    assert meta["stage"] == "videos_review"
+    assert meta["video_prompts_approved"] is True
+
+
+def test_still_mutation_fallbacks_use_fresh_meta_and_reset_video_prompts_approved(
+    client, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import pytest
+
+    create = client.post("/api/projects", json={"title": "Fresh Meta Fallback", "demo_mode": True})
+    assert create.status_code == 201
+    pid = create.json()["id"]
+    for path, body in (
+        ("inputs/sample", None),
+        ("plan", {}),
+        ("prompts/approve", None),
+        ("stills/generate", {}),
+    ):
+        res = client.post(f"/api/projects/{pid}/{path}", json=body)
+        assert res.status_code == 200, (path, res.text)
+
+    manifest = service.open_project(pid).load_manifest()
+    shot_id = manifest.shots[0].id
+
+    # 1. review_project_still exception block uses fresh_meta["stage"] and resets vpa=False.
+    service._save_project_meta(pid, stage="stills_review", video_prompts_approved=True)
+
+    def _concurrent_stage_change_then_fail(scoped_proj, kinds, **_kwargs):
+        del scoped_proj, kinds
+        service._save_project_meta(pid, stage="prompts_review", video_prompts_approved=True)
+        raise RuntimeError("simulated redo failure")
+
+    monkeypatch.setattr(service.mvd_api, "generate", _concurrent_stage_change_then_fail)
+    with pytest.raises(RuntimeError, match="simulated redo failure"):
+        service.review_project_still(pid, shot_id, decision="reject", regenerate_now=True)
+    meta = service.get_project_row(pid)
+    assert meta["stage"] == "prompts_review"
+    assert meta["video_prompts_approved"] is False
+
+    # 2. regenerate_project_shots_batch exception AND success blocks use fresh_meta["stage"].
+    service._save_project_meta(pid, stage="stills_review", video_prompts_approved=True)
+    with pytest.raises(RuntimeError, match="simulated redo failure"):
+        service.regenerate_project_shots_batch(pid, target="still", shot_ids=[shot_id])
+    meta = service.get_project_row(pid)
+    assert meta["stage"] == "prompts_review"
+    assert meta["video_prompts_approved"] is False
+
+    def _concurrent_stage_change_then_succeed(scoped_proj, kinds, **_kwargs):
+        del kinds
+        service._save_project_meta(pid, stage="prompts_review", video_prompts_approved=True)
+        return SimpleNamespace(manifest=scoped_proj.load_manifest())
+
+    monkeypatch.setattr(service.mvd_api, "generate", _concurrent_stage_change_then_succeed)
+    service._save_project_meta(pid, stage="stills_review", video_prompts_approved=True)
+    service.regenerate_project_shots_batch(pid, target="still", shot_ids=[shot_id])
+    meta = service.get_project_row(pid)
+    assert meta["stage"] == "prompts_review"
+    assert meta["video_prompts_approved"] is False
+
+    # 3. repair_project_still resets video_prompts_approved=False on partial failure and success
+    # when stage is outside ("video_prompts_review", "videos_review", "assembled").
+    repair_shot_id = manifest.shots[1].id if len(manifest.shots) > 1 else shot_id
+
+    def _append_still_attempt(scoped_proj, target_shot_id: str) -> None:
+        with scoped_proj.edit_manifest() as editable:
+            shot = editable.shot(target_shot_id)
+            next_num = max((a.number for a in shot.still.attempts), default=0) + 1
+            rel_path = f"assets/stills/{target_shot_id}_a{next_num:02d}.png"
+            img_path = scoped_proj.path(rel_path)
+            img_path.parent.mkdir(parents=True, exist_ok=True)
+            img_path.write_bytes(b"fake-png")
+            shot.still.attempts.append(
+                Attempt(
+                    number=next_num,
+                    path=rel_path,
+                    seed=99,
+                    strategy=RetryStrategy.INITIAL,
+                    prompt=shot.still_prompt,
+                )
+            )
+            shot.still.selected_attempt = next_num
+            shot.still.status = AssetStatus.PASSED
+
+    def _repair_partial_fail(scoped_proj, target_shot_id, **_kwargs):
+        _append_still_attempt(scoped_proj, target_shot_id)
+        raise RuntimeError("simulated partial repair failure")
+
+    monkeypatch.setattr(service.mvd_api, "repair_still", _repair_partial_fail)
+    service._save_project_meta(pid, stage="stills_review", video_prompts_approved=True)
+    with pytest.raises(RuntimeError, match="partial repair failure"):
+        service.repair_project_still(pid, repair_shot_id, instruction="adjust framing")
+    meta = service.get_project_row(pid)
+    assert meta["stage"] == "stills_review"
+    assert meta["video_prompts_approved"] is False
+
+    def _repair_succeed(scoped_proj, target_shot_id, **_kwargs):
+        _append_still_attempt(scoped_proj, target_shot_id)
+        return SimpleNamespace(manifest=scoped_proj.load_manifest(), budget_message=None)
+
+    monkeypatch.setattr(service.mvd_api, "repair_still", _repair_succeed)
+    service._save_project_meta(pid, stage="stills_review", video_prompts_approved=True)
+    service.repair_project_still(pid, repair_shot_id, instruction="adjust framing")
+    meta = service.get_project_row(pid)
+    assert meta["stage"] == "stills_review"
+    assert meta["video_prompts_approved"] is False
+
+    # And a zero-mutation repair (not repaired) leaves video_prompts_approved untouched.
+    def _repair_noop(scoped_proj, target_shot_id, **_kwargs):
+        del target_shot_id
+        return SimpleNamespace(manifest=scoped_proj.load_manifest(), budget_message=None)
+
+    monkeypatch.setattr(service.mvd_api, "repair_still", _repair_noop)
+    service._save_project_meta(pid, stage="stills_review", video_prompts_approved=True)
+    service.repair_project_still(pid, repair_shot_id, instruction="adjust framing")
+    meta = service.get_project_row(pid)
+    assert meta["stage"] == "stills_review"
+    assert meta["video_prompts_approved"] is True

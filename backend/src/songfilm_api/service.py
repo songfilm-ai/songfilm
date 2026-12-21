@@ -28,7 +28,7 @@ import time
 import unicodedata
 import urllib.parse
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
@@ -119,7 +119,7 @@ from mvdirector.project import Project
 from mvdirector.qc import factory as qc_factory
 from mvdirector.review.policy import is_ready as mvd_shot_is_ready
 from mvdirector.review.policy import uses_stills_only
-from mvdirector.store import atomic_write
+from mvdirector.store import LocalStateStore, atomic_write
 from PIL import Image
 from pydantic import ValidationError
 
@@ -211,6 +211,7 @@ from songfilm_api.schemas import (
     PullOllamaModelResponse,
     QcReportOut,
     ResumeAutopilotRequest,
+    SectionMarkerItem,
     ShortClipOut,
     ShortSegmentOut,
     ShortsPlanOut,
@@ -4452,6 +4453,10 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         ),
         max_lipsync_share=project.config.planning.max_lipsync_share,
         video_style=project.config.planning.video_style,
+        section_markers=[
+            SectionMarkerItem(label=m.label, start=m.start, end=m.end)
+            for m in (getattr(project.config.music, "section_markers", None) or [])
+        ],
         pipeline_settings=_extract_pipeline_settings(project.config),
         workflow_capabilities=_inspect_workflow_capabilities(project),
         comfy_url=project.config.comfy.base_url,
@@ -4870,6 +4875,9 @@ def upload_project_inputs(
     auto_tune: bool | None = None,
     mix_config: MixConfigUpdate | None = None,
     video_style: VideoStyle | None = None,
+    vocals_mode: Literal["auto", "solo", "multi"] | None = None,
+    max_lipsync_share: float | None = None,
+    update_max_lipsync_share: bool = False,
 ) -> ProjectDetail:
     # Validate lyrics first so an oversized lyrics payload cannot leave audio half-applied.
     final_lyrics: str | None = lyrics_text
@@ -4919,6 +4927,16 @@ def upload_project_inputs(
 
     if video_style is not None and project.config.planning.video_style != video_style:
         project.config.planning.video_style = video_style
+        config_dirty = True
+
+    if vocals_mode is not None and project.config.planning.vocals != vocals_mode:
+        project.config.planning.vocals = vocals_mode
+        config_dirty = True
+
+    if (
+        update_max_lipsync_share or max_lipsync_share is not None
+    ) and project.config.planning.max_lipsync_share != max_lipsync_share:
+        project.config.planning.max_lipsync_share = max_lipsync_share
         config_dirty = True
 
     visual_source_before = project.config.mix.visual_source
@@ -4974,6 +4992,8 @@ def upload_project_inputs(
             _atomic_replace(staged_mix, mix_target)
             (inputs_dir / ".mix_from_stems").unlink(missing_ok=True)
             audio_polish.clear_polish_backup(project)
+            # Invalidate stale analysis artifacts so duration checks and planning read the new mix.
+            _invalidate_analysis_artifacts(project)
             mix_updated = True
         if staged_vocals is not None:
             _atomic_replace(staged_vocals, vocals_target)
@@ -5105,6 +5125,7 @@ def import_local_mix_into_project(
     _convert_audio_to_wav(audio_path, mix_target, sample_rate=44100)
     (inputs_dir / ".mix_from_stems").unlink(missing_ok=True)
     audio_polish.clear_polish_backup(project)
+    _invalidate_analysis_artifacts(project)
 
     config_dirty = False
     if (
@@ -5463,6 +5484,7 @@ def upload_stem_pack(
             _atomic_replace(prepared_mix, mix_target)
             mix_from_stems_marker.write_text("1\n", encoding="utf-8")
             audio_polish.clear_polish_backup(project)
+            _invalidate_analysis_artifacts(project)
 
         if prepared_vocals is not None or prepared_mix is not None:
             if _clear_stale_word_timestamps(project, demo_mode=meta["demo_mode"]):
@@ -5506,6 +5528,7 @@ def clear_stem_pack(project_id: str) -> ProjectDetail:
                 cleared_audio = True
             if marker_name == ".mix_from_stems":
                 audio_polish.clear_polish_backup(project)
+                _invalidate_analysis_artifacts(project)
     config_dirty = False
     if cleared_audio:
         if _clear_stale_word_timestamps(project, demo_mode=meta["demo_mode"]):
@@ -5651,6 +5674,7 @@ def populate_demo_sample_inputs(project_id: str) -> ProjectDetail:
     ):
         (inputs_dir / marker_name).unlink(missing_ok=True)
     audio_polish.clear_polish_backup(project)
+    _invalidate_analysis_artifacts(project)
     stems_dir_rel = project.config.inputs.stems_dir.strip() or "inputs/stems"
     _clear_stems_dir_files(project.path(stems_dir_rel), project.root)
     if project.config.mode is ProjectMode.STANDARD:
@@ -5890,6 +5914,7 @@ def prepare_project_audio(
                     if inferred_guidance:
                         live_guidance = inferred_guidance
             audio_polish.clear_polish_backup(scoped)
+            _invalidate_analysis_artifacts(scoped)
         if demo_vocals_rel is not None or demo_lyrics_rel is not None:
             if demo_vocals_rel is not None:
                 project.config.inputs.vocals = demo_vocals_rel
@@ -6030,7 +6055,6 @@ def prepare_project_from_audio(
     ctx = current_request_context()
     meta = get_project_row(project_id)
     project = open_project(project_id)
-    root = project.root
     if project.config.mode is ProjectMode.MIX:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -6055,7 +6079,8 @@ def prepare_project_from_audio(
         project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
         config_dirty = True
     if config_dirty:
-        _write_project_config(root, project.config)
+        _write_project_config(project.root, project.config)
+        project.storage.push()
         project = open_project(project_id)
 
     op = OperationContext(
@@ -6066,6 +6091,9 @@ def prepare_project_from_audio(
         metadata={"overwrite": overwrite, "separate_drums": separate_drums},
     )
     audio_intel: AudioIntelResult | None = None
+    pending_lyrics_rel: str | None = None
+    new_music_style: str = meta["music_style"]
+    new_guidance: str = meta["director_guidance"]
     with scoped_project(project, op) as scoped:
         prep_plan = _plan_prepare_input_preservation(
             scoped,
@@ -6251,35 +6279,42 @@ def prepare_project_from_audio(
         finally:
             _restore_preserved_prepare_inputs(scoped, prep_plan)
 
-    _clear_vocals_from_mix_marker(project)
-    if prep_plan.preserve_style and prep_plan.style_rel and prep_plan.existing_style is not None:
-        new_music_style = meta["music_style"]
-        new_guidance = meta["director_guidance"]
-    else:
-        raw_style = _read_optional_text(res.style_path) or ""
-        inferred_music, inferred_guidance = _parse_inferred_style(raw_style)
-        if audio_intel is not None:
-            if audio_intel.music_style:
-                inferred_music = audio_intel.music_style
-            if audio_intel.director_guidance:
-                inferred_guidance = audio_intel.director_guidance
-        new_music_style = inferred_music or meta["music_style"]
-        new_guidance = inferred_guidance or meta["director_guidance"]
-        _sync_style_document(
-            project,
-            demo_mode=meta["demo_mode"],
-            music_style=new_music_style,
-            director_guidance=new_guidance,
-            use_llm=False,
-        )
-    if (
-        not (project.config.inputs.lyrics or "").strip()
-        and getattr(res, "lyrics_path", None) is not None
-        and res.lyrics_path.is_file()
-    ):
-        project.config.inputs.lyrics = project.rel(res.lyrics_path)
-        _write_project_config(root, project.config)
-    project.storage.push()
+        _clear_vocals_from_mix_marker(scoped)
+        if (
+            prep_plan.preserve_style
+            and prep_plan.style_rel
+            and prep_plan.existing_style is not None
+        ):
+            new_music_style = meta["music_style"]
+            new_guidance = meta["director_guidance"]
+        else:
+            raw_style = _read_optional_text(res.style_path) or ""
+            inferred_music, inferred_guidance = _parse_inferred_style(raw_style)
+            if audio_intel is not None:
+                if audio_intel.music_style:
+                    inferred_music = audio_intel.music_style
+                if audio_intel.director_guidance:
+                    inferred_guidance = audio_intel.director_guidance
+            new_music_style = inferred_music or meta["music_style"]
+            new_guidance = inferred_guidance or meta["director_guidance"]
+            _sync_style_document(
+                scoped,
+                demo_mode=meta["demo_mode"],
+                music_style=new_music_style,
+                director_guidance=new_guidance,
+                use_llm=False,
+            )
+        if (
+            not (scoped.config.inputs.lyrics or "").strip()
+            and getattr(res, "lyrics_path", None) is not None
+            and res.lyrics_path.is_file()
+        ):
+            pending_lyrics_rel = scoped.rel(res.lyrics_path)
+        scoped.storage.push()
+    if pending_lyrics_rel is not None:
+        project.config.inputs.lyrics = pending_lyrics_rel
+        _write_project_config(project.root, project.config)
+        project.storage.push()
     _save_project_meta(
         project_id,
         music_style=new_music_style,
@@ -7057,6 +7092,67 @@ def run_brief_draft(
 
 
 _ANALYSIS_FINGERPRINT_FILE = ".songfilm_analysis_fingerprint.json"
+
+
+def _delete_remote_objects(project: Project, rel_paths: list[str]) -> None:
+    """Best-effort delete of project-relative paths from remote storage if supported."""
+    storage = getattr(project, "storage", None)
+    if storage is None or not rel_paths:
+        return
+    delete_objects = getattr(storage, "delete_objects", None)
+    delete_object = getattr(storage, "delete_object", None)
+    if callable(delete_objects):
+        try:
+            delete_objects(rel_paths)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Could not delete remote artifacts %s for project %s (%s)",
+                rel_paths,
+                _sanitize_log_value(project.root.name),
+                _sanitize_log_value(exc),
+            )
+    elif callable(delete_object):
+        for rel in rel_paths:
+            try:
+                delete_object(rel)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Could not delete remote artifact %s for project %s (%s)",
+                    rel,
+                    _sanitize_log_value(project.root.name),
+                    _sanitize_log_value(exc),
+                )
+
+
+def _invalidate_analysis_artifacts(project: Project) -> None:
+    """Remove cached analysis.json and fingerprint locally, from state, and from storage."""
+    rel_paths = ["analysis.json", _ANALYSIS_FINGERPRINT_FILE]
+    for rel in rel_paths:
+        with suppress(OSError):
+            (project.root / rel).unlink(missing_ok=True)
+
+    _delete_remote_objects(project, rel_paths)
+
+    state = getattr(project, "state", None)
+    if state is None:
+        return
+    delete_analysis = getattr(state, "delete_analysis", None)
+    if callable(delete_analysis):
+        try:
+            delete_analysis()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Could not clear stored analysis for project %s (%s)",
+                _sanitize_log_value(project.root.name),
+                _sanitize_log_value(exc),
+            )
+    elif not isinstance(state, LocalStateStore):
+        save_analysis = getattr(state, "save_analysis", None)
+        if callable(save_analysis):
+            with suppress(AttributeError, TypeError, ValueError):
+                save_analysis(None)
+
+
 #: Text inputs are hashed by content (style.md is rewritten, unchanged, on every plan);
 #: larger files (audio, stems) by size + mtime, which is cheap and changes on any re-upload.
 _ANALYSIS_HASH_MAX_BYTES = 1_000_000
@@ -7913,6 +8009,7 @@ def _analyze_and_plan_prompts_locked(
 
     if config_changed:
         _write_project_config(root, project.config)
+        project.storage.push()
         project = open_project(project_id)
         if mode_changed and mode is not None:
             _save_project_meta(project_id, mode=mode)
@@ -8408,12 +8505,13 @@ def analyze_audio_only(project_id: str) -> ProjectDetail:
             )
         if _apply_mode_input_defaults(project, meta):
             _write_project_config(project.root, project.config)
+            project.storage.push()
             project = open_project(project_id)
         effective_style = project.config.planning.video_style
-        # Scoped as ``prepare`` (CPU-only audio work), not ``plan``: hosts that bill or moderate
-        # plan runs must not see an early analysis as a planning pass.
+        # Scoped as ``analyze`` (CPU-only audio work), distinct from ``prepare`` and ``plan``
+        # so Activity feeds never display automatic upload analysis as a completed Prepare job.
         op = OperationContext(
-            operation="prepare",
+            operation="analyze",
             project_id=project_id,
             ctx=ctx,
             demo_mode=meta["demo_mode"],
@@ -12471,6 +12569,119 @@ def _require_known_chapters(
     return chapters
 
 
+def _preserve_stage_after_still_mutation(
+    current_stage: str,
+    current_video_prompts_approved: bool,
+    manifest: Manifest | None,
+) -> tuple[str, bool]:
+    """Keep Stage 4 unlocked when clips already exist, stepping stale assembly back."""
+    has_videos = bool(manifest is not None and any(bool(s.video.attempts) for s in manifest.shots))
+    if current_stage == "assembled":
+        return "videos_review", current_video_prompts_approved
+    if current_stage == "videos_review":
+        return "videos_review", current_video_prompts_approved
+    if current_stage == "video_prompts_review" and has_videos:
+        return "video_prompts_review", current_video_prompts_approved
+    if (
+        has_videos
+        and current_video_prompts_approved
+        and current_stage in ("stills_review", "prompts_review", "inputs")
+    ):
+        return "videos_review", True
+    return "stills_review", False
+
+
+@serialized
+def update_project_section_markers(
+    project_id: str,
+    section_markers: Sequence[SectionMarkerItem],
+) -> ProjectDetail:
+    """Persist user-supplied section start/end overrides and refresh analysis.json if present."""
+    _ = get_project_row(project_id)
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {"project_id": project_id, "kind": "section_markers"},
+        current_request_context(),
+    )
+    project = open_project(project_id)
+    from mvdirector import config as mvd_config
+
+    marker_cls = getattr(mvd_config, "SectionMarkerOverride", None)
+    if marker_cls is None or not hasattr(project.config.music, "section_markers"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Section marker overrides are not supported by the installed mvdirector version."
+            ),
+        )
+
+    def _norm_marker_label(raw: str) -> str:
+        return " ".join(raw.split()).casefold()
+
+    prev_markers = list(getattr(project.config.music, "section_markers", []) or [])
+    prev_counts = Counter(_norm_marker_label(m.label) for m in prev_markers)
+    normalized_markers = [
+        marker_cls(label=m.label, start=m.start, end=m.end) for m in section_markers
+    ]
+    new_counts = Counter(_norm_marker_label(m.label) for m in normalized_markers)
+    removed_override = any(prev_counts[k] > new_counts[k] for k in prev_counts)
+
+    project.config.music.section_markers = normalized_markers
+    _write_project_config(project.root, project.config)
+
+    if not normalized_markers or removed_override:
+        _invalidate_analysis_artifacts(project)
+    else:
+        # Immediately apply marker overrides to existing analysis if present so the user sees
+        # updated timings right away before re-planning.
+        analysis_path = project.root / "analysis.json"
+        if not analysis_path.is_symlink():
+            existing_analysis: Analysis | None = None
+            try:
+                existing_analysis = project.load_analysis()
+            except MVDError:
+                existing_analysis = None
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Could not load existing analysis for section marker overrides in project "
+                    "%s (%s)",
+                    _sanitize_log_value(project_id),
+                    _sanitize_log_value(exc),
+                )
+            if existing_analysis is not None:
+                try:
+                    apply_fn = getattr(mvd_audio_lyrics, "apply_section_marker_overrides", None)
+                    if callable(apply_fn) and existing_analysis.lyric_lines:
+                        updated_lines = apply_fn(
+                            existing_analysis.lyric_lines,
+                            [(m.label, m.start, m.end) for m in normalized_markers],
+                            existing_analysis.duration,
+                        )
+                        updated_analysis = existing_analysis.model_copy(
+                            update={"lyric_lines": updated_lines}
+                        )
+                        save_analysis = getattr(project.state, "save_analysis", None)
+                        if not callable(save_analysis) or not isinstance(
+                            project.state, LocalStateStore
+                        ):
+                            atomic_write(analysis_path, updated_analysis.model_dump_json(indent=2))
+                        if callable(save_analysis):
+                            save_analysis(updated_analysis)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Could not apply section marker overrides to existing analysis for project "
+                        "%s (%s)",
+                        _sanitize_log_value(project_id),
+                        _sanitize_log_value(exc),
+                    )
+        with suppress(OSError):
+            (project.root / _ANALYSIS_FINGERPRINT_FILE).unlink(missing_ok=True)
+        _delete_remote_objects(project, [_ANALYSIS_FINGERPRINT_FILE])
+    project.storage.push()
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
 def generate_project_stills(
     project_id: str,
     *,
@@ -12538,14 +12749,23 @@ def generate_project_stills(
         shot_ids=tuple(effective_shot_ids) if effective_shot_ids else None,
         draft=draft,
     )
-    total_target_stills = (
-        len(effective_shot_ids) if effective_shot_ids else len(before_still_attempts)
-    )
     claimed_still_ids = (
         effective_shot_ids
         if effective_shot_ids is not None
         else (manifest.shots_for_chapters(effective_chapters) if effective_chapters else None)
     )
+    if effective_shot_ids:
+        total_target_stills = len(effective_shot_ids)
+    else:
+        scoped_shots = (
+            [manifest.shot(sid) for sid in claimed_still_ids]
+            if claimed_still_ids is not None
+            else manifest.shots
+        )
+        pending_stills_count = sum(1 for s in scoped_shots if s.still.status is AssetStatus.PENDING)
+        total_target_stills = (
+            pending_stills_count if pending_stills_count > 0 else len(scoped_shots)
+        )
     with (
         _claim_render_targets(project_id, claimed_still_ids),
         _track_live_progress(
@@ -12605,23 +12825,40 @@ def generate_project_stills(
             )
             try:
                 result = mvd_api.generate(scoped, [AssetKind.STILL], **stills_kwargs)
-            except ComfyCancelledError:
-                with get_extensions().lock_provider.acquire(project_id, ctx):
-                    partial_manifest = project.load_manifest()
+            except Exception:
+                with suppress(Exception):
+                    scoped.storage.push()
+                with (
+                    suppress(Exception),
+                    get_extensions().lock_provider.acquire(project_id, ctx),
+                ):
+                    partial_manifest = scoped.load_manifest()
                     fresh_meta = get_project_row(project_id)
                     partial_still_approvals = dict(fresh_meta["still_approvals"])
                     partial_video_approvals = dict(fresh_meta["video_approvals"])
+                    any_regenerated = False
                     for shot in partial_manifest.shots:
                         regenerated = len(shot.still.attempts) > before_still_attempts.get(
                             shot.id, 0
                         )
+                        if regenerated:
+                            any_regenerated = True
                         if regenerated or shot.id not in partial_still_approvals:
                             partial_still_approvals[shot.id] = "pending"
                             partial_video_approvals[shot.id] = "pending"
+                    next_stage, next_vpa = (
+                        _preserve_stage_after_still_mutation(
+                            fresh_meta["stage"],
+                            bool(fresh_meta["video_prompts_approved"]),
+                            partial_manifest,
+                        )
+                        if any_regenerated
+                        else (fresh_meta["stage"], bool(fresh_meta["video_prompts_approved"]))
+                    )
                     _save_project_meta(
                         project_id,
-                        stage="stills_review",
-                        video_prompts_approved=False,
+                        stage=next_stage,
+                        video_prompts_approved=next_vpa,
                         still_approvals=partial_still_approvals,
                         video_approvals=partial_video_approvals,
                         last_events=events[-100:],
@@ -12632,16 +12869,28 @@ def generate_project_stills(
         fresh_meta = get_project_row(project_id)
         still_approvals = dict(fresh_meta["still_approvals"])
         video_approvals = dict(fresh_meta["video_approvals"])
+        any_regenerated = False
         for shot in result.manifest.shots:
             regenerated = len(shot.still.attempts) > before_still_attempts.get(shot.id, 0)
+            if regenerated:
+                any_regenerated = True
             if regenerated or shot.id not in still_approvals:
                 still_approvals[shot.id] = "pending"
                 video_approvals[shot.id] = "pending"
 
+        next_stage, next_vpa = (
+            _preserve_stage_after_still_mutation(
+                fresh_meta["stage"],
+                bool(fresh_meta["video_prompts_approved"]),
+                result.manifest,
+            )
+            if any_regenerated or fresh_meta["stage"] in ("inputs", "prompts_review")
+            else (fresh_meta["stage"], bool(fresh_meta["video_prompts_approved"]))
+        )
         _save_project_meta(
             project_id,
-            stage="stills_review",
-            video_prompts_approved=False,
+            stage=next_stage,
+            video_prompts_approved=next_vpa,
             still_approvals=still_approvals,
             video_approvals=video_approvals,
             last_events=events[-100:],
@@ -12760,11 +13009,14 @@ def review_project_still(
                     target_shot.still.director_note = None
         still_approvals[shot_id] = "rejected"
         video_approvals[shot_id] = "pending"
-        video_prompts_approved = False
-        rejected_stage = (
-            "stills_review"
+        rejected_stage, video_prompts_approved = (
+            _preserve_stage_after_still_mutation(
+                meta["stage"],
+                bool(meta["video_prompts_approved"]),
+                manifest,
+            )
             if meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
-            else meta["stage"]
+            else (meta["stage"], False)
         )
         # Persist rejection metadata before regenerating so a GPU/ComfyUI failure cannot leave
         # SQLite showing stale "approved" flags while manifest.json is already PENDING.
@@ -12849,19 +13101,30 @@ def review_project_still(
                     positional_count=2,
                 )
                 mvd_api.generate(scoped, [AssetKind.STILL], **redo_still_kwargs)
-        except ComfyCancelledError:
-            scoped.storage.push()
-            with get_extensions().lock_provider.acquire(project_id, ctx):
-                partial_shot = scoped.load_manifest().shot(shot_id)
+        except Exception:
+            with suppress(Exception):
+                scoped.storage.push()
+            with suppress(Exception), get_extensions().lock_provider.acquire(project_id, ctx):
+                partial_manifest = scoped.load_manifest()
+                partial_shot = partial_manifest.shot(shot_id)
                 fresh_meta = get_project_row(project_id)
                 cancel_still = dict(fresh_meta["still_approvals"])
                 cancel_video = dict(fresh_meta["video_approvals"])
                 if len(partial_shot.still.attempts) > before_redo_attempts:
                     cancel_still[shot_id] = "pending"
+                err_stage, err_vpa = (
+                    _preserve_stage_after_still_mutation(
+                        fresh_meta["stage"],
+                        bool(fresh_meta["video_prompts_approved"]),
+                        partial_manifest,
+                    )
+                    if fresh_meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
+                    else (fresh_meta["stage"], False)
+                )
                 _save_project_meta(
                     project_id,
-                    stage=rejected_stage,
-                    video_prompts_approved=False,
+                    stage=err_stage,
+                    video_prompts_approved=err_vpa,
                     still_approvals=cancel_still,
                     video_approvals=cancel_video,
                     last_events=new_events[-100:] if new_events else events,
@@ -12870,19 +13133,24 @@ def review_project_still(
 
     with get_extensions().lock_provider.acquire(project_id, ctx):
         fresh_meta = get_project_row(project_id)
+        final_manifest = project.load_manifest()
         final_still = dict(fresh_meta["still_approvals"])
         final_video = dict(fresh_meta["video_approvals"])
         final_still[shot_id] = "pending"
         final_video[shot_id] = "pending"
-        next_stage = (
-            "stills_review"
+        next_stage, next_vpa = (
+            _preserve_stage_after_still_mutation(
+                fresh_meta["stage"],
+                bool(fresh_meta["video_prompts_approved"]),
+                final_manifest,
+            )
             if fresh_meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
-            else fresh_meta["stage"]
+            else (fresh_meta["stage"], False)
         )
         _save_project_meta(
             project_id,
             stage=next_stage,
-            video_prompts_approved=False,
+            video_prompts_approved=next_vpa,
             still_approvals=final_still,
             video_approvals=final_video,
             last_events=new_events[-100:],
@@ -12993,9 +13261,15 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
     if kind == "still":
         _record_still_choice(project, shot_id)
         project.storage.push()
-        later_stages = ("video_prompts_review", "videos_review", "assembled")
-        next_stage = "stills_review" if meta["stage"] in later_stages else meta["stage"]
-        video_prompts_approved = False
+        if meta["stage"] in ("video_prompts_review", "videos_review", "assembled"):
+            next_stage, video_prompts_approved = _preserve_stage_after_still_mutation(
+                meta["stage"],
+                bool(meta["video_prompts_approved"]),
+                manifest,
+            )
+        else:
+            next_stage = meta["stage"]
+            video_prompts_approved = False
     else:
         next_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
         video_prompts_approved = bool(meta["video_prompts_approved"])
@@ -13144,10 +13418,15 @@ def repair_project_still(
             )
             try:
                 result = mvd_api.repair_still(scoped, shot_id, **repair_kwargs)
-            except ComfyCancelledError:
-                scoped.storage.push()
-                with get_extensions().lock_provider.acquire(project_id, ctx):
-                    partial_shot = scoped.load_manifest().shot(shot_id)
+            except Exception:
+                with suppress(Exception):
+                    scoped.storage.push()
+                with (
+                    suppress(Exception),
+                    get_extensions().lock_provider.acquire(project_id, ctx),
+                ):
+                    partial_manifest = scoped.load_manifest()
+                    partial_shot = partial_manifest.shot(shot_id)
                     partial_repaired = len(partial_shot.still.attempts) > before_attempts
                     if partial_repaired:
                         _select_new_still_attempt_if_needed(scoped, shot_id, before_max_attempt_num)
@@ -13159,9 +13438,16 @@ def repair_project_still(
                     if partial_repaired:
                         cancel_still_approvals[shot_id] = "pending"
                         cancel_video_approvals[shot_id] = "pending"
-                        cancel_video_prompts_approved = False
                         if cancel_stage in ("video_prompts_review", "videos_review", "assembled"):
-                            cancel_stage = "stills_review"
+                            cancel_stage, cancel_video_prompts_approved = (
+                                _preserve_stage_after_still_mutation(
+                                    cancel_stage,
+                                    cancel_video_prompts_approved,
+                                    partial_manifest,
+                                )
+                            )
+                        else:
+                            cancel_video_prompts_approved = False
                     _save_project_meta(
                         project_id,
                         stage=cancel_stage,
@@ -13187,9 +13473,14 @@ def repair_project_still(
         if repaired:
             still_approvals[shot_id] = "pending"
             video_approvals[shot_id] = "pending"
-            video_prompts_approved = False
             if next_stage in ("video_prompts_review", "videos_review", "assembled"):
-                next_stage = "stills_review"
+                next_stage, video_prompts_approved = _preserve_stage_after_still_mutation(
+                    next_stage,
+                    video_prompts_approved,
+                    result.manifest,
+                )
+            else:
+                video_prompts_approved = False
 
         _save_project_meta(
             project_id,
@@ -13296,36 +13587,43 @@ def generate_project_draft_grid(
             )
             try:
                 mvd_api.generate_draft_grid(scoped, **grid_kwargs)
-            except ComfyCancelledError:
-                scoped.storage.push()
-                partial_manifest = scoped.load_manifest()
-                cancel_still_approvals = dict(meta["still_approvals"])
-                cancel_video_approvals = dict(meta["video_approvals"])
-                cancel_video_prompts_approved: bool = meta["video_prompts_approved"]
-                cancel_stage: str = meta["stage"]
-                if req.apply_to_shots and req.mode != "sheet":
-                    partial_stills_added = False
-                    partial_videos_added = False
-                    for s in partial_manifest.shots:
-                        if len(s.still.attempts) > before_still_attempts.get(s.id, 0):
-                            cancel_still_approvals[s.id] = "pending"
-                            cancel_video_approvals[s.id] = "pending"
-                            partial_stills_added = True
-                        if len(s.video.attempts) > before_video_attempts.get(s.id, 0):
-                            cancel_video_approvals[s.id] = "pending"
-                            partial_videos_added = True
-                    if partial_stills_added:
-                        cancel_video_prompts_approved = False
-                        cancel_stage = "stills_review"
-                    elif partial_videos_added:
-                        cancel_stage = "videos_review"
-                _save_project_meta(
-                    project_id,
-                    stage=cancel_stage,
-                    video_prompts_approved=cancel_video_prompts_approved,
-                    still_approvals=cancel_still_approvals,
-                    video_approvals=cancel_video_approvals,
-                )
+            except Exception:
+                with suppress(Exception):
+                    scoped.storage.push()
+                with suppress(Exception):
+                    partial_manifest = scoped.load_manifest()
+                    cancel_still_approvals = dict(meta["still_approvals"])
+                    cancel_video_approvals = dict(meta["video_approvals"])
+                    cancel_video_prompts_approved: bool = meta["video_prompts_approved"]
+                    cancel_stage: str = meta["stage"]
+                    if req.apply_to_shots and req.mode != "sheet":
+                        partial_stills_added = False
+                        partial_videos_added = False
+                        for s in partial_manifest.shots:
+                            if len(s.still.attempts) > before_still_attempts.get(s.id, 0):
+                                cancel_still_approvals[s.id] = "pending"
+                                cancel_video_approvals[s.id] = "pending"
+                                partial_stills_added = True
+                            if len(s.video.attempts) > before_video_attempts.get(s.id, 0):
+                                cancel_video_approvals[s.id] = "pending"
+                                partial_videos_added = True
+                        if partial_stills_added:
+                            cancel_stage, cancel_video_prompts_approved = (
+                                _preserve_stage_after_still_mutation(
+                                    cancel_stage,
+                                    cancel_video_prompts_approved,
+                                    partial_manifest,
+                                )
+                            )
+                        elif partial_videos_added:
+                            cancel_stage = "videos_review"
+                    _save_project_meta(
+                        project_id,
+                        stage=cancel_stage,
+                        video_prompts_approved=cancel_video_prompts_approved,
+                        still_approvals=cancel_still_approvals,
+                        video_approvals=cancel_video_approvals,
+                    )
                 raise
         scoped.storage.push()
 
@@ -13347,8 +13645,11 @@ def generate_project_draft_grid(
                 video_approvals[shot.id] = "pending"
                 any_videos_added = True
         if any_stills_added:
-            video_prompts_approved = False
-            next_stage = "stills_review"
+            next_stage, video_prompts_approved = _preserve_stage_after_still_mutation(
+                next_stage,
+                video_prompts_approved,
+                updated_manifest,
+            )
         elif any_videos_added:
             next_stage = "videos_review"
 
@@ -14187,11 +14488,14 @@ def regenerate_project_shots_batch(
                             target_shot.still.retry_override = None
                             target_shot.still.director_note = note_text
                             target_shot.review.note = note_text
-            video_prompts_approved = False
-            rejected_stage = (
-                "stills_review"
+            rejected_stage, video_prompts_approved = (
+                _preserve_stage_after_still_mutation(
+                    meta["stage"],
+                    bool(meta["video_prompts_approved"]),
+                    manifest,
+                )
                 if meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
-                else meta["stage"]
+                else (meta["stage"], False)
             )
             _save_project_meta(
                 project_id,
@@ -14339,9 +14643,14 @@ def regenerate_project_shots_batch(
                 )
                 try:
                     mvd_api.generate(scoped, [AssetKind.STILL], **redo_still_kwargs)
-                except ComfyCancelledError:
-                    with get_extensions().lock_provider.acquire(project_id, ctx):
-                        partial_manifest = project.load_manifest()
+                except Exception:
+                    with suppress(Exception):
+                        scoped.storage.push()
+                    with (
+                        suppress(Exception),
+                        get_extensions().lock_provider.acquire(project_id, ctx),
+                    ):
+                        partial_manifest = scoped.load_manifest()
                         fresh_meta = get_project_row(project_id)
                         merged_still_approvals = dict(fresh_meta["still_approvals"])
                         merged_video_approvals = dict(fresh_meta["video_approvals"])
@@ -14353,10 +14662,20 @@ def regenerate_project_shots_batch(
                                 > before_still_attempts[sid]
                             ):
                                 merged_still_approvals[sid] = "pending"
+                        err_stage, err_vpa = (
+                            _preserve_stage_after_still_mutation(
+                                fresh_meta["stage"],
+                                bool(fresh_meta["video_prompts_approved"]),
+                                partial_manifest,
+                            )
+                            if fresh_meta["stage"]
+                            in ("video_prompts_review", "videos_review", "assembled")
+                            else (fresh_meta["stage"], False)
+                        )
                         _save_project_meta(
                             project_id,
-                            stage=rejected_stage,
-                            video_prompts_approved=video_prompts_approved,
+                            stage=err_stage,
+                            video_prompts_approved=err_vpa,
                             still_approvals=merged_still_approvals,
                             video_approvals=merged_video_approvals,
                             last_events=new_events[-100:],
@@ -14364,16 +14683,26 @@ def regenerate_project_shots_batch(
                     raise
         with get_extensions().lock_provider.acquire(project_id, ctx):
             fresh_meta = get_project_row(project_id)
+            final_manifest = project.load_manifest()
             merged_still_approvals = dict(fresh_meta["still_approvals"])
             merged_video_approvals = dict(fresh_meta["video_approvals"])
             for sid in deduped_ids:
                 merged_still_approvals[sid] = "pending"
                 if sid in video_approvals:
                     merged_video_approvals[sid] = video_approvals[sid]
+            fin_stage, fin_vpa = (
+                _preserve_stage_after_still_mutation(
+                    fresh_meta["stage"],
+                    bool(fresh_meta["video_prompts_approved"]),
+                    final_manifest,
+                )
+                if fresh_meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
+                else (fresh_meta["stage"], False)
+            )
             _save_project_meta(
                 project_id,
-                stage=rejected_stage,
-                video_prompts_approved=video_prompts_approved,
+                stage=fin_stage,
+                video_prompts_approved=fin_vpa,
                 still_approvals=merged_still_approvals,
                 video_approvals=merged_video_approvals,
                 last_events=new_events[-100:],

@@ -24,44 +24,47 @@ function normalizeExclusionItem(raw: string): string {
   return stripTrailingExclusionPunct(collapsed).trim();
 }
 
-export function parseExclusionsInput(raw: string): string[] {
-  if (!raw || !raw.trim()) return [];
-  const parts = raw.split(/[,;\n\r]+/);
-  const result: string[] = [];
-  const seen = new Set<string>();
-  for (const part of parts) {
-    const cleaned = normalizeExclusionItem(part);
-    if (!cleaned) continue;
-    const key = cleaned.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      result.push(cleaned);
-    }
-  }
-  return result;
-}
+const EXCLUSION_CONJUNCTION_RE = /\s+(?:and|or|&)\s+/i;
 
-export function addExclusionItems(existing: readonly string[], raw: string): string[] {
-  const incoming = parseExclusionsInput(raw);
-  const next: string[] = [];
+export function dedupeExclusionsList(items: readonly string[]): string[] {
+  const normalized: string[] = [];
   const seen = new Set<string>();
-  for (const item of existing) {
+  for (const item of items) {
     const cleaned = normalizeExclusionItem(item);
     if (!cleaned) continue;
     const key = cleaned.toLowerCase();
     if (!seen.has(key)) {
       seen.add(key);
-      next.push(cleaned);
+      normalized.push(cleaned);
     }
   }
-  for (const item of incoming) {
-    const key = item.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      next.push(item);
+  const atomic = new Set<string>(
+    normalized
+      .map((item) => item.toLowerCase())
+      .filter((key) => key.split(EXCLUSION_CONJUNCTION_RE).length === 1)
+  );
+  if (atomic.size === 0) return normalized;
+  return normalized.filter((item) => {
+    const parts = item
+      .toLowerCase()
+      .split(EXCLUSION_CONJUNCTION_RE)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length >= 2 && parts.every((part) => atomic.has(part))) {
+      return false;
     }
-  }
-  return next;
+    return true;
+  });
+}
+
+export function parseExclusionsInput(raw: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  return dedupeExclusionsList(raw.split(/[,;\n\r]+/));
+}
+
+export function addExclusionItems(existing: readonly string[], raw: string): string[] {
+  const incoming = parseExclusionsInput(raw);
+  return dedupeExclusionsList([...existing, ...incoming]);
 }
 
 export function removeExclusionItem(existing: readonly string[], index: number): string[] {
