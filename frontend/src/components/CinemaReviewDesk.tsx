@@ -5,6 +5,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  ArrowLeftRight,
   ArrowRight,
   Bot,
   Check,
@@ -54,6 +55,7 @@ import {
   type PlateAngle,
   type ProjectDetail,
   type Shot,
+  type ShotType,
 } from "../types";
 import { CoDirectorPanel } from "./CoDirectorPanel";
 import { useStudioConfig } from "../studio";
@@ -529,10 +531,59 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
     }
   };
 
+  const [bulkSwitchingType, setBulkSwitchingType] = useState(false);
+  const [typeDraft, setTypeDraft] = useState<ShotType | null>(null);
+  const isLipsyncStyle = project.video_style === "lipsync";
+
+  useEffect(() => {
+    setTypeDraft(null);
+  }, [selectedShot?.id]);
+
+  const handleToggleShotType = async (shot: Shot) => {
+    if (!isLipsyncStyle || generationRunning || bulkSwitchingType) return;
+    const nextType: ShotType =
+      shot.type === "lipsync"
+        ? "performance"
+        : shot.type === "broll"
+          ? (shot.lyrics || "").trim()
+            ? "lipsync"
+            : "performance"
+          : "lipsync";
+    setError(null);
+    setSavingShot(true);
+    try {
+      const updated = await api.updatePrompts(project.id, {
+        shots: [{ id: shot.id, type: nextType }],
+      });
+      onUpdated(updated, false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Could not update shot type for ${shot.id}`);
+    } finally {
+      setSavingShot(false);
+    }
+  };
+
+  const handleBulkSwitchToSinging = async (targetIds: string[]) => {
+    if (!isLipsyncStyle || generationRunning || bulkSwitchingType || targetIds.length === 0) return;
+    setError(null);
+    setBulkSwitchingType(true);
+    try {
+      const updated = await api.updatePrompts(project.id, {
+        shots: targetIds.map((id) => ({ id, type: "lipsync" as ShotType })),
+      });
+      onUpdated(updated, false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not switch shots to Singing");
+    } finally {
+      setBulkSwitchingType(false);
+    }
+  };
+
   const handleSaveShotDetails = async (updates: {
     framing?: Framing;
     continuity?: ContinuityMode;
     plate_angle?: PlateAngle | null;
+    type?: ShotType;
     prompt?: string;
     characters?: string[];
     props?: string[];
@@ -545,10 +596,12 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       const activeChars = updates.characters ?? bindingDraft?.characters;
       const activeProps = updates.props ?? bindingDraft?.props;
       const activeSetting = updates.setting ?? bindingDraft?.setting;
+      const activeType = updates.type ?? (typeDraft && typeDraft !== selectedShot.type ? typeDraft : undefined);
       const updated = await api.updatePrompts(project.id, {
         shots: [
           {
             id: selectedShot.id,
+            ...(activeType ? { type: activeType } : {}),
             ...(updates.framing ? { framing: updates.framing } : {}),
             ...(updates.continuity ? { continuity: updates.continuity } : {}),
             ...("plate_angle" in updates ? { plate_angle: updates.plate_angle ?? null } : {}),
@@ -564,6 +617,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
         ],
       });
       setBindingDraft(null);
+      setTypeDraft(null);
       if (updates.prompt !== undefined) {
         const updatedShot = updated.manifest?.shots.find((s) => s.id === selectedShot.id);
         if (updatedShot) {
@@ -865,6 +919,29 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                 ? ` · ${renderPlan.skipped} already done (use Redo to re-render one)`
                 : ""}
             </span>
+            {phase === "stills" &&
+              isLipsyncStyle &&
+              (() => {
+                const pickedPerfIds = Array.from(picked).filter((id) => {
+                  const s = shots.find((item) => item.id === id);
+                  return s?.type === "performance";
+                });
+                if (pickedPerfIds.length === 0) return null;
+                return (
+                  <button
+                    type="button"
+                    disabled={bulkSwitchingType || generationRunning}
+                    onClick={() => void handleBulkSwitchToSinging(pickedPerfIds)}
+                    title="Switch selected Performance shots to Singing (keeps still approvals)"
+                    className="px-3 py-1.5 rounded-xl bg-[#3B82F6]/20 hover:bg-[#3B82F6]/30 border border-[#60A5FA]/50 text-[#BFDBFE] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <ArrowLeftRight className="w-3.5 h-3.5" />
+                    {bulkSwitchingType
+                      ? "Updating…"
+                      : `Set Selected → Singing (${pickedPerfIds.length})`}
+                  </button>
+                );
+              })()}
             <button
               type="button"
               disabled={renderPlan.toRender.length === 0 || generationRunning}
@@ -1105,6 +1182,37 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                   {selectedShot.start.toFixed(1)}s–{selectedShot.end.toFixed(1)}s
                   {selectedShot.section ? ` · ${selectedShot.section}` : ""}
                 </span>
+                {phase === "stills" && isLipsyncStyle && (
+                  <button
+                    type="button"
+                    data-testid="cinema-shot-type-pill"
+                    disabled={savingShot || generationRunning || bulkSwitchingType}
+                    onClick={() => void handleToggleShotType(selectedShot)}
+                    title={
+                      selectedShot.type === "broll"
+                        ? (selectedShot.lyrics || "").trim()
+                          ? "Click to switch Mood shot to Singing (requires recreating still)"
+                          : "Click to switch Mood shot to Performance (requires recreating still)"
+                        : "Click to switch Performance ↔ Singing (keeps still approval)"
+                    }
+                    className={`pointer-events-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border transition cursor-pointer disabled:opacity-50 ${
+                      selectedShot.type === "lipsync"
+                        ? "bg-[#3B82F6]/30 hover:bg-[#3B82F6]/45 border-[#60A5FA]/60 text-[#DBEAFE]"
+                        : selectedShot.type === "performance"
+                          ? "bg-[#1FB6A6]/20 hover:bg-[#1FB6A6]/35 border-[#2DD4BF]/55 text-[#CCFBF1]"
+                          : "bg-[#1D1B18]/90 hover:bg-[#26231F] border-[#3A3630] text-[#D8D1C6]"
+                    }`}
+                  >
+                    <span>
+                      {selectedShot.type === "lipsync"
+                        ? "Singing"
+                        : selectedShot.type === "performance"
+                          ? "Performance"
+                          : "Mood"}
+                    </span>
+                    <ArrowLeftRight className="w-3 h-3 opacity-85" />
+                  </button>
+                )}
                 {isOpeningShot(selectedShot, openingSeconds) && (
                   <span className="px-2.5 py-1 rounded-lg bg-[#F26430]/20 border border-[#F26430]/45 text-[#FFB394] text-xs font-semibold">
                     Opening
@@ -1404,9 +1512,42 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                           }
                         }
                         onChange={setPromptDraft}
-                        onMentionSelect={({ nextBindings }) => setBindingDraft(nextBindings)}
+                        onMentionSelect={({ nextBindings, element }) => {
+                          setBindingDraft(nextBindings);
+                          if (
+                            element.kind === "character" &&
+                            selectedShot.type === "broll" &&
+                            project.video_style !== "visual"
+                          ) {
+                            const autoNext: ShotType =
+                              isLipsyncStyle && (selectedShot.lyrics || "").trim()
+                                ? "lipsync"
+                                : "performance";
+                            setTypeDraft((prev) => prev ?? autoNext);
+                          }
+                        }}
                         className="w-full p-2.5 rounded-xl bg-[#12110F] border border-[#2E2B26] text-[#F4EFE6] focus:outline-none focus:border-[#F26430]"
                       />
+                      {selectedShot.type === "broll" && typeDraft && typeDraft !== "broll" && (
+                        <div className="p-2 rounded-lg bg-[#1FB6A6]/12 border border-[#2DD4BF]/40 text-[11px] text-[#99F6E4] flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            Performer tagged on a Mood shot — switching to{" "}
+                            <strong>{typeDraft === "lipsync" ? "Singing" : "Performance"}</strong>{" "}
+                            on save.
+                          </span>
+                          {isLipsyncStyle && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTypeDraft(typeDraft === "lipsync" ? "performance" : "lipsync")
+                              }
+                              className="px-2 py-0.5 rounded bg-[#2DD4BF]/20 hover:bg-[#2DD4BF]/30 border border-[#2DD4BF]/50 text-[#CCFBF1] font-semibold cursor-pointer"
+                            >
+                              Use {typeDraft === "lipsync" ? "Performance" : "Singing"}
+                            </button>
+                          )}
+                        </div>
+                      )}
                       {(() => {
                         const activeBindings = bindingDraft ?? {
                           characters: selectedShot.characters ?? [],

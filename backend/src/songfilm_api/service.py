@@ -9563,8 +9563,16 @@ def update_prompts(
                 if item.type is ShotType.BROLL:
                     target.wardrobe = None
                     target.lock_mouth = False
-                elif item.type is ShotType.LIPSYNC and item.lock_mouth is None:
-                    target.lock_mouth = False
+                    target.singers = []
+                elif item.type is ShotType.PERFORMANCE:
+                    if item.lock_mouth is None:
+                        target.lock_mouth = bool((target.lyrics or "").strip())
+                    target.singers = []
+                elif item.type is ShotType.LIPSYNC:
+                    if item.lock_mouth is None:
+                        target.lock_mouth = False
+                    if target.characters and not target.singers:
+                        target.singers = list(target.characters)
                 if target.spec is not None and target.spec.mouth_state is not None:
                     target.spec = target.spec.model_copy(update={"mouth_state": None})
                 _prune_retry_override(target.video, clear_camera_move=True)
@@ -13639,32 +13647,31 @@ def _select_new_still_attempt_if_needed(
     shot_id: str,
     before_max_attempt_num: int,
 ) -> bool:
-    """Default to a newly generated still attempt rather than reverting to an earlier take."""
-    changed = False
-    # The repair already succeeded, so wait out brief manifest micro-locks held by concurrent
-    # lock-free renders of other shots instead of failing the request with ProjectLocked.
-    with project.acquire_run_lock(wait_seconds=_NEW_STILL_SELECT_LOCK_WAIT_SECONDS):
-        editable = project.load_manifest()
-        shot = editable.shot(shot_id)
-        newest_new = next(
-            (
-                attempt
-                for attempt in reversed(shot.still.attempts)
-                if attempt.number > before_max_attempt_num and attempt.path
-            ),
-            None,
-        )
-        if newest_new is None:
-            return False
-        selected_num = shot.still.selected_attempt
-        if selected_num is None or selected_num <= before_max_attempt_num:
-            shot.still.selected_attempt = newest_new.number
-            shot.still.accepted_by_reviewer = False
-            changed = True
-            project.save_manifest(editable)
-    if changed:
-        project.storage.push()
-    return changed
+    """Default to a newly generated still attempt without clobbering concurrent disjoint shots."""
+    from mvdirector.project import compute_shot_field_diff
+
+    editable = project.load_manifest()
+    shot = editable.shot(shot_id)
+    newest_new = next(
+        (
+            attempt
+            for attempt in reversed(shot.still.attempts)
+            if attempt.number > before_max_attempt_num and attempt.path
+        ),
+        None,
+    )
+    if newest_new is None:
+        return False
+    selected_num = shot.still.selected_attempt
+    if selected_num is None or selected_num <= before_max_attempt_num:
+        before_dump = shot.model_dump(mode="json")
+        shot.still.selected_attempt = newest_new.number
+        shot.still.accepted_by_reviewer = False
+        diff = compute_shot_field_diff(before_dump, shot.model_dump(mode="json"))
+        if diff:
+            _apply_fast_shot_patch(project, {shot_id: diff})
+            return True
+    return False
 
 
 def repair_project_still(

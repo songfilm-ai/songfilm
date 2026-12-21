@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 from mvdirector.models import (
@@ -313,3 +314,94 @@ def test_shot_decision_rejects_nul_bytes_in_prompt_override(client: TestClient) 
         },
     )
     assert res.status_code == 422
+
+
+def test_shot_type_toggle_syncs_lock_mouth_and_singers(client: TestClient) -> None:
+    project_id, _ = _seed_project_with_approved_stills(client)
+    project = service.open_project(project_id)
+    manifest = project.load_manifest()
+    # Give s001 two characters and non-empty lyrics; give s002 singers + lyrics
+    manifest.characters = {
+        "a": Character(name="Aria", appearance="Dark hair"),
+        "b": Character(name="Bram", appearance="Blond hair"),
+    }
+    manifest.shot("s001").characters = ["a", "b"]
+    manifest.shot("s001").singers = []
+    manifest.shot("s001").lyrics = "Harmonize together"
+    manifest.shot("s002").characters = ["a"]
+    manifest.shot("s002").singers = ["a"]
+    manifest.shot("s002").lyrics = "Solo verse line"
+    project.save_manifest(manifest)
+
+    # s001 performance -> lipsync populates singers and unlocks mouth;
+    # s002 lipsync -> performance clears singers and locks mouth (lyrics present)
+    res = client.put(
+        f"/api/projects/{project_id}/prompts",
+        json={
+            "shots": [
+                {"id": "s001", "type": "lipsync"},
+                {"id": "s002", "type": "performance"},
+            ]
+        },
+    )
+    assert res.status_code == 200, res.text
+    shots = {s["id"]: s for s in res.json()["manifest"]["shots"]}
+    assert shots["s001"]["singers"] == ["a", "b"]
+    assert shots["s001"]["lock_mouth"] is False
+    assert shots["s002"]["singers"] == []
+    assert shots["s002"]["lock_mouth"] is True
+
+    # Switching s001 lipsync -> broll clears singers and unlocks mouth
+    res2 = client.put(
+        f"/api/projects/{project_id}/prompts",
+        json={"shots": [{"id": "s001", "type": "broll"}]},
+    )
+    assert res2.status_code == 200, res2.text
+    s1_broll = next(s for s in res2.json()["manifest"]["shots"] if s["id"] == "s001")
+    assert s1_broll["singers"] == []
+    assert s1_broll["lock_mouth"] is False
+
+
+def test_generate_project_stills_scoped_run_preserves_disjoint_concurrent_approvals(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    from mvdirector.api import GenerateResult
+
+    project_id, _ = _seed_project_with_approved_stills(client)
+    proj = service.open_project(project_id)
+
+    def _fake_generate(project: Any, kind: Any, **kwargs: Any) -> GenerateResult:
+        # Simulate Run A generating attempt #2 for s001 while concurrent Run B ALSO generated
+        # attempt #2 for s002 AND the user already approved s002.
+        m = project.load_manifest()
+        s1 = m.shot("s001")
+        s2 = m.shot("s002")
+        s1.still.attempts.append(
+            Attempt(
+                number=2,
+                strategy=RetryStrategy.NEW_SEED,
+                seed=2,
+                prompt="s1 a2",
+                path=s1.still.attempts[0].path,
+            )
+        )
+        s2.still.attempts.append(
+            Attempt(
+                number=2,
+                strategy=RetryStrategy.NEW_SEED,
+                seed=2,
+                prompt="s2 a2",
+                path=s2.still.attempts[0].path,
+            )
+        )
+        project.save_manifest(m)
+        return GenerateResult(project=project, manifest=m)
+
+    monkeypatch.setattr(service.mvd_api, "generate", _fake_generate)
+    detail = service.generate_project_stills(
+        project_id, shot_ids=["s001"], draft=True, skip_preflight=True
+    )
+    # s001 was targeted -> reset to pending; s002 was NOT targeted -> stays approved!
+    assert detail.still_approvals["s001"] == "pending"
+    assert detail.still_approvals["s002"] == "approved"
+    assert proj.load_manifest().shot("s002").still.attempts[-1].number == 2

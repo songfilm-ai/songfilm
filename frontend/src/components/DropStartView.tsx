@@ -96,6 +96,9 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       ? "unlimited"
       : String(project?.max_lipsync_share ?? 0.45)
   );
+  const [performersAlwaysOnScreen, setPerformersAlwaysOnScreen] = useState<boolean>(
+    () => project?.max_broll_share === 0
+  );
   const [phraseDp, setPhraseDp] = useState(() =>
     project?.stage === "inputs"
       ? Boolean(project.inputs.has_vocals)
@@ -161,6 +164,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
         ? "unlimited"
         : String(project?.max_lipsync_share ?? 0.45)
     );
+    setPerformersAlwaysOnScreen(project?.max_broll_share === 0);
     const hasVocals = Boolean(project?.inputs.has_vocals);
     const nextVideoStyle = project?.video_style ?? "lipsync";
     userTouchedPhraseDpRef.current = false;
@@ -417,16 +421,27 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     }
   };
 
+  const resolveMaxBrollShareUpdate = (target: ProjectDetail): number | null | undefined => {
+    if (mode !== "standard") return undefined;
+    if (videoStyle === "visual") {
+      return target.max_broll_share === 0 ? null : undefined;
+    }
+    if (performersAlwaysOnScreen) return 0;
+    return target.max_broll_share === 0 ? null : undefined;
+  };
+
   const persistTextInputs = async (
     target: ProjectDetail,
     exclusionsOverride?: string[],
     vibeOverride?: string
   ): Promise<ProjectDetail> => {
+    const brollUpdate = resolveMaxBrollShareUpdate(target);
     return api.updateTextInputs(target.id, {
       lyrics,
       music_style: musicStyle.trim(),
       director_guidance: (vibeOverride ?? vibe).trim(),
       exclusions: exclusionsOverride ?? exclusions,
+      ...(brollUpdate !== undefined ? { max_broll_share: brollUpdate } : {}),
     });
   };
 
@@ -487,10 +502,12 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
             ? null
             : Number(lipsyncShare)
           : undefined;
+      const brollUpdate = resolveMaxBrollShareUpdate(project);
       const planned = await api.planProject(targetId, true, maxShare, videoStyle, {
         phrase_dp_slicing: phraseDp,
         prefer_vocal_onset: preferVocalOnset,
         exclusions,
+        ...(brollUpdate !== undefined ? { max_broll_share: brollUpdate } : {}),
       });
       if (activeProjectIdRef.current !== targetId) {
         return;
@@ -1045,6 +1062,21 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                           <span>Cut between sung phrases</span>
                           <HelpTooltip {...PHRASE_SLICING_HELP} />
                         </label>
+                        {videoStyle !== "visual" && (
+                          <label
+                            className="flex items-center gap-2 text-[#D8D1C6] cursor-pointer"
+                            title="Sets planning.max_broll_share to 0 so non-singing beats stay performance shots with performers on screen instead of empty-room cutaways."
+                          >
+                            <input
+                              type="checkbox"
+                              data-testid="dropstart-performers-always-on-screen"
+                              checked={performersAlwaysOnScreen}
+                              onChange={(e) => setPerformersAlwaysOnScreen(e.target.checked)}
+                              className="rounded border-[#3A3630] bg-[#1D1B18] accent-[#F26430]"
+                            />
+                            <span>Performers always on screen (no empty cutaways)</span>
+                          </label>
+                        )}
                         {videoStyle === "lipsync" && (
                           <label className="flex items-center gap-2 text-[#D8D1C6] cursor-pointer">
                             <input

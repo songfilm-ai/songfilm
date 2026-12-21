@@ -269,13 +269,17 @@ export const StageInputs: React.FC<StageInputsProps> = ({
             ? null
             : Number(lipsyncSharePreset);
       const parsedBrollShare: number | null | undefined =
-        projectMode !== "standard" || videoStyle === "visual"
+        projectMode !== "standard"
           ? undefined
-          : performersAlwaysOnScreen
-            ? 0
-            : project.max_broll_share === 0
+          : videoStyle === "visual"
+            ? project.max_broll_share === 0
               ? null
-              : undefined;
+              : undefined
+            : performersAlwaysOnScreen
+              ? 0
+              : project.max_broll_share === 0
+                ? null
+                : undefined;
       if (!mixFile && !vocalsFile && !drumsFile && !tracklistFile) {
         updated = await api.updateTextInputs(project.id, {
           lyrics,
@@ -318,12 +322,10 @@ export const StageInputs: React.FC<StageInputsProps> = ({
           ) {
             form.append("max_lipsync_share", String(parsedLipsyncShare));
           }
-          if (videoStyle !== "visual") {
-            if (performersAlwaysOnScreen) {
-              form.append("max_broll_share", "0");
-            } else if (project.max_broll_share === 0) {
-              form.append("clear_max_broll_share", "true");
-            }
+          if (videoStyle !== "visual" && performersAlwaysOnScreen) {
+            form.append("max_broll_share", "0");
+          } else if (project.max_broll_share === 0) {
+            form.append("clear_max_broll_share", "true");
           }
         }
         updated = await api.uploadInputs(project.id, form);
@@ -581,10 +583,11 @@ export const StageInputs: React.FC<StageInputsProps> = ({
           ...(projectMode === "standard"
             ? {
                 broll_min_clip_seconds: parsedBrollFloor,
-                ...(videoStyle !== "visual" &&
-                (performersAlwaysOnScreen || project.max_broll_share === 0)
-                  ? { max_broll_share: performersAlwaysOnScreen ? 0 : null }
-                  : {}),
+                ...(videoStyle !== "visual" && performersAlwaysOnScreen
+                  ? { max_broll_share: 0 }
+                  : project.max_broll_share === 0
+                    ? { max_broll_share: null }
+                    : {}),
               }
             : {}),
         }

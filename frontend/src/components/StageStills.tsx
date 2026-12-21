@@ -366,7 +366,9 @@ export const StageStills: React.FC<StageStillsProps> = ({
     }
   };
 
-  const persistShotBindingsIfDirty = async (shot: Shot) => {
+  const isLipsyncStyle = project.video_style === "lipsync";
+
+  const persistShotBindingsIfDirty = async (shot: Shot): Promise<ProjectDetail | null> => {
     const ov = bindingOverrides[shot.id];
     const nextType = typeOverrides[shot.id];
     const typeChanged = Boolean(nextType && nextType !== shot.type);
@@ -378,8 +380,8 @@ export const StageStills: React.FC<StageStillsProps> = ({
           ov.props.length !== (shot.props ?? []).length ||
           ov.props.some((p, idx) => p !== (shot.props ?? [])[idx]))
     );
-    if (!bindingsChanged && !typeChanged) return;
-    await api.updatePrompts(project.id, {
+    if (!bindingsChanged && !typeChanged) return null;
+    const saved = await api.updatePrompts(project.id, {
       shots: [
         {
           id: shot.id,
@@ -394,11 +396,20 @@ export const StageStills: React.FC<StageStillsProps> = ({
         },
       ],
     });
+    onUpdated(saved, false);
+    return saved;
   };
 
   const handleToggleShotType = async (shot: Shot) => {
-    if (project.video_style === "visual") return;
-    const nextType: ShotType = shot.type === "lipsync" ? "performance" : "lipsync";
+    if (!isLipsyncStyle || generatingStills || bulkUpdatingType) return;
+    const nextType: ShotType =
+      shot.type === "lipsync"
+        ? "performance"
+        : shot.type === "broll"
+          ? (shot.lyrics || "").trim()
+            ? "lipsync"
+            : "performance"
+          : "lipsync";
     setError(null);
     setBusyShotId(shot.id);
     try {
@@ -414,14 +425,18 @@ export const StageStills: React.FC<StageStillsProps> = ({
   };
 
   const handleBulkSetPerformanceToSinging = async () => {
-    if (project.video_style === "visual" || bulkUpdatingType) return;
-    const targets = visibleShots.filter((s) => s.type === "performance");
-    if (targets.length === 0) return;
+    if (!isLipsyncStyle || bulkUpdatingType || generatingStills) return;
+    const targets = visibleShots.filter(
+      (s) => s.type === "performance" && Boolean((s.lyrics || "").trim())
+    );
+    const fallbackTargets =
+      targets.length > 0 ? targets : visibleShots.filter((s) => s.type === "performance");
+    if (fallbackTargets.length === 0) return;
     setError(null);
     setBulkUpdatingType(true);
     try {
       const updated = await api.updatePrompts(project.id, {
-        shots: targets.map((s) => ({ id: s.id, type: "lipsync" as ShotType })),
+        shots: fallbackTargets.map((s) => ({ id: s.id, type: "lipsync" as ShotType })),
       });
       onUpdated(updated, false);
     } catch (err) {
@@ -606,7 +621,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
           </button>
 
           {hasAnyStills &&
-            project.video_style !== "visual" &&
+            isLipsyncStyle &&
             visibleShots.some((s) => s.type === "performance") && (
               <button
                 type="button"
@@ -1079,14 +1094,16 @@ export const StageStills: React.FC<StageStillsProps> = ({
                             {shot.chapter_id}
                           </span>
                         )}
-                        {project.video_style !== "visual" ? (
+                        {isLipsyncStyle ? (
                           <button
                             type="button"
-                            disabled={isBusy}
+                            disabled={isBusy || generatingStills || bulkUpdatingType}
                             onClick={() => void handleToggleShotType(shot)}
                             title={
                               shot.type === "broll"
-                                ? "Click to switch Mood shot to Singing (requires recreating still)"
+                                ? (shot.lyrics || "").trim()
+                                  ? "Click to switch Mood shot to Singing (requires recreating still)"
+                                  : "Click to switch Mood shot to Performance (requires recreating still)"
                                 : "Click to switch Performance ↔ Singing (keeps still approval)"
                             }
                             className={`pointer-events-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-md backdrop-blur text-[11px] font-semibold border transition cursor-pointer disabled:opacity-50 ${
@@ -1290,11 +1307,13 @@ export const StageStills: React.FC<StageStillsProps> = ({
                             shot.type === "broll" &&
                             project.video_style !== "visual"
                           ) {
+                            const autoNext: ShotType =
+                              isLipsyncStyle && (shot.lyrics || "").trim()
+                                ? "lipsync"
+                                : "performance";
                             setTypeOverrides((prev) => ({
                               ...prev,
-                              [shot.id]:
-                                prev[shot.id] ??
-                                ((shot.lyrics || "").trim() ? "lipsync" : "performance"),
+                              [shot.id]: prev[shot.id] ?? autoNext,
                             }));
                           }
                         }}
@@ -1311,19 +1330,22 @@ export const StageStills: React.FC<StageStillsProps> = ({
                               </strong>{" "}
                               so they appear on camera.
                             </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setTypeOverrides((prev) => ({
-                                  ...prev,
-                                  [shot.id]:
-                                    prev[shot.id] === "lipsync" ? "performance" : "lipsync",
-                                }))
-                              }
-                              className="px-2 py-0.5 rounded bg-sky-500/25 hover:bg-sky-500/40 border border-sky-400/40 text-sky-100 font-semibold cursor-pointer"
-                            >
-                              Use {typeOverrides[shot.id] === "lipsync" ? "Performance" : "Singing"}
-                            </button>
+                            {isLipsyncStyle && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setTypeOverrides((prev) => ({
+                                    ...prev,
+                                    [shot.id]:
+                                      prev[shot.id] === "lipsync" ? "performance" : "lipsync",
+                                  }))
+                                }
+                                className="px-2 py-0.5 rounded bg-sky-500/25 hover:bg-sky-500/40 border border-sky-400/40 text-sky-100 font-semibold cursor-pointer"
+                              >
+                                Use{" "}
+                                {typeOverrides[shot.id] === "lipsync" ? "Performance" : "Singing"}
+                              </button>
+                            )}
                           </div>
                         )}
                       {(activeBindings.characters.length > 0 || activeBindings.props.length > 0) && (
@@ -1336,15 +1358,26 @@ export const StageStills: React.FC<StageStillsProps> = ({
                               Char: {cid}
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={() => {
+                                  const nextChars = activeBindings.characters.filter(
+                                    (x) => x !== cid
+                                  );
                                   setBindingOverrides((prev) => ({
                                     ...prev,
                                     [shot.id]: {
                                       ...activeBindings,
-                                      characters: activeBindings.characters.filter((x) => x !== cid),
+                                      characters: nextChars,
                                     },
-                                  }))
-                                }
+                                  }));
+                                  if (nextChars.length === 0 && shot.type === "broll") {
+                                    setTypeOverrides((prev) => {
+                                      if (!(shot.id in prev)) return prev;
+                                      const next = { ...prev };
+                                      delete next[shot.id];
+                                      return next;
+                                    });
+                                  }
+                                }}
                                 aria-label={`Unbind character ${cid}`}
                                 className="hover:text-white cursor-pointer"
                               >
@@ -1444,9 +1477,21 @@ export const StageStills: React.FC<StageStillsProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
-                            setShotEditMode((prev) => ({ ...prev, [shot.id]: null }))
-                          }
+                          onClick={() => {
+                            setShotEditMode((prev) => ({ ...prev, [shot.id]: null }));
+                            setTypeOverrides((prev) => {
+                              if (!(shot.id in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[shot.id];
+                              return next;
+                            });
+                            setBindingOverrides((prev) => {
+                              if (!(shot.id in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[shot.id];
+                              return next;
+                            });
+                          }}
                           className="py-2 px-2.5 rounded-xl text-xs text-slate-400 hover:text-white cursor-pointer"
                         >
                           Cancel
@@ -1465,9 +1510,21 @@ export const StageStills: React.FC<StageStillsProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
-                            setShotEditMode((prev) => ({ ...prev, [shot.id]: null }))
-                          }
+                          onClick={() => {
+                            setShotEditMode((prev) => ({ ...prev, [shot.id]: null }));
+                            setTypeOverrides((prev) => {
+                              if (!(shot.id in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[shot.id];
+                              return next;
+                            });
+                            setBindingOverrides((prev) => {
+                              if (!(shot.id in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[shot.id];
+                              return next;
+                            });
+                          }}
                           className="py-2 px-2.5 rounded-xl text-xs text-slate-400 hover:text-white cursor-pointer"
                         >
                           Cancel
