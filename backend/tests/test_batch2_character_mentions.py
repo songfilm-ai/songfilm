@@ -379,3 +379,77 @@ def test_at_mention_handles_solo_character_project_and_inpaint_append() -> None:
     assert cleaned_edit == "Add Kai leaning against the door frame on the right."
     assert edit_changed is True
     assert duo_shot.characters == ["a", "b"]
+
+
+def test_at_mention_adversarial_metachars_unicode_cap_and_instrumental_switch() -> None:
+    import time
+
+    from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
+
+    chars: dict[str, Character] = {
+        "c_short": Character(name="Al"),
+        "c_mid": Character(name="Alex"),
+        "c_long": Character(name="Alexander"),
+        "c_regex": Character(name="Dr. (C++) [Lead]* $?"),
+        "c_uni": Character(name="Élodie"),
+        "c_jp": Character(name="田中"),
+    }
+    for i in range(44):
+        chars[f"member_{i:02d}"] = Character(name=f"Performer {i} (V{i})")
+    instrumental_broll = Shot(
+        id="s01",
+        index=0,
+        start=0.0,
+        end=4.0,
+        audio_slice=AudioSlice(path="assets/audio/s01.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=97,
+        type=ShotType.BROLL,
+        framing=Framing.MEDIUM,
+        section="Bridge",
+        intensity=0.6,
+        setting="Hall",
+        lyrics="",  # no lyrics -> must switch broll -> PERFORMANCE (not LIPSYNC)
+        still_prompt="Empty hall.",
+        motion_prompt="Slow drift.",
+    )
+    manifest = Manifest(
+        title="Ensemble QA",
+        duration=4.0,
+        fps=24,
+        character=chars["c_long"],
+        characters=chars,
+        visual_bible=VisualBible(settings=[SetDesign(name="Hall", description="Bright hall")]),
+        shots=[instrumental_broll],
+    )
+    text = (
+        "@Alexander, @Alex's guitar, @Al, @Dr. (C++) [Lead]* $?, @Élodie, @田中, "
+        "@member_00, and @member_01 share the stage; email alex@alex.com stays literal."
+    )
+    cleaned, changed = oss_service._resolve_character_mentions_for_shot(
+        manifest, instrumental_broll, text
+    )
+    assert changed is True
+    assert instrumental_broll.type is ShotType.PERFORMANCE
+    assert "alex@alex.com" in cleaned
+    assert "Alexander, Alex's guitar, Al, Dr. (C++) [Lead]* $?, Élodie, 田中" in cleaned
+    assert len(instrumental_broll.characters) == MAX_SIMULTANEOUS_MEMBERS
+    assert (
+        instrumental_broll.characters[:6]
+        == [
+            "c_long",
+            "c_mid",
+            "c_short",
+            "c_regex",
+            "c_uni",
+            "c_jp",
+        ][:MAX_SIMULTANEOUS_MEMBERS]
+    )
+
+    # ReDoS guard: 50-character roster against 10KB adversarial '@' input finishes well under 250ms
+    spam = ("@Alx @Alexand @Dr. (C++) [Lead " * 320) + " @Alex"
+    t0 = time.perf_counter()
+    cleaned_spam, _ = oss_service._resolve_character_mentions_for_shot(
+        manifest, instrumental_broll.model_copy(deep=True), spam
+    )
+    assert (time.perf_counter() - t0) < 0.25
+    assert cleaned_spam.endswith(" Alex")
