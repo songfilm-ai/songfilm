@@ -270,6 +270,7 @@ def test_at_character_mentions_bind_cast_and_inject_appearance_wardrobe_and_coun
             ]
         ),
     )
+    assert updated.manifest is not None
     s01 = next(s for s in updated.manifest.shots if s.id == "s01")
     assert s01.characters == ["vocalist_b", "vocalist_a"]
     assert "@Devon" not in s01.still_prompt
@@ -300,6 +301,7 @@ def test_at_character_mentions_bind_cast_and_inject_appearance_wardrobe_and_coun
         prompt_override="@Nadia leans toward the warm tungsten lamp.",
         regenerate_now=False,
     )
+    assert rev.manifest is not None
     s02 = next(s for s in rev.manifest.shots if s.id == "s02")
     assert s02.type is ShotType.LIPSYNC
     assert s02.characters == ["vocalist_a"]
@@ -315,6 +317,7 @@ def test_at_character_mentions_bind_cast_and_inject_appearance_wardrobe_and_coun
             regenerate_now=False,
         ),
     )
+    assert fixed.manifest is not None
     s02_after = next(s for s in fixed.manifest.shots if s.id == "s02")
     assert s02_after.characters == ["vocalist_b", "vocalist_a"]
     assert "Devon adjusts the boom stand beside Nadia." in s02_after.still_prompt
@@ -588,6 +591,7 @@ def test_peer_review_batch2_video_style_mixed_cast_unicode_and_repair_rollback(
         note="Bring @Devon into frame on the right",
         regenerate_now=False,
     )
+    assert rev_note.manifest is not None
     s01_after_note = next(s for s in rev_note.manifest.shots if s.id == "s01")
     assert s01_after_note.characters == ["vocalist_a", "vocalist_b"]
     assert "@Devon" not in (s01_after_note.still.director_note or "")
@@ -618,6 +622,7 @@ def test_r2_songfilm_batch2_hardening(
             ]
         ),
     )
+    assert upd_echo.manifest is not None
     s01_echo = next(s for s in upd_echo.manifest.shots if s.id == "s01")
     assert s01_echo.characters == ["vocalist_b"]
     assert s01_echo.character == "vocalist_b"
@@ -632,6 +637,7 @@ def test_r2_songfilm_batch2_hardening(
         note="Replace @Devon with @Nadia",
         regenerate_now=False,
     )
+    assert rev_replace.manifest is not None
     s01_rep = next(s for s in rev_replace.manifest.shots if s.id == "s01")
     assert s01_rep.characters == ["vocalist_a"]
     assert "@" not in (s01_rep.review.note or "")
@@ -732,6 +738,7 @@ def test_r2_songfilm_batch2_hardening(
             regenerate_now=False,
         ),
     )
+    assert fix_res.manifest is not None
     s02_fixed = next(s for s in fix_res.manifest.shots if s.id == "s02")
     assert s02_fixed.type is ShotType.BROLL
     assert "@Devon" not in (s02_fixed.spec.still_scene if s02_fixed.spec else "")
