@@ -5432,6 +5432,11 @@ def _sanitize_stem_upload_name(raw_filename: str) -> str:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Unsupported stem file '{raw_filename}'. Allowed formats: {allowed}.",
         )
+    if len(name.encode("utf-8")) > 180:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Stem filename is too long.",
+        )
     return name
 
 
@@ -7744,11 +7749,14 @@ def _lyric_line_signature(lines: Sequence[Any]) -> list[tuple[str | None, str]]:
 
 
 def _is_unsafe_local_state_file(project: Project, filename: str) -> bool:
-    """Return True when a local state file (analysis/manifest) is a symlink or directory."""
+    """Return True when a local state file (analysis/manifest) is a symlink or non-regular file."""
     if not isinstance(project.state, LocalStateStore):
         return False
     target = project.root / filename
-    return target.is_symlink() or target.is_dir()
+    try:
+        return target.is_symlink() or (target.exists() and not target.is_file())
+    except OSError:
+        return True
 
 
 def _has_safe_manifest(project: Project) -> bool:
@@ -18653,7 +18661,11 @@ def get_qc_report(project_id: str, *, by_profile: bool = True) -> QcReportOut:
             detail="Plan the project before generating a QC report.",
         )
     manifest = _load_manifest_safe(project)
-    assert manifest is not None
+    if manifest is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before generating a QC report.",
+        )
     markdown = mvd_api.qc_report(project, markdown=True, by_profile=by_profile)
     by_profile_dict = (
         {pid: tally.to_dict() for pid, tally in mvd_report.summarize_by_profile(manifest).items()}

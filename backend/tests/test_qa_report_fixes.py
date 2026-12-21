@@ -2869,3 +2869,32 @@ def test_r14_manifest_symlink_across_endpoints_seed_workflows_atomic_and_enameto
     # 5. Overlong filename (ENAMETOOLONG) returns 404 rather than 500.
     long_res = client.get(f"/api/projects/{pid}/files/inputs/{'a' * 300}")
     assert long_res.status_code == 404, long_res.text
+
+    # 6. R15: overlong style-ref filename -> 400 (not ENAMETOOLONG 500), overlong stem upload
+    # filename -> 400 (not ENAMETOOLONG 500), FIFO manifest.json -> 400, and concurrent manifest
+    # disappearance in get_qc_report -> 400 (no AssertionError).
+    import os as _os
+
+    assert (
+        client.delete(
+            f"/api/projects/{pid}/inputs/style-references/ref_{'a' * 300}.png"
+        ).status_code
+        == 400
+    )
+    long_stem_res = client.post(
+        f"/api/projects/{pid}/inputs/stems",
+        files=[("files", ("a" * 300 + ".wav", b"RIFF\x24\x00\x00\x00WAVE", "audio/wav"))],
+    )
+    assert long_stem_res.status_code == 400, long_stem_res.text
+
+    if hasattr(_os, "mkfifo"):
+        fifo_path = root / "manifest.json"
+        fifo_path.unlink(missing_ok=True)
+        _os.mkfifo(fifo_path)
+        try:
+            proj_fifo = service.open_project(pid, read_only=True)
+            assert service._is_unsafe_local_state_file(proj_fifo, "manifest.json") is True
+            assert service._has_safe_manifest(proj_fifo) is False
+            assert client.post(f"/api/projects/{pid}/analyze").status_code == 400
+        finally:
+            fifo_path.unlink(missing_ok=True)

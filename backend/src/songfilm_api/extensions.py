@@ -572,7 +572,7 @@ class _SafeLocalStateStore(LocalStateStore):
     @staticmethod
     def _is_unsafe(path: Path) -> bool:
         try:
-            return path.is_symlink() or path.is_dir()
+            return path.is_symlink() or (path.exists() and not path.is_file())
         except OSError:
             return True
 

@@ -43,7 +43,7 @@ log = logging.getLogger(__name__)
 STYLE_REFS_SUBDIR = "inputs/style_references"
 _SYNTHESIS_CACHE_NAME = ".synthesis.json"
 _DESCRIPTIONS_FILE_NAME = ".descriptions.json"
-_SAFE_REF_FILENAME_RE = re.compile(r"^ref_[a-z0-9_]+\.png$")
+_SAFE_REF_FILENAME_RE = re.compile(r"^ref_[a-z0-9_]{1,120}\.png$")
 _MAX_DESCRIPTION_CHARS = 2000
 _MAX_IMAGE_SIDE = 2048
 _MIN_IMAGE_SIDE = 8
@@ -162,22 +162,30 @@ def resolve_style_reference(project: Project, path_or_name: str) -> Path:
         )
     folder = safe_dir.resolve()
     raw_target = safe_dir / filename
-    if raw_target.is_symlink():
+    try:
+        if raw_target.is_symlink():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Style reference image not found: {filename}",
+            )
+        target = raw_target.resolve()
+        if not target.is_relative_to(folder):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid style reference image path.",
+            )
+        if not target.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Style reference image not found: {filename}",
+            )
+    except HTTPException:
+        raise
+    except OSError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Style reference image not found: {filename}",
-        )
-    target = raw_target.resolve()
-    if not target.is_relative_to(folder):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid style reference image path.",
-        )
-    if not target.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Style reference image not found: {filename}",
-        )
+        ) from exc
     return target
 
 
