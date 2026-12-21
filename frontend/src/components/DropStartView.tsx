@@ -136,20 +136,27 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   const justCreatedProjectIdRef = useRef<string | null>(null);
   const autoSaveSeqRef = useRef(0);
   const autoSaveChainRef = useRef<Promise<void>>(Promise.resolve());
-  const inFlightBrollTargetRef = useRef<number | null | undefined>(undefined);
+  const activeAutoSavesByProjectRef = useRef<Map<string, number>>(new Map());
+  const lastSavedBrollRef = useRef<number | null>(project?.max_broll_share ?? null);
   const lyricsRef = useRef(lyrics);
   const musicStyleRef = useRef(musicStyle);
   const vibeRef = useRef(vibe);
   const exclusionsRef = useRef(exclusions);
+  const modeRef = useRef(mode);
+  const videoStyleRef = useRef(videoStyle);
+  const performersAlwaysOnScreenRef = useRef(performersAlwaysOnScreen);
   lyricsRef.current = lyrics;
   musicStyleRef.current = musicStyle;
   vibeRef.current = vibe;
   exclusionsRef.current = exclusions;
+  modeRef.current = mode;
+  videoStyleRef.current = videoStyle;
+  performersAlwaysOnScreenRef.current = performersAlwaysOnScreen;
 
   useEffect(() => {
     activeProjectIdRef.current = project?.id ?? null;
     autoSaveSeqRef.current += 1;
-    inFlightBrollTargetRef.current = undefined;
+    lastSavedBrollRef.current = project?.max_broll_share ?? null;
     if (project && justCreatedProjectIdRef.current === project.id) {
       justCreatedProjectIdRef.current = null;
       setLyrics((prev) => mergeIncomingLyrics(prev, project.inputs.lyrics_text));
@@ -194,8 +201,13 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       lastSyncedBrollProjectIdRef.current = nextProjectId;
       return;
     }
-    if (inFlightBrollTargetRef.current !== undefined) return;
-    setPerformersAlwaysOnScreen(project?.max_broll_share === 0);
+    if (nextProjectId && (activeAutoSavesByProjectRef.current.get(nextProjectId) ?? 0) > 0) {
+      return;
+    }
+    const serverBroll = project?.max_broll_share ?? null;
+    lastSavedBrollRef.current = serverBroll;
+    performersAlwaysOnScreenRef.current = serverBroll === 0;
+    setPerformersAlwaysOnScreen(serverBroll === 0);
   }, [project?.id, project?.max_broll_share]);
 
   useEffect(() => {
@@ -307,6 +319,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     setBusyLabel("Getting your song ready...");
     autoSaveSeqRef.current += 1;
     try {
+      await autoSaveChainRef.current;
       const inferredMode: ProjectMode = tracklists.length > 0 ? "mix" : mode;
       let current = await ensureProject(titleFromFilename(files[0].name), inferredMode);
 
@@ -360,6 +373,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       if (activeProjectIdRef.current !== current.id) {
         return;
       }
+      lastSavedBrollRef.current = current.max_broll_share ?? null;
       onUpdated(current);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not process dropped files");
@@ -374,11 +388,13 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     setBusyLabel("Loading the sample song...");
     autoSaveSeqRef.current += 1;
     try {
+      await autoSaveChainRef.current;
       const current = await ensureProject("Demo Track", undefined, defaultDemoMode);
       const updated = await api.loadSampleInputs(current.id);
       if (activeProjectIdRef.current !== current.id) {
         return;
       }
+      lastSavedBrollRef.current = updated.max_broll_share ?? null;
       setLyrics(updated.inputs.lyrics_text);
       setStatusMsg("Sample song loaded. Next, choose a look (step 2).");
       onUpdated(updated);
@@ -396,6 +412,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     setBusyLabel("Drafting lyrics & visual brief from idea...");
     autoSaveSeqRef.current += 1;
     try {
+      await autoSaveChainRef.current;
       const current = await ensureProject(ideaPrompt.trim().slice(0, 60));
       const updated = await api.draftBrief(current.id, {
         idea: ideaPrompt.trim(),
@@ -405,6 +422,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       if (activeProjectIdRef.current !== current.id) {
         return;
       }
+      lastSavedBrollRef.current = updated.max_broll_share ?? null;
       setLyrics(updated.inputs.lyrics_text);
       const drafted = hydrateStyleFields(updated);
       setMusicStyle(drafted.musicStyle);
@@ -437,19 +455,22 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
 
   const resolveMaxBrollShareUpdate = (
     target: ProjectDetail,
-    alwaysOnScreenOverride?: boolean
+    alwaysOnScreenOverride?: boolean,
+    savedBrollOverride?: number | null
   ): number | null | undefined => {
-    const effectiveSavedBroll =
-      inFlightBrollTargetRef.current !== undefined
-        ? inFlightBrollTargetRef.current
-        : (target.max_broll_share ?? null);
-    if (mode !== "standard") return undefined;
-    if (videoStyle === "visual") {
-      return effectiveSavedBroll === 0 ? null : undefined;
+    const savedBroll =
+      savedBrollOverride !== undefined
+        ? savedBrollOverride
+        : activeProjectIdRef.current === target.id
+          ? lastSavedBrollRef.current
+          : (target.max_broll_share ?? null);
+    if (modeRef.current !== "standard") return undefined;
+    if (videoStyleRef.current === "visual") {
+      return savedBroll === 0 ? null : undefined;
     }
-    const effectiveAlways = alwaysOnScreenOverride ?? performersAlwaysOnScreen;
+    const effectiveAlways = alwaysOnScreenOverride ?? performersAlwaysOnScreenRef.current;
     if (effectiveAlways) return 0;
-    return effectiveSavedBroll === 0 ? null : undefined;
+    return savedBroll === 0 ? null : undefined;
   };
 
   const persistTextInputs = async (
@@ -459,13 +480,17 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     alwaysOnScreenOverride?: boolean
   ): Promise<ProjectDetail> => {
     const brollUpdate = resolveMaxBrollShareUpdate(target, alwaysOnScreenOverride);
-    return api.updateTextInputs(target.id, {
-      lyrics,
-      music_style: musicStyle.trim(),
-      director_guidance: (vibeOverride ?? vibe).trim(),
-      exclusions: exclusionsOverride ?? exclusions,
+    const updated = await api.updateTextInputs(target.id, {
+      lyrics: lyricsRef.current,
+      music_style: musicStyleRef.current.trim(),
+      director_guidance: (vibeOverride ?? vibeRef.current).trim(),
+      exclusions: exclusionsOverride ?? exclusionsRef.current,
       ...(brollUpdate !== undefined ? { max_broll_share: brollUpdate } : {}),
     });
+    if (activeProjectIdRef.current === target.id) {
+      lastSavedBrollRef.current = updated.max_broll_share ?? null;
+    }
+    return updated;
   };
 
   const handleAutoSaveTextInputs = async (
@@ -474,56 +499,79 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     alwaysOnScreenOverride?: boolean
   ) => {
     if (!project || busyLabel) return;
+    if (exclusionsOverride !== undefined) exclusionsRef.current = exclusionsOverride;
+    if (vibeOverride !== undefined) vibeRef.current = vibeOverride;
+    if (alwaysOnScreenOverride !== undefined) {
+      performersAlwaysOnScreenRef.current = alwaysOnScreenOverride;
+    }
+    const targetId = project.id;
     const saved = hydrateStyleFields(project);
     const savedLyrics = project.inputs.lyrics_text ?? "";
     const savedExclusions = project.inputs.exclusions ?? project.exclusions ?? [];
-    const nextExclusions = exclusionsOverride ?? exclusions;
-    const nextVibe = vibeOverride ?? vibe;
-    const effectiveSavedBroll =
-      inFlightBrollTargetRef.current !== undefined
-        ? inFlightBrollTargetRef.current
-        : (project.max_broll_share ?? null);
-    const brollUpdate = resolveMaxBrollShareUpdate(project, alwaysOnScreenOverride);
+    const nextExclusions = exclusionsRef.current;
+    const nextVibe = vibeRef.current;
+    const nextMusicStyle = musicStyleRef.current.trim();
+    const nextLyrics = lyricsRef.current;
     const exclusionsSame =
       nextExclusions.length === savedExclusions.length &&
       nextExclusions.every((item, idx) => item === savedExclusions[idx]);
-    if (
-      musicStyle.trim() === saved.musicStyle &&
-      nextVibe.trim() === saved.vibe &&
-      lyrics === savedLyrics &&
-      exclusionsSame &&
-      (brollUpdate === undefined || brollUpdate === effectiveSavedBroll)
-    ) {
-      return;
-    }
-    const targetId = project.id;
-    const seq = ++autoSaveSeqRef.current;
-    if (brollUpdate !== undefined) {
-      inFlightBrollTargetRef.current = brollUpdate;
-    }
-    const prevChain = autoSaveChainRef.current;
-    const runSave = async () => {
-      await prevChain;
-      if (activeProjectIdRef.current !== targetId || autoSaveSeqRef.current !== seq) {
+    const activeForProject = activeAutoSavesByProjectRef.current.get(targetId) ?? 0;
+    if (activeForProject === 0) {
+      const brollUpdate = resolveMaxBrollShareUpdate(
+        project,
+        performersAlwaysOnScreenRef.current,
+        lastSavedBrollRef.current
+      );
+      if (
+        nextMusicStyle === saved.musicStyle &&
+        nextVibe.trim() === saved.vibe &&
+        nextLyrics === savedLyrics &&
+        exclusionsSame &&
+        (brollUpdate === undefined || brollUpdate === lastSavedBrollRef.current)
+      ) {
         return;
       }
+    }
+    const seq = ++autoSaveSeqRef.current;
+    activeAutoSavesByProjectRef.current.set(targetId, activeForProject + 1);
+    const prevChain = autoSaveChainRef.current;
+    const runSave = async () => {
+      let decremented = false;
+      const releaseActive = () => {
+        if (decremented) return;
+        decremented = true;
+        const cur = activeAutoSavesByProjectRef.current.get(targetId) ?? 0;
+        if (cur <= 1) activeAutoSavesByProjectRef.current.delete(targetId);
+        else activeAutoSavesByProjectRef.current.set(targetId, cur - 1);
+      };
       try {
+        await prevChain;
+        if (activeProjectIdRef.current !== targetId || autoSaveSeqRef.current !== seq) {
+          return;
+        }
+        const brollUpdate = resolveMaxBrollShareUpdate(
+          project,
+          performersAlwaysOnScreenRef.current,
+          lastSavedBrollRef.current
+        );
         const updated = await api.updateTextInputs(targetId, {
-          lyrics,
-          music_style: musicStyle.trim(),
-          director_guidance: nextVibe.trim(),
-          exclusions: nextExclusions,
+          lyrics: lyricsRef.current,
+          music_style: musicStyleRef.current.trim(),
+          director_guidance: vibeRef.current.trim(),
+          exclusions: exclusionsRef.current,
           ...(brollUpdate !== undefined ? { max_broll_share: brollUpdate } : {}),
         });
-        if (activeProjectIdRef.current === targetId && autoSaveSeqRef.current === seq) {
-          inFlightBrollTargetRef.current = undefined;
-          onUpdated(updated);
+        if (activeProjectIdRef.current === targetId) {
+          lastSavedBrollRef.current = updated.max_broll_share ?? null;
+          if (autoSaveSeqRef.current === seq) {
+            releaseActive();
+            onUpdated(updated);
+          }
         }
       } catch {
         // Non-blocking background save; explicit submit will retry and surface errors.
-        if (activeProjectIdRef.current === targetId && autoSaveSeqRef.current === seq) {
-          inFlightBrollTargetRef.current = undefined;
-        }
+      } finally {
+        releaseActive();
       }
     };
     autoSaveChainRef.current = runSave();
@@ -541,15 +589,14 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     setBusyLabel("Saving your choices...");
     setPendingCta("review");
     autoSaveSeqRef.current += 1;
-    await autoSaveChainRef.current;
     try {
+      await autoSaveChainRef.current;
       const targetId = project.id;
       if (mode !== project.mode) {
         await api.updateMode(targetId, { demo_mode: project.demo_mode, mode });
       }
       const brollUpdate = resolveMaxBrollShareUpdate(project);
       await persistTextInputs(project);
-      inFlightBrollTargetRef.current = undefined;
       setBusyLabel("Listening to your song and planning the shots...");
       const maxShare =
         mode === "standard" && videoStyle === "lipsync"
@@ -586,11 +633,10 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     setBusyLabel("Starting your video...");
     setPendingCta("autopilot");
     autoSaveSeqRef.current += 1;
-    await autoSaveChainRef.current;
     try {
+      await autoSaveChainRef.current;
       const targetId = project.id;
       await persistTextInputs(project);
-      inFlightBrollTargetRef.current = undefined;
       const started = await api.startAutopilot(targetId, {
         draft: true,
         video_style: videoStyle,
