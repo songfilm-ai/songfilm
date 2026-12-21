@@ -1534,7 +1534,11 @@ def apply_shot_fix(
 
         still_changed = False
         video_changed = False
-        with project.edit_manifest() as manifest:
+        use_fast_patch = cleaned_bible_rule is None and callable(
+            getattr(getattr(project, "state", None), "patch_shots", None)
+        )
+
+        def _apply_shot_edits(manifest: Manifest) -> tuple[bool, bool, bool, bool]:
             try:
                 shot = manifest.shot(req.shot_id)
             except KeyError as exc:
@@ -1553,34 +1557,36 @@ def apply_shot_fix(
                     detail=f"Shot '{req.shot_id}' does not have a generated still to repair.",
                 )
 
+            s_changed = False
+            v_changed = False
             if req.still_prompt is not None and req.still_prompt.strip():
                 cleaned_still = req.still_prompt.strip()
                 if cleaned_still != shot.still_prompt or shot.still.prompt_override is not None:
-                    still_changed = True
-                    video_changed = True
+                    s_changed = True
+                    v_changed = True
                 shot.still_prompt = cleaned_still
                 shot.still.prompt_override = None
             if req.motion_prompt is not None and req.motion_prompt.strip():
                 cleaned_motion = req.motion_prompt.strip()
                 if cleaned_motion != shot.motion_prompt or shot.video.prompt_override is not None:
-                    video_changed = True
+                    v_changed = True
                 shot.motion_prompt = cleaned_motion
                 shot.video.prompt_override = None
             if req.framing is not None and req.framing != shot.framing:
                 shot.framing = req.framing
-                still_changed = True
-                video_changed = True
+                s_changed = True
+                v_changed = True
             if req.shot_type is not None and req.shot_type != shot.type:
                 shot.type = req.shot_type
                 if req.shot_type is ShotType.BROLL:
                     shot.wardrobe = None
-                still_changed = True
-                video_changed = True
+                s_changed = True
+                v_changed = True
             if req.setting is not None and req.setting.strip():
                 cleaned_setting = req.setting.strip()
                 if cleaned_setting != shot.setting:
-                    still_changed = True
-                    video_changed = True
+                    s_changed = True
+                    v_changed = True
                 shot.setting = cleaned_setting
             if (
                 cleaned_bible_rule is not None
@@ -1589,13 +1595,45 @@ def apply_shot_fix(
             ):
                 manifest.visual_bible.rules.append(cleaned_bible_rule)
 
-            has_any_stills = any(s.still.attempts for s in manifest.shots)
-            stills_only = service.uses_stills_only(manifest, project.config)
+            any_stills = any(s.still.attempts for s in manifest.shots)
+            stills_only_flag = service.uses_stills_only(manifest, project.config)
+            return s_changed, v_changed, any_stills, stills_only_flag
+
+        if use_fast_patch:
+            from mvdirector.project import compute_shot_field_diff
+
+            manifest = project.load_manifest()
+            try:
+                before_dump = manifest.shot(req.shot_id).model_dump(mode="json")
+            except KeyError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Shot '{req.shot_id}' not found in manifest.",
+                ) from exc
+            still_changed, video_changed, has_any_stills, stills_only = _apply_shot_edits(manifest)
+            diff = compute_shot_field_diff(
+                before_dump, manifest.shot(req.shot_id).model_dump(mode="json")
+            )
+            if diff:
+                project.merge_shot_updates(
+                    {req.shot_id: diff},
+                    push_assets=False,
+                    return_manifest=False,
+                )
+        else:
+            with project.acquire_run_lock(wait_seconds=10.0):
+                manifest = project.load_manifest()
+                still_changed, video_changed, has_any_stills, stills_only = _apply_shot_edits(
+                    manifest
+                )
+                project.save_manifest(manifest)
 
         will_trigger_regen = bool(req.regenerate_now and req.target_asset in ("still", "video"))
         if not will_trigger_regen:
             still_approvals = dict(meta["still_approvals"])
             video_approvals = dict(meta["video_approvals"])
+            still_upd: dict[str, str] = {}
+            video_upd: dict[str, str] = {}
             prompts_approved: bool = meta["prompts_approved"]
             video_prompts_approved: bool = meta["video_prompts_approved"]
             next_stage: str = meta["stage"]
@@ -1603,6 +1641,8 @@ def apply_shot_fix(
             if still_changed:
                 still_approvals[req.shot_id] = "pending"
                 video_approvals[req.shot_id] = "pending"
+                still_upd[req.shot_id] = "pending"
+                video_upd[req.shot_id] = "pending"
                 video_prompts_approved = False
                 if not has_any_stills:
                     prompts_approved = False
@@ -1615,18 +1655,22 @@ def apply_shot_fix(
                         next_stage = "videos_review"
                 else:
                     video_approvals[req.shot_id] = "pending"
+                    video_upd[req.shot_id] = "pending"
                     video_prompts_approved = False
                     if next_stage in ("videos_review", "assembled"):
                         next_stage = "video_prompts_review"
 
-            service._save_project_meta(
+            service._merge_project_approvals_or_save(
                 project_id,
                 stage=next_stage,
-                prompts_approved=prompts_approved,
                 video_prompts_approved=video_prompts_approved,
-                still_approvals=still_approvals,
-                video_approvals=video_approvals,
+                still_updates=still_upd or None,
+                video_updates=video_upd or None,
+                still_approvals_full=still_approvals,
+                video_approvals_full=video_approvals,
             )
+            if prompts_approved != meta["prompts_approved"]:
+                service._save_project_meta(project_id, prompts_approved=prompts_approved)
             return service.build_project_detail(project_id)
 
     note = req.rationale.strip() or "Updated prompt via AI Co-Director."

@@ -12603,27 +12603,58 @@ def review_project_still(
         interactive_attempts = _resolve_interactive_redo_attempts(
             project, regenerate_now=regenerate_now
         )
-        reject_kwargs: dict[str, Any] = {"target": AssetKind.STILL}
         supports_attempts = "attempts" in inspect.signature(mvd_api.reject).parameters
-        if supports_attempts and interactive_attempts is not None:
-            reject_kwargs["attempts"] = interactive_attempts
-        mvd_api.reject(
-            project,
-            shot_id,
-            note.strip() or "Regenerate still per reviewer request.",
-            **reject_kwargs,
+        use_fast_patch = (
+            callable(getattr(getattr(project, "state", None), "patch_shots", None))
+            and mvd_api.reject is _ORIG_MVD_REJECT
         )
-        with project.edit_manifest() as editable:
-            target_shot = editable.shot(shot_id)
-            if not supports_attempts and interactive_attempts is not None:
-                target_shot.still.attempts_allowed = (
-                    len(target_shot.still.attempts) + interactive_attempts
-                )
+        if use_fast_patch:
+            from mvdirector.project import compute_shot_field_diff
+            from mvdirector.review import policy as review_policy
+
+            before_dump = manifest.shot(shot_id).model_dump(mode="json")
+            review_policy.reject(
+                manifest,
+                shot_id,
+                note.strip() or "Regenerate still per reviewer request.",
+                AssetKind.STILL,
+                project.config,
+                attempts=interactive_attempts,
+            )
+            target_shot = manifest.shot(shot_id)
             target_shot.still.prompt_override = None
             if prompt_override is not None and prompt_override.strip():
                 target_shot.still_prompt = prompt_override.strip()
                 if clear_director_note or not note.strip():
                     target_shot.still.director_note = None
+            diff = compute_shot_field_diff(before_dump, target_shot.model_dump(mode="json"))
+            if diff:
+                project.merge_shot_updates(
+                    {shot_id: diff},
+                    push_assets=False,
+                    return_manifest=False,
+                )
+        else:
+            reject_kwargs: dict[str, Any] = {"target": AssetKind.STILL}
+            if supports_attempts and interactive_attempts is not None:
+                reject_kwargs["attempts"] = interactive_attempts
+            mvd_api.reject(
+                project,
+                shot_id,
+                note.strip() or "Regenerate still per reviewer request.",
+                **reject_kwargs,
+            )
+            with project.edit_manifest() as editable:
+                target_shot = editable.shot(shot_id)
+                if not supports_attempts and interactive_attempts is not None:
+                    target_shot.still.attempts_allowed = (
+                        len(target_shot.still.attempts) + interactive_attempts
+                    )
+                target_shot.still.prompt_override = None
+                if prompt_override is not None and prompt_override.strip():
+                    target_shot.still_prompt = prompt_override.strip()
+                    if clear_director_note or not note.strip():
+                        target_shot.still.director_note = None
         still_approvals[shot_id] = "rejected"
         video_approvals[shot_id] = "pending"
         video_prompts_approved = False
@@ -12634,12 +12665,14 @@ def review_project_still(
         )
         # Persist rejection metadata before regenerating so a GPU/ComfyUI failure cannot leave
         # SQLite showing stale "approved" flags while manifest.json is already PENDING.
-        _save_project_meta(
+        _merge_project_approvals_or_save(
             project_id,
             stage=rejected_stage,
             video_prompts_approved=video_prompts_approved,
-            still_approvals=still_approvals,
-            video_approvals=video_approvals,
+            still_updates={shot_id: "rejected"},
+            video_updates={shot_id: "pending"},
+            still_approvals_full=still_approvals,
+            video_approvals_full=video_approvals,
         )
         if rejection_reason:
             _emit_shot_rejection_prompt_events(
@@ -12745,12 +12778,14 @@ def review_project_still(
             if fresh_meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
             else fresh_meta["stage"]
         )
-        _save_project_meta(
+        _merge_project_approvals_or_save(
             project_id,
             stage=next_stage,
             video_prompts_approved=False,
-            still_approvals=final_still,
-            video_approvals=final_video,
+            still_updates={shot_id: "pending"},
+            video_updates={shot_id: "pending"},
+            still_approvals_full=final_still,
+            video_approvals_full=final_video,
             last_events=new_events[-100:],
         )
     return build_project_detail(project_id)
@@ -13053,12 +13088,14 @@ def repair_project_still(
             if next_stage in ("video_prompts_review", "videos_review", "assembled"):
                 next_stage = "stills_review"
 
-        _save_project_meta(
+        _merge_project_approvals_or_save(
             project_id,
             stage=next_stage,
             video_prompts_approved=video_prompts_approved,
-            still_approvals=still_approvals,
-            video_approvals=video_approvals,
+            still_updates={shot_id: "pending"} if repaired else None,
+            video_updates={shot_id: "pending"} if repaired else None,
+            still_approvals_full=still_approvals,
+            video_approvals_full=video_approvals,
             last_events=events[-100:] if events else fresh_meta["last_events"],
         )
     if not repaired and result.budget_message:
@@ -13627,27 +13664,58 @@ def review_project_video(
         interactive_attempts = _resolve_interactive_redo_attempts(
             project, regenerate_now=regenerate_now
         )
-        reject_kwargs: dict[str, Any] = {"target": AssetKind.VIDEO}
         supports_attempts = "attempts" in inspect.signature(mvd_api.reject).parameters
-        if supports_attempts and interactive_attempts is not None:
-            reject_kwargs["attempts"] = interactive_attempts
-        mvd_api.reject(
-            project,
-            shot_id,
-            note.strip() or "Regenerate video clip per reviewer request.",
-            **reject_kwargs,
+        use_fast_patch = (
+            callable(getattr(getattr(project, "state", None), "patch_shots", None))
+            and mvd_api.reject is _ORIG_MVD_REJECT
         )
-        with project.edit_manifest() as editable:
-            target_shot = editable.shot(shot_id)
-            if not supports_attempts and interactive_attempts is not None:
-                target_shot.video.attempts_allowed = (
-                    len(target_shot.video.attempts) + interactive_attempts
-                )
+        if use_fast_patch:
+            from mvdirector.project import compute_shot_field_diff
+            from mvdirector.review import policy as review_policy
+
+            before_dump = manifest.shot(shot_id).model_dump(mode="json")
+            review_policy.reject(
+                manifest,
+                shot_id,
+                note.strip() or "Regenerate video clip per reviewer request.",
+                AssetKind.VIDEO,
+                project.config,
+                attempts=interactive_attempts,
+            )
+            target_shot = manifest.shot(shot_id)
             target_shot.video.prompt_override = None
             if prompt_override is not None and prompt_override.strip():
                 target_shot.motion_prompt = prompt_override.strip()
                 if clear_director_note or not note.strip():
                     target_shot.video.director_note = None
+            diff = compute_shot_field_diff(before_dump, target_shot.model_dump(mode="json"))
+            if diff:
+                project.merge_shot_updates(
+                    {shot_id: diff},
+                    push_assets=False,
+                    return_manifest=False,
+                )
+        else:
+            reject_kwargs: dict[str, Any] = {"target": AssetKind.VIDEO}
+            if supports_attempts and interactive_attempts is not None:
+                reject_kwargs["attempts"] = interactive_attempts
+            mvd_api.reject(
+                project,
+                shot_id,
+                note.strip() or "Regenerate video clip per reviewer request.",
+                **reject_kwargs,
+            )
+            with project.edit_manifest() as editable:
+                target_shot = editable.shot(shot_id)
+                if not supports_attempts and interactive_attempts is not None:
+                    target_shot.video.attempts_allowed = (
+                        len(target_shot.video.attempts) + interactive_attempts
+                    )
+                target_shot.video.prompt_override = None
+                if prompt_override is not None and prompt_override.strip():
+                    target_shot.motion_prompt = prompt_override.strip()
+                    if clear_director_note or not note.strip():
+                        target_shot.video.director_note = None
         video_approvals[shot_id] = "rejected"
         still_reset = not project.config.retry.keep_still_on_video_fail
         still_approvals = dict(meta["still_approvals"])
@@ -13662,12 +13730,14 @@ def review_project_video(
         )
         # Persist rejection state before regenerating so a generation failure cannot leave SQLite
         # out of sync with the rejected manifest on disk.
-        _save_project_meta(
+        _merge_project_approvals_or_save(
             project_id,
             stage=rejected_stage,
             video_prompts_approved=video_prompts_approved,
-            still_approvals=still_approvals,
-            video_approvals=video_approvals,
+            still_updates={shot_id: "pending"} if still_reset else None,
+            video_updates={shot_id: "rejected"},
+            still_approvals_full=still_approvals,
+            video_approvals_full=video_approvals,
         )
         if rejection_reason:
             _emit_shot_rejection_prompt_events(
@@ -13790,12 +13860,14 @@ def review_project_video(
         final_video[shot_id] = "pending"
         final_still = {**fresh_meta["still_approvals"], shot_id: "pending"} if still_reset else None
         next_stage = "videos_review" if fresh_meta["stage"] == "assembled" else fresh_meta["stage"]
-        _save_project_meta(
+        _merge_project_approvals_or_save(
             project_id,
             stage=next_stage,
             video_prompts_approved=False if still_reset else None,
-            still_approvals=final_still,
-            video_approvals=final_video,
+            still_updates={shot_id: "pending"} if still_reset else None,
+            video_updates={shot_id: "pending"},
+            still_approvals_full=final_still,
+            video_approvals_full=final_video,
             last_events=new_events[-100:],
         )
     return build_project_detail(project_id)
@@ -13960,6 +14032,54 @@ def validate_batch_regenerate_inputs(
     return deduped_ids, cleaned_notes, cleaned_overrides, meta, project, manifest
 
 
+def _merge_project_approvals_or_save(
+    project_id: str,
+    *,
+    stage: str | None = None,
+    video_prompts_approved: bool | None = None,
+    still_updates: Mapping[str, str] | None = None,
+    video_updates: Mapping[str, str] | None = None,
+    still_approvals_full: Mapping[str, str] | None = None,
+    video_approvals_full: Mapping[str, str] | None = None,
+    last_events: list[dict[str, Any]] | None = None,
+) -> None:
+    """Use atomic JSONB key merges when supported by the host store; fall back to full update."""
+    store = get_extensions().metadata_store
+    merge_fn = getattr(store, "merge_project_approvals", None)
+    if callable(merge_fn):
+        extra: dict[str, Any] = {}
+        if stage is not None:
+            extra["stage"] = stage
+        if video_prompts_approved is not None:
+            extra["video_prompts_approved"] = video_prompts_approved
+        if last_events is not None:
+            extra["last_events"] = last_events
+        merge_fn(
+            project_id,
+            still_updates=dict(still_updates) if still_updates else None,
+            video_updates=dict(video_updates) if video_updates else None,
+            extra_fields=extra or None,
+            ctx=current_request_context(),
+        )
+        return
+    kwargs: dict[str, Any] = {}
+    if stage is not None:
+        kwargs["stage"] = stage
+    if video_prompts_approved is not None:
+        kwargs["video_prompts_approved"] = video_prompts_approved
+    if still_approvals_full is not None:
+        kwargs["still_approvals"] = dict(still_approvals_full)
+    if video_approvals_full is not None:
+        kwargs["video_approvals"] = dict(video_approvals_full)
+    if last_events is not None:
+        kwargs["last_events"] = last_events
+    if kwargs:
+        _save_project_meta(project_id, **kwargs)
+
+
+_ORIG_MVD_REJECT = mvd_api.reject
+
+
 def regenerate_project_shots_batch(
     project_id: str,
     *,
@@ -13970,6 +14090,7 @@ def regenerate_project_shots_batch(
     prompt_overrides_by_shot: Mapping[str, str] | None = None,
     auto_draft_assemble: bool = True,
     rejection_reasons_by_shot: Mapping[str, str] | None = None,
+    preserve_stage: bool = False,
 ) -> ProjectDetail:
     """Regenerate multiple stills or video clips concurrently in a single parallel GPU batch."""
     ctx = current_request_context()
@@ -13992,7 +14113,13 @@ def regenerate_project_shots_batch(
 
         still_approvals = dict(meta["still_approvals"])
         video_approvals = dict(meta["video_approvals"])
+        still_approval_updates: dict[str, str] = {}
+        video_approval_updates: dict[str, str] = {}
         video_prompts_approved = bool(meta["video_prompts_approved"])
+        use_fast_patch = (
+            callable(getattr(getattr(project, "state", None), "patch_shots", None))
+            and mvd_api.reject is _ORIG_MVD_REJECT
+        )
 
         if target == "still":
             interactive_attempts = _resolve_interactive_redo_attempts(project, regenerate_now=True)
@@ -14001,60 +14128,121 @@ def regenerate_project_shots_batch(
             before_still_attempts = {
                 sid: len(manifest.shot(sid).still.attempts) for sid in deduped_ids
             }
-            newly_rejected: list[str] = []
-            shots_to_edit: list[str] = []
-            for sid in deduped_ids:
-                note_text = cleaned_notes.get(sid, "")
-                override_text = cleaned_overrides.get(sid, "")
-                if manifest.shot(sid).still.status is not AssetStatus.PENDING:
-                    reject_kwargs: dict[str, Any] = {"target": AssetKind.STILL}
-                    if supports_attempts:
-                        reject_kwargs["attempts"] = interactive_attempts
-                    mvd_api.reject(
-                        project,
-                        sid,
-                        note_text or "Regenerate still per batch reviewer request.",
-                        **reject_kwargs,
+            if use_fast_patch:
+                from mvdirector.project import compute_shot_field_diff
+                from mvdirector.review import policy as review_policy
+
+                before_dumps = {
+                    sid: manifest.shot(sid).model_dump(mode="json") for sid in deduped_ids
+                }
+                for sid in deduped_ids:
+                    note_text = cleaned_notes.get(sid, "")
+                    override_text = cleaned_overrides.get(sid, "")
+                    target_shot = manifest.shot(sid)
+                    newly_rej = False
+                    if target_shot.still.status is not AssetStatus.PENDING:
+                        review_policy.reject(
+                            manifest,
+                            sid,
+                            note_text or "Regenerate still per batch reviewer request.",
+                            AssetKind.STILL,
+                            project.config,
+                            attempts=interactive_attempts,
+                        )
+                        newly_rej = True
+                    if newly_rej:
+                        target_shot.still.prompt_override = None
+                    if override_text:
+                        target_shot.still.prompt_override = None
+                        target_shot.still_prompt = override_text
+                        if newly_rej and not note_text:
+                            target_shot.still.director_note = None
+                    if note_text and not newly_rej:
+                        target_shot.still.director_note = note_text
+                        target_shot.review.note = note_text
+                    still_approvals[sid] = "rejected"
+                    video_approvals[sid] = "pending"
+                    still_approval_updates[sid] = "rejected"
+                    video_approval_updates[sid] = "pending"
+                patch_updates = {
+                    sid: diff
+                    for sid in deduped_ids
+                    if (
+                        diff := compute_shot_field_diff(
+                            before_dumps[sid], manifest.shot(sid).model_dump(mode="json")
+                        )
                     )
-                    newly_rejected.append(sid)
-                    shots_to_edit.append(sid)
-                elif note_text or override_text:
-                    shots_to_edit.append(sid)
-                still_approvals[sid] = "rejected"
-                video_approvals[sid] = "pending"
-            if shots_to_edit:
-                newly_rejected_set = set(newly_rejected)
-                with project.edit_manifest() as editable:
-                    for sid in shots_to_edit:
-                        target_shot = editable.shot(sid)
-                        note_text = cleaned_notes.get(sid, "")
-                        override_text = cleaned_overrides.get(sid, "")
-                        if sid in newly_rejected_set:
-                            if not supports_attempts:
-                                target_shot.still.attempts_allowed = (
-                                    len(target_shot.still.attempts) + interactive_attempts
-                                )
-                            target_shot.still.prompt_override = None
-                        if override_text:
-                            target_shot.still.prompt_override = None
-                            target_shot.still_prompt = override_text
-                            if sid in newly_rejected_set and not note_text:
-                                target_shot.still.director_note = None
-                        if note_text and sid not in newly_rejected_set:
-                            target_shot.still.director_note = note_text
-                            target_shot.review.note = note_text
-            video_prompts_approved = False
+                }
+                if patch_updates:
+                    project.merge_shot_updates(
+                        patch_updates,
+                        push_assets=False,
+                        return_manifest=False,
+                    )
+            else:
+                newly_rejected: list[str] = []
+                shots_to_edit: list[str] = []
+                for sid in deduped_ids:
+                    note_text = cleaned_notes.get(sid, "")
+                    override_text = cleaned_overrides.get(sid, "")
+                    if manifest.shot(sid).still.status is not AssetStatus.PENDING:
+                        reject_kwargs: dict[str, Any] = {"target": AssetKind.STILL}
+                        if supports_attempts:
+                            reject_kwargs["attempts"] = interactive_attempts
+                        mvd_api.reject(
+                            project,
+                            sid,
+                            note_text or "Regenerate still per batch reviewer request.",
+                            **reject_kwargs,
+                        )
+                        newly_rejected.append(sid)
+                        shots_to_edit.append(sid)
+                    elif note_text or override_text:
+                        shots_to_edit.append(sid)
+                    still_approvals[sid] = "rejected"
+                    video_approvals[sid] = "pending"
+                    still_approval_updates[sid] = "rejected"
+                    video_approval_updates[sid] = "pending"
+                if shots_to_edit:
+                    newly_rejected_set = set(newly_rejected)
+                    with project.edit_manifest() as editable:
+                        for sid in shots_to_edit:
+                            target_shot = editable.shot(sid)
+                            note_text = cleaned_notes.get(sid, "")
+                            override_text = cleaned_overrides.get(sid, "")
+                            if sid in newly_rejected_set:
+                                if not supports_attempts:
+                                    target_shot.still.attempts_allowed = (
+                                        len(target_shot.still.attempts) + interactive_attempts
+                                    )
+                                target_shot.still.prompt_override = None
+                            if override_text:
+                                target_shot.still.prompt_override = None
+                                target_shot.still_prompt = override_text
+                                if sid in newly_rejected_set and not note_text:
+                                    target_shot.still.director_note = None
+                            if note_text and sid not in newly_rejected_set:
+                                target_shot.still.director_note = note_text
+                                target_shot.review.note = note_text
+            if not preserve_stage:
+                video_prompts_approved = False
             rejected_stage = (
-                "stills_review"
-                if meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
-                else meta["stage"]
+                meta["stage"]
+                if preserve_stage
+                else (
+                    "stills_review"
+                    if meta["stage"] in ("video_prompts_review", "videos_review", "assembled")
+                    else meta["stage"]
+                )
             )
-            _save_project_meta(
+            _merge_project_approvals_or_save(
                 project_id,
-                stage=rejected_stage,
-                video_prompts_approved=video_prompts_approved,
-                still_approvals=still_approvals,
-                video_approvals=video_approvals,
+                stage=None if preserve_stage else rejected_stage,
+                video_prompts_approved=None if preserve_stage else video_prompts_approved,
+                still_updates=still_approval_updates,
+                video_updates=video_approval_updates,
+                still_approvals_full=still_approvals,
+                video_approvals_full=video_approvals,
             )
             _emit_shot_rejection_prompt_events(
                 project_id, manifest, target="still", reasons_by_shot=batch_reasons
@@ -14068,62 +14256,127 @@ def regenerate_project_shots_batch(
                 sid: len(manifest.shot(sid).video.attempts) for sid in deduped_ids
             }
             any_still_pending = False
-            newly_rejected_video: list[str] = []
-            video_shots_to_edit: list[str] = []
-            for sid in deduped_ids:
-                shot_obj = manifest.shot(sid)
-                note_text = cleaned_notes.get(sid, "")
-                override_text = cleaned_overrides.get(sid, "")
-                if shot_obj.video.status is not AssetStatus.PENDING:
-                    reject_kwargs = {"target": AssetKind.VIDEO}
-                    if supports_attempts:
-                        reject_kwargs["attempts"] = interactive_attempts
-                    mvd_api.reject(
-                        project,
-                        sid,
-                        note_text or "Regenerate video clip per batch reviewer request.",
-                        **reject_kwargs,
+            if use_fast_patch:
+                from mvdirector.project import compute_shot_field_diff
+                from mvdirector.review import policy as review_policy
+
+                before_dumps = {
+                    sid: manifest.shot(sid).model_dump(mode="json") for sid in deduped_ids
+                }
+                for sid in deduped_ids:
+                    shot_obj = manifest.shot(sid)
+                    note_text = cleaned_notes.get(sid, "")
+                    override_text = cleaned_overrides.get(sid, "")
+                    newly_rej = False
+                    if shot_obj.video.status is not AssetStatus.PENDING:
+                        review_policy.reject(
+                            manifest,
+                            sid,
+                            note_text or "Regenerate video clip per batch reviewer request.",
+                            AssetKind.VIDEO,
+                            project.config,
+                            attempts=interactive_attempts,
+                        )
+                        newly_rej = True
+                        if still_reset:
+                            still_approvals[sid] = "pending"
+                            still_approval_updates[sid] = "pending"
+                            video_prompts_approved = False
+                            any_still_pending = True
+                    elif shot_obj.still.status is AssetStatus.PENDING:
+                        any_still_pending = True
+                    if newly_rej:
+                        shot_obj.video.prompt_override = None
+                    if override_text:
+                        shot_obj.video.prompt_override = None
+                        shot_obj.motion_prompt = override_text
+                        if newly_rej and not note_text:
+                            shot_obj.video.director_note = None
+                    if note_text and not newly_rej:
+                        shot_obj.video.director_note = note_text
+                        shot_obj.review.note = note_text
+                    video_approvals[sid] = "rejected"
+                    video_approval_updates[sid] = "rejected"
+                patch_updates = {
+                    sid: diff
+                    for sid in deduped_ids
+                    if (
+                        diff := compute_shot_field_diff(
+                            before_dumps[sid], manifest.shot(sid).model_dump(mode="json")
+                        )
                     )
-                    newly_rejected_video.append(sid)
-                    video_shots_to_edit.append(sid)
-                    if still_reset:
-                        still_approvals[sid] = "pending"
-                        video_prompts_approved = False
-                        any_still_pending = True
-                else:
-                    if shot_obj.still.status is AssetStatus.PENDING:
-                        any_still_pending = True
-                    if note_text or override_text:
+                }
+                if patch_updates:
+                    project.merge_shot_updates(
+                        patch_updates,
+                        push_assets=False,
+                        return_manifest=False,
+                    )
+            else:
+                newly_rejected_video: list[str] = []
+                video_shots_to_edit: list[str] = []
+                for sid in deduped_ids:
+                    shot_obj = manifest.shot(sid)
+                    note_text = cleaned_notes.get(sid, "")
+                    override_text = cleaned_overrides.get(sid, "")
+                    if shot_obj.video.status is not AssetStatus.PENDING:
+                        reject_kwargs = {"target": AssetKind.VIDEO}
+                        if supports_attempts:
+                            reject_kwargs["attempts"] = interactive_attempts
+                        mvd_api.reject(
+                            project,
+                            sid,
+                            note_text or "Regenerate video clip per batch reviewer request.",
+                            **reject_kwargs,
+                        )
+                        newly_rejected_video.append(sid)
                         video_shots_to_edit.append(sid)
-                video_approvals[sid] = "rejected"
-            if video_shots_to_edit:
-                newly_rejected_video_set = set(newly_rejected_video)
-                with project.edit_manifest() as editable:
-                    for sid in video_shots_to_edit:
-                        target_shot = editable.shot(sid)
-                        note_text = cleaned_notes.get(sid, "")
-                        override_text = cleaned_overrides.get(sid, "")
-                        if sid in newly_rejected_video_set:
-                            if not supports_attempts:
-                                target_shot.video.attempts_allowed = (
-                                    len(target_shot.video.attempts) + interactive_attempts
-                                )
-                            target_shot.video.prompt_override = None
-                        if override_text:
-                            target_shot.video.prompt_override = None
-                            target_shot.motion_prompt = override_text
-                            if sid in newly_rejected_video_set and not note_text:
-                                target_shot.video.director_note = None
-                        if note_text and sid not in newly_rejected_video_set:
-                            target_shot.video.director_note = note_text
-                            target_shot.review.note = note_text
-            rejected_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
-            _save_project_meta(
+                        if still_reset:
+                            still_approvals[sid] = "pending"
+                            still_approval_updates[sid] = "pending"
+                            video_prompts_approved = False
+                            any_still_pending = True
+                    else:
+                        if shot_obj.still.status is AssetStatus.PENDING:
+                            any_still_pending = True
+                        if note_text or override_text:
+                            video_shots_to_edit.append(sid)
+                    video_approvals[sid] = "rejected"
+                    video_approval_updates[sid] = "rejected"
+                if video_shots_to_edit:
+                    newly_rejected_video_set = set(newly_rejected_video)
+                    with project.edit_manifest() as editable:
+                        for sid in video_shots_to_edit:
+                            target_shot = editable.shot(sid)
+                            note_text = cleaned_notes.get(sid, "")
+                            override_text = cleaned_overrides.get(sid, "")
+                            if sid in newly_rejected_video_set:
+                                if not supports_attempts:
+                                    target_shot.video.attempts_allowed = (
+                                        len(target_shot.video.attempts) + interactive_attempts
+                                    )
+                                target_shot.video.prompt_override = None
+                            if override_text:
+                                target_shot.video.prompt_override = None
+                                target_shot.motion_prompt = override_text
+                                if sid in newly_rejected_video_set and not note_text:
+                                    target_shot.video.director_note = None
+                            if note_text and sid not in newly_rejected_video_set:
+                                target_shot.video.director_note = note_text
+                                target_shot.review.note = note_text
+            rejected_stage = (
+                meta["stage"]
+                if preserve_stage
+                else ("videos_review" if meta["stage"] == "assembled" else meta["stage"])
+            )
+            _merge_project_approvals_or_save(
                 project_id,
-                stage=rejected_stage,
-                video_prompts_approved=video_prompts_approved,
-                still_approvals=still_approvals,
-                video_approvals=video_approvals,
+                stage=None if preserve_stage else rejected_stage,
+                video_prompts_approved=None if preserve_stage else video_prompts_approved,
+                still_updates=still_approval_updates or None,
+                video_updates=video_approval_updates,
+                still_approvals_full=still_approvals,
+                video_approvals_full=video_approvals,
             )
             _emit_shot_rejection_prompt_events(
                 project_id, manifest, target="video", reasons_by_shot=batch_reasons
@@ -14199,20 +14452,28 @@ def regenerate_project_shots_batch(
                         fresh_meta = get_project_row(project_id)
                         merged_still_approvals = dict(fresh_meta["still_approvals"])
                         merged_video_approvals = dict(fresh_meta["video_approvals"])
+                        cancel_still_upd: dict[str, str] = {}
+                        cancel_video_upd: dict[str, str] = {}
                         for sid in deduped_ids:
                             if sid in video_approvals:
                                 merged_video_approvals[sid] = video_approvals[sid]
+                                cancel_video_upd[sid] = video_approvals[sid]
                             if (
                                 len(partial_manifest.shot(sid).still.attempts)
                                 > before_still_attempts[sid]
                             ):
                                 merged_still_approvals[sid] = "pending"
-                        _save_project_meta(
+                                cancel_still_upd[sid] = "pending"
+                        _merge_project_approvals_or_save(
                             project_id,
-                            stage=rejected_stage,
-                            video_prompts_approved=video_prompts_approved,
-                            still_approvals=merged_still_approvals,
-                            video_approvals=merged_video_approvals,
+                            stage=None if preserve_stage else rejected_stage,
+                            video_prompts_approved=(
+                                None if preserve_stage else video_prompts_approved
+                            ),
+                            still_updates=cancel_still_upd or None,
+                            video_updates=cancel_video_upd or None,
+                            still_approvals_full=merged_still_approvals,
+                            video_approvals_full=merged_video_approvals,
                             last_events=new_events[-100:],
                         )
                     raise
@@ -14220,16 +14481,22 @@ def regenerate_project_shots_batch(
             fresh_meta = get_project_row(project_id)
             merged_still_approvals = dict(fresh_meta["still_approvals"])
             merged_video_approvals = dict(fresh_meta["video_approvals"])
+            done_still_upd: dict[str, str] = {}
+            done_video_upd: dict[str, str] = {}
             for sid in deduped_ids:
                 merged_still_approvals[sid] = "pending"
+                done_still_upd[sid] = "pending"
                 if sid in video_approvals:
                     merged_video_approvals[sid] = video_approvals[sid]
-            _save_project_meta(
+                    done_video_upd[sid] = video_approvals[sid]
+            _merge_project_approvals_or_save(
                 project_id,
-                stage=rejected_stage,
-                video_prompts_approved=video_prompts_approved,
-                still_approvals=merged_still_approvals,
-                video_approvals=merged_video_approvals,
+                stage=None if preserve_stage else rejected_stage,
+                video_prompts_approved=None if preserve_stage else video_prompts_approved,
+                still_updates=done_still_upd,
+                video_updates=done_video_upd or None,
+                still_approvals_full=merged_still_approvals,
+                video_approvals_full=merged_video_approvals,
                 last_events=new_events[-100:],
             )
         return build_project_detail(project_id)
@@ -14314,20 +14581,26 @@ def regenerate_project_shots_batch(
                     fresh_meta = get_project_row(project_id)
                     merged_still_approvals = dict(fresh_meta["still_approvals"])
                     merged_video_approvals = dict(fresh_meta["video_approvals"])
+                    cancel_v_still_upd: dict[str, str] = {}
+                    cancel_v_video_upd: dict[str, str] = {}
                     for sid in deduped_ids:
                         if sid in still_approvals:
                             merged_still_approvals[sid] = still_approvals[sid]
+                            cancel_v_still_upd[sid] = still_approvals[sid]
                         if (
                             len(partial_manifest.shot(sid).video.attempts)
                             > before_video_attempts[sid]
                         ):
                             merged_video_approvals[sid] = "pending"
-                    _save_project_meta(
+                            cancel_v_video_upd[sid] = "pending"
+                    _merge_project_approvals_or_save(
                         project_id,
-                        stage=rejected_stage,
-                        video_prompts_approved=video_prompts_approved,
-                        still_approvals=merged_still_approvals,
-                        video_approvals=merged_video_approvals,
+                        stage=None if preserve_stage else rejected_stage,
+                        video_prompts_approved=None if preserve_stage else video_prompts_approved,
+                        still_updates=cancel_v_still_upd or None,
+                        video_updates=cancel_v_video_upd or None,
+                        still_approvals_full=merged_still_approvals,
+                        video_approvals_full=merged_video_approvals,
                         last_events=video_events[-100:],
                     )
                 raise
@@ -14335,16 +14608,22 @@ def regenerate_project_shots_batch(
         fresh_meta = get_project_row(project_id)
         merged_still_approvals = dict(fresh_meta["still_approvals"])
         merged_video_approvals = dict(fresh_meta["video_approvals"])
+        done_v_still_upd: dict[str, str] = {}
+        done_v_video_upd: dict[str, str] = {}
         for sid in deduped_ids:
             if sid in still_approvals:
                 merged_still_approvals[sid] = still_approvals[sid]
+                done_v_still_upd[sid] = still_approvals[sid]
             merged_video_approvals[sid] = "pending"
-        _save_project_meta(
+            done_v_video_upd[sid] = "pending"
+        _merge_project_approvals_or_save(
             project_id,
-            stage=rejected_stage,
-            video_prompts_approved=video_prompts_approved,
-            still_approvals=merged_still_approvals,
-            video_approvals=merged_video_approvals,
+            stage=None if preserve_stage else rejected_stage,
+            video_prompts_approved=None if preserve_stage else video_prompts_approved,
+            still_updates=done_v_still_upd or None,
+            video_updates=done_v_video_upd,
+            still_approvals_full=merged_still_approvals,
+            video_approvals_full=merged_video_approvals,
             last_events=video_events[-100:],
         )
     draft_detail = (
