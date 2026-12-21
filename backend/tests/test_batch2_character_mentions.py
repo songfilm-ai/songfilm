@@ -8,17 +8,23 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
+from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.models import (
     AssetState,
     AssetStatus,
     Attempt,
     AudioSlice,
     Character,
+    FaceVisibilityMode,
     Framing,
     Manifest,
+    ProjectMode,
     PropDesign,
+    QCReport,
     ReferenceSet,
     RetryStrategy,
     SetDesign,
@@ -26,6 +32,7 @@ from mvdirector.models import (
     ShotType,
     VisualBible,
     WardrobeState,
+    update_shot_spec,
 )
 
 from songfilm_api import assistant as oss_assistant
@@ -585,3 +592,216 @@ def test_peer_review_batch2_video_style_mixed_cast_unicode_and_repair_rollback(
     assert s01_after_note.characters == ["vocalist_a", "vocalist_b"]
     assert "@Devon" not in (s01_after_note.still.director_note or "")
     assert "Bring Devon into frame" in (s01_after_note.still.director_note or "")
+
+
+def test_r2_songfilm_batch2_hardening(
+    client: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 regressions: SF-B2 echoed characters, SF-H3 MIX/short-cid/Big-Al/legacy-char,
+    SF-H4 0-attempt repair rollback & 2000-char cap & solo details, SF-H6 preview parity,
+    SF-H7 review note not re-adding removed cast & assistant explicit_type."""
+    from mvdirector import api as mvd_api
+    from mvdirector.review.policy import MAX_REVIEW_NOTE_CHARS
+
+    project_id, _ = _seed_band_project(client)
+
+    # SF-B2: Echoed unchanged characters=["vocalist_a"] must NOT stop @Devon from replacing it
+    upd_echo = oss_service.update_prompts(
+        project_id,
+        UpdatePromptsRequest(
+            shots=[
+                ShotPromptUpdate(
+                    id="s01",
+                    characters=["vocalist_a"],
+                    still_prompt="Close-up of @Devon tuning a bass under warm tungsten light.",
+                )
+            ]
+        ),
+    )
+    s01_echo = next(s for s in upd_echo.manifest.shots if s.id == "s01")
+    assert s01_echo.characters == ["vocalist_b"]
+    assert s01_echo.character == "vocalist_b"
+
+    # SF-H7a: review_project_still with prompt_override + note mentioning removed cast must NOT
+    # re-add the removed cast member while still stripping @ from note
+    rev_replace = oss_service.review_project_still(
+        project_id,
+        "s01",
+        decision="reject",
+        prompt_override="Portrait of @Nadia beside the stage microphone.",
+        note="Replace @Devon with @Nadia",
+        regenerate_now=False,
+    )
+    s01_rep = next(s for s in rev_replace.manifest.shots if s.id == "s01")
+    assert s01_rep.characters == ["vocalist_a"]
+    assert "@" not in (s01_rep.review.note or "")
+    assert "Replace Devon with Nadia" in (s01_rep.review.note or "")
+
+    # SF-H3: ProjectMode.MIX no-op, cid="a" non-match, "@Big Al" masking, legacy shot.character
+    proj = oss_service.open_project(project_id)
+    m_h3 = proj.load_manifest()
+    m_h3.characters["a"] = Character(name="Elena", appearance="Curly dark hair")
+    m_h3.characters["al"] = Character(name="Al", appearance="Short faded buzzcut")
+    m_h3.characters["big_al"] = Character(name="Big Al", appearance="Tall bass player with beard")
+
+    sh_mix = m_h3.shot("s02").model_copy(deep=True)
+    cleaned_mix, changed_mix = oss_service._resolve_character_mentions_for_shot(
+        m_h3, sh_mix, "Add @Devon here", mode=ProjectMode.MIX
+    )
+    assert (
+        cleaned_mix == "Add @Devon here" and changed_mix is False and sh_mix.type is ShotType.BROLL
+    )
+
+    sh_short_cid = m_h3.shot("s01").model_copy(deep=True)
+    sh_short_cid.characters = ["a"]
+    sh_short_cid.character = "a"
+    _, _ = oss_service._resolve_character_mentions_for_shot(
+        m_h3, sh_short_cid, "@Devon holds a brass horn."
+    )
+    assert sh_short_cid.characters == ["vocalist_b"]
+
+    sh_big_al = m_h3.shot("s01").model_copy(deep=True)
+    sh_big_al.characters = ["al"]
+    sh_big_al.character = "al"
+    cleaned_ba, _ = oss_service._resolve_character_mentions_for_shot(
+        m_h3, sh_big_al, "@Big Al steps onto the dimly lit stage."
+    )
+    assert cleaned_ba == "Big Al steps onto the dimly lit stage."
+    assert sh_big_al.characters == ["big_al"]
+
+    sh_legacy = m_h3.shot("s01").model_copy(deep=True)
+    sh_legacy.characters = []
+    sh_legacy.character = "vocalist_a"
+    sh_legacy.type = ShotType.LIPSYNC
+    _, _ = oss_service._resolve_character_mentions_for_shot(
+        m_h3, sh_legacy, "Nadia harmonizes with @Devon under warm lights."
+    )
+    assert sh_legacy.characters == ["vocalist_a", "vocalist_b"]
+
+    # SF-H4a: repair_project_still 0-attempt normal return rolls back mention_diff cleanly
+    # and caps injected Character details to <= MAX_REVIEW_NOTE_CHARS
+    captured_inst: list[str] = []
+
+    def _zero_attempt_repair(
+        scoped_proj: Any,
+        shot_id: str,
+        *,
+        instruction: str = "",
+        **_kwargs: Any,
+    ) -> Any:
+        captured_inst.append(instruction)
+        return SimpleNamespace(manifest=scoped_proj.load_manifest(), budget_message=None)
+
+    with proj.edit_manifest() as ed_m:
+        sh2 = ed_m.shot("s02")
+        sh2.type = ShotType.BROLL
+        sh2.characters = []
+        sh2.character = None
+        sh2.still.attempts = [
+            Attempt(
+                number=1,
+                path="assets/stills/s02_001.png",
+                prompt="Empty studio",
+                seed=1,
+                strategy=RetryStrategy.INITIAL,
+                qc=QCReport(passed=True, score=0.9),
+            )
+        ]
+        sh2.still.selected_attempt = 1
+        sh2.still.status = AssetStatus.PASSED
+        _write_png(proj.path("assets/stills/s02_001.png"))
+
+    long_inst = ("Adjust warm spotlight carefully. " * 59) + "Add @Devon near window."
+    assert 1950 < len(long_inst) < MAX_REVIEW_NOTE_CHARS
+    with monkeypatch.context() as mp:
+        mp.setattr(mvd_api, "repair_still", _zero_attempt_repair)
+        oss_service.repair_project_still(project_id, "s02", instruction=long_inst)
+    assert captured_inst and len(captured_inst[0]) <= MAX_REVIEW_NOTE_CHARS
+    assert "(Character details:" in captured_inst[0]
+    reverted_s02 = oss_service.open_project(project_id).load_manifest().shot("s02")
+    assert reverted_s02.type is ShotType.BROLL
+    assert reverted_s02.characters == []
+
+    # SF-H7b: assistant.apply_shot_fix respects explicit shot_type=BROLL on @mention
+    fix_res = oss_assistant.apply_shot_fix(
+        project_id,
+        ApplySuggestedFixRequest(
+            shot_id="s02",
+            still_prompt="Empty hallway where @Devon hung a coat.",
+            shot_type=ShotType.BROLL,
+            regenerate_now=False,
+        ),
+    )
+    s02_fixed = next(s for s in fix_res.manifest.shots if s.id == "s02")
+    assert s02_fixed.type is ShotType.BROLL
+    assert "@Devon" not in (s02_fixed.spec.still_scene if s02_fixed.spec else "")
+
+    # SF-H6: _preview_bound_reference_pairs parity on WIDE multi-char & R2V hands_detail
+    wf_dir = tmp_path / "wf_h6"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    h6_graph: dict[str, Any] = {
+        "1": {"class_type": "PromptNode", "inputs": {"prompt": ""}},
+        "2": {"class_type": "Sampler", "inputs": {"seed": 0}},
+        "10": {"class_type": "LoadImage", "inputs": {"image": "a.png"}},
+        "11": {"class_type": "LoadImage", "inputs": {"image": "b.png"}},
+        "12": {"class_type": "LoadImage", "inputs": {"image": "bf.png"}},
+        "17": {"class_type": "LoadImage", "inputs": {"image": "s.png"}},
+        "30": {
+            "class_type": "MultiImg",
+            "inputs": {
+                "images.image_1": ["10", 0],
+                "images.image_2": ["11", 0],
+                "images.image_3": ["12", 0],
+                "images.image_4": ["17", 0],
+            },
+        },
+        "99": {"class_type": "SaveImage", "inputs": {}},
+    }
+    (wf_dir / "h6.api.json").write_text(json.dumps(h6_graph), "utf-8")
+    (wf_dir / "h6.bindings.json").write_text(
+        json.dumps(
+            {
+                "workflow": "h6.api.json",
+                "inputs": {
+                    "positive_prompt": [{"node": "1", "field": "prompt"}],
+                    "seed": [{"node": "2", "field": "seed"}],
+                    "reference_image": [{"node": "10", "field": "image"}],
+                    "reference_image_2": [{"node": "11", "field": "image"}],
+                    "reference_image_2_face": [{"node": "12", "field": "image"}],
+                    "set_image": [{"node": "17", "field": "image"}],
+                },
+                "required": ["positive_prompt", "seed"],
+                "output": {"node": "99", "extensions": [".png"]},
+            }
+        ),
+        "utf-8",
+    )
+    h6_tpl = WorkflowTemplate.load("h6", wf_dir / "h6.bindings.json")
+    m_h6 = oss_service.open_project(project_id).load_manifest()
+    # WIDE multi-char drops reference_image_2_face
+    sh_wide = m_h6.shot("s01").model_copy(deep=True)
+    sh_wide.characters = ["vocalist_a", "vocalist_b"]
+    update_shot_spec(sh_wide, framing=Framing.WIDE, still_scene="Wide shot of Nadia and Devon.")
+    wide_pairs = oss_service._preview_bound_reference_pairs(
+        proj, m_h6, sh_wide, h6_tpl, plate_attached=True
+    )
+    assert not any(p == "reference_image_2_face" for p, _ in wide_pairs)
+    # R2V hands_detail (require_primary_reference=False) omits portrait refs
+    sh_hands = m_h6.shot("s01").model_copy(deep=True)
+    sh_hands.type = ShotType.PERFORMANCE
+    sh_hands.characters = ["vocalist_a"]
+    update_shot_spec(
+        sh_hands,
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+        still_scene="Extreme close-up of hands adjusting strings on a vintage guitar.",
+    )
+    hands_r2v_pairs = oss_service._preview_bound_reference_pairs(
+        proj,
+        m_h6,
+        sh_hands,
+        h6_tpl,
+        plate_attached=False,
+        require_primary_reference=False,
+    )
+    assert not any(p == "reference_image" for p, _ in hands_r2v_pairs)
