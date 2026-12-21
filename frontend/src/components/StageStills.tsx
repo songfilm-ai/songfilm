@@ -29,7 +29,9 @@ import {
 } from "../lib/continuityAssets";
 import { extractStoryElements, type ShotBindingState } from "../lib/storyMentions";
 import {
+  formatRetryOverrideChips,
   getActiveAttempt,
+  getEffectiveStillScene,
   getPrimaryCharacter,
   type DetectBandMembersResponse,
   type Manifest,
@@ -387,7 +389,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
     setError(null);
     setBusyShotId(shot.id);
     try {
-      const effectivePrompt = (shot.still.prompt_override || shot.still_prompt).trim();
+      const effectivePrompt = getEffectiveStillScene(shot, project.composed_prompts).trim();
       const rawOverride = promptOverrides[shot.id]?.trim();
       const promptOverride =
         rawOverride && rawOverride !== effectivePrompt ? rawOverride : undefined;
@@ -429,7 +431,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
     setError(null);
     setBusyShotId(shot.id);
     try {
-      const effectivePrompt = (shot.still.prompt_override || shot.still_prompt).trim();
+      const effectivePrompt = getEffectiveStillScene(shot, project.composed_prompts).trim();
       const rawOverride = promptOverrides[shot.id]?.trim();
       const promptOverride =
         rawOverride && rawOverride !== effectivePrompt ? rawOverride : undefined;
@@ -949,7 +951,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           {visibleShots.map((shot) => {
             const attempt = getActiveAttempt(shot.still);
-            const effectivePrompt = shot.still.prompt_override || shot.still_prompt;
+            const effectivePrompt = getEffectiveStillScene(shot, project.composed_prompts);
             const approval = project.still_approvals[shot.id] || "pending";
             const isBusy = busyShotId === shot.id;
             const editMode = shotEditMode[shot.id] ?? null;
@@ -1064,6 +1066,32 @@ export const StageStills: React.FC<StageStillsProps> = ({
                     )}
 
                     <p className="text-xs text-slate-300 line-clamp-2">{effectivePrompt}</p>
+
+                    {(() => {
+                      const retryChips = formatRetryOverrideChips(shot.still?.retry_override);
+                      const hasRetryProse = Boolean(shot.still?.prompt_override?.trim());
+                      if (retryChips.length === 0 && !hasRetryProse) return null;
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-300/90">
+                            Retry Override:
+                          </span>
+                          {retryChips.map((chip) => (
+                            <span
+                              key={chip}
+                              className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-200 border border-amber-500/30"
+                            >
+                              {chip}
+                            </span>
+                          ))}
+                          {hasRetryProse && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/15 text-indigo-200 border border-indigo-500/30">
+                              Retry prose active
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     <QCBadges qc={attempt?.qc} />
 

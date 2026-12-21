@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -490,3 +491,46 @@ def test_scoped_generate_stills_does_not_reset_concurrent_attempt_on_untargeted_
     assert body["still_approvals"][shot_a] == "pending"
     # Untargeted shot_b's approval MUST survive even though shot_b gained a new attempt mid-run!
     assert body["still_approvals"][shot_b] == "approved"
+
+
+def test_fast_reject_shot_in_manifest_wraps_validation_errors_as_mvd_error(tmp_path: Path) -> None:
+    """Fast-patch reject must raise MVDError (HTTP 400), never raw KeyError/ValueError (500)."""
+    from mvdirector import api as mvd_api
+    from mvdirector.errors import MVDError
+    from mvdirector.models import AssetKind, AudioSlice, Manifest, Shot, ShotType
+
+    proj_root = tmp_path / "fast_reject_err"
+    mvd_api.init_project(proj_root)
+    proj = mvd_api.open_project(proj_root)
+    manifest = Manifest(
+        title="Fast Reject Validation",
+        duration=4.0,
+        fps=24,
+        shots=[
+            Shot(
+                id="s001",
+                index=0,
+                start=0.0,
+                end=4.0,
+                audio_slice=AudioSlice(
+                    path="assets/audio_slices/s001.wav",
+                    start=0.0,
+                    end=4.0,
+                    head_handle=0.0,
+                ),
+                num_frames=97,
+                type=ShotType.BROLL,
+                section="Verse",
+                intensity=0.5,
+            )
+        ],
+    )
+
+    with pytest.raises(MVDError):
+        service._fast_reject_shot_in_manifest(
+            proj, manifest, "s001", "invalid\x00note", AssetKind.STILL, attempts=2
+        )
+    with pytest.raises(MVDError):
+        service._fast_reject_shot_in_manifest(
+            proj, manifest, "s999", "missing shot", AssetKind.STILL, attempts=2
+        )

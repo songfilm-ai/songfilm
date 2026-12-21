@@ -68,16 +68,16 @@ export const BAND_LINEUP_PRESETS: readonly BandLineupPreset[] = [
     label: "Duo (2)",
     members: [
       { role: "Lead Singer", look: "" },
-      { role: "Co-Vocalist / Guitarist", look: "" },
+      { role: "Co-Vocalist / Performer", look: "" },
     ],
   },
   {
     id: "trio",
     label: "Trio (3)",
     members: [
-      { role: "Lead Singer", look: "" },
-      { role: "Guitarist", look: "" },
-      { role: "Drummer", look: "" },
+      { role: "Vocalist 1", look: "" },
+      { role: "Vocalist 2", look: "" },
+      { role: "Vocalist 3", look: "" },
     ],
   },
   {

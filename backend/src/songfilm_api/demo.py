@@ -36,9 +36,11 @@ from mvdirector.audio.lyrics import (
 from mvdirector.audio.stems import StemResult
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.models import (
+    CameraMove,
     Character,
-    Framing,
+    FaceVisibilityMode,
     Manifest,
+    MouthStateMode,
     ProjectMode,
     SectionBeat,
     SetDesign,
@@ -47,6 +49,7 @@ from mvdirector.models import (
     VideoStyle,
     VisualBible,
     WardrobeState,
+    update_shot_spec,
 )
 from mvdirector.planning import prompts as mvd_prompts
 from mvdirector.project import Project
@@ -579,12 +582,6 @@ def enrich_demo_manifest(
         )
     mvd_prompts.sync_bible_exclusions(manifest.visual_bible)
 
-    framing_labels = {
-        Framing.CLOSE_UP: "Intimate close-up",
-        Framing.MEDIUM_CLOSE: "Medium close-up portrait",
-        Framing.MEDIUM: "Cinematic medium shot",
-        Framing.WIDE: "Atmospheric wide shot",
-    }
     wardrobe_ids = [w.id for w in manifest.character.wardrobe] or ["base"]
     midpoint = max(1, (len(manifest.shots) + 1) // 2)
     char_keys = list(manifest.characters.keys())
@@ -619,37 +616,56 @@ def enrich_demo_manifest(
                     shot.singers = list(matched)
         else:
             shot.wardrobe = None
-        f_label = framing_labels.get(shot.framing, "Medium shot")
         lyric_cue = f' singing "{shot.lyrics}"' if shot.lyrics else ""
         if shot.type is ShotType.LIPSYNC and video_style is VideoStyle.LIPSYNC:
-            shot.still_prompt = (
-                f"{f_label} of the lead vocalist in {chosen_set.name}{lyric_cue}, "
-                f"emotive eye contact with the lens, {guidance_clean}."
-            )
-            shot.motion_prompt = (
-                f"The vocalist sings the line expressively to camera{lyric_cue} while the "
-                f"camera performs a smooth slow push-in through atmospheric light."
+            update_shot_spec(
+                shot,
+                framing=shot.framing,
+                camera_move=CameraMove.SLOW_PUSH_IN,
+                face_visibility=FaceVisibilityMode.FRONTAL,
+                mouth_state=MouthStateMode.SINGING,
+                still_scene=(
+                    f"The lead vocalist in {chosen_set.name}{lyric_cue}, "
+                    f"emotive eye contact with the lens, {guidance_clean}."
+                ),
+                motion_action=(
+                    f"The vocalist sings the line expressively to camera{lyric_cue} "
+                    "through atmospheric light."
+                ),
             )
         elif shot.type is ShotType.PERFORMANCE and video_style is not VideoStyle.VISUAL:
             subject = (
                 "the protagonist" if video_style is VideoStyle.NARRATIVE else "the lead vocalist"
             )
-            shot.still_prompt = (
-                f"{f_label} of {subject} moving through {chosen_set.name}, "
-                f"dramatic silhouette and rim light, {guidance_clean}."
-            )
-            shot.motion_prompt = (
-                f"{subject.capitalize()} moves naturally with the rhythm, "
-                "lips closed (not singing), as the camera tracks laterally across the set."
+            update_shot_spec(
+                shot,
+                framing=shot.framing,
+                camera_move=CameraMove.TRACK_LATERAL,
+                face_visibility=FaceVisibilityMode.SILHOUETTE,
+                mouth_state=MouthStateMode.CLOSED,
+                still_scene=(
+                    f"{subject.capitalize()} moving through {chosen_set.name}, "
+                    f"dramatic silhouette and rim light, {guidance_clean}."
+                ),
+                motion_action=(
+                    f"{subject.capitalize()} moves naturally with the rhythm across the set."
+                ),
             )
         else:
-            shot.still_prompt = (
-                f"{f_label} establishing view of {chosen_set.name}, empty atmospheric space, "
-                f"{guidance_clean}."
-            )
-            shot.motion_prompt = (
-                f"Slow cinematic camera glide across {chosen_set.name}, rain droplets and "
-                "light reflections shimmering in shallow focus."
+            update_shot_spec(
+                shot,
+                framing=shot.framing,
+                camera_move=CameraMove.PAN_RIGHT,
+                face_visibility=FaceVisibilityMode.NONE,
+                mouth_state=MouthStateMode.NONE,
+                still_scene=(
+                    f"Establishing view of {chosen_set.name}, empty atmospheric space, "
+                    f"{guidance_clean}."
+                ),
+                motion_action=(
+                    f"Rain droplets and light reflections shimmer in shallow focus across "
+                    f"{chosen_set.name}."
+                ),
             )
 
 

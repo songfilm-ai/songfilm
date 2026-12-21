@@ -100,6 +100,7 @@ from songfilm_api.schemas import (
     UpdateProjectModeRequest,
     UpdateProjectRoutingRequest,
     UpdatePromptsRequest,
+    UpdateSectionMarkersRequest,
     UpdateStyleReferenceRequest,
     UpdateTextInputsRequest,
     VisualBibleUpdate,
@@ -344,6 +345,9 @@ def upload_inputs(
     do_not_show: list[str] | None = Form(default=None),
     mode: ProjectMode | None = Form(default=None),
     video_style: VideoStyle | None = Form(default=None),
+    vocals_mode: Literal["auto", "solo", "multi"] | None = Form(default=None),
+    max_lipsync_share: float | None = Form(default=None, ge=0.0, le=1.0, allow_inf_nan=False),
+    clear_max_lipsync_share: bool = Form(default=False),
 ) -> ProjectDetail:
     parsed_exclusions = _parse_form_exclusions(exclusions, do_not_show)
     return service.upload_project_inputs(
@@ -362,6 +366,9 @@ def upload_inputs(
         style_reference_files=style_references,
         mode=mode,
         video_style=video_style,
+        vocals_mode=vocals_mode,
+        max_lipsync_share=None if clear_max_lipsync_share else max_lipsync_share,
+        update_max_lipsync_share=clear_max_lipsync_share or (max_lipsync_share is not None),
     )
 
 
@@ -478,6 +485,9 @@ def update_text_inputs(project_id: str, req: UpdateTextInputsRequest) -> Project
         auto_tune=req.auto_tune,
         mix_config=req.mix_config,
         video_style=req.video_style,
+        vocals_mode=req.vocals,
+        max_lipsync_share=req.max_lipsync_share,
+        update_max_lipsync_share="max_lipsync_share" in req.model_fields_set,
     )
 
 
@@ -495,7 +505,15 @@ def patch_inputs(project_id: str, req: PatchInputsRequest) -> ProjectDetail:
         auto_tune=req.auto_tune,
         mix_config=req.mix_config,
         video_style=req.video_style,
+        vocals_mode=req.vocals,
+        max_lipsync_share=req.max_lipsync_share,
+        update_max_lipsync_share="max_lipsync_share" in req.model_fields_set,
     )
+
+
+@router.patch("/{project_id}/section-markers", response_model=ProjectDetail)
+def update_section_markers(project_id: str, req: UpdateSectionMarkersRequest) -> ProjectDetail:
+    return service.update_project_section_markers(project_id, req.section_markers)
 
 
 @router.post("/{project_id}/inputs/sample", response_model=ProjectDetail)

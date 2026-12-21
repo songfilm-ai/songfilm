@@ -6,6 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-21
+
+Minor release: fixes from the non-QC beta QA report (#81). Users can now set section boundaries and a singers mode that persists with the project inputs, and Stage 4 review state is preserved through still edits. It requires **`mvdirector>=2.4.0,<3.0`** and runs on mvdirector `v2.4.0`. The REST API gains one endpoint and optional fields only.
+
+### Added
+
+- **Section boundaries:** `PATCH /api/projects/{id}/section-markers` stores up to 64 `{label, start, end}` markers in `music.section_markers` and immediately re-times matching lyric lines in `analysis.json`. `ProjectDetail` gains `section_markers` and `unmatched_section_markers` (markers with no matching `[Section]` header, outside the track, or out of lyric order).
+- **Singers mode & singing share:** `vocals` (`auto` / `solo` / `multi`) and `max_lipsync_share` (0–1) on the inputs PATCH and the multipart `/inputs` upload (`vocals_mode`, `max_lipsync_share`, `clear_max_lipsync_share`).
+- Co-Director answers are limited to controls that actually exist in Studio.
+
+### Changed
+
+- `vocals` and `max_lipsync_share` persist across `POST`/`PUT`/`PATCH /inputs` (explicit `null` / `clear_max_lipsync_share` restores unlimited), and boolean values are rejected. `prepare_project_from_audio` no longer writes runtime credentials or demo overrides into `project.yaml`.
+- Exclusion lists drop compound entries (`cash and jewelry`) whose parts are already listed, in the backend and the Studio UI, using a linear-time splitter (no polynomial regex).
+- Studio copy: "Profile & Match Pacing", "Prepare Stems & Lyrics"; band-roster presets use neutral vocalist roles.
+
+### Fixed
+
+- Saving an empty section-marker list when none were set no longer deletes `analysis.json` and forces a full re-analysis.
+- Still edits no longer drop the project out of `videos_review` / `video_prompts_review` once clips exist.
+
+## [2.2.0] - 2026-12-21
+
+Minor release: Studio adopts mvdirector `2.3.0`'s Prompt Compiler (Cuts 1–3). Shot edits write the typed `ShotSpec`, previews come from the same compiled attempt the renderer uses, and structured retry overrides are visible in Studio. It requires **`mvdirector>=2.3.0,<3.0`** and runs on mvdirector `v2.3.0`. The REST API gains optional response fields only; existing projects migrate on load.
+
+### Added
+
+- **Effective prompt fields:** `composed_prompts[shot_id]` now carries `effective_still_scene` and `effective_motion_action` (prompt override, relight prompt, or spec text, in resolver precedence) alongside the compiled still and motion previews, which reflect any active `retry_override`.
+- **Retry override chips:** Studio shot history, redo, still, and video views show active `RetryOverride` levers (dropped plate, plate angle, framing, face visibility, unbound props, camera move).
+- **Prompt-writer CI gate:** `scripts/check_prompt_writers.py` fails CI on direct writes to `still_prompt` / `motion_prompt` / `framing` outside `update_shot_spec`.
+
+### Changed
+
+- The Prompts stage edits a shot's **Scene Description** (`ShotSpec.still_scene`) and motion text, with the compiled prompts shown read-only.
+- Assistant, Studio redo/edit handlers, and the demo project patch `ShotSpec` through `update_shot_spec` instead of mutating raw prompt strings; Vision QC specifications use the active overlay hook and the asset kind being judged.
+
+### Fixed
+
+- Saving the Prompts stage (or an Assistant shot fix) without changing a shot's text no longer clears its prompt/retry overrides, promotes them into the spec, or resets its still/video approvals.
+- Motion edits on relit driving-video shots update `driving_video_prompt`, so the edit actually renders.
+- Still replacement and upgrade resets clear stale retry overrides; edits that change framing, face visibility, camera move, or plate prune only the conflicting override axes.
+
 ## [2.1.1] - 2026-12-19
 
 Patch release: Co-Director chat ordering, still repairs that show the newly generated image, and live progress that resets between takes of the same shot. It still requires **`mvdirector>=2.1.0,<3.0`** and runs on mvdirector `v2.2.1`. There are no REST API, SQLite schema, or project-layout changes.
