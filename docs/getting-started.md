@@ -348,8 +348,10 @@ flowchart TD
 1. **Your Song (`DropStartView`)**:
    - Drop your master mix (`.wav`, `.mp3`, `.flac`, `.m4a`)—or click **Try a sample song** to try Demo Mode immediately.
    - Choose a look: **Singer performance** (`lipsync`), **Story** (`narrative`), or **Mood visuals** (characterless `visual`). Under **More options**, switch to **Video for a long mix** (continuous DJ sets / album mixes with chapters, loop units, and Now-Playing HUD).
-   - Optionally drop a **Suno / DAW multi-stem pack** (`.zip` or multiple stems), run **Audio Polish** (non-destructive two-pass FFmpeg EBU R128 mastering with loudness-matched A/B compare), run **Prepare Stems & Lyrics (`mvd prepare`)**, or **Profile & Auto-Tune (`mvd tune`)**.
-   - Add lyrics, style notes (or dictate via microphone), style reference moodboard images, and global exclusions (`Do Not Show`); all of these live under **More options**.
+   - Optionally drop a **Suno / DAW multi-stem pack** (`.zip` or multiple stems), run **Audio Polish** (non-destructive two-pass FFmpeg EBU R128 mastering with loudness-matched A/B compare), run **Prepare Stems & Lyrics (`mvd prepare`)**, or **Profile & Match Pacing (`mvd tune`)**.
+   - Add lyrics, style notes (or dictate via microphone), style reference moodboard images, and global exclusions (`Do Not Show`); all of these live under **More options**. A compound exclusion such as `cash and jewelry` is dropped when its parts are already listed.
+   - Pick a **Singers** mode (`auto`, `solo`, `multi`) and an optional **Singing on Camera** share (`max_lipsync_share`, 0–1, or unlimited). Both are saved with the project inputs (`PATCH /api/projects/{id}/inputs` or the multipart `/inputs` upload) and survive re-uploads.
+   - **Section boundaries:** if automatic lyric timing puts a `[Section]` in the wrong place, set its start/end seconds (`PATCH /api/projects/{id}/section-markers`, up to 64 markers; requires mvdirector `>=2.4.0`). Matching lines are re-timed immediately (`timing_source: manual`), and any marker that matches no `[Section]` header or contradicts lyric order comes back in `unmatched_section_markers`. Removing a saved marker invalidates the analysis so automatic timing is rebuilt on the next plan; saving an empty list when none were set changes nothing.
    - Click **Go step by step** (analyze & plan) or **Make my video** (Autopilot).
 2. **Shot Plan (`BlueprintView`)**:
    - Inspect acoustic `MusicalFeatures`, `SongInterpretation`, structural cues, and broadcast audio QA.
