@@ -419,7 +419,8 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
           bindingDraft.props.some((p, idx) => p !== (shot.props ?? [])[idx]) ||
           bindingDraft.setting !== shot.setting)
     );
-    const typeChanged = Boolean(typeDraft && typeDraft !== shot.type);
+    const typeChanged =
+      shot.type === "broll" && Boolean(typeDraft && typeDraft !== shot.type);
     if (!bindingsChanged && !typeChanged) return;
     const saved = await api.updatePrompts(project.id, {
       shots: [
@@ -547,7 +548,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
 
   useEffect(() => {
     setTypeDraft(null);
-  }, [selectedShot?.id]);
+  }, [selectedShot?.id, selectedShot?.type]);
 
   const handleToggleShotType = async (shot: Shot) => {
     if (!isLipsyncStyle || generationRunning || bulkSwitchingType) return;
@@ -565,6 +566,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       const updated = await api.updatePrompts(project.id, {
         shots: [{ id: shot.id, type: nextType }],
       });
+      setTypeDraft(null);
       onUpdated(updated, false);
     } catch (err) {
       setError(err instanceof Error ? err.message : `Could not update shot type for ${shot.id}`);
@@ -581,6 +583,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       const updated = await api.updatePrompts(project.id, {
         shots: targetIds.map((id) => ({ id, type: "lipsync" as ShotType })),
       });
+      setTypeDraft(null);
       onUpdated(updated, false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not switch shots to Singing");
@@ -606,7 +609,11 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
       const activeChars = updates.characters ?? bindingDraft?.characters;
       const activeProps = updates.props ?? bindingDraft?.props;
       const activeSetting = updates.setting ?? bindingDraft?.setting;
-      const activeType = updates.type ?? (typeDraft && typeDraft !== selectedShot.type ? typeDraft : undefined);
+      const activeType =
+        updates.type ??
+        (selectedShot.type === "broll" && typeDraft && typeDraft !== selectedShot.type
+          ? typeDraft
+          : undefined);
       const updated = await api.updatePrompts(project.id, {
         shots: [
           {

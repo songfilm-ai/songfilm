@@ -9578,6 +9578,9 @@ def update_prompts(
                     target.wardrobe = None
                     target.lock_mouth = False
                     target.singers = []
+                    target.characters = []
+                    target.character = None
+                    target.character_wardrobes = {}
                 elif item.type is ShotType.PERFORMANCE:
                     if item.lock_mouth is None:
                         target.lock_mouth = bool((target.lyrics or "").strip())

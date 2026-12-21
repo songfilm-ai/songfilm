@@ -371,7 +371,7 @@ export const StageStills: React.FC<StageStillsProps> = ({
   const persistShotBindingsIfDirty = async (shot: Shot): Promise<ProjectDetail | null> => {
     const ov = bindingOverrides[shot.id];
     const nextType = typeOverrides[shot.id];
-    const typeChanged = Boolean(nextType && nextType !== shot.type);
+    const typeChanged = shot.type === "broll" && Boolean(nextType && nextType !== shot.type);
     const bindingsChanged = Boolean(
       ov &&
         (ov.setting !== shot.setting ||
@@ -416,6 +416,12 @@ export const StageStills: React.FC<StageStillsProps> = ({
       const updated = await api.updatePrompts(project.id, {
         shots: [{ id: shot.id, type: nextType }],
       });
+      setTypeOverrides((prev) => {
+        if (!(shot.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[shot.id];
+        return next;
+      });
       onUpdated(updated, false);
     } catch (err) {
       setError(err instanceof Error ? err.message : `Failed to update shot type for ${shot.id}`);
@@ -435,11 +441,23 @@ export const StageStills: React.FC<StageStillsProps> = ({
     setError(null);
     setBulkUpdatingType(true);
     try {
+      const switchedIds = new Set(bulkPerformanceToSingingTargets.map((s) => s.id));
       const updated = await api.updatePrompts(project.id, {
         shots: bulkPerformanceToSingingTargets.map((s) => ({
           id: s.id,
           type: "lipsync" as ShotType,
         })),
+      });
+      setTypeOverrides((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const sid of switchedIds) {
+          if (sid in next) {
+            delete next[sid];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
       });
       onUpdated(updated, false);
     } catch (err) {

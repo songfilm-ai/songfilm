@@ -184,8 +184,13 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     );
   }, [project?.id]);
 
+  const lastSyncedBrollProjectIdRef = useRef<string | null>(project?.id ?? null);
   useEffect(() => {
-    if (project && justCreatedProjectIdRef.current === project.id) return;
+    const nextProjectId = project?.id ?? null;
+    if (nextProjectId !== lastSyncedBrollProjectIdRef.current) {
+      lastSyncedBrollProjectIdRef.current = nextProjectId;
+      return;
+    }
     setPerformersAlwaysOnScreen(project?.max_broll_share === 0);
   }, [project?.id, project?.max_broll_share]);
 

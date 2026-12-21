@@ -1680,6 +1680,9 @@ def apply_shot_fix(
                     shot.wardrobe = None
                     shot.lock_mouth = False
                     shot.singers = []
+                    shot.characters = []
+                    shot.character = None
+                    shot.character_wardrobes = {}
                 elif req.shot_type is ShotType.PERFORMANCE:
                     shot.lock_mouth = bool((shot.lyrics or "").strip())
                     shot.singers = []
