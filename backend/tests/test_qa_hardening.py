@@ -1626,7 +1626,7 @@ def test_select_still_attempt_supersedes_video_resets_restarts_and_blocks_active
     assert detail.still_approvals["s001"] == "pending"
     assert detail.video_approvals["s001"] == "pending"
     if service._mvd_target_accepts(orig_reset, "reviewer_reset"):
-        assert reloaded.video.reviewer_reset is True
+        assert getattr(reloaded.video, "reviewer_reset", None) is True
 
     # 4. No-op boundary: re-selecting already-selected passing still #2 does NOT reset video again.
     seen_kwargs.clear()
@@ -1677,7 +1677,10 @@ def test_select_still_attempt_supersedes_video_resets_restarts_and_blocks_active
         if "still_restarts" in shot_upd:
             s.still_restarts = shot_upd["still_restarts"]
         if isinstance(shot_upd.get("video"), dict):
-            s.video.reset(proj2.config.attempt_budget(s.start), supersede=True, reviewer_reset=True)
+            reset_kwargs: dict[str, Any] = {"supersede": True}
+            if service._mvd_target_accepts(s.video.reset, "reviewer_reset"):
+                reset_kwargs["reviewer_reset"] = True
+            s.video.reset(proj2.config.attempt_budget(s.start), **reset_kwargs)
         proj2.state.save_manifest(fresh)
         return True, fresh
 
