@@ -1,0 +1,432 @@
+"""Regression tests for PR 3: auto-binding cast & singers when toggling a shot to lipsync."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from mvdirector.models import (
+    AssetState,
+    AssetStatus,
+    Attempt,
+    AudioSlice,
+    Character,
+    Framing,
+    Manifest,
+    RetryStrategy,
+    SetDesign,
+    Shot,
+    ShotType,
+    VisualBible,
+)
+
+from songfilm_api import assistant, service
+from songfilm_api.config import Settings
+from songfilm_api.main import create_app
+
+
+def _make_manifest(
+    *,
+    still_prompt: str,
+    motion_prompt: str = "Camera holds steady on the stage.",
+    shot_type: ShotType = ShotType.BROLL,
+    characters: list[str] | None = None,
+    character: str | None = None,
+    roster: dict[str, Character] | None = None,
+    still_approved: bool = False,
+) -> tuple[Manifest, Shot]:
+    still_state = AssetState(attempts_allowed=3)
+    if still_approved:
+        still_state.status = AssetStatus.PASSED
+        still_state.accepted_by_reviewer = True
+        still_state.selected_attempt = 1
+        still_state.attempts = [
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt=still_prompt,
+                path="assets/stills/s01_01.png",
+            )
+        ]
+    shot = Shot(
+        id="s01",
+        index=0,
+        start=0.0,
+        end=4.0,
+        audio_slice=AudioSlice(path="audio/s01.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=96,
+        type=shot_type,
+        framing=Framing.MEDIUM_CLOSE,
+        section="Verse 1",
+        setting="Velvet Stage",
+        characters=list(characters or []),
+        character=character,
+        singers=[],
+        still_prompt=still_prompt,
+        motion_prompt=motion_prompt,
+        still=still_state,
+        video=AssetState(attempts_allowed=3),
+    )
+    manifest = Manifest(
+        title="Signal Fire",
+        duration=120.0,
+        fps=24,
+        characters=(
+            roster
+            if roster is not None
+            else {
+                "lead_a": Character(name="Aria", appearance="Silver blazer"),
+                "lead_b": Character(name="Bram", appearance="Charcoal coat"),
+                "lead_c": Character(name="Aria Vance", appearance="Crimson vest"),
+            }
+        ),
+        visual_bible=VisualBible(
+            concept="Acoustic trio set",
+            style="35mm grain",
+            palette="amber and slate",
+            lighting="warm key",
+            settings=[SetDesign(name="Velvet Stage", description="Curtained club stage")],
+        ),
+        shots=[shot],
+    )
+    return manifest, shot
+
+
+def test_autobind_infers_mentioned_characters_in_order_and_respects_longest_name() -> None:
+    manifest, shot = _make_manifest(
+        still_prompt="Bram leans into the brass mic while Aria Vance stands beside him.",
+        shot_type=ShotType.LIPSYNC,
+    )
+    changed = service._autobind_characters_on_singer_type_toggle(manifest, shot)
+    assert changed is True
+    assert shot.characters == ["lead_b", "lead_c"]
+    assert shot.character == "lead_b"
+    assert shot.singers == ["lead_b", "lead_c"]
+
+    # Both "Aria Vance" and standalone "Aria" in the same prompt bind both distinct members.
+    manifest_both, shot_both = _make_manifest(
+        still_prompt="Aria Vance sings while Aria plays piano behind her.",
+        shot_type=ShotType.LIPSYNC,
+    )
+    assert service._autobind_characters_on_singer_type_toggle(manifest_both, shot_both) is True
+    assert shot_both.characters == ["lead_c", "lead_a"]
+    assert shot_both.character == "lead_c"
+    assert shot_both.singers == ["lead_c", "lead_a"]
+
+
+def test_autobind_falls_back_to_primary_when_no_character_named_and_skips_broll() -> None:
+    manifest, shot = _make_manifest(
+        still_prompt="Performer sings an operatic aria under a single amber spotlight.",
+        shot_type=ShotType.LIPSYNC,
+        roster={
+            "lead_a": Character(name="Rowan", appearance="Blue jacket"),
+            "lead_b": Character(name="Amber", appearance="Green coat"),
+            "lead_c": Character(name="Aria", appearance="Silver blazer"),
+        },
+    )
+    # Lowercase common nouns ("aria", "amber") must not false-bind Amber/Aria;
+    # falls back to primary.
+    assert service._autobind_characters_on_singer_type_toggle(manifest, shot) is True
+    assert shot.characters == ["lead_a"]
+    assert shot.character == "lead_a"
+    assert shot.singers == ["lead_a"]
+
+    # Performance toggle binds character(s) without populating singers.
+    manifest_def, perf_shot = _make_manifest(
+        still_prompt="Bram adjusts his guitar strap near the amp.",
+        shot_type=ShotType.PERFORMANCE,
+    )
+    assert service._autobind_characters_on_singer_type_toggle(manifest_def, perf_shot) is True
+    assert perf_shot.characters == ["lead_b"]
+    assert perf_shot.character == "lead_b"
+    assert perf_shot.singers == []
+
+    # B-roll never auto-binds characters.
+    _, broll_shot = _make_manifest(
+        still_prompt="Empty velvet stage with Bram's guitar case.",
+        shot_type=ShotType.BROLL,
+    )
+    assert service._autobind_characters_on_singer_type_toggle(manifest_def, broll_shot) is False
+    assert broll_shot.characters == []
+    assert broll_shot.singers == []
+
+
+def test_autobind_unicode_cjk_epithets_overrides_and_legacy_character() -> None:
+    # 1. CJK / Kana / Hangul unspaced text + NFC/NFD accents + parenthetical display names.
+    intl_roster = {
+        "c_lead": Character(name="Rowan", appearance="Coat"),
+        "c_jp": Character(name="美咲", appearance="Jacket"),
+        "c_fr": Character(name="Élodie", appearance="Scarf"),
+        "c_short": Character(name="Elo", appearance="Hat"),
+        "c_epi": Character(name="Sia (Lead)", appearance="Suit"),
+    }
+    m_jp, s_jp = _make_manifest(
+        still_prompt="美咲がステージで歌う", shot_type=ShotType.LIPSYNC, roster=intl_roster
+    )
+    assert service._autobind_characters_on_singer_type_toggle(m_jp, s_jp) is True
+    assert s_jp.characters == ["c_jp"]
+
+    # NFD accented text matches NFC "Élodie" and never falsely binds prefix "Elo".
+    m_fr, s_fr = _make_manifest(
+        still_prompt="E\u0301lodie sings beneath warm tungsten lights.",
+        shot_type=ShotType.LIPSYNC,
+        roster=intl_roster,
+    )
+    assert service._autobind_characters_on_singer_type_toggle(m_fr, s_fr) is True
+    assert s_fr.characters == ["c_fr"]
+
+    # Base name before parenthetical epithet ("Sia (Lead)" -> "Sia").
+    m_epi, s_epi = _make_manifest(
+        still_prompt="Sia steps up to the brass stand.",
+        shot_type=ShotType.LIPSYNC,
+        roster=intl_roster,
+    )
+    assert service._autobind_characters_on_singer_type_toggle(m_epi, s_epi) is True
+    assert s_epi.characters == ["c_epi"]
+
+    # 2. prompt_override shadows stale still_prompt so old cast is not leaked.
+    m_ov, s_ov = _make_manifest(
+        still_prompt="Aria stands by the window.",
+        shot_type=ShotType.LIPSYNC,
+    )
+    s_ov.still.prompt_override = "Bram leans into the microphone."
+    assert service._autobind_characters_on_singer_type_toggle(m_ov, s_ov) is True
+    assert s_ov.characters == ["lead_b"]
+    assert s_ov.singers == ["lead_b"]
+
+    # 3. Legacy shot.character preserved when characters==[]; resynced when characters non-empty.
+    m_leg, s_leg = _make_manifest(
+        still_prompt="Performer sings under warm spotlights.",
+        shot_type=ShotType.LIPSYNC,
+        characters=[],
+        character="lead_b",
+    )
+    assert service._autobind_characters_on_singer_type_toggle(m_leg, s_leg) is True
+    assert s_leg.characters == ["lead_b"]
+    assert s_leg.character == "lead_b"
+    assert s_leg.singers == ["lead_b"]
+
+    m_sync, s_sync = _make_manifest(
+        still_prompt="Performer sings.",
+        shot_type=ShotType.LIPSYNC,
+        characters=["lead_b"],
+        character=None,
+    )
+    assert service._autobind_characters_on_singer_type_toggle(m_sync, s_sync) is True
+    assert s_sync.character == "lead_b"
+    assert s_sync.singers == ["lead_b"]
+
+
+def test_put_prompts_toggle_ordering_echoed_empty_cast_and_multi_singer(tmp_path: Path) -> None:
+    """Composed HTTP PUT /api/projects/{id}/prompts covers ordering, echoed [], and multi-cast."""
+    app = create_app(settings=Settings(data_dir=tmp_path / "data"))
+    with TestClient(app) as tc:
+        created = tc.post("/api/projects", json={"title": "Signal Fire", "demo_mode": True})
+        assert created.status_code == 201, created.text
+        pid = created.json()["id"]
+        proj_root = tmp_path / "data" / "projects" / pid
+        from mvdirector.project import Project
+
+        # Case 1: BROLL -> LIPSYNC + new still_prompt in the SAME PUT request.
+        manifest, _ = _make_manifest(
+            still_prompt="Empty dark velvet stage.",
+            shot_type=ShotType.BROLL,
+        )
+        Project.open(proj_root).save_manifest(manifest)
+        res = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={
+                "shots": [
+                    {
+                        "id": "s01",
+                        "type": "lipsync",
+                        "still_prompt": "Bram sings softly by the upright piano.",
+                    }
+                ]
+            },
+        )
+        assert res.status_code == 200, res.text
+        s1 = Project.open(proj_root).load_manifest().shots[0]
+        assert s1.type is ShotType.LIPSYNC
+        assert s1.characters == ["lead_b"]
+        assert s1.character == "lead_b"
+        assert s1.singers == ["lead_b"]
+
+        # Case 2: BROLL -> LIPSYNC with UI-echoed characters: [] + setting update still auto-binds.
+        manifest2, _ = _make_manifest(
+            still_prompt="Bram steps into the spotlight beside the microphone.",
+            shot_type=ShotType.BROLL,
+        )
+        Project.open(proj_root).save_manifest(manifest2)
+        res2 = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={
+                "shots": [
+                    {
+                        "id": "s01",
+                        "type": "lipsync",
+                        "characters": [],
+                        "setting": "Velvet Stage",
+                    }
+                ]
+            },
+        )
+        assert res2.status_code == 200, res2.text
+        s2 = Project.open(proj_root).load_manifest().shots[0]
+        assert s2.characters == ["lead_b"]
+        assert s2.character == "lead_b"
+        assert s2.singers == ["lead_b"]
+
+        # Case 3: PERFORMANCE (lead_b) -> LIPSYNC with multi-character update keeps ALL new singers.
+        manifest3, _ = _make_manifest(
+            still_prompt="Bram strums quietly.",
+            shot_type=ShotType.PERFORMANCE,
+            characters=["lead_b"],
+            character="lead_b",
+        )
+        Project.open(proj_root).save_manifest(manifest3)
+        res3 = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={
+                "shots": [
+                    {
+                        "id": "s01",
+                        "type": "lipsync",
+                        "characters": ["lead_a", "lead_c"],
+                    }
+                ]
+            },
+        )
+        assert res3.status_code == 200, res3.text
+        s3 = Project.open(proj_root).load_manifest().shots[0]
+        assert s3.characters == ["lead_a", "lead_c"]
+        assert s3.character == "lead_a"
+        assert s3.singers == ["lead_a", "lead_c"]
+
+        # Case 4: PERFORMANCE (characters=[], approved still) -> LIPSYNC binds Bram and clears
+        # stale still approval in project metadata since cast changed.
+        manifest4, _ = _make_manifest(
+            still_prompt="Bram leans into the spotlight.",
+            shot_type=ShotType.PERFORMANCE,
+            characters=[],
+            character=None,
+            still_approved=True,
+        )
+        Project.open(proj_root).save_manifest(manifest4)
+        service._save_project_meta(pid, still_approvals={"s01": "approved"})
+        res4 = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "type": "lipsync"}]},
+        )
+        assert res4.status_code == 200, res4.text
+        s4 = Project.open(proj_root).load_manifest().shots[0]
+        assert s4.characters == ["lead_b"]
+        assert s4.singers == ["lead_b"]
+        assert service.get_project_row(pid)["still_approvals"]["s01"] == "pending"
+
+
+def test_assistant_apply_shot_fix_autobinds_and_respects_still_repair_text(tmp_path: Path) -> None:
+    """Composed assistant.apply_shot_fix binds cast from updated prompt and invalidates still."""
+    from mvdirector.project import Project
+
+    from songfilm_api.schemas import ApplySuggestedFixRequest
+
+    app = create_app(settings=Settings(data_dir=tmp_path / "data"))
+    with TestClient(app) as tc:
+        created = tc.post("/api/projects", json={"title": "Signal Fire", "demo_mode": True})
+        assert created.status_code == 201, created.text
+        pid = created.json()["id"]
+        proj_root = tmp_path / "data" / "projects" / pid
+
+        # Scenario A: BROLL -> LIPSYNC + new still_prompt (regenerate_now=False).
+        manifest, _ = _make_manifest(
+            still_prompt="Empty dark velvet stage.",
+            shot_type=ShotType.BROLL,
+        )
+        Project.open(proj_root).save_manifest(manifest)
+        assistant.apply_shot_fix(
+            pid,
+            ApplySuggestedFixRequest(
+                shot_id="s01",
+                shot_type=ShotType.LIPSYNC,
+                still_prompt="Bram sings passionately into the mic.",
+                regenerate_now=False,
+            ),
+        )
+        s_a = Project.open(proj_root).load_manifest().shots[0]
+        assert s_a.type is ShotType.LIPSYNC
+        assert s_a.characters == ["lead_b"]
+        assert s_a.character == "lead_b"
+        assert s_a.singers == ["lead_b"]
+
+        # Scenario B: PERFORMANCE (characters=[], approved still) -> LIPSYNC invalidates approval.
+        manifest_b, _ = _make_manifest(
+            still_prompt="Bram steps into the light.",
+            shot_type=ShotType.PERFORMANCE,
+            characters=[],
+            character=None,
+            still_approved=True,
+        )
+        Project.open(proj_root).save_manifest(manifest_b)
+        service._save_project_meta(pid, still_approvals={"s01": "approved"})
+        assistant.apply_shot_fix(
+            pid,
+            ApplySuggestedFixRequest(
+                shot_id="s01",
+                shot_type=ShotType.LIPSYNC,
+                regenerate_now=False,
+            ),
+        )
+        s_b = Project.open(proj_root).load_manifest().shots[0]
+        assert s_b.characters == ["lead_b"]
+        assert s_b.singers == ["lead_b"]
+        assert service.get_project_row(pid)["still_approvals"]["s01"] == "pending"
+
+        # Scenario C: will_repair_still=True passes cleaned_still into still_text_override.
+        manifest_c, _ = _make_manifest(
+            still_prompt="Empty dark velvet stage.",
+            shot_type=ShotType.BROLL,
+            still_approved=True,
+        )
+        Project.open(proj_root).save_manifest(manifest_c)
+        repaired_calls: list[dict[str, object]] = []
+
+        def _fake_repair(
+            project_id: str,
+            shot_id: str,
+            *,
+            instruction: str,
+            prompt_override: str | None = None,
+            **_kwargs: object,
+        ) -> object:
+            repaired_calls.append(
+                {
+                    "project_id": project_id,
+                    "shot_id": shot_id,
+                    "instruction": instruction,
+                    "prompt_override": prompt_override,
+                }
+            )
+            return service.build_project_detail(project_id)
+
+        orig_repair = service.repair_project_still
+        service.repair_project_still = _fake_repair  # type: ignore[assignment]
+        try:
+            assistant.apply_shot_fix(
+                pid,
+                ApplySuggestedFixRequest(
+                    shot_id="s01",
+                    shot_type=ShotType.LIPSYNC,
+                    still_prompt="Bram leans into the mic on the velvet stage.",
+                    repair_instruction="Place Bram singing at the microphone.",
+                    target_asset="still",
+                    regenerate_now=True,
+                ),
+            )
+        finally:
+            service.repair_project_still = orig_repair  # type: ignore[assignment]
+        s_c = Project.open(proj_root).load_manifest().shots[0]
+        assert s_c.characters == ["lead_b"]
+        assert s_c.singers == ["lead_b"]
+        assert len(repaired_calls) == 1

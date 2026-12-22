@@ -3618,6 +3618,137 @@ def _has_preview_plate(
     return any(project.path(rel).is_file() for rel in dict.fromkeys(candidates))
 
 
+def _autobind_characters_on_singer_type_toggle(
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    still_text_override: str | None = None,
+) -> bool:
+    """Ensure a shot toggled to a singer-showing type never stays stuck with ``characters=[]``.
+
+    When switching a mood/cutaway shot to ``lipsync`` or ``performance`` without an explicit cast
+    list, preserve any valid legacy ``shot.character`` first, otherwise infer mentioned roster
+    members from the shot's effective prompt text (NFC-normalized, ordered by first mention,
+    longest display name first, proper-noun gated for single-word cased names) or fall back to
+    ``manifest.primary_character_id()``. For ``lipsync`` shots, also populate ``shot.singers``
+    when empty.
+    """
+    if not shot.type.shows_singer or not manifest.characters:
+        return False
+
+    from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
+    from mvdirector.planning.resolver import (
+        effective_shot_motion_action,
+        effective_shot_still_scene,
+    )
+
+    changed = False
+    if not shot.characters and shot.character:
+        by_lower = {cid.casefold(): cid for cid in manifest.characters}
+        resolved_legacy = (
+            shot.character
+            if shot.character in manifest.characters
+            else by_lower.get(shot.character.strip().casefold())
+        )
+        if resolved_legacy:
+            shot.characters = [resolved_legacy]
+            shot.character = resolved_legacy
+            changed = True
+
+    if shot.characters:
+        if shot.character not in shot.characters:
+            shot.character = shot.characters[0]
+            changed = True
+    else:
+        still_text = (
+            still_text_override
+            if still_text_override is not None
+            else effective_shot_still_scene(shot)
+        )
+        motion_text = effective_shot_motion_action(shot)
+        driving_text = (shot.driving_video_prompt or "") if shot.driving_video else ""
+        parts = list(
+            dict.fromkeys(
+                p.strip() for p in (still_text, motion_text, driving_text) if p and p.strip()
+            )
+        )
+        haystack = unicodedata.normalize("NFC", " ".join(parts))
+        matched_by_cid: dict[str, int] = {}
+        if haystack:
+            raw_candidates: list[tuple[str, str]] = []
+            seen_pair: set[tuple[str, str]] = set()
+            for cid, char in manifest.characters.items():
+                clean_name = unicodedata.normalize("NFC", (char.name or "").strip())
+                if not clean_name:
+                    continue
+                name_variants = [clean_name]
+                base_name = re.split(r"\s*[(\[,]", clean_name, maxsplit=1)[0].strip()
+                if base_name and base_name != clean_name:
+                    name_variants.append(base_name)
+                for cand in name_variants:
+                    if (
+                        len(cand) >= 2
+                        and not cand.isdigit()
+                        and any(ch.isalpha() for ch in cand)
+                        and (cid, cand) not in seen_pair
+                    ):
+                        seen_pair.add((cid, cand))
+                        raw_candidates.append((cid, cand))
+            named_candidates = sorted(raw_candidates, key=lambda pair: (-len(pair[1]), pair[0]))
+            claimed_spans: list[tuple[int, int]] = []
+            for cid, name in named_candidates:
+                is_syllabic = any(mvd_audio_lyrics.is_syllabic_char(ch) for ch in name)
+                is_cased = name.upper() != name.lower()
+                if is_syllabic:
+                    pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])")
+                else:
+                    pattern = re.compile(
+                        rf"(?<!\w){re.escape(name)}(?!\w)",
+                        re.IGNORECASE if is_cased else 0,
+                    )
+                single_word_cased = is_cased and not any(ch.isspace() for ch in name)
+                first_pos: int | None = None
+                for m in pattern.finditer(haystack):
+                    span = (m.start(), m.end())
+                    # Do not split a combining-mark grapheme cluster on NFC-uncomposed scripts.
+                    if (
+                        span[1] < len(haystack)
+                        and unicodedata.category(haystack[span[1]])[0] == "M"
+                    ):
+                        continue
+                    if single_word_cased:
+                        first_cased = next(
+                            (ch for ch in m.group(0) if ch.upper() != ch.lower()),
+                            "",
+                        )
+                        if not first_cased or not first_cased.isupper():
+                            continue
+                    if any(not (span[1] <= s or span[0] >= e) for s, e in claimed_spans):
+                        continue
+                    claimed_spans.append(span)
+                    if first_pos is None:
+                        first_pos = span[0]
+                if first_pos is not None:
+                    prev = matched_by_cid.get(cid)
+                    if prev is None or first_pos < prev:
+                        matched_by_cid[cid] = first_pos
+        if matched_by_cid:
+            matched = sorted((pos, cid) for cid, pos in matched_by_cid.items())
+            inferred = [cid for _, cid in matched[:MAX_SIMULTANEOUS_MEMBERS]]
+        else:
+            primary_id = manifest.primary_character_id()
+            inferred = [primary_id] if primary_id else []
+        if inferred:
+            shot.characters = inferred
+            shot.character = inferred[0]
+            changed = True
+
+    if shot.type is ShotType.LIPSYNC and shot.characters and not shot.singers:
+        shot.singers = list(shot.characters)
+        changed = True
+    return changed
+
+
 def _resolve_character_mentions_for_shot(
     manifest: Manifest,
     shot: Shot,
@@ -10952,6 +11083,7 @@ def update_prompts(
                     project.config.planning.video_style,
                     mode=project.config.mode,
                 )
+            toggled_to_singer = False
             if item.type is not None and item.type != target.type:
                 old_shows_singer = target.type.shows_singer
                 target.type = item.type
@@ -10966,11 +11098,11 @@ def update_prompts(
                     if item.lock_mouth is None:
                         target.lock_mouth = bool((target.lyrics or "").strip())
                     target.singers = []
+                    toggled_to_singer = True
                 elif item.type is ShotType.LIPSYNC:
                     if item.lock_mouth is None:
                         target.lock_mouth = False
-                    if target.characters and not target.singers:
-                        target.singers = list(target.characters)
+                    toggled_to_singer = True
                 if target.spec is not None and target.spec.mouth_state is not None:
                     target.spec = target.spec.model_copy(update={"mouth_state": None})
                 _prune_retry_override(target.video, clear_camera_move=True)
@@ -11152,6 +11284,12 @@ def update_prompts(
                         update_shot_spec(target, **spec_updates)
                     if set(spec_updates) - {"motion_action", "camera_move"}:
                         still_dirty_shots.add(target.id)
+                    video_dirty_shots.add(target.id)
+            if toggled_to_singer and target.type.shows_singer:
+                prev_cast = (list(target.characters), target.character)
+                _autobind_characters_on_singer_type_toggle(manifest, target)
+                if (list(target.characters), target.character) != prev_cast:
+                    still_dirty_shots.add(target.id)
                     video_dirty_shots.add(target.id)
             if item.raw_override is not None:
                 from mvdirector.models import RawPromptOverride
