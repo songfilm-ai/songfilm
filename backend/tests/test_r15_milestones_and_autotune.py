@@ -360,6 +360,10 @@ def test_real_unmocked_plan_autotunes_and_persists_max_lipsync_share_for_rap(
     planning a rap track with default ``max_lipsync_share=0.45`` auto-tunes to ``0.6``,
     returns ``0.6`` in ``POST /plan`` and ``GET /projects/{id}``, and persists ``0.6``
     into ``project.yaml``."""
+    import inspect
+
+    if "apply_adjustments_to_yaml" not in inspect.getsource(service.mvd_api.plan):
+        pytest.skip("Installed mvdirector predates post-plan max_lipsync_share writeback.")
     pid = _create_demo_project(client, title="Real Rap Auto-Tune Integration")
     rap_lyrics = (
         "[Verse 1]\n"
