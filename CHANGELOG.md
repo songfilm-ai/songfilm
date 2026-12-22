@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-21
+
+Patch release: parallel live-progress isolation and hardened still-take video resets (#79). Requires **`mvdirector>=2.5.0,<3.0`** and runs against mvdirector `v2.5.1` (while remaining rolling-deploy compatible with `v2.5.0`). Existing projects and the SQLite schema load unchanged.
+
+### Fixed
+
+- **Parallel live-progress isolation (`service.py`):** ComfyUI progress callbacks and `RunEvent` updates now route strictly via context-bound `_CURRENT_LIVE_PROGRESS_ENTRIES` and per-entry shot ownership (`_owner_shot_ids`, `_accepts_run_events`) in `_LIVE_PROGRESS_STACKS`, so overlapping single-shot redos, disjoint batches, and project-wide stages (`plates`, `references`, `props`, `draft_grid`) never corrupt each other's progress counters or resurrect closed entries.
+- **Still-take swap video reset (`choose_project_take`):** claims shot-level render targets to prevent concurrent generation races, passes `reviewer_reset=True` only when supported by the installed `mvdirector` version (`_mvd_target_accepts`), uses shot-scoped fast patches (`patch_shots` / `push_paths`) when available, and merges approval updates atomically without clobbering concurrent shot edits.
+
 ## [2.5.0] - 2026-12-21
 
 Minor release: latency redesign companion changes (#82) with the workflow/UX (#86) and `@Character` binding (#87) batches. It requires **`mvdirector>=2.5.0,<3.0`** and runs on mvdirector `v2.5.0`. Existing projects and the SQLite schema load unchanged; new request fields are optional.
