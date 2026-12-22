@@ -2908,6 +2908,7 @@ def _save_project_meta(
     video_approvals: dict[str, str] | None = None,
     last_events: list[dict[str, Any]] | None = None,
     assembled_video_path: str | None = None,
+    clear_final_render: bool = False,
 ) -> dict[str, Any]:
     ctx = current_request_context()
     meta = get_project_row(project_id)
@@ -2949,6 +2950,8 @@ def _save_project_meta(
         fields["mode"] = mode.value
     if exclusions is not None and "exclusions" in meta:
         fields["exclusions"] = normalize_exclusions(list(exclusions))
+    if clear_final_render:
+        fields["final_render"] = None
     updated = get_extensions().metadata_store.update_project(project_id, fields, ctx)
     if updated is None:
         raise HTTPException(
@@ -8112,6 +8115,272 @@ def run_brief_draft(
 
 _ANALYSIS_FINGERPRINT_FILE = ".songfilm_analysis_fingerprint.json"
 
+_PLAN_SHOT_ASSET_DIRS: tuple[str, ...] = (
+    "assets/stills",
+    "assets/videos",
+    "assets/draft_grid",
+    "assets/draft_grids",
+    "assets/end_frames",
+    "assets/masks",
+    "assets/previz",
+    "assets/sketches",
+    "assets/cutaways",
+    "assets/scout",
+    "assets/repairs",
+    "assets/segments",
+    "assets/audio_slices",
+    "assets/sfx",
+    "assets/cache",
+    "assets/qc",
+    "output",
+    "shorts",
+)
+_PLAN_SHOT_ASSET_FILES: tuple[str, ...] = (
+    "assets/prompt_outcomes.jsonl",
+    "shorts.json",
+    ".songfilm_still_choices.json",
+)
+_PLAN_WORLD_ASSET_DIRS: tuple[str, ...] = (
+    "assets/plates",
+    "assets/props",
+    "assets/references",
+)
+_STAGED_PORTRAITS_REL_DIR = "assets/reference/staged_portraits"
+_STAGED_PORTRAITS_REL_PREFIX = f"{_STAGED_PORTRAITS_REL_DIR}/"
+
+
+def _resolve_contained_path_no_symlink(root_resolved: Path, raw_rel: str) -> Path | None:
+    """Resolve ``raw_rel`` beneath ``root_resolved``, rejecting symlinks and path escapes."""
+    if not raw_rel or raw_rel != raw_rel.strip():
+        return None
+    if "\x00" in raw_rel or raw_rel.startswith(("/", "~")):
+        return None
+    rel_path = Path(raw_rel)
+    if rel_path.is_absolute() or not rel_path.parts or ".." in rel_path.parts:
+        return None
+    try:
+        cur = root_resolved
+        for part in rel_path.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        resolved = cur.resolve()
+    except OSError:
+        return None
+    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+        return None
+    return resolved
+
+
+def wipe_local_stale_plan_assets(
+    project_root: Path,
+    *,
+    phase: PlanPhase = "full",
+    preserve_staged_portraits: bool = True,
+) -> list[str]:
+    """Delete local derived asset dirs/files invalidated by a fresh plan.
+
+    For ``phase in ("full", "treatment")``, wipes cast/set/prop assets (preserving active
+    ``assets/reference/staged_portraits`` when requested) as well as shot/render assets.
+    For ``phase == "shots"``, preserves cast/set/prop assets and wipes only shot/render outputs.
+    User inputs (``inputs/``), ``project.yaml``, ``analysis.json``, and project branding/cover
+    art are never deleted.
+    """
+    try:
+        if project_root.is_symlink() or not project_root.is_dir():
+            return []
+        root_resolved = project_root.resolve()
+    except OSError:
+        return []
+    clear_world = phase in ("full", "treatment")
+    dirs_to_wipe = list(_PLAN_SHOT_ASSET_DIRS)
+    if clear_world:
+        dirs_to_wipe.extend(_PLAN_WORLD_ASSET_DIRS)
+
+    wiped: list[str] = []
+    for rel_dir in dirs_to_wipe:
+        target = _resolve_contained_path_no_symlink(root_resolved, rel_dir)
+        if target is not None and target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+            if not target.exists():
+                wiped.append(rel_dir)
+
+    for rel_file in _PLAN_SHOT_ASSET_FILES:
+        target = _resolve_contained_path_no_symlink(root_resolved, rel_file)
+        if target is not None and target.is_file():
+            with suppress(OSError):
+                target.unlink(missing_ok=True)
+            if not target.exists():
+                wiped.append(rel_file)
+
+    if clear_world:
+        ref_dir = _resolve_contained_path_no_symlink(root_resolved, "assets/reference")
+        if ref_dir is not None and ref_dir.is_dir():
+            removed_any_ref = False
+            try:
+                children = list(ref_dir.iterdir())
+            except OSError as exc:
+                logger.warning(
+                    "Could not iterate assets/reference during replan wipe for %s (%s)",
+                    _sanitize_log_value(project_root.name),
+                    _sanitize_log_value(exc),
+                )
+                children = []
+            for child in children:
+                if preserve_staged_portraits and child.name == "staged_portraits":
+                    continue
+                if child.is_symlink():
+                    continue
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                    if not child.exists():
+                        removed_any_ref = True
+                elif child.is_file():
+                    with suppress(OSError):
+                        child.unlink(missing_ok=True)
+                    if not child.exists():
+                        removed_any_ref = True
+            if removed_any_ref:
+                wiped.append("assets/reference")
+
+    return wiped
+
+
+def _is_remote_path_stale_for_plan(
+    raw_rel: str,
+    *,
+    dir_prefixes: tuple[str, ...],
+    exact_files: frozenset[str],
+    clear_world: bool,
+    preserve_staged_portraits: bool,
+) -> bool:
+    norm = str(raw_rel).replace("\\", "/").lstrip("/")
+    if not norm:
+        return False
+    if norm in exact_files or norm.startswith(dir_prefixes):
+        return True
+    if clear_world and norm.startswith("assets/reference/"):
+        return not (
+            preserve_staged_portraits
+            and (norm == _STAGED_PORTRAITS_REL_DIR or norm.startswith(_STAGED_PORTRAITS_REL_PREFIX))
+        )
+    return False
+
+
+def wipe_stale_plan_assets(
+    project: Project,
+    *,
+    phase: PlanPhase = "full",
+    preserve_staged_portraits: bool = True,
+) -> list[str]:
+    """Delete derived plan assets locally and in remote storage after a fresh plan succeeds."""
+    clear_world = phase in ("full", "treatment")
+    if clear_world and preserve_staged_portraits:
+        with _staged_portraits_lock(project):
+            wiped = wipe_local_stale_plan_assets(
+                project.root, phase=phase, preserve_staged_portraits=True
+            )
+    else:
+        wiped = wipe_local_stale_plan_assets(
+            project.root, phase=phase, preserve_staged_portraits=preserve_staged_portraits
+        )
+
+    storage = getattr(project, "storage", None)
+    if storage is None:
+        return wiped
+
+    delete_prefix = getattr(storage, "delete_prefix", None)
+    list_relative_paths = getattr(storage, "list_relative_paths", None)
+    delete_objects = getattr(storage, "delete_objects", None)
+    delete_object = getattr(storage, "delete_object", None)
+
+    remote_dirs = list(_PLAN_SHOT_ASSET_DIRS)
+    if clear_world:
+        remote_dirs.extend(_PLAN_WORLD_ASSET_DIRS)
+    remote_dir_prefixes = tuple(f"{d}/" for d in remote_dirs)
+    remote_file_set = frozenset(_PLAN_SHOT_ASSET_FILES)
+
+    # Prefer a single remote listing + batched delete over 20+ sequential prefix calls.
+    if callable(list_relative_paths) and (callable(delete_objects) or callable(delete_object)):
+        try:
+            all_remote = list_relative_paths("")
+            stale_remote = [
+                str(rel)
+                for rel in all_remote
+                if _is_remote_path_stale_for_plan(
+                    str(rel),
+                    dir_prefixes=remote_dir_prefixes,
+                    exact_files=remote_file_set,
+                    clear_world=clear_world,
+                    preserve_staged_portraits=preserve_staged_portraits,
+                )
+            ]
+            if stale_remote:
+                _delete_remote_objects(project, stale_remote)
+            return wiped
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Could not batch-delete remote stale plan assets for project %s (%s)",
+                _sanitize_log_value(project.root.name),
+                _sanitize_log_value(exc),
+            )
+            return wiped
+
+    if callable(delete_prefix):
+        for rel_dir in remote_dirs:
+            try:
+                delete_prefix(rel_dir)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Could not delete remote prefix %s for project %s (%s)",
+                    rel_dir,
+                    _sanitize_log_value(project.root.name),
+                    _sanitize_log_value(exc),
+                )
+
+    _delete_remote_objects(project, list(_PLAN_SHOT_ASSET_FILES))
+
+    if clear_world and callable(delete_prefix):
+        if preserve_staged_portraits:
+            logger.warning(
+                "Skipping remote prefix wipe of assets/reference for project %s because "
+                "storage backend lacks list_relative_paths for safe staged_portraits preservation.",
+                _sanitize_log_value(project.root.name),
+            )
+        else:
+            try:
+                delete_prefix("assets/reference")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Could not delete remote prefix assets/reference for project %s (%s)",
+                    _sanitize_log_value(project.root.name),
+                    _sanitize_log_value(exc),
+                )
+
+    return wiped
+
+
+def _notify_plan_regenerated(
+    project_id: str,
+    project: Project,
+    *,
+    phase: PlanPhase,
+    ctx: RequestContext,
+) -> None:
+    """Notify optional ``ExecutionHook.on_plan_regenerated`` after a fresh plan succeeds."""
+    hook = get_extensions().execution_hook
+    hook_fn = getattr(hook, "on_plan_regenerated", None)
+    if not callable(hook_fn):
+        return
+    try:
+        hook_fn(project_id, project, phase=phase, ctx=ctx)
+    except Exception:  # noqa: BLE001 - lifecycle hook must never abort a saved plan
+        logger.warning(
+            "ExecutionHook.on_plan_regenerated failed for project %s",
+            _sanitize_log_value(project_id),
+            exc_info=True,
+        )
+
 
 def _delete_remote_objects(project: Project, rel_paths: list[str]) -> None:
     """Best-effort delete of project-relative paths from remote storage if supported."""
@@ -10317,6 +10586,7 @@ def _run_plan_stages(
             plan_base_kwargs,
             target=mvd_api.plan,
         )
+        did_replan = False
         if (
             phase == "full"
             and not force
@@ -10380,6 +10650,7 @@ def _run_plan_stages(
                 label=stage_label,
                 completed_items=1,
             )
+            had_prior_manifest = _has_safe_manifest(scoped)
             scoped, manifest = mvd_api.plan(scoped, **plan_kwargs)
             if "treatment_cast" not in emitted_milestones:
                 _emit_plan_milestone(
@@ -10412,6 +10683,9 @@ def _run_plan_stages(
                 )
             _issue_plan_token(scoped)
             _clear_still_choices(scoped)
+            if had_prior_manifest:
+                did_replan = True
+                wipe_stale_plan_assets(scoped, phase=phase, preserve_staged_portraits=True)
 
             # In Demo Mode (when LLM is disabled), enrich standard manifests with creative prompts
             if (
@@ -10446,6 +10720,8 @@ def _run_plan_stages(
                     style_ref_notes=style_ref_notes,
                 )
             scoped.storage.push()
+            if did_replan:
+                _notify_plan_regenerated(project_id, scoped, phase=phase, ctx=ctx)
 
             _set_live_progress_stage(
                 project_id,
@@ -10468,6 +10744,7 @@ def _run_plan_stages(
         video_approvals=video_approvals,
         exclusions=project.config.inputs.exclusions,
         assembled_video_path="",
+        clear_final_render=did_replan,
     )
     return build_project_detail(project_id)
 
@@ -15063,9 +15340,10 @@ def _record_still_choice(project: Project, shot_id: str) -> None:
 
 
 def _clear_still_choices(project: Project) -> None:
-    """Remove persisted manual still choice timestamps on a fresh re-plan."""
+    """Remove persisted manual still choice timestamps locally and remotely on a fresh re-plan."""
     with suppress(OSError):
         (project.root / _STILL_CHOICES_FILE).unlink(missing_ok=True)
+    _delete_remote_objects(project, [_STILL_CHOICES_FILE])
 
 
 @serialized
