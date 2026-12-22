@@ -1014,3 +1014,712 @@ def test_sanitize_log_value_strips_line_breaks_and_control_chars(
     assert "\r" not in message
     assert "projinjected" in message
     assert "stagechanged" in message
+
+
+def test_parallel_single_shot_progress_isolates_shots_stragglers_and_non_lifo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent single-shot redos route RunEvents strictly to their own stack entry,
+    suppress background hook emissions, survive non-LIFO exit, ignore straggler events
+    for popped shots, and ignore shot-less lifecycle events while a sibling restarts.
+    """
+    pid = "proj_parallel_progress_isolation"
+    emitted: list[dict[str, object] | None] = []
+
+    class _CaptureHook:
+        def on_live_progress(self, project_id: str, snapshot: dict[str, object] | None) -> None:
+            if project_id == pid:
+                emitted.append(snapshot)
+
+    class _StubExtensions:
+        execution_hook = _CaptureHook()
+
+    monkeypatch.setattr(service, "get_extensions", lambda: _StubExtensions())
+
+    cm_s008 = service._track_live_progress(
+        pid, operation="review_video", label="Regenerating video clip s008", shot_id="s008"
+    )
+    cm_s006 = service._track_live_progress(
+        pid, operation="review_video", label="Regenerating video clip s006", shot_id="s006"
+    )
+    cm_s008.__enter__()
+    try:
+        service._update_live_progress_from_event(
+            pid, {"kind": "attempt_started", "shot_id": "s008", "attempt": 4}
+        )
+        cm_s006.__enter__()
+        try:
+            service._update_live_progress_from_event(
+                pid, {"kind": "attempt_started", "shot_id": "s006", "attempt": 4}
+            )
+            emits_before_bg = len(emitted)
+            # s008 updates and restarts in the background while s006 is stack top -> NO emit.
+            service._update_live_progress_from_event(
+                pid, {"kind": "attempt_started", "shot_id": "s008", "attempt": 5}
+            )
+            service._update_live_progress_from_event(
+                pid, {"kind": "asset_restarted", "shot_id": "s008", "attempt": 5}
+            )
+            assert len(emitted) == emits_before_bg
+            assert service._LIVE_PROGRESS[pid]["shot_id"] == "s006"
+            assert service._LIVE_PROGRESS[pid]["attempt"] == 4
+            assert service._LIVE_PROGRESS[pid]["comfy_state"] != "restarting"
+
+            # s006 restarts; shot-less run_finished from another runner must NOT flip it.
+            service._update_live_progress_from_event(
+                pid, {"kind": "asset_restarted", "shot_id": "s006", "attempt": 4}
+            )
+            assert service._LIVE_PROGRESS[pid]["comfy_state"] == "restarting"
+            emits_before_lifecycle = len(emitted)
+            service._update_live_progress_from_event(pid, {"kind": "run_finished", "shot_id": None})
+            assert len(emitted) == emits_before_lifecycle
+            assert service._LIVE_PROGRESS[pid]["comfy_state"] == "restarting"
+
+            service._update_live_progress_from_event(
+                pid, {"kind": "asset_passed", "shot_id": "s006", "attempt": 4}
+            )
+        finally:
+            cm_s006.__exit__(None, None, None)
+
+        # Once s006 pops, s008 immediately surfaces its preserved attempt 5 + restarting state
+        # with completed_items still 0 (not polluted by s006's asset_passed).
+        assert service._LIVE_PROGRESS[pid]["shot_id"] == "s008"
+        assert service._LIVE_PROGRESS[pid]["label"] == "Regenerating video clip s008"
+        assert service._LIVE_PROGRESS[pid]["attempt"] == 5
+        assert service._LIVE_PROGRESS[pid]["comfy_state"] == "restarting"
+        assert service._LIVE_PROGRESS[pid]["completed_items"] == 0
+        assert emitted[-1] is not None
+        assert emitted[-1]["shot_id"] == "s008"
+        assert emitted[-1]["attempt"] == 5
+
+        # Straggler event for popped s006 must NOT overwrite s008 or emit.
+        emits_before_straggler = len(emitted)
+        service._update_live_progress_from_event(
+            pid, {"kind": "asset_passed", "shot_id": "s006", "attempt": 4}
+        )
+        assert len(emitted) == emits_before_straggler
+        assert service._LIVE_PROGRESS[pid]["shot_id"] == "s008"
+        assert service._LIVE_PROGRESS[pid]["completed_items"] == 0
+
+        # Non-LIFO exit: open s009 on top, then pop outer s008 BEFORE inner s009.
+        cm_s009 = service._track_live_progress(
+            pid, operation="review_video", label="Regenerating video clip s009", shot_id="s009"
+        )
+        cm_s009.__enter__()
+        try:
+            service._update_live_progress_from_event(
+                pid, {"kind": "attempt_started", "shot_id": "s009", "attempt": 2}
+            )
+            cm_s008.__exit__(None, None, None)
+            assert service._LIVE_PROGRESS[pid]["shot_id"] == "s009"
+            assert service._LIVE_PROGRESS[pid]["attempt"] == 2
+        finally:
+            cm_s009.__exit__(None, None, None)
+    except BaseException:
+        cm_s008.__exit__(None, None, None)
+        raise
+
+    assert pid not in service._LIVE_PROGRESS
+    assert pid not in service._LIVE_PROGRESS_STACKS
+    assert service._CURRENT_LIVE_PROGRESS_ENTRIES.get() == ()
+    assert emitted[-1] is None
+
+
+def test_parallel_batch_and_comfy_progress_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-shot batch progress owns all its shot IDs (no misrouting to a single-shot top or
+    lower project-wide entry), and shot-scoped ComfyUI callbacks isolate step/percent/done.
+    """
+    from mvdirector.comfy.client import ComfyProgress
+
+    pid = "proj_batch_and_comfy_isolation"
+    emitted: list[dict[str, object] | None] = []
+
+    class _CaptureHook:
+        def on_live_progress(self, project_id: str, snapshot: dict[str, object] | None) -> None:
+            if project_id == pid:
+                emitted.append(snapshot)
+
+    class _StubExtensions:
+        execution_hook = _CaptureHook()
+
+    monkeypatch.setattr(service, "get_extensions", lambda: _StubExtensions())
+
+    # 1. Batch on top of project-wide run: s002 must stay on Batch, never hijacked by Gen.
+    with service._track_live_progress(
+        pid, operation="videos", label="Generating videos", total_items=5, shot_ids=None
+    ):
+        with service._track_live_progress(
+            pid,
+            operation="batch_regenerate_videos",
+            label="Regenerating 2 video clip(s)",
+            total_items=2,
+            shot_id=None,
+            shot_ids=["s001", "s002"],
+        ):
+            service._update_live_progress_from_event(
+                pid, {"kind": "asset_passed", "shot_id": "s002", "attempt": 1}
+            )
+            assert service._LIVE_PROGRESS[pid]["operation"] == "batch_regenerate_videos"
+            assert service._LIVE_PROGRESS[pid]["completed_items"] == 1
+
+            # Concurrent single-shot redo s008 on top of Batch: s001 stays on Batch, not s008.
+            with service._track_live_progress(
+                pid,
+                operation="review_video",
+                label="Regenerating video clip s008",
+                shot_id="s008",
+            ):
+                service._update_live_progress_from_event(
+                    pid, {"kind": "asset_passed", "shot_id": "s001", "attempt": 1}
+                )
+                assert service._LIVE_PROGRESS[pid]["shot_id"] == "s008"
+                assert service._LIVE_PROGRESS[pid]["completed_items"] == 0
+
+                # Shot-scoped ComfyUI progress for s001 must NOT overwrite s008's step/done.
+                service._update_comfy_progress(
+                    pid,
+                    ComfyProgress(
+                        prompt_id="p_s008", state="running", step=3, total_steps=20, percent=15.0
+                    ),
+                    shot_id="s008",
+                )
+                emits_before_other = len(emitted)
+                service._update_comfy_progress(
+                    pid,
+                    ComfyProgress(
+                        prompt_id="p_s001", state="done", step=20, total_steps=20, percent=100.0
+                    ),
+                    shot_id="s001",
+                )
+                assert len(emitted) == emits_before_other
+                assert service._LIVE_PROGRESS[pid]["comfy_state"] == "running"
+                assert service._LIVE_PROGRESS[pid]["step"] == 3
+                assert service._LIVE_PROGRESS[pid]["percent"] == 15.0
+
+            # After s008 pops, Batch has both s001 & s002 counted and its ComfyUI state intact.
+            assert service._LIVE_PROGRESS[pid]["completed_items"] == 2
+            assert service._LIVE_PROGRESS[pid]["comfy_state"] == "done"
+
+        # Project-wide Gen underneath was never polluted by Batch's shots.
+        assert service._LIVE_PROGRESS[pid]["operation"] == "videos"
+        assert service._LIVE_PROGRESS[pid]["completed_items"] == 0
+
+    assert pid not in service._LIVE_PROGRESS_STACKS
+
+
+def test_non_shot_aware_comfy_provider_routes_multi_shot_batch_and_ignores_shotless_lifecycle(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-ShotAware providers (like StaticComfyProvider) capture their owning progress entry at
+    construction time so multi-shot batches neither clobber concurrent single-shot redos nor sink
+    into a lower project-wide entry, post-exit callbacks never resurrect zombie entries, shot-less
+    warning/qc_summary events do not flip job_counted/comfy_state, and delete_project clears stacks.
+    """
+    from contextlib import contextmanager
+
+    from mvdirector.comfy.client import ComfyProgress
+
+    res = client.post("/api/projects", json={"title": "Comfy Routing & Cleanup"})
+    assert res.status_code == 201
+    pid = res.json()["id"]
+    proj = service.open_project(pid)
+
+    class _FakeComfyClient:
+        def __init__(self) -> None:
+            self.cb: Any = None
+
+        def set_progress_callback(self, cb: Any) -> None:
+            self.cb = cb
+
+    class _PlainProvider:
+        def __init__(self, fake_client: _FakeComfyClient) -> None:
+            self._client = fake_client
+
+        @contextmanager
+        def lease(self, _project: Any):
+            yield self._client
+
+    batch_client = _FakeComfyClient()
+    single_client = _FakeComfyClient()
+    providers = [_PlainProvider(batch_client), _PlainProvider(single_client)]
+
+    class _StubResolver:
+        def resolve(self, *_args: Any, **_kwargs: Any) -> Any:
+            return providers.pop(0)
+
+    real_ext = service.get_extensions()
+
+    class _ProxyExt:
+        comfy_provider_resolver = _StubResolver()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_ext, name)
+
+    proxy_ext = _ProxyExt()
+    monkeypatch.setattr(service, "get_extensions", lambda: proxy_ext)
+
+    with service._track_live_progress(
+        pid,
+        operation="references",
+        label="Generating reference sheets",
+        total_items=2,
+        shot_ids=None,
+    ):
+        # Shot-less warning / qc_summary must NOT flip job_counted=True on references!
+        service._update_live_progress_from_event(
+            pid, {"kind": "warning", "shot_id": "", "message": "preflight note"}
+        )
+        service._update_live_progress_from_event(
+            pid, {"kind": "qc_summary", "shot_id": "", "message": "qc active"}
+        )
+        assert service._LIVE_PROGRESS[pid]["job_counted"] is False
+
+        with service._track_live_progress(
+            pid,
+            operation="batch_regenerate_videos",
+            label="Regenerating 2 video clip(s)",
+            total_items=2,
+            shot_id=None,
+            shot_ids=["s001", "s002"],
+        ):
+            assert service._LIVE_PROGRESS[pid]["job_counted"] is True
+            batch_provider = service._comfy_provider(
+                pid,
+                proj,
+                demo_mode=True,
+                workload="video",
+                shot_ids=["s001", "s002"],
+            )
+            with batch_provider.lease(proj):
+                # While Batch is on top of project-wide References, Batch's non-ShotAware
+                # callback updates Batch (not References underneath).
+                assert callable(batch_client.cb)
+                batch_client.cb(
+                    ComfyProgress(
+                        prompt_id="p_batch_1", state="running", step=4, total_steps=20, percent=20.0
+                    )
+                )
+                assert service._LIVE_PROGRESS[pid]["operation"] == "batch_regenerate_videos"
+                assert service._LIVE_PROGRESS[pid]["step"] == 4
+
+                # Now a concurrent single-shot redo starts on top of Batch.
+                with service._track_live_progress(
+                    pid,
+                    operation="review_video",
+                    label="Regenerating video clip s008",
+                    shot_id="s008",
+                ):
+                    single_provider = service._comfy_provider(
+                        pid,
+                        proj,
+                        demo_mode=True,
+                        workload="video",
+                        shot_ids=["s008"],
+                    )
+                    with single_provider.lease(proj):
+                        assert callable(single_client.cb)
+                        single_client.cb(
+                            ComfyProgress(
+                                prompt_id="p_s008",
+                                state="running",
+                                step=2,
+                                total_steps=10,
+                                percent=20.0,
+                            )
+                        )
+                        # Batch fires progress while s008 is on top: s008 must stay untouched!
+                        batch_client.cb(
+                            ComfyProgress(
+                                prompt_id="p_batch_1",
+                                state="done",
+                                step=20,
+                                total_steps=20,
+                                percent=100.0,
+                            )
+                        )
+                        assert service._LIVE_PROGRESS[pid]["shot_id"] == "s008"
+                        assert service._LIVE_PROGRESS[pid]["step"] == 2
+                        assert service._LIVE_PROGRESS[pid]["comfy_state"] == "running"
+
+                # After s008 exits, Batch reflects its own updated state.
+                assert service._LIVE_PROGRESS[pid]["comfy_state"] == "done"
+                assert service._LIVE_PROGRESS[pid]["step"] == 20
+                saved_batch_cb = batch_client.cb
+
+        # Project-wide References underneath was never polluted by Batch's done callback.
+        assert service._LIVE_PROGRESS[pid]["operation"] == "references"
+        assert service._LIVE_PROGRESS[pid]["completed_items"] == 0
+        assert service._LIVE_PROGRESS[pid]["job_counted"] is False
+
+        # Stale callback from already-exited Batch must be ignored (no pollution).
+        saved_batch_cb(
+            ComfyProgress(prompt_id="p_late", state="done", step=20, total_steps=20, percent=100.0)
+        )
+        assert service._LIVE_PROGRESS[pid]["completed_items"] == 0
+
+    # After all operations exit, a late callback must NOT create a zombie "comfy" entry.
+    saved_batch_cb(
+        ComfyProgress(prompt_id="p_zombie", state="running", step=1, total_steps=10, percent=10.0)
+    )
+    assert pid not in service._LIVE_PROGRESS
+    assert pid not in service._LIVE_PROGRESS_STACKS
+
+    # Concurrent project-wide stills underneath references/plates: RunEvents must stay on stills
+    # and never flip job_counted or pollute references; straggler RunEvents over references alone
+    # must be ignored.
+    with service._track_live_progress(
+        pid, operation="stills", label="Generating stills", total_items=2, shot_ids=None
+    ):
+        with service._track_live_progress(
+            pid,
+            operation="references",
+            label="Generating reference sheets",
+            total_items=2,
+            shot_ids=None,
+        ):
+            service._update_live_progress_from_event(
+                pid, {"kind": "asset_passed", "shot_id": "s001", "attempt": 1}
+            )
+            assert service._LIVE_PROGRESS[pid]["operation"] == "references"
+            assert service._LIVE_PROGRESS[pid]["job_counted"] is False
+            assert service._LIVE_PROGRESS[pid]["completed_items"] == 0
+        assert service._LIVE_PROGRESS[pid]["operation"] == "stills"
+        assert service._LIVE_PROGRESS[pid]["completed_items"] == 1
+
+    with service._track_live_progress(
+        pid,
+        operation="references",
+        label="Generating reference sheets",
+        total_items=2,
+        shot_ids=None,
+    ):
+        service._update_live_progress_from_event(
+            pid, {"kind": "asset_passed", "shot_id": "s006", "attempt": 1}
+        )
+        assert service._LIVE_PROGRESS[pid]["job_counted"] is False
+        assert service._LIVE_PROGRESS[pid]["completed_items"] == 0
+
+    # Unbound shot-scoped ComfyUI progress still matches explicit _owner_shot_ids on
+    # count_comfy_jobs=True operations (draft_grid) without falling back into references.
+    with service._track_live_progress(
+        pid,
+        operation="references",
+        label="Generating reference sheets",
+        total_items=2,
+        shot_ids=None,
+    ):
+        with service._track_live_progress(
+            pid,
+            operation="draft_grid",
+            label="Generating storyboard contact sheets",
+            total_items=1,
+            shot_ids=["s001"],
+            count_comfy_jobs=True,
+        ):
+            service._update_comfy_progress(
+                pid,
+                ComfyProgress(prompt_id="p_grid", state="done", percent=100.0),
+                shot_id="s001",
+            )
+            assert service._LIVE_PROGRESS[pid]["operation"] == "draft_grid"
+            assert service._LIVE_PROGRESS[pid]["completed_items"] == 1
+        assert service._LIVE_PROGRESS[pid]["operation"] == "references"
+        assert service._LIVE_PROGRESS[pid]["completed_items"] == 0
+
+    # Cross-thread teardown marks entry closed so the entering thread never binds a dead entry,
+    # and subsequent enter/exit prunes _closed entries cleanly from _CURRENT_LIVE_PROGRESS_ENTRIES.
+    import threading
+
+    cross_cm = service._track_live_progress(
+        pid, operation="stills", label="Cross-thread stills", total_items=1, shot_id="s001"
+    )
+    cross_cm.__enter__()
+    closer = threading.Thread(target=cross_cm.__exit__, args=(None, None, None))
+    closer.start()
+    closer.join(timeout=5.0)
+    assert service._current_live_progress_entry_for_project(pid) is None
+    with service._track_live_progress(
+        pid, operation="stills", label="Prune closed entries", total_items=1, shot_id="s002"
+    ):
+        assert len(service._CURRENT_LIVE_PROGRESS_ENTRIES.get()) == 1
+    assert service._CURRENT_LIVE_PROGRESS_ENTRIES.get() == ()
+
+    # delete_project clears _LIVE_PROGRESS_STACKS and marks popped entries _closed.
+    stale_entry: dict[str, Any] = {"active": True, "operation": "stills", "_closed": False}
+    service._LIVE_PROGRESS_STACKS[pid] = [stale_entry]
+    service._LIVE_PROGRESS[pid] = stale_entry
+    service.delete_project(pid)
+    assert stale_entry["_closed"] is True
+    assert pid not in service._LIVE_PROGRESS_STACKS
+    assert pid not in service._LIVE_PROGRESS
+
+
+def test_select_still_attempt_supersedes_video_resets_restarts_and_blocks_active_render(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Picking a different still take supersedes passing prior clips, resets still_restarts,
+    uses attempt_budget(shot.start), passes reviewer_reset when supported, leaves kind='video'
+    untouched, and rejects with 409 while a lock-free render is active on that shot.
+    """
+    from mvdirector.models import (
+        AssetStatus,
+        Attempt,
+        AudioSlice,
+        Framing,
+        Manifest,
+        QCReport,
+        RetryStrategy,
+        Shot,
+        ShotType,
+    )
+
+    res = client.post("/api/projects", json={"title": "Still Swap Supersede"})
+    assert res.status_code == 201
+    pid = res.json()["id"]
+    proj = service.open_project(pid)
+
+    still1 = proj.root / "assets" / "stills" / "s001_a01.png"
+    still2 = proj.root / "assets" / "stills" / "s001_a02.png"
+    vid1 = proj.root / "assets" / "videos" / "s001_a01.mp4"
+    vid2 = proj.root / "assets" / "videos" / "s001_a02.mp4"
+    still1.parent.mkdir(parents=True, exist_ok=True)
+    vid1.parent.mkdir(parents=True, exist_ok=True)
+    still1.write_bytes(b"png1")
+    still2.write_bytes(b"png2")
+    vid1.write_bytes(b"mp4_1")
+    vid2.write_bytes(b"mp4_2")
+
+    shot = Shot(
+        id="s001",
+        index=0,
+        section="Verse 1",
+        start=0.0,
+        end=3.0,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        still_prompt="Performer stands on a quiet street.",
+        motion_prompt="Performer nods steadily.",
+        audio_slice=AudioSlice(
+            path="assets/audio_slices/s001.wav", start=0.0, end=3.0, head_handle=0.0
+        ),
+        num_frames=73,
+        still_restarts=1,
+    )
+    shot.still.status = AssetStatus.PASSED
+    shot.still.selected_attempt = 1
+    shot.still.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="p1",
+            path="assets/stills/s001_a01.png",
+            qc=QCReport(passed=True, score=0.9),
+        ),
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.INITIAL,
+            seed=2,
+            prompt="p2",
+            path="assets/stills/s001_a02.png",
+            qc=QCReport(passed=True, score=0.92),
+        ),
+    ]
+    shot.video.status = AssetStatus.PASSED
+    shot.video.selected_attempt = 2
+    shot.video.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="v1",
+            path="assets/videos/s001_a01.mp4",
+            qc=QCReport(passed=True, score=0.88),
+        ),
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.INITIAL,
+            seed=2,
+            prompt="v2",
+            path="assets/videos/s001_a02.mp4",
+            qc=QCReport(passed=True, score=0.95),
+        ),
+    ]
+    manifest = Manifest(title="Still Swap Supersede", duration=30.0, fps=24, shots=[shot])
+    proj.save_manifest(manifest)
+
+    # 1. Active lock-free render on s001 (from another thread/worker) must reject take switch (409).
+    import threading
+
+    with service._claim_render_targets(pid, ["s001"]):
+        conflict_errors: list[Exception] = []
+
+        def _try_concurrent_switch() -> None:
+            try:
+                service.choose_project_take(pid, "s001", kind="still", attempt=2)
+            except Exception as exc:  # noqa: BLE001 - captured for assertion
+                conflict_errors.append(exc)
+
+        t = threading.Thread(target=_try_concurrent_switch)
+        t.start()
+        t.join(timeout=5.0)
+        assert len(conflict_errors) == 1
+        assert isinstance(conflict_errors[0], service.HTTPException)
+        assert conflict_errors[0].status_code == 409
+
+    # 2. Negative boundary: switching video take does NOT supersede video or clear still_restarts.
+    service.choose_project_take(pid, "s001", kind="video", attempt=1)
+    after_vid = proj.load_manifest().shot("s001")
+    assert after_vid.video.selected_attempt == 1
+    assert after_vid.video.superseded_through == 0
+    assert after_vid.still_restarts == 1
+
+    # 3. Spy on AssetState.reset to verify reviewer_reset=True is forwarded when supported.
+    orig_reset = type(after_vid.video).reset
+    seen_kwargs: list[dict[str, object]] = []
+
+    def _spy_reset(
+        self,
+        extra_attempts: int,
+        note: str | None = None,
+        *,
+        supersede: bool = False,
+        keep_override: bool = False,
+        reviewer_reset: bool = False,
+    ) -> None:
+        seen_kwargs.append(
+            {
+                "extra_attempts": extra_attempts,
+                "supersede": supersede,
+                "reviewer_reset": reviewer_reset,
+            }
+        )
+        call_kwargs: dict[str, object] = {"supersede": supersede}
+        if service._mvd_target_accepts(orig_reset, "keep_override"):
+            call_kwargs["keep_override"] = keep_override
+        if service._mvd_target_accepts(orig_reset, "reviewer_reset"):
+            call_kwargs["reviewer_reset"] = reviewer_reset
+        orig_reset(self, extra_attempts, note, **call_kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(type(after_vid.video), "reset", _spy_reset)
+
+    detail = service.choose_project_take(pid, "s001", kind="still", attempt=2)
+    reloaded = proj.load_manifest().shot("s001")
+    assert reloaded.still.selected_attempt == 2
+    assert reloaded.still_restarts == 0
+    assert reloaded.video.status is AssetStatus.PENDING
+    assert reloaded.video.selected_attempt is None
+    assert reloaded.video.superseded_through == 2
+    assert reloaded.video.active_attempt() is None
+    assert reloaded.video.best_attempt() is None
+    expected_budget = proj.config.attempt_budget(reloaded.start)
+    assert reloaded.video.attempts_allowed == 2 + expected_budget
+    assert seen_kwargs == [
+        {
+            "extra_attempts": expected_budget,
+            "supersede": True,
+            "reviewer_reset": True,
+        }
+    ]
+    assert detail.still_approvals["s001"] == "pending"
+    assert detail.video_approvals["s001"] == "pending"
+    if service._mvd_target_accepts(orig_reset, "reviewer_reset"):
+        assert reloaded.video.reviewer_reset is True
+
+    # 4. No-op boundary: re-selecting already-selected passing still #2 does NOT reset video again.
+    seen_kwargs.clear()
+    service.choose_project_take(pid, "s001", kind="still", attempt=2)
+    assert seen_kwargs == []
+
+    # 5. Fast-patch + targeted push_paths + merge_project_approvals path (Enterprise contract).
+    #    Restore still_restarts=1 and a passing video first so patch_shots actually receives the
+    #    still_restarts=0 and video reset diff, then verify:
+    #    (a) patch_shots receives still_restarts=0 & video reset diff,
+    #    (b) push_paths([".songfilm_still_choices.json"]) is used instead of full storage.push(),
+    #    (c) merge_project_approvals receives targeted approval updates, and
+    #    (d) _claim_render_targets is held during execution (no TOCTOU window).
+    proj2 = service.open_project(pid)
+    pre_fast = proj2.load_manifest()
+    s_pre = pre_fast.shot("s001")
+    s_pre.still_restarts = 1
+    s_pre.still.selected_attempt = 2
+    s_pre.still.status = AssetStatus.PASSED
+    s_pre.video.status = AssetStatus.PASSED
+    s_pre.video.selected_attempt = 2
+    s_pre.video.attempts_allowed = 2
+    s_pre.video.superseded_through = 0
+    s_pre.video.strategy_reset_through = 0
+    if hasattr(s_pre.video, "reviewer_reset"):
+        s_pre.video.reviewer_reset = False
+    proj2.state.save_manifest(pre_fast)
+
+    patch_calls: list[dict[str, Any]] = []
+    push_paths_calls: list[list[str]] = []
+    full_push_calls = {"count": 0}
+    approval_merges: list[dict[str, Any]] = []
+    claim_held_during_patch = {"held": False}
+
+    def _stub_patch_shots(updates: dict[str, Any], **_kwargs: Any) -> tuple[bool, Any]:
+        patch_calls.append(updates)
+        with service._RENDER_CLAIMS_LOCK:
+            claim_held_during_patch["held"] = any(
+                "s001" in (targets or set())
+                for targets in service._RENDER_CLAIMS.get(service._active_run_key(pid), {}).values()
+            )
+        # Apply onto local manifest so subsequent build_project_detail sees updated state.
+        fresh = proj2.load_manifest()
+        s = fresh.shot("s001")
+        shot_upd = updates.get("s001", {})
+        if isinstance(shot_upd.get("still"), dict) and "selected_attempt" in shot_upd["still"]:
+            s.still.selected_attempt = shot_upd["still"]["selected_attempt"]
+        if "still_restarts" in shot_upd:
+            s.still_restarts = shot_upd["still_restarts"]
+        if isinstance(shot_upd.get("video"), dict):
+            s.video.reset(proj2.config.attempt_budget(s.start), supersede=True, reviewer_reset=True)
+        proj2.state.save_manifest(fresh)
+        return True, fresh
+
+    def _stub_push_paths(paths: list[str]) -> bool:
+        push_paths_calls.append(list(paths))
+        return True
+
+    def _stub_full_push() -> None:
+        full_push_calls["count"] += 1
+
+    monkeypatch.setattr(proj2.state, "patch_shots", _stub_patch_shots, raising=False)
+    monkeypatch.setattr(proj2.storage, "push_paths", _stub_push_paths, raising=False)
+    monkeypatch.setattr(proj2.storage, "push", _stub_full_push)
+    monkeypatch.setattr(service, "open_project", lambda _pid, **_kwargs: proj2)
+
+    orig_merge_approvals = service._merge_project_approvals_or_save
+
+    def _spy_merge_approvals(project_id_arg: str, **kwargs: Any) -> Any:
+        approval_merges.append(dict(kwargs))
+        return orig_merge_approvals(project_id_arg, **kwargs)
+
+    monkeypatch.setattr(service, "_merge_project_approvals_or_save", _spy_merge_approvals)
+
+    service.choose_project_take(pid, "s001", kind="still", attempt=1)
+    assert claim_held_during_patch["held"] is True
+    assert len(patch_calls) == 1
+    shot_diff = patch_calls[0]["s001"]
+    assert shot_diff["still_restarts"] == 0
+    assert shot_diff["still"]["selected_attempt"] == 1
+    assert shot_diff["video"]["status"] == "pending"
+    assert shot_diff["video"]["selected_attempt"] is None
+    assert shot_diff["video"]["superseded_through"] == 2
+    assert shot_diff["video"]["attempts_allowed"] == 2 + expected_budget
+    if service._mvd_target_accepts(orig_reset, "reviewer_reset"):
+        assert shot_diff["video"]["reviewer_reset"] is True
+    assert push_paths_calls == [[service._STILL_CHOICES_FILE]]
+    assert full_push_calls["count"] == 0
+    assert len(approval_merges) == 1
+    assert approval_merges[0]["still_updates"] == {"s001": "pending"}
+    assert approval_merges[0]["video_updates"] == {"s001": "pending"}
+
+    # When push_paths returns False (targeted sync disabled), fall back cleanly to storage.push().
+    monkeypatch.setattr(proj2.storage, "push_paths", lambda _paths: False, raising=False)
+    service.choose_project_take(pid, "s001", kind="still", attempt=2)
+    assert full_push_calls["count"] == 1
