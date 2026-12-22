@@ -318,6 +318,19 @@ def serialized(fn: Callable[_P, _R]) -> Callable[_P, _R]:
 _LIVE_PROGRESS_LOCK = threading.Lock()
 _LIVE_PROGRESS: dict[str, dict[str, Any]] = {}
 _LIVE_PROGRESS_STACKS: dict[str, list[dict[str, Any]]] = {}
+_CURRENT_LIVE_PROGRESS_ENTRIES: contextvars.ContextVar[tuple[dict[str, Any], ...]] = (
+    contextvars.ContextVar("_CURRENT_LIVE_PROGRESS_ENTRIES", default=())
+)
+
+
+def _current_live_progress_entry_for_project(project_id: str) -> dict[str, Any] | None:
+    """Return the newest non-closed context-bound progress entry for ``project_id``."""
+    for item in reversed(_CURRENT_LIVE_PROGRESS_ENTRIES.get()):
+        if item.get("_project_id") == project_id and not item.get("_closed"):
+            return item
+    return None
+
+
 # Striped per-project locks that serialize host ``on_live_progress`` delivery. Always taken
 # BEFORE (never inside) ``_LIVE_PROGRESS_LOCK`` so a slow hook never blocks progress updates,
 # while snapshots still reach the hook in order and none lands after the clearing ``None``.
@@ -622,23 +635,98 @@ def _format_progress_message(state: dict[str, Any]) -> str | None:
     return state.get("label")
 
 
-def _update_comfy_progress(project_id: str, progress: ComfyProgress) -> None:
+def _select_live_progress_entry_locked(
+    project_id: str,
+    shot_id: str | None,
+    *,
+    allow_top_fallback_when_owned: bool = False,
+    require_run_events: bool = False,
+    require_run_events_for_project_wide: bool = False,
+) -> dict[str, Any] | None:
+    """Resolve the active progress entry owning ``shot_id`` (caller holds ``_LIVE_PROGRESS_LOCK``).
+
+    When multiple single-shot or disjoint-batch runs overlap in ``_LIVE_PROGRESS_STACKS``, route
+    updates strictly to the stack entry whose ``_owner_shot_ids`` contains ``shot_id``, or to a
+    project-wide (``_owner_shot_ids is None``) entry. ``require_run_events`` restricts all lookups
+    to event-counted operations (used by ``RunEvent`` updates), while
+    ``require_run_events_for_project_wide`` allows exact ``_owner_shot_ids`` matches on
+    ComfyUI-counted shot operations (e.g. shot-scoped ``draft_grid``) without falling back into
+    unrelated project-wide stages (``references``, ``plates``, ``props``).
+    """
+    filter_project_wide = require_run_events or require_run_events_for_project_wide
+    stack = _LIVE_PROGRESS_STACKS.get(project_id)
+    if stack:
+        if isinstance(shot_id, str) and shot_id:
+            for item in reversed(stack):
+                if require_run_events and not item.get("_accepts_run_events", True):
+                    continue
+                owners = item.get("_owner_shot_ids")
+                if isinstance(owners, frozenset) and shot_id in owners:
+                    return item
+        for item in reversed(stack):
+            if filter_project_wide and not item.get("_accepts_run_events", True):
+                continue
+            if item.get("_owner_shot_ids") is None:
+                return item
+        if allow_top_fallback_when_owned:
+            top = _LIVE_PROGRESS.get(project_id)
+            if top is not None and (
+                not filter_project_wide or top.get("_accepts_run_events", True)
+            ):
+                return top
+        return None
+    top = _LIVE_PROGRESS.get(project_id)
+    if top is not None and filter_project_wide and not top.get("_accepts_run_events", True):
+        return None
+    return top
+
+
+def _update_comfy_progress(
+    project_id: str,
+    progress: ComfyProgress,
+    *,
+    shot_id: str | None = None,
+    target_entry: dict[str, Any] | None = None,
+) -> None:
     emit_entry: dict[str, Any] | None = None
     now = time.monotonic()
     with _LIVE_PROGRESS_LOCK:
-        entry = _LIVE_PROGRESS.get(project_id)
-        if entry is None:
-            entry = {
-                "active": True,
-                "operation": "comfy",
-                "label": "Generating with ComfyUI",
-                "shot_id": None,
-                "attempt": None,
-                "completed_items": 0,
-                "total_items": 1,
-                "started_at": now,
-            }
-            _LIVE_PROGRESS[project_id] = entry
+        stack = _LIVE_PROGRESS_STACKS.get(project_id)
+        entry: dict[str, Any] | None
+        if target_entry is not None:
+            is_live = not target_entry.get("_closed") and (
+                any(item is target_entry for item in stack)
+                if stack
+                else _LIVE_PROGRESS.get(project_id) is target_entry
+            )
+            if not is_live:
+                return
+            entry = target_entry
+        elif stack:
+            has_shot_id = isinstance(shot_id, str) and bool(shot_id)
+            entry = _select_live_progress_entry_locked(
+                project_id,
+                shot_id,
+                allow_top_fallback_when_owned=not has_shot_id,
+                require_run_events_for_project_wide=has_shot_id,
+            )
+            if entry is None:
+                return
+        else:
+            entry = _LIVE_PROGRESS.get(project_id)
+            if entry is None:
+                entry = {
+                    "active": True,
+                    "operation": "comfy",
+                    "label": "Generating with ComfyUI",
+                    "shot_id": shot_id,
+                    "attempt": None,
+                    "completed_items": 0,
+                    "total_items": 1,
+                    "started_at": now,
+                }
+                _LIVE_PROGRESS[project_id] = entry
+        top_entry = _LIVE_PROGRESS.get(project_id)
         prev_state = entry.get("comfy_state")
         prev_done = int(entry.get("completed_items") or 0)
         # Batches without per-shot run events (reference sheets, set plates) advance one item
@@ -682,7 +770,8 @@ def _update_comfy_progress(project_id: str, progress: ComfyProgress) -> None:
         )
         if state_changed or (now - last_emit) >= 2.0:
             entry["_last_hook_emit"] = now
-            emit_entry = entry
+            if entry is top_entry:
+                emit_entry = entry
     if emit_entry is not None:
         _emit_current_live_progress(project_id, emit_entry)
 
@@ -690,17 +779,44 @@ def _update_comfy_progress(project_id: str, progress: ComfyProgress) -> None:
 def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> None:
     emit_entry: dict[str, Any] | None = None
     with _LIVE_PROGRESS_LOCK:
-        entry = _LIVE_PROGRESS.get(project_id)
+        kind = str(event.get("kind") or "")
+        shot_id = event.get("shot_id")
+        clean_shot_id = shot_id if isinstance(shot_id, str) and shot_id else None
+        if clean_shot_id is None and kind in (
+            "warning",
+            "qc_summary",
+            "phase_started",
+            "run_finished",
+        ):
+            return
+        entry: dict[str, Any] | None = None
+        ctx_entry = _current_live_progress_entry_for_project(project_id)
+        if ctx_entry is not None and ctx_entry.get("_accepts_run_events", True):
+            stack = _LIVE_PROGRESS_STACKS.get(project_id)
+            ctx_live = (
+                any(item is ctx_entry for item in stack)
+                if stack
+                else _LIVE_PROGRESS.get(project_id) is ctx_entry
+            )
+            if ctx_live:
+                owners = ctx_entry.get("_owner_shot_ids")
+                if owners is None or (
+                    isinstance(owners, frozenset)
+                    and clean_shot_id is not None
+                    and clean_shot_id in owners
+                ):
+                    entry = ctx_entry
+        if entry is None:
+            entry = _select_live_progress_entry_locked(
+                project_id, clean_shot_id, require_run_events=True
+            )
         if entry is None:
             return
+        top_entry = _LIVE_PROGRESS.get(project_id)
         # Once an operation emits run events, shot-based tracking owns completed_items so
         # ComfyUI job-done callbacks on QC retries never inflate or regress the counter.
         entry["job_counted"] = True
-        shot_id = event.get("shot_id")
-        shot_changed = (
-            isinstance(shot_id, str) and bool(shot_id) and entry.get("shot_id") != shot_id
-        )
-        kind = str(event.get("kind") or "")
+        shot_changed = clean_shot_id is not None and entry.get("shot_id") != clean_shot_id
         attempt = event.get("attempt")
         # Terminal events (``asset_passed`` / ``asset_exhausted``) report the take that was KEPT,
         # which can be an earlier attempt than the one that just ran. They must not look like a
@@ -713,7 +829,7 @@ def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> 
             and entry.get("attempt") != attempt
         )
         if shot_changed:
-            entry["shot_id"] = shot_id
+            entry["shot_id"] = clean_shot_id
         if attempt_changed:
             entry["attempt"] = attempt
         if shot_changed or attempt_changed:
@@ -728,7 +844,8 @@ def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> 
             entry["comfy_state"] = "restarting"
             entry["percent"] = 0.0
             entry["_last_hook_emit"] = time.monotonic()
-            emit_entry = entry
+            if entry is top_entry:
+                emit_entry = entry
         else:
             if entry.get("comfy_state") == "restarting":
                 entry["comfy_state"] = "running"
@@ -737,7 +854,7 @@ def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> 
             # other runners. Each shot counts once, so a later retry can't double-count it.
             if kind in _FINISHED_EVENT_KINDS:
                 finished: set[str] = entry.setdefault("finished_shots", set())
-                key = shot_id if isinstance(shot_id, str) and shot_id else f"#{len(finished)}"
+                key = clean_shot_id if clean_shot_id is not None else f"#{len(finished)}"
                 if key not in finished:
                     finished.add(key)
                     total = int(entry.get("total_items") or 0)
@@ -745,7 +862,8 @@ def _update_live_progress_from_event(project_id: str, event: dict[str, Any]) -> 
                     entry["completed_items"] = min(done, total) if total > 0 else done
                     entry["percent"] = 0.0
             entry["_last_hook_emit"] = time.monotonic()
-            emit_entry = entry
+            if entry is top_entry:
+                emit_entry = entry
     if emit_entry is not None:
         _emit_current_live_progress(project_id, emit_entry)
 
@@ -754,7 +872,15 @@ _FINISHED_EVENT_KINDS = frozenset(
     {"asset_passed", "asset_exhausted", "pass", "passed", "done", "cached", "exhausted"}
 )
 _EVENT_COUNTED_OPERATIONS = frozenset(
-    {"stills", "videos", "review_still", "repair_still", "review_video"}
+    {
+        "stills",
+        "videos",
+        "review_still",
+        "repair_still",
+        "review_video",
+        "batch_regenerate_stills",
+        "batch_regenerate_videos",
+    }
 )
 
 
@@ -848,6 +974,7 @@ def _track_live_progress(
     label: str,
     total_items: int = 1,
     shot_id: str | None = None,
+    shot_ids: Sequence[str] | None = None,
     comfy_state: str | None = "queued",
     count_comfy_jobs: bool | None = None,
 ) -> Iterator[None]:
@@ -861,12 +988,31 @@ def _track_live_progress(
         if count_comfy_jobs is not None
         else (operation not in _EVENT_COUNTED_OPERATIONS and comfy_state is not None)
     )
+    cleaned_ids = (
+        frozenset(s for s in shot_ids if isinstance(s, str) and s)
+        if shot_ids is not None
+        else frozenset()
+    )
+    owner_ids: frozenset[str] | None
+    if cleaned_ids:
+        owner_ids = cleaned_ids
+    elif isinstance(shot_id, str) and shot_id:
+        owner_ids = frozenset({shot_id})
+    else:
+        owner_ids = None
+    accepts_run_events = (
+        operation in _EVENT_COUNTED_OPERATIONS or operation == "final_render"
+    ) and count_comfy_jobs is not True
     with _LIVE_PROGRESS_LOCK:
         entry = {
             "active": True,
             "operation": operation,
             "label": label,
             "shot_id": shot_id,
+            "_project_id": project_id,
+            "_owner_shot_ids": owner_ids,
+            "_accepts_run_events": accepts_run_events,
+            "_closed": False,
             "attempt": None,
             "completed_items": 0,
             "total_items": max(1, total_items),
@@ -884,12 +1030,26 @@ def _track_live_progress(
         _LIVE_PROGRESS_STACKS.setdefault(project_id, []).append(entry)
         _LIVE_PROGRESS[project_id] = entry
     _emit_current_live_progress(project_id, entry)
+    _CURRENT_LIVE_PROGRESS_ENTRIES.set(
+        (
+            *(item for item in _CURRENT_LIVE_PROGRESS_ENTRIES.get() if not item.get("_closed")),
+            entry,
+        )
+    )
     try:
         yield
     finally:
+        _CURRENT_LIVE_PROGRESS_ENTRIES.set(
+            tuple(
+                item
+                for item in _CURRENT_LIVE_PROGRESS_ENTRIES.get()
+                if item is not entry and not item.get("_closed")
+            )
+        )
         with _live_progress_emit_lock(project_id):
             remaining_top: dict[str, Any] | None = None
             with _LIVE_PROGRESS_LOCK:
+                entry["_closed"] = True
                 stack = _LIVE_PROGRESS_STACKS.get(project_id)
                 if stack is not None:
                     stack[:] = [item for item in stack if item is not entry]
@@ -1352,17 +1512,23 @@ class _ProgressTrackingComfyProvider:
         *,
         evict_on_exit: bool = False,
         ctx: RequestContext | None = None,
+        shot_id: str | None = None,
+        progress_entry: dict[str, Any] | None = None,
     ) -> None:
         self._project_id = project_id
         self._inner = inner
         self._evict_on_exit = evict_on_exit
         self._ctx = ctx
+        self._shot_id = shot_id
+        self._progress_entry = progress_entry
 
     @contextmanager
     def _lease_with_tracking(
         self,
         project: Project,
         lease_cm_fn: Callable[[], AbstractContextManager[ComfyClient]],
+        *,
+        shot_id: str | None = None,
     ) -> Iterator[ComfyClient]:
         local_llm, llm_adapter = _uses_shared_local_vram(project)
         vram_key = _local_vram_key(project.config.comfy.base_url)
@@ -1395,7 +1561,19 @@ class _ProgressTrackingComfyProvider:
                         )
                         cb_registered = True
                     try:
-                        set_cb(lambda prog: _update_comfy_progress(self._project_id, prog))
+                        effective_shot_id = (
+                            shot_id if (isinstance(shot_id, str) and shot_id) else self._shot_id
+                        )
+                        set_cb(
+                            lambda prog, _sid=effective_shot_id, _entry=self._progress_entry: (
+                                _update_comfy_progress(
+                                    self._project_id,
+                                    prog,
+                                    shot_id=_sid,
+                                    target_entry=_entry,
+                                )
+                            )
+                        )
                     except Exception:
                         with _ACTIVE_CLIENT_CALLBACK_LOCK:
                             rem_cb = _ACTIVE_CLIENT_CALLBACK_REFS.get(client_key, 1) - 1
@@ -1510,6 +1688,7 @@ class _ShotAwareProgressTrackingComfyProvider(_ProgressTrackingComfyProvider):
         with self._lease_with_tracking(
             project,
             lambda: lease_fn(project, **lease_kwargs),
+            shot_id=shot_id,
         ) as client:
             yield client
 
@@ -1541,29 +1720,60 @@ def _wrap_progress_comfy_provider(
     *,
     evict_on_exit: bool = False,
     ctx: RequestContext | None = None,
+    shot_id: str | None = None,
+    progress_entry: dict[str, Any] | None = None,
 ) -> _ProgressTrackingComfyProvider:
-    if (
-        isinstance(inner, _ProgressTrackingComfyProvider)
-        and inner._project_id == project_id
-        and inner._evict_on_exit == evict_on_exit
-        and (ctx is None or inner._ctx == ctx)
-    ):
-        return inner
+    if progress_entry is None:
+        progress_entry = _current_live_progress_entry_for_project(project_id)
+    if isinstance(inner, _ProgressTrackingComfyProvider):
+        if (
+            inner._project_id == project_id
+            and inner._evict_on_exit == evict_on_exit
+            and inner._shot_id == shot_id
+            and inner._progress_entry is progress_entry
+            and (ctx is None or inner._ctx == ctx)
+        ):
+            return inner
+        if ctx is None and inner._project_id == project_id:
+            ctx = inner._ctx
+        inner = inner._inner
     has_shot = callable(getattr(inner, "lease_for_shot", None))
     has_profile = callable(getattr(inner, "lease_for_profile", None))
     if has_shot and has_profile:
         return _ShotAndProfileAwareProgressTrackingComfyProvider(
-            project_id, inner, evict_on_exit=evict_on_exit, ctx=ctx
+            project_id,
+            inner,
+            evict_on_exit=evict_on_exit,
+            ctx=ctx,
+            shot_id=shot_id,
+            progress_entry=progress_entry,
         )
     if has_shot:
         return _ShotAwareProgressTrackingComfyProvider(
-            project_id, inner, evict_on_exit=evict_on_exit, ctx=ctx
+            project_id,
+            inner,
+            evict_on_exit=evict_on_exit,
+            ctx=ctx,
+            shot_id=shot_id,
+            progress_entry=progress_entry,
         )
     if has_profile:
         return _ProfileAwareProgressTrackingComfyProvider(
-            project_id, inner, evict_on_exit=evict_on_exit, ctx=ctx
+            project_id,
+            inner,
+            evict_on_exit=evict_on_exit,
+            ctx=ctx,
+            shot_id=shot_id,
+            progress_entry=progress_entry,
         )
-    return _ProgressTrackingComfyProvider(project_id, inner, evict_on_exit=evict_on_exit, ctx=ctx)
+    return _ProgressTrackingComfyProvider(
+        project_id,
+        inner,
+        evict_on_exit=evict_on_exit,
+        ctx=ctx,
+        shot_id=shot_id,
+        progress_entry=progress_entry,
+    )
 
 
 def is_project_busy(project_id: str) -> bool:
@@ -2637,6 +2847,7 @@ def _comfy_provider(
         project_id,
         resolved or StaticComfyProvider(),
         ctx=active_ctx,
+        shot_id=(shot_ids[0] if shot_ids and len(shot_ids) == 1 else None),
     )
 
 
@@ -3088,7 +3299,13 @@ def delete_project(project_id: str) -> None:
     with _AUTOPILOT_LOCK:
         _AUTOPILOT_PAUSE_EVENTS.pop(project_id, None)
     with _LIVE_PROGRESS_LOCK:
-        _LIVE_PROGRESS.pop(project_id, None)
+        popped_entry = _LIVE_PROGRESS.pop(project_id, None)
+        if popped_entry is not None:
+            popped_entry["_closed"] = True
+        popped_stack = _LIVE_PROGRESS_STACKS.pop(project_id, None)
+        if popped_stack:
+            for item in popped_stack:
+                item["_closed"] = True
         _LAST_PLAN_MILESTONES.pop(project_id, None)
     with _ACTIVE_RUN_LOCK:
         _ACTIVE_RUN_CANCELS.pop(_active_run_key(project_id, ctx), None)
@@ -14078,10 +14295,9 @@ def generate_project_stills(
             label="Generating storyboard stills",
             total_items=total_target_stills,
             shot_id=(
-                effective_shot_ids[0]
-                if effective_shot_ids and len(effective_shot_ids) == 1
-                else None
+                claimed_still_ids[0] if claimed_still_ids and len(claimed_still_ids) == 1 else None
             ),
+            shot_ids=claimed_still_ids or None,
         ),
         _register_active_run_cancel(project_id) as cancel_event,
         scoped_project(project, op) as scoped,
@@ -14102,7 +14318,7 @@ def generate_project_stills(
             scoped,
             demo_mode=meta["demo_mode"],
             workload="still",
-            shot_ids=effective_shot_ids,
+            shot_ids=claimed_still_ids,
         )
         with _demo_qc_context(meta["demo_mode"]):
             stills_kwargs = resolve_stage_kwargs(
@@ -14758,79 +14974,130 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="kind must be still or video."
         )
-    meta = get_project_row(project_id)
-    project = open_project(project_id)
-    still_approvals = dict(meta["still_approvals"])
-    video_approvals = dict(meta["video_approvals"])
-    changed = False
-    with project.edit_manifest() as manifest:
-        try:
-            shot = manifest.shot(shot_id)
-        except KeyError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=f"Shot '{shot_id}' not found."
-            ) from exc
-        state = shot.still if kind == "still" else shot.video
-        take = next((a for a in state.attempts if a.number == attempt), None)
-        if take is None or not take.path:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Shot '{shot_id}' has no {kind} take #{attempt}.",
-            )
-        root = project.root.resolve()
-        file = project.path(take.path).resolve()
-        if not file.is_relative_to(root) or not file.is_file():
-            raise HTTPException(
-                status_code=status.HTTP_410_GONE,
-                detail=f"Take #{attempt} of {shot_id} is no longer on disk.",
-            )
-        current = state.active_attempt()
-        if current is None or current.number != attempt or state.status is not AssetStatus.PASSED:
-            changed = True
-            state.selected_attempt = attempt
-            state.status = AssetStatus.PASSED
-            state.accepted_by_reviewer = not (take.qc is not None and take.qc.passed)
-            state.upscaled_path = None
-            state.upscaled_from_attempt = None
-            state.clear_pending_overrides()
-            latest_num = max((a.number for a in state.attempts), default=attempt)
-            if attempt != latest_num or take.strategy is RetryStrategy.INITIAL:
-                state.prompt_override = None
-                state.retry_override = None
-            # A new pick needs approving again; keep why the shot was flagged for review.
-            shot.review = Review(required=shot.review.required, reasons=shot.review.reasons)
-            if kind == "still":
-                still_approvals[shot_id] = "pending"
-                if shot.video.attempts or shot.video.status is not AssetStatus.PENDING:
-                    shot.video.reset(project.config.retry.max_attempts)
-                video_approvals[shot_id] = "pending"
-            else:
-                video_approvals[shot_id] = "pending"
-    if not changed:
-        return build_project_detail(project_id)
-    if kind == "still":
-        _record_still_choice(project, shot_id)
-        project.storage.push()
-        if meta["stage"] in ("video_prompts_review", "videos_review", "assembled"):
-            next_stage, video_prompts_approved = _preserve_stage_after_still_mutation(
-                meta["stage"],
-                bool(meta["video_prompts_approved"]),
-                manifest,
-            )
+    with _claim_render_targets(project_id, [shot_id]):
+        meta = get_project_row(project_id)
+        project = open_project(project_id)
+        still_approvals = dict(meta["still_approvals"])
+        video_approvals = dict(meta["video_approvals"])
+        still_updates: dict[str, str] = {}
+        video_updates: dict[str, str] = {}
+        changed = False
+
+        def _apply_take_selection(manifest_obj: Manifest) -> None:
+            nonlocal changed
+            try:
+                shot = manifest_obj.shot(shot_id)
+            except KeyError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail=f"Shot '{shot_id}' not found."
+                ) from exc
+            state = shot.still if kind == "still" else shot.video
+            take = next((a for a in state.attempts if a.number == attempt), None)
+            if take is None or not take.path:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Shot '{shot_id}' has no {kind} take #{attempt}.",
+                )
+            root = project.root.resolve()
+            file = project.path(take.path).resolve()
+            if not file.is_relative_to(root) or not file.is_file():
+                raise HTTPException(
+                    status_code=status.HTTP_410_GONE,
+                    detail=f"Take #{attempt} of {shot_id} is no longer on disk.",
+                )
+            current = state.active_attempt()
+            if (
+                current is None
+                or current.number != attempt
+                or state.status is not AssetStatus.PASSED
+            ):
+                changed = True
+                state.selected_attempt = attempt
+                state.status = AssetStatus.PASSED
+                state.accepted_by_reviewer = not (take.qc is not None and take.qc.passed)
+                if hasattr(state, "reviewer_reset"):
+                    state.reviewer_reset = False
+                state.upscaled_path = None
+                state.upscaled_from_attempt = None
+                state.clear_pending_overrides()
+                latest_num = max((a.number for a in state.attempts), default=attempt)
+                if attempt != latest_num or take.strategy is RetryStrategy.INITIAL:
+                    state.prompt_override = None
+                    state.retry_override = None
+                # A new pick needs approving again; keep why the shot was flagged for review.
+                shot.review = Review(required=shot.review.required, reasons=shot.review.reasons)
+                if kind == "still":
+                    shot.still_restarts = 0
+                    still_approvals[shot_id] = "pending"
+                    still_updates[shot_id] = "pending"
+                    if shot.video.attempts or shot.video.status is not AssetStatus.PENDING:
+                        reset_kwargs: dict[str, Any] = {}
+                        if _mvd_target_accepts(shot.video.reset, "supersede"):
+                            reset_kwargs["supersede"] = True
+                        if _mvd_target_accepts(shot.video.reset, "reviewer_reset"):
+                            reset_kwargs["reviewer_reset"] = True
+                        shot.video.reset(project.config.attempt_budget(shot.start), **reset_kwargs)
+                    video_approvals[shot_id] = "pending"
+                    video_updates[shot_id] = "pending"
+                else:
+                    video_approvals[shot_id] = "pending"
+                    video_updates[shot_id] = "pending"
+
+        use_fast_patch = callable(getattr(getattr(project, "state", None), "patch_shots", None))
+        if use_fast_patch:
+            from mvdirector.project import compute_shot_field_diff
+
+            manifest = project.load_manifest()
+            try:
+                before_dump = manifest.shot(shot_id).model_dump(mode="json")
+            except KeyError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail=f"Shot '{shot_id}' not found."
+                ) from exc
+            _apply_take_selection(manifest)
+            if changed:
+                diff = compute_shot_field_diff(
+                    before_dump, manifest.shot(shot_id).model_dump(mode="json")
+                )
+                if diff:
+                    _apply_fast_shot_patch(project, {shot_id: diff})
         else:
-            next_stage = meta["stage"]
-            video_prompts_approved = False
-    else:
-        next_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
-        video_prompts_approved = bool(meta["video_prompts_approved"])
-    _save_project_meta(
-        project_id,
-        stage=next_stage,
-        video_prompts_approved=video_prompts_approved,
-        still_approvals=still_approvals,
-        video_approvals=video_approvals,
-    )
-    return build_project_detail(project_id)
+            with project.edit_manifest() as manifest:
+                _apply_take_selection(manifest)
+        if not changed:
+            return build_project_detail(project_id)
+        if kind == "still":
+            _record_still_choice(project, shot_id)
+            push_paths_fn = getattr(project.storage, "push_paths", None)
+            if use_fast_patch and callable(push_paths_fn):
+                if push_paths_fn([_STILL_CHOICES_FILE]) is False:
+                    project.storage.push()
+            elif use_fast_patch and callable(getattr(project.storage, "push_file", None)):
+                _push_storage_files_best_effort(project, [_STILL_CHOICES_FILE])
+            else:
+                project.storage.push()
+            if meta["stage"] in ("video_prompts_review", "videos_review", "assembled"):
+                next_stage, video_prompts_approved = _preserve_stage_after_still_mutation(
+                    meta["stage"],
+                    bool(meta["video_prompts_approved"]),
+                    manifest,
+                )
+            else:
+                next_stage = meta["stage"]
+                video_prompts_approved = False
+        else:
+            next_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
+            video_prompts_approved = bool(meta["video_prompts_approved"])
+        _merge_project_approvals_or_save(
+            project_id,
+            stage=next_stage,
+            video_prompts_approved=video_prompts_approved,
+            still_updates=still_updates or None,
+            video_updates=video_updates or None,
+            still_approvals_full=still_approvals,
+            video_approvals_full=video_approvals,
+        )
+        return build_project_detail(project_id)
 
 
 def _select_new_still_attempt_if_needed(
@@ -15259,6 +15526,7 @@ def generate_project_draft_grid(
             label="Generating storyboard contact sheet",
             total_items=total_items,
             shot_id=req.shots[0] if req.shots and len(req.shots) == 1 else None,
+            shot_ids=req.shots or None,
             count_comfy_jobs=True,
         ),
         _register_active_run_cancel(project_id) as cancel_event,
@@ -15635,10 +15903,9 @@ def generate_project_videos(
             label=progress_label,
             total_items=total_target_videos,
             shot_id=(
-                effective_shot_ids[0]
-                if effective_shot_ids and len(effective_shot_ids) == 1
-                else None
+                claimed_video_ids[0] if claimed_video_ids and len(claimed_video_ids) == 1 else None
             ),
+            shot_ids=claimed_video_ids or None,
         ),
         _register_active_run_cancel(project_id) as cancel_event,
         scoped_project(project, op) as scoped,
@@ -15655,7 +15922,7 @@ def generate_project_videos(
             scoped,
             demo_mode=meta["demo_mode"],
             workload="video",
-            shot_ids=effective_shot_ids,
+            shot_ids=claimed_video_ids,
             shot_class=shot_class,
         )
         with _demo_qc_context(meta["demo_mode"]):
@@ -16628,7 +16895,8 @@ def regenerate_project_shots_batch(
                 operation="batch_regenerate_stills",
                 label=f"Regenerating {len(deduped_ids)} still(s)",
                 total_items=len(deduped_ids),
-                shot_id=deduped_ids[0],
+                shot_id=deduped_ids[0] if len(deduped_ids) == 1 else None,
+                shot_ids=deduped_ids,
             ),
             _register_active_run_cancel(project_id) as cancel_event,
             scoped_project(project, op) as scoped,
@@ -16773,7 +17041,8 @@ def regenerate_project_shots_batch(
             operation="batch_regenerate_videos",
             label=f"Regenerating {len(deduped_ids)} video clip(s)",
             total_items=len(deduped_ids),
-            shot_id=deduped_ids[0],
+            shot_id=deduped_ids[0] if len(deduped_ids) == 1 else None,
+            shot_ids=deduped_ids,
         ),
         _register_active_run_cancel(project_id) as cancel_event,
         scoped_project(project, op) as scoped,
