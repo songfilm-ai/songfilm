@@ -72,9 +72,12 @@ def _seed_derived_and_preserved_assets(root: Path) -> None:
         "assets/end_frames/s001_end.png",
         "assets/masks/s001_mask.png",
         "assets/audio_slices/s001.wav",
+        "assets/sfx/s001.wav",
         "assets/cache/context/s001.mp4",
         "assets/qc/face_crops/s001.png",
         "assets/prompt_outcomes.jsonl",
+        "shorts.json",
+        ".songfilm_still_choices.json",
         "output/final.mp4",
         "shorts/short_01.mp4",
     ):
@@ -133,9 +136,12 @@ def test_full_replan_wipes_cast_plates_props_and_shots_but_preserves_inputs_and_
         "assets/end_frames/s001_end.png",
         "assets/masks/s001_mask.png",
         "assets/audio_slices/s001.wav",
+        "assets/sfx/s001.wav",
         "assets/cache/context/s001.mp4",
         "assets/qc/face_crops/s001.png",
         "assets/prompt_outcomes.jsonl",
+        "shorts.json",
+        ".songfilm_still_choices.json",
         "output/final.mp4",
         "shorts/short_01.mp4",
     ):
@@ -257,6 +263,7 @@ def test_wipe_stale_plan_assets_preserves_staged_portraits_and_blocks_symlinks(
 
     class _FakeRemoteStorage:
         def __init__(self) -> None:
+            self.list_calls: list[str] = []
             self.deleted_prefixes: list[str] = []
             self.deleted_objects: list[list[str]] = []
 
@@ -265,8 +272,15 @@ def test_wipe_stale_plan_assets_preserves_staged_portraits_and_blocks_symlinks(
             return 1
 
         def list_relative_paths(self, subprefix: str = "") -> list[str]:
-            assert subprefix == "assets/reference"
+            self.list_calls.append(subprefix)
             return [
+                "inputs/mix.wav",
+                "assets/album_cover.png",
+                "assets/plates/station_platform_candidate_1.png",
+                "assets/props/vintage_lantern_candidate_1.png",
+                "assets/stills/s001_v1.png",
+                "assets/prompt_outcomes.jsonl",
+                "shorts.json",
                 "assets/reference/lead_default_candidate_1.png",
                 "assets/reference/staged_portraits/default/early.png",
                 "assets/reference/staged_portraits/staged_portraits.json",
@@ -293,18 +307,151 @@ def test_wipe_stale_plan_assets_preserves_staged_portraits_and_blocks_symlinks(
         preserve_staged_portraits=True,
     )
 
-    # Staged early portrait survives locally and remotely.
+    # Staged early portrait survives locally and remotely; single batched list+delete used.
     assert staged.is_file()
     assert not (proj_root / "assets/reference/lead_default_candidate_1.png").exists()
-    assert "assets/plates" in fake_storage.deleted_prefixes
-    assert "assets/props" in fake_storage.deleted_prefixes
-    assert "assets/stills" in fake_storage.deleted_prefixes
-    assert "assets/reference" not in fake_storage.deleted_prefixes
-    assert ["assets/reference/lead_default_candidate_1.png"] in fake_storage.deleted_objects
+    assert fake_storage.list_calls == [""]
+    assert fake_storage.deleted_prefixes == []
+    assert len(fake_storage.deleted_objects) == 1
+    deleted_set = set(fake_storage.deleted_objects[0])
+    assert deleted_set == {
+        "assets/plates/station_platform_candidate_1.png",
+        "assets/props/vintage_lantern_candidate_1.png",
+        "assets/stills/s001_v1.png",
+        "assets/prompt_outcomes.jsonl",
+        "shorts.json",
+        "assets/reference/lead_default_candidate_1.png",
+    }
 
     # External symlink target was never touched.
     assert outside_file.is_file()
     assert outside_file.read_text(encoding="utf-8") == "do not delete"
+
+
+def test_initial_plan_preserves_preplan_assets_and_replan_fires_hook_and_clears_final_render(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Initial plan preserves pre-plan persona/library assets; replan wipes, clears final_render,
+    and invokes ExecutionHook.on_plan_regenerated cleanly.
+    """
+    from songfilm_api.extensions import get_extensions
+
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": "Preplan Preserve Then Replan",
+            "music_style": "Ambient synth",
+            "director_guidance": "Misty coastal lighthouse at dusk",
+            "demo_mode": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    pid = str(created.json()["id"])
+    prep = client.post(
+        f"/api/projects/{pid}/prepare",
+        files={"file": ("track.wav", _wav_bytes(8.0), "audio/wav")},
+    )
+    assert prep.status_code == 200, prep.text
+    root = service.open_project(pid, read_only=True).root
+
+    # Pre-plan cast/library files uploaded BEFORE any manifest exists.
+    png = _png_bytes()
+    for rel in (
+        "assets/reference/persona_hero.png",
+        "assets/plates/imported_set.png",
+        "assets/props/imported_prop.png",
+    ):
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(png)
+
+    hook_calls: list[tuple[str, str]] = []
+    ext = get_extensions()
+
+    def _on_plan_regenerated(
+        project_id: str, project: Any, *, phase: str = "full", ctx: Any = None
+    ) -> None:
+        del project, ctx
+        hook_calls.append((project_id, phase))
+
+    monkeypatch.setattr(
+        ext.execution_hook, "on_plan_regenerated", _on_plan_regenerated, raising=False
+    )
+
+    # 1. Very first plan (no prior manifest) must preserve pre-plan assets and NOT fire replan hook.
+    first_plan = client.post(f"/api/projects/{pid}/plan", json={"async_mode": False})
+    assert first_plan.status_code == 200, first_plan.text
+    assert (root / "assets/reference/persona_hero.png").is_file()
+    assert (root / "assets/plates/imported_set.png").is_file()
+    assert (root / "assets/props/imported_prop.png").is_file()
+    assert hook_calls == []
+
+    # Simulate a completed OSS final render metadata record before re-planning.
+    ext.metadata_store.update_project(
+        pid,
+        {
+            "final_render": {
+                "status": "completed",
+                "resolution": "1080p",
+                "width": 1920,
+                "height": 1080,
+                "mode": "upscale",
+                "started_at": "2026-12-22T00:00:00Z",
+                "output_path": "output/final.mp4",
+            }
+        },
+        service.current_request_context(),
+    )
+    assert client.get(f"/api/projects/{pid}").json()["final_render"] is not None
+
+    # 2. Re-plan with force=True wipes assets, clears final_render, and fires hook once.
+    replan = client.post(
+        f"/api/projects/{pid}/plan",
+        json={"force": True, "phase": "full", "async_mode": False},
+    )
+    assert replan.status_code == 200, replan.text
+    assert replan.json()["final_render"] is None
+    assert not (root / "assets/reference/persona_hero.png").exists()
+    assert not (root / "assets/plates/imported_set.png").exists()
+    assert not (root / "assets/props/imported_prop.png").exists()
+    assert hook_calls == [(pid, "full")]
+
+
+def test_wipe_remote_fallback_never_uses_unsafe_delete_prefix_when_preserving_staged(
+    tmp_path: Path,
+) -> None:
+    """A delete_prefix-only backend skips unsafe assets/reference wipe when preserving staged."""
+    proj_root = tmp_path / "proj_fallback"
+    proj_root.mkdir()
+    _seed_derived_and_preserved_assets(proj_root)
+
+    class _PrefixOnlyStorage:
+        def __init__(self) -> None:
+            self.deleted_prefixes: list[str] = []
+
+        def delete_prefix(self, prefix: str) -> int:
+            self.deleted_prefixes.append(prefix)
+            return 1
+
+    storage = _PrefixOnlyStorage()
+
+    class _FakeProj:
+        def __init__(self) -> None:
+            self.root = proj_root
+            self.storage = storage
+
+        @property
+        def reference_dir(self) -> Path:
+            return proj_root / "assets" / "reference"
+
+    service.wipe_stale_plan_assets(
+        _FakeProj(),  # type: ignore[arg-type]
+        phase="full",
+        preserve_staged_portraits=True,
+    )
+    assert "assets/plates" in storage.deleted_prefixes
+    assert "assets/stills" in storage.deleted_prefixes
+    assert "assets/reference" not in storage.deleted_prefixes
 
 
 def test_prepare_all_casting_regenerates_fresh_candidates_after_full_replan(
