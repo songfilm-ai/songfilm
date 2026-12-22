@@ -434,3 +434,98 @@ def test_assistant_apply_shot_fix_autobinds_and_respects_still_repair_text(tmp_p
         assert s_c.characters == ["lead_b"]
         assert s_c.singers == ["lead_b"]
         assert len(repaired_calls) == 1
+
+
+def test_broll_to_lipsync_toggle_normalizes_face_visibility_and_wide_framing() -> None:
+    """Toggling a wide/face_visibility=none B-roll shot to LIPSYNC resets non-frontal
+    face_visibility to FRONTAL and brings wide framing into lipsync_widest_framing."""
+    from mvdirector.config import ProjectConfig
+    from mvdirector.models import FaceVisibilityMode, update_shot_spec
+
+    manifest, shot = _make_manifest(
+        still_prompt="Empty sunlit harbor at dawn.",
+        shot_type=ShotType.BROLL,
+    )
+    update_shot_spec(shot, framing=Framing.WIDE, face_visibility=FaceVisibilityMode.NONE)
+    shot.type = ShotType.LIPSYNC
+
+    cfg = ProjectConfig()
+    changed = service._normalize_lipsync_singability_on_toggle(shot, cfg)
+    assert changed is True
+    assert shot.framing is cfg.planning.lipsync_widest_framing
+    assert shot.spec is not None
+    assert shot.spec.face_visibility is FaceVisibilityMode.FRONTAL
+
+    # Explicit user framing is respected when supplied in the same request.
+    update_shot_spec(shot, framing=Framing.WIDE, face_visibility=FaceVisibilityMode.REAR)
+    changed_explicit = service._normalize_lipsync_singability_on_toggle(
+        shot, cfg, explicit_framing=True, explicit_face_visibility=False
+    )
+    assert changed_explicit is True
+    assert shot.framing is Framing.WIDE
+    assert shot.spec.face_visibility is FaceVisibilityMode.FRONTAL
+
+
+def test_video_attempt_budget_forwards_kind_when_supported() -> None:
+    """_video_attempt_budget forwards kind=AssetKind.VIDEO when supported by mvdirector."""
+    from mvdirector.models import AssetKind
+
+    seen: list[tuple[float, object]] = []
+
+    class _KindConfig:
+        def attempt_budget(self, start: float, *, kind: object = None) -> int:
+            seen.append((start, kind))
+            return 2 if kind is AssetKind.VIDEO else 4
+
+    class _LegacyConfig:
+        def attempt_budget(self, start: float) -> int:
+            seen.append((start, "legacy"))
+            return 4
+
+    assert service._video_attempt_budget(_KindConfig(), 12.0) == 2  # type: ignore[arg-type]
+    assert service._video_attempt_budget(_LegacyConfig(), 12.0) == 4  # type: ignore[arg-type]
+    assert seen == [(12.0, AssetKind.VIDEO), (12.0, "legacy")]
+
+
+def test_approve_all_stills_persists_reviewer_approved_on_passed_stills(tmp_path: Path) -> None:
+    """Approving QC-passed stills in Studio sets reviewer_approved=True on the manifest when
+    supported by mvdirector, while preserving accepted_by_reviewer=False."""
+    from mvdirector.models import AssetState, AssetStatus, Attempt, QCReport, RetryStrategy
+    from mvdirector.project import Project
+
+    app = create_app(settings=Settings(data_dir=tmp_path / "data"))
+    with TestClient(app) as tc:
+        created = tc.post("/api/projects", json={"title": "Harbor Lights", "demo_mode": True})
+        assert created.status_code == 201, created.text
+        pid = created.json()["id"]
+        proj_root = tmp_path / "data" / "projects" / pid
+
+        manifest, shot = _make_manifest(
+            still_prompt="Aria at a vintage studio microphone.",
+            shot_type=ShotType.LIPSYNC,
+            characters=["lead_a"],
+            still_approved=False,
+        )
+        shot.singers = ["lead_a"]
+        shot.still = AssetState(
+            status=AssetStatus.PASSED,
+            selected_attempt=1,
+            accepted_by_reviewer=False,
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=1,
+                    prompt=shot.still_prompt,
+                    path="assets/stills/s01_01.png",
+                    qc=QCReport(passed=True, score=0.92, checks=[]),
+                )
+            ],
+        )
+        Project.open(proj_root).save_manifest(manifest)
+        service.approve_all_stills(pid)
+        reloaded = Project.open(proj_root).load_manifest().shots[0]
+        assert reloaded.still.accepted_by_reviewer is False
+        if "reviewer_approved" in AssetState.model_fields:
+            assert getattr(reloaded.still, "reviewer_approved", False) is True
+        assert service.get_project_row(pid)["still_approvals"]["s01"] == "approved"

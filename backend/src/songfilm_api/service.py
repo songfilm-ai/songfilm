@@ -3749,6 +3749,82 @@ def _autobind_characters_on_singer_type_toggle(
     return changed
 
 
+def _normalize_lipsync_singability_on_toggle(
+    shot: Shot,
+    config: ProjectConfig,
+    *,
+    explicit_framing: bool = False,
+    explicit_face_visibility: bool = False,
+) -> bool:
+    """Clear incompatible B-roll/non-frontal staging left behind when toggling to ``lipsync``."""
+    if shot.type is not ShotType.LIPSYNC:
+        return False
+    from mvdirector.models import FaceVisibilityMode
+
+    forbidden_vis = frozenset(
+        {
+            FaceVisibilityMode.NONE,
+            FaceVisibilityMode.REAR,
+            FaceVisibilityMode.SILHOUETTE,
+            FaceVisibilityMode.OBSCURED,
+            FaceVisibilityMode.HANDS_DETAIL,
+        }
+    )
+    updates: dict[str, Any] = {}
+    if (
+        not explicit_face_visibility
+        and shot.spec is not None
+        and shot.spec.face_visibility in forbidden_vis
+    ):
+        updates["face_visibility"] = FaceVisibilityMode.FRONTAL
+    lipsync_framings = tuple(config.qc.video.lipsync_framings or ())
+    if not explicit_framing and lipsync_framings and shot.framing not in lipsync_framings:
+        updates["framing"] = config.planning.lipsync_widest_framing
+    if not updates:
+        return False
+    update_shot_spec(shot, **updates)
+    return True
+
+
+def _video_attempt_budget(config: ProjectConfig, start: float) -> int:
+    """Return the video-specific attempt budget when supported by installed ``mvdirector``."""
+    if _mvd_target_accepts(config.attempt_budget, "kind"):
+        return int(cast(Any, config).attempt_budget(start, kind=AssetKind.VIDEO))
+    return config.attempt_budget(start)
+
+
+def _mark_stills_reviewer_approved(project: Project, shot_ids: Sequence[str]) -> None:
+    """Persist ``shot.still.reviewer_approved = True`` on QC-passed stills approved in Studio."""
+    if not shot_ids or "reviewer_approved" not in AssetState.model_fields:
+        return
+    target_set = set(shot_ids)
+    use_fast_patch = callable(getattr(getattr(project, "state", None), "patch_shots", None))
+    if use_fast_patch:
+        from mvdirector.project import compute_shot_field_diff
+
+        manifest = project.load_manifest()
+        patches: dict[str, dict[str, Any]] = {}
+        for shot in manifest.shots:
+            if (
+                shot.id not in target_set
+                or shot.still.selected is None
+                or getattr(shot.still, "reviewer_approved", False)
+            ):
+                continue
+            before_dump = shot.model_dump(mode="json")
+            cast(Any, shot.still).reviewer_approved = True
+            diff = compute_shot_field_diff(before_dump, shot.model_dump(mode="json"))
+            if diff:
+                patches[shot.id] = diff
+        if patches:
+            _apply_fast_shot_patch(project, patches)
+    else:
+        with project.edit_manifest() as editable:
+            for shot in editable.shots:
+                if shot.id in target_set and shot.still.selected is not None:
+                    cast(Any, shot.still).reviewer_approved = True
+
+
 def _resolve_character_mentions_for_shot(
     manifest: Manifest,
     shot: Shot,
@@ -11288,7 +11364,14 @@ def update_prompts(
             if toggled_to_singer and target.type.shows_singer:
                 prev_cast = (list(target.characters), target.character)
                 _autobind_characters_on_singer_type_toggle(manifest, target)
-                if (list(target.characters), target.character) != prev_cast:
+                explicit_fv = bool(item.spec is not None and item.spec.face_visibility is not None)
+                singability_changed = _normalize_lipsync_singability_on_toggle(
+                    target,
+                    project.config,
+                    explicit_framing=item.framing is not None,
+                    explicit_face_visibility=explicit_fv,
+                )
+                if (list(target.characters), target.character) != prev_cast or singability_changed:
                     still_dirty_shots.add(target.id)
                     video_dirty_shots.add(target.id)
             if item.raw_override is not None:
@@ -14862,6 +14945,8 @@ def review_project_still(
             else:
                 if shot.still.status is AssetStatus.EXHAUSTED:
                     mvd_api.approve(project, [shot_id], still=True)
+                else:
+                    _mark_stills_reviewer_approved(project, [shot_id])
                 still_approvals[shot_id] = "approved"
             updated_manifest = project.load_manifest()
             stills_only = uses_stills_only(updated_manifest, project.config)
@@ -15261,6 +15346,8 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
                 state.selected_attempt = attempt
                 state.status = AssetStatus.PASSED
                 state.accepted_by_reviewer = not (take.qc is not None and take.qc.passed)
+                if hasattr(state, "reviewer_approved"):
+                    cast(Any, state).reviewer_approved = False
                 if hasattr(state, "reviewer_reset"):
                     state.reviewer_reset = False
                 state.upscaled_path = None
@@ -15282,7 +15369,9 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
                             reset_kwargs["supersede"] = True
                         if _mvd_target_accepts(shot.video.reset, "reviewer_reset"):
                             reset_kwargs["reviewer_reset"] = True
-                        shot.video.reset(project.config.attempt_budget(shot.start), **reset_kwargs)
+                        shot.video.reset(
+                            _video_attempt_budget(project.config, shot.start), **reset_kwargs
+                        )
                     video_approvals[shot_id] = "pending"
                     video_updates[shot_id] = "pending"
                 else:
@@ -15371,6 +15460,8 @@ def _select_new_still_attempt_if_needed(
         before_dump = shot.model_dump(mode="json")
         shot.still.selected_attempt = newest_new.number
         shot.still.accepted_by_reviewer = False
+        if hasattr(shot.still, "reviewer_approved"):
+            cast(Any, shot.still).reviewer_approved = False
         diff = compute_shot_field_diff(before_dump, shot.model_dump(mode="json"))
         if diff:
             _apply_fast_shot_patch(project, {shot_id: diff})
@@ -15938,6 +16029,8 @@ def approve_all_stills(
 
     if stills_only and approved_ids:
         mvd_api.approve(project, approved_ids)
+    elif approved_ids:
+        _mark_stills_reviewer_approved(project, approved_ids)
 
     all_approved = bool(manifest.shots) and all(
         still_approvals.get(s.id) == "approved" for s in manifest.shots
@@ -17925,9 +18018,9 @@ def _run_final_render_job(project_id: str, job: FinalRenderJob) -> None:
                         shot.video.status = AssetStatus.PENDING
                         shot.video.upscaled_path = None
                         shot.video.upscaled_from_attempt = None
-                        shot.video.attempts_allowed = (
-                            len(shot.video.attempts) + target_config.retry.max_attempts
-                        )
+                        shot.video.attempts_allowed = len(
+                            shot.video.attempts
+                        ) + _video_attempt_budget(target_config, shot.start)
 
                 finished_shots: set[str] = set()
                 job_lock = threading.Lock()

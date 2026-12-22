@@ -1808,6 +1808,10 @@ def apply_shot_fix(
                     service._autobind_characters_on_singer_type_toggle(
                         manifest, shot, still_text_override=still_override
                     )
+                    if service._normalize_lipsync_singability_on_toggle(
+                        shot, project.config, explicit_framing=req.framing is not None
+                    ):
+                        s_changed = True
                 if shot.spec is not None and shot.spec.mouth_state is not None:
                     shot.spec = shot.spec.model_copy(update={"mouth_state": None})
                 service._prune_retry_override(shot.video, clear_camera_move=True)
