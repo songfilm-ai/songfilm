@@ -1091,8 +1091,8 @@ def _set_live_progress_stage(
 PLAN_STAGE_COUNT = 3
 
 _PLAN_MILESTONE_LABELS: dict[str, str] = {
-    "audio_analysis": "1. Beat & Section Analysis",
-    "stem_lyric_sync": "2. Vocal Separation & Lyric Sync",
+    "stem_lyric_sync": "1. Vocal Separation & Lyric Sync",
+    "audio_analysis": "2. Beat & Section Analysis",
     "treatment_cast": "3. Visual World & Cast Design",
     "shot_planning": "4. Directing Shots",
 }
@@ -1181,10 +1181,14 @@ def _enrich_cached_plan_milestone(
     project_id: str,
     key: str,
     extra_fields: Mapping[str, Any],
+    *,
+    overwrite: bool = False,
+    ctx: RequestContext | None = None,
 ) -> None:
-    """Backfill missing fields on an already-emitted milestone without re-emitting an event."""
+    """Backfill fields on an already-emitted milestone without re-emitting an SSE event."""
     if not extra_fields:
         return
+    merged_payload: dict[str, Any] | None = None
     with _LIVE_PROGRESS_LOCK:
         cached = list(_LAST_PLAN_MILESTONES.get(project_id) or [])
         updated = False
@@ -1192,10 +1196,19 @@ def _enrich_cached_plan_milestone(
             if item.get("milestone") != key:
                 continue
             payload = dict(item.get("payload") or {})
-            missing = {k: v for k, v in extra_fields.items() if k not in payload}
-            if not missing:
+            changes = (
+                {
+                    k: v
+                    for k, v in extra_fields.items()
+                    if k not in payload or payload[k] != v or type(payload[k]) is not type(v)
+                }
+                if overwrite
+                else {k: v for k, v in extra_fields.items() if k not in payload}
+            )
+            if not changes:
                 return
-            payload.update(missing)
+            payload.update(changes)
+            merged_payload = dict(payload)
             cached[idx] = {**item, "payload": payload}
             updated = True
             break
@@ -1206,6 +1219,20 @@ def _enrich_cached_plan_milestone(
         entry = _LIVE_PROGRESS.get(project_id)
         if entry is not None:
             entry["milestones"] = [dict(item) for item in cached]
+
+    if merged_payload is not None:
+        hook = get_extensions().execution_hook
+        hook_fn = getattr(hook, "on_plan_milestone", None)
+        if callable(hook_fn):
+            try:
+                if "publish_sse" in inspect.signature(hook_fn).parameters:
+                    hook_fn(project_id, key, merged_payload, ctx, publish_sse=False)
+            except Exception:  # noqa: BLE001 - milestone hooks must never abort planning
+                logger.warning(
+                    "ExecutionHook.on_plan_milestone(%s) enrichment failed for project %s",
+                    _sanitize_log_value(key),
+                    _sanitize_log_value(project_id),
+                )
 
 
 _SAFE_WORKFLOW_FILENAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,120}\.(?:api|bindings)\.json$")
@@ -9024,15 +9051,31 @@ def _audio_analysis_milestone_payload(analysis: Analysis) -> dict[str, Any]:
 def _stem_lyric_sync_milestone_payload(
     project: Project,
     analysis: Analysis | None,
+    *,
+    effective_style: VideoStyle | None = None,
 ) -> dict[str, Any]:
-    vocals_path = _resolve_project_file_no_symlink(project, _vocals_rel(project.config))
+    mode = getattr(project.config, "mode", None)
+    resolved_style = (
+        effective_style
+        if effective_style is not None
+        else getattr(getattr(project.config, "planning", None), "video_style", None)
+    )
+    if mode is ProjectMode.MIX or resolved_style is VideoStyle.VISUAL:
+        return {"has_vocals": False, "word_count": 0}
+
+    inputs_cfg = getattr(project.config, "inputs", None)
+    vocals_rel = (
+        _vocals_rel(project.config)
+        if inputs_cfg is not None and hasattr(inputs_cfg, "vocals")
+        else "inputs/vocals.wav"
+    )
+    vocals_path = _resolve_project_file_no_symlink(project, vocals_rel)
     marker = _resolve_project_file_no_symlink(project, "inputs/.vocals_from_mix")
     has_isolated_vocals = (
         vocals_path is not None
         and vocals_path.is_file()
         and not (marker is not None and marker.is_file())
     )
-    has_vocals = bool(has_isolated_vocals or (analysis is not None and analysis.vocal_windows))
     word_count = 0
     if analysis is not None:
         if analysis.cut_features is not None and analysis.cut_features.word_spans:
@@ -9041,6 +9084,57 @@ def _stem_lyric_sync_milestone_payload(
             word_count = sum(
                 len(line.text.split()) for line in analysis.lyric_lines if line.text.strip()
             )
+    else:
+        raw_wt_rel = getattr(inputs_cfg, "word_timestamps", None)
+        wt_path = (
+            _resolve_project_file_no_symlink(project, raw_wt_rel)
+            if isinstance(raw_wt_rel, str) and raw_wt_rel.strip()
+            else None
+        )
+        if wt_path is not None and wt_path.is_file():
+            try:
+                if wt_path.stat().st_size <= 2 * 1024 * 1024:
+                    raw_wt = json.loads(wt_path.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_wt, list):
+                        word_count = sum(
+                            1
+                            for item in raw_wt
+                            if isinstance(item, dict)
+                            and isinstance(item.get("word"), str)
+                            and bool(item["word"].strip())
+                        )
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+                word_count = 0
+        if word_count == 0:
+            raw_lyr_rel = getattr(inputs_cfg, "lyrics", None)
+            lyr_path = (
+                _resolve_project_file_no_symlink(project, raw_lyr_rel)
+                if isinstance(raw_lyr_rel, str) and raw_lyr_rel.strip()
+                else None
+            )
+            if lyr_path is not None and lyr_path.is_file():
+                try:
+                    if lyr_path.stat().st_size <= 512 * 1024:
+                        raw_lyrics = lyr_path.read_text(encoding="utf-8-sig")
+                        if not _is_placeholder_lyrics(raw_lyrics):
+                            parse_lyrics_fn = getattr(mvd_audio_lyrics, "parse_lyrics", None)
+                            if callable(parse_lyrics_fn):
+                                word_count = sum(
+                                    len(line.text.split())
+                                    for line in parse_lyrics_fn(raw_lyrics)
+                                    if getattr(line, "text", "").strip()
+                                )
+                            else:
+                                word_count = sum(
+                                    len(re.sub(r"^(?:\s*\[[^\]]*\])+\s*", "", line).split())
+                                    for line in raw_lyrics.splitlines()
+                                    if line.strip()
+                                )
+                except (OSError, UnicodeDecodeError):
+                    word_count = 0
+    has_vocals = bool(
+        has_isolated_vocals or word_count > 0 or (analysis is not None and analysis.vocal_windows)
+    )
     return {
         "has_vocals": has_vocals,
         "word_count": word_count,
@@ -10051,15 +10145,19 @@ def _run_analysis_stage(
             analyzed_project, analysis_obj = mvd_api.analyze(scoped, **analyze_kwargs)
 
         _record_analysis_fingerprint(analyzed_project)
-        _push_storage_files_best_effort(
-            analyzed_project,
-            [
-                "analysis.json",
-                "stem_autopsy_events.json",
-                "blind_gut_profile.json",
-                _ANALYSIS_FINGERPRINT_FILE,
-            ],
-        )
+        files_to_push = [
+            "analysis.json",
+            "stem_autopsy_events.json",
+            "blind_gut_profile.json",
+            _ANALYSIS_FINGERPRINT_FILE,
+        ]
+        if (
+            bool(analyze_kwargs.get("apply_tuning"))
+            and not handled_remotely
+            and analyzed_project is not scoped
+        ):
+            files_to_push.append(CONFIG_FILENAME)
+        _push_storage_files_best_effort(analyzed_project, files_to_push)
         if analyzed_project is not scoped:
             # Re-sync tuned fields onto the active scoped project without dropping runtime
             # credentials, project_scoper overrides, or demo-mode suppression.
@@ -10123,6 +10221,14 @@ def _run_plan_stages(
             effective_style=effective_style,
             project_id=project_id,
         )
+        _emit_plan_milestone(
+            project_id,
+            "stem_lyric_sync",
+            _stem_lyric_sync_milestone_payload(scoped, None, effective_style=effective_style),
+            ctx,
+            on_milestone=on_milestone,
+            emitted_keys=emitted_milestones,
+        )
 
         # 1. Analyze audio track (& stems or mix chapters) via mvdirector.api.analyze.
         # Phase 2 ("shots") follows Phase 1 ("treatment"), which already analyzed and tuned the
@@ -10141,6 +10247,15 @@ def _run_plan_stages(
         )
 
         if analysis_obj is not None:
+            _enrich_cached_plan_milestone(
+                project_id,
+                "stem_lyric_sync",
+                _stem_lyric_sync_milestone_payload(
+                    scoped, analysis_obj, effective_style=effective_style
+                ),
+                overwrite=True,
+                ctx=ctx,
+            )
             _emit_plan_milestone(
                 project_id,
                 "audio_analysis",
@@ -10149,14 +10264,6 @@ def _run_plan_stages(
                 on_milestone=on_milestone,
                 emitted_keys=emitted_milestones,
             )
-        _emit_plan_milestone(
-            project_id,
-            "stem_lyric_sync",
-            _stem_lyric_sync_milestone_payload(scoped, analysis_obj),
-            ctx,
-            on_milestone=on_milestone,
-            emitted_keys=emitted_milestones,
-        )
 
         # 2. Build the visual bible & shot/chapter manifest via mvdirector.api.plan
         demo_mode_flag = bool(meta["demo_mode"])
@@ -10292,6 +10399,7 @@ def _run_plan_stages(
                         project_id,
                         "treatment_cast",
                         {"interpretation": interp_payload},
+                        ctx=ctx,
                     )
             if phase != "treatment" and "shot_planning" not in emitted_milestones:
                 _emit_plan_milestone(

@@ -97,8 +97,8 @@ def test_oss_plan_emits_ordered_milestones_persists_progress_and_auto_chains_cas
 
     milestone_keys = [p.get("milestone") for ev, p in events if ev == "plan_milestone"]
     assert milestone_keys == [
-        "audio_analysis",
         "stem_lyric_sync",
+        "audio_analysis",
         "treatment_cast",
         "shot_planning",
     ]
@@ -107,8 +107,8 @@ def test_oss_plan_emits_ordered_milestones_persists_progress_and_auto_chains_cas
     assert prog_res.status_code == 200, prog_res.text
     prog_milestones = prog_res.json()["milestones"]
     assert [m["milestone"] for m in prog_milestones] == [
-        "audio_analysis",
         "stem_lyric_sync",
+        "audio_analysis",
         "treatment_cast",
         "shot_planning",
     ]
