@@ -14245,6 +14245,44 @@ def edit_set_plate(
 
 
 _MAX_AUTO_WARDROBE_SHEETS = 6
+_MAX_AUTO_SET_PLATES = 8
+
+
+def _missing_used_set_plates(
+    manifest: Manifest,
+    *,
+    shot_ids: Sequence[str] | None = None,
+) -> list[str]:
+    """Return declared Visual Bible set names used in target shots that lack a locked plate."""
+    settings = getattr(getattr(manifest, "visual_bible", None), "settings", None) or ()
+    if not settings:
+        return []
+    by_norm: dict[str, Any] = {}
+    for set_design in settings:
+        name = (getattr(set_design, "name", None) or "").strip()
+        if name:
+            by_norm[name.casefold()] = set_design
+
+    target_ids = set(shot_ids) if shot_ids else None
+    seen: set[str] = set()
+    missing: list[str] = []
+    for shot in manifest.shots:
+        if target_ids is not None and shot.id not in target_ids:
+            continue
+        raw_setting = (getattr(shot, "setting", None) or "").strip()
+        if not raw_setting:
+            continue
+        norm = raw_setting.casefold()
+        if norm in seen:
+            continue
+        set_design = by_norm.get(norm)
+        if set_design is None:
+            continue
+        if getattr(set_design, "plate", None):
+            continue
+        seen.add(norm)
+        missing.append(set_design.name)
+    return missing
 
 
 def _missing_secondary_wardrobe_states(
@@ -14294,71 +14332,104 @@ def _ensure_reference_if_needed(
     shot_ids: Sequence[str] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> None:
-    """Auto-lock base and used secondary wardrobe sheets when ``skip_preflight`` is True."""
+    """Auto-lock base cast, wardrobe sheets, and missing set plates when skipping preflight."""
     if not skip_preflight:
         return
     manifest = project.load_manifest()
-    if not any(s.type.shows_singer for s in manifest.shots):
-        return
     templates = load_templates(project, ["still"])
-    if not templates["still"].accepts("reference_image"):
-        return
-    ref_guardrails = _mvd_run_guardrail_kwargs(
-        mvd_api.generate_reference_candidates,
-        project,
-        cancel_event=cancel_event,
-    )
-    locked_any = False
-    if manifest.characters:
-        for char_id, char in manifest.characters.items():
-            if char.default_reference is None:
-                candidates = mvd_api.generate_reference_candidates(
-                    project,
-                    character=char_id,
-                    count=1,
-                    comfy_provider=provider,
-                    **ref_guardrails,
-                )
-                if candidates:
-                    mvd_api.lock_reference(project, candidates[0], character=char_id)
-                    locked_any = True
-    elif manifest.character.default_reference is None:
-        candidates = mvd_api.generate_reference_candidates(
-            project, count=1, comfy_provider=provider, **ref_guardrails
+    still_template = templates["still"]
+    has_singer_shots = any(s.type.shows_singer for s in manifest.shots)
+
+    if has_singer_shots and still_template.accepts("reference_image"):
+        ref_guardrails = _mvd_run_guardrail_kwargs(
+            mvd_api.generate_reference_candidates,
+            project,
+            cancel_event=cancel_event,
         )
-        if candidates:
-            mvd_api.lock_reference(project, candidates[0])
-            locked_any = True
-
-    if locked_any:
-        manifest = project.load_manifest()
-
-    # Auto-generate missing secondary wardrobe-state sheets used by singer shots so multi-wardrobe
-    # scenes condition on the matching outfit instead of fighting the base sheet's costume.
-    for target_char_id, state_id in _missing_secondary_wardrobe_states(manifest, shot_ids=shot_ids)[
-        :_MAX_AUTO_WARDROBE_SHEETS
-    ]:
-        try:
-            ref_kwargs: dict[str, Any] = {
-                "state": state_id,
-                "count": 1,
-                "comfy_provider": provider,
-                **ref_guardrails,
-            }
-            lock_kwargs: dict[str, Any] = {"state": state_id}
-            if target_char_id is not None:
-                ref_kwargs["character"] = target_char_id
-                lock_kwargs["character"] = target_char_id
-            candidates = mvd_api.generate_reference_candidates(project, **ref_kwargs)
-            if candidates:
-                mvd_api.lock_reference(project, candidates[0], **lock_kwargs)
-        except ConfigError as exc:
-            logger.warning(
-                "Skipping auto wardrobe sheet for character=%s state=%s: %s",
-                target_char_id or "primary",
-                state_id,
-                exc,
+        locked_any = False
+        if manifest.characters:
+            for char_id, char in manifest.characters.items():
+                if char.default_reference is None:
+                    candidates = mvd_api.generate_reference_candidates(
+                        project,
+                        character=char_id,
+                        count=1,
+                        comfy_provider=provider,
+                        **ref_guardrails,
+                    )
+                    if candidates:
+                        mvd_api.lock_reference(project, candidates[0], character=char_id)
+                        locked_any = True
+        elif manifest.character.default_reference is None:
+            candidates = mvd_api.generate_reference_candidates(
+                project, count=1, comfy_provider=provider, **ref_guardrails
             )
+            if candidates:
+                mvd_api.lock_reference(project, candidates[0])
+                locked_any = True
+
+        if locked_any:
+            manifest = project.load_manifest()
+
+        # Auto-generate missing secondary wardrobe-state sheets used by singer shots so
+        # multi-wardrobe scenes condition on the matching outfit instead of fighting the base sheet.
+        for target_char_id, state_id in _missing_secondary_wardrobe_states(
+            manifest, shot_ids=shot_ids
+        )[:_MAX_AUTO_WARDROBE_SHEETS]:
+            try:
+                ref_kwargs: dict[str, Any] = {
+                    "state": state_id,
+                    "count": 1,
+                    "comfy_provider": provider,
+                    **ref_guardrails,
+                }
+                lock_kwargs: dict[str, Any] = {"state": state_id}
+                if target_char_id is not None:
+                    ref_kwargs["character"] = target_char_id
+                    lock_kwargs["character"] = target_char_id
+                candidates = mvd_api.generate_reference_candidates(project, **ref_kwargs)
+                if candidates:
+                    mvd_api.lock_reference(project, candidates[0], **lock_kwargs)
+            except ConfigError as exc:
+                logger.warning(
+                    "Skipping auto wardrobe sheet for character=%s state=%s: %s",
+                    target_char_id or "primary",
+                    state_id,
+                    exc,
+                )
+
+    # Auto-generate and lock missing location set plates used by target shots so multi-ref still
+    # generation grounds on the actual environment instead of drifting or copying cast backdrops.
+    if still_template.accepts("set_image"):
+        manifest = project.load_manifest()
+        missing_sets = _missing_used_set_plates(manifest, shot_ids=shot_ids)[:_MAX_AUTO_SET_PLATES]
+        if missing_sets:
+            plate_guardrails = _mvd_run_guardrail_kwargs(
+                mvd_api.generate_plates,
+                project,
+                cancel_event=cancel_event,
+            )
+            for set_name in missing_sets:
+                try:
+                    generated = mvd_api.generate_plates(
+                        project,
+                        set_name=set_name,
+                        count=1,
+                        comfy_provider=provider,
+                        **plate_guardrails,
+                    )
+                    plate_candidates = generated.get(set_name) or next(
+                        (paths for paths in generated.values() if paths),
+                        [],
+                    )
+                    if plate_candidates:
+                        mvd_api.lock_plate(project, plate_candidates[0], set_name=set_name)
+                except (ConfigError, MVDError) as exc:
+                    logger.warning(
+                        "Skipping auto set plate for set=%s: %s",
+                        set_name,
+                        exc,
+                    )
 
 
 def _require_known_shots(project: Project, shot_ids: list[str] | None) -> None:
