@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.2] - 2026-12-22
+
+Patch release: canonical planning milestones and auto-tune sync (#91). Requires **`mvdirector>=2.5.2,<3.0`**, which persists the auto-tuned `planning.max_lipsync_share` during `plan`. Existing projects and the SQLite schema load unchanged.
+
+### Fixed
+
+- **Canonical 1..4 planning milestones (`service.py`):** the order is now `1. Vocal Separation & Lyric Sync`, `2. Beat & Section Analysis`, `3. Visual World & Cast Design`, `4. Directing Shots`. `stem_lyric_sync` is emitted right after vocal and lyric preparation, removing the 0/4 → 2/4 progress jump, and is enriched in place (`_enrich_cached_plan_milestone(..., overwrite=True, publish_sse=False)`) once full analysis completes, with no duplicate SSE event. Mix and visual-style projects short-circuit to `has_vocals: false`.
+- **Auto-tuned `project.yaml` sync (`service.py`):** when `apply_tuning` changes the config during analysis, `project.yaml` is pushed to storage alongside the analysis outputs.
+
 ## [2.5.1] - 2026-12-21
 
 Patch release: parallel live-progress isolation and hardened still-take video resets (#79). Requires **`mvdirector>=2.5.0,<3.0`** and runs against mvdirector `v2.5.1` (while remaining rolling-deploy compatible with `v2.5.0`). Existing projects and the SQLite schema load unchanged.
