@@ -4057,8 +4057,9 @@ def _preview_bound_reference_pairs(
     exclude_param: str | None = None,
     overlay_hook: Any = None,
     require_primary_reference: bool = True,
+    prop_slots_needed: int = 0,
 ) -> list[tuple[str, str]]:
-    """Mirror ``ShotRunner._collect_reference_paths`` ``(param, role)`` pairs."""
+    """Mirror ``ShotRunner._collect_reference_paths`` 4-tier allocation and order."""
     if tpl is None:
         return []
     from mvdirector.generation.runner import _WIDE_ACTION_POSE_RE, is_tight_object_insert
@@ -4168,6 +4169,7 @@ def _preview_bound_reference_pairs(
                     return str(rel)
             return None
 
+        # Tier 1: All visible character bodies (lead first, then secondaries 2..N).
         lead_used_face_as_primary = False
         lead_ref_idx: int | None = None
         skip_portrait_on_hands_detail = is_hands_detail and not require_primary_reference
@@ -4218,83 +4220,10 @@ def _preview_bound_reference_pairs(
                 lead_ref_idx = len(bound_refs)
                 _append_ref("reference_image", "reference_image")
 
-        has_face_ref = lead_used_face_as_primary
-        if reference is not None:
-            if (
-                is_silhouette
-                or is_hands_detail
-                or is_tight_insert
-                or is_overhead_wide
-                or is_face_obscured
-                or (
-                    effective_wide
-                    and (effective_plate_attached or len(visible) > 1 or is_dynamic_action_wide)
-                )
-            ):
-                extra_angles: tuple[str, ...] = ()
-            elif len(visible) > 1:
-                extra_angles = (
-                    ("face",)
-                    if (
-                        not avoid_frontal_face
-                        and not stylized_headroom_cu
-                        and _can_bind("reference_image_2_face")
-                    )
-                    else ()
-                )
-            elif avoid_frontal_face or effective_wide or stylized_headroom_cu:
-                extra_angles = ("profile", "three_quarter")
-            elif staging.framing is Framing.CLOSE_UP:
-                extra_angles = ("three_quarter", "face")
-            else:
-                extra_angles = ("profile", "three_quarter", "face")
-            for angle in extra_angles:
-                param = f"reference_{angle}"
-                panel_rel = reference.panel(angle)
-                if panel_rel and _can_bind(param):
-                    panel_path = project.path(panel_rel)
-                    same_as_primary = (
-                        front_path is not None and panel_path.resolve() == front_path.resolve()
-                    )
-                    if panel_path.is_file() and not same_as_primary:
-                        _append_ref(param, param)
-                        if angle == "face":
-                            has_face_ref = True
-
-        if (
-            len(visible) == 1
-            and reference is not None
-            and _can_bind("reference_image_2")
-            and not avoid_frontal_face
-            and not stylized_headroom_cu
-            and not effective_wide
-        ):
-            if lead_used_face_as_primary and front:
-                wardrobe_path = project.path(front)
-                same_as_primary = (
-                    front_path is not None and wardrobe_path.resolve() == front_path.resolve()
-                )
-                if not same_as_primary and wardrobe_path.is_file():
-                    if lead_ref_idx is not None:
-                        p_param, _ = bound_refs[lead_ref_idx]
-                        bound_refs[lead_ref_idx] = (p_param, "reference_face")
-                    _append_ref("reference_image_2", "reference_image")
-            elif not has_face_ref and face_rel:
-                face_path = project.path(face_rel)
-                same_as_front = (
-                    front_path is not None and face_path.resolve() == front_path.resolve()
-                )
-                if not same_as_front and face_path.is_file():
-                    _append_ref("reference_image_2", "reference_face")
-
-        if not set_first:
-            _append_set_plate()
-
-        if len(visible) > 1:
+        secondary_bound: list[tuple[int, Any, Path | None]] = []
+        if len(visible) > 1 and not skip_portrait_on_hands_detail:
             for idx, (_, sec_char, sec_state) in enumerate(visible[1:], start=2):
                 param = f"reference_image_{idx}"
-                if skip_portrait_on_hands_detail:
-                    continue
                 sec_ref = sec_char.reference_for(sec_state)
                 sec_path: Path | None = None
                 if _can_bind(param):
@@ -4317,21 +4246,135 @@ def _preview_bound_reference_pairs(
                         if candidate.is_file():
                             sec_path = candidate
                             _append_ref(param, param)
-                face_param = f"reference_image_{idx}_face"
-                if (
-                    not avoid_frontal_face
-                    and not effective_wide
-                    and sec_ref is not None
-                    and _can_bind(face_param)
-                ):
-                    sec_face = sec_ref.panel("face")
-                    if sec_face:
-                        sec_face_path = project.path(sec_face)
-                        same_as_primary = (
-                            sec_path is not None and sec_face_path.resolve() == sec_path.resolve()
+                secondary_bound.append((idx, sec_ref, sec_path))
+
+        # Tier 2: Set plate (when not already bound under set_first).
+        if not set_first:
+            _append_set_plate()
+
+        # Tier 3: Reserve targets for active shot props ahead of Tier 4 face panels.
+        prop_reserved_targets: set[tuple[str, str]] = set()
+        if prop_slots_needed > 0:
+            reserved_count = 0
+            for p_slot in _preview_prop_slots(tpl):
+                if reserved_count >= prop_slots_needed:
+                    break
+                if _can_bind(p_slot, extra_used=prop_reserved_targets):
+                    for target in tpl.bindings.inputs.get(p_slot, ()):
+                        prop_reserved_targets.add((target.node, target.field))
+                    reserved_count += 1
+
+        # Tier 4: Character extra/face panels into remaining unused targets only.
+        has_face_ref = lead_used_face_as_primary
+        if reference is not None:
+            if (
+                is_silhouette
+                or is_hands_detail
+                or is_tight_insert
+                or is_overhead_wide
+                or is_face_obscured
+                or (
+                    effective_wide
+                    and (effective_plate_attached or len(visible) > 1 or is_dynamic_action_wide)
+                )
+            ):
+                extra_angles: tuple[str, ...] = ()
+            elif len(visible) > 1:
+                extra_angles = (
+                    ("face",)
+                    if (
+                        not avoid_frontal_face
+                        and not stylized_headroom_cu
+                        and _has_distinct_ref_target(
+                            tpl, "reference_image_2_face", exclude_param=exclude_param
                         )
-                        if not same_as_primary and sec_face_path.is_file():
-                            _append_ref(face_param, face_param)
+                    )
+                    else ()
+                )
+            elif avoid_frontal_face or effective_wide or stylized_headroom_cu:
+                extra_angles = ("profile", "three_quarter")
+            elif staging.framing is Framing.CLOSE_UP:
+                extra_angles = ("three_quarter", "face")
+            else:
+                extra_angles = ("profile", "three_quarter", "face")
+            for angle in extra_angles:
+                param = f"reference_{angle}"
+                panel_rel = reference.panel(angle)
+                if panel_rel and _can_bind(param, extra_used=prop_reserved_targets):
+                    panel_path = project.path(panel_rel)
+                    same_as_primary = (
+                        front_path is not None and panel_path.resolve() == front_path.resolve()
+                    )
+                    if panel_path.is_file() and not same_as_primary:
+                        _append_ref(param, param)
+                        if angle == "face":
+                            has_face_ref = True
+
+        if (
+            len(visible) == 1
+            and reference is not None
+            and _can_bind("reference_image_2", extra_used=prop_reserved_targets)
+            and not avoid_frontal_face
+            and not stylized_headroom_cu
+            and not effective_wide
+        ):
+            if lead_used_face_as_primary and front:
+                wardrobe_path = project.path(front)
+                same_as_primary = (
+                    front_path is not None and wardrobe_path.resolve() == front_path.resolve()
+                )
+                if not same_as_primary and wardrobe_path.is_file():
+                    if lead_ref_idx is not None:
+                        p_param, _ = bound_refs[lead_ref_idx]
+                        bound_refs[lead_ref_idx] = (p_param, "reference_face")
+                    _append_ref("reference_image_2", "reference_image")
+            elif not has_face_ref and face_rel:
+                face_path = project.path(face_rel)
+                same_as_front = (
+                    front_path is not None and face_path.resolve() == front_path.resolve()
+                )
+                if not same_as_front and face_path.is_file():
+                    _append_ref("reference_image_2", "reference_face")
+
+        for idx, sec_ref, sec_path in secondary_bound:
+            face_param = f"reference_image_{idx}_face"
+            if (
+                not avoid_frontal_face
+                and not effective_wide
+                and sec_ref is not None
+                and _can_bind(face_param, extra_used=prop_reserved_targets)
+            ):
+                sec_face = sec_ref.panel("face")
+                if sec_face:
+                    sec_face_path = project.path(sec_face)
+                    same_as_primary = (
+                        sec_path is not None and sec_face_path.resolve() == sec_path.resolve()
+                    )
+                    if not same_as_primary and sec_face_path.is_file():
+                        _append_ref(face_param, face_param)
+
+        def _presentation_rank(item: tuple[str, str]) -> tuple[int, int, int]:
+            p, _r = item
+            if set_first and p == "set_image":
+                return (0, 0, 0)
+            if p == "reference_image":
+                return (1, 0, 0)
+            if p in ("reference_profile", "reference_three_quarter", "reference_face"):
+                order = {"reference_profile": 1, "reference_three_quarter": 2, "reference_face": 3}
+                return (1, 1, order[p])
+            if len(visible) == 1 and p == "reference_image_2":
+                return (1, 2, 0)
+            if p == "set_image":
+                return (2, 0, 0)
+            if p.startswith("reference_image_"):
+                tail = p.removeprefix("reference_image_")
+                is_face = tail.endswith("_face")
+                num_str = tail.removesuffix("_face") if is_face else tail
+                slot_n = int(num_str) if num_str.isdigit() else 99
+                return (3, slot_n, 1 if is_face else 0)
+            return (4, 0, 0)
+
+        bound_refs.sort(key=_presentation_rank)
     else:
         if not set_first:
             _append_set_plate()
@@ -4421,6 +4464,24 @@ def _preview_prop_slots(tpl: WorkflowTemplate | None) -> list[str]:
     return [name for _, name in slots]
 
 
+def _preview_active_prop_items(
+    project: Project,
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    kind: AssetKind = AssetKind.STILL,
+) -> list[Any]:
+    from mvdirector.planning.resolver import effective_retry_override
+
+    eff_ov = None if _is_shot_user_owned(shot) else effective_retry_override(shot, kind=kind)
+    unbound_ids = {pid.lower() for pid in (eff_ov.unbind_props if eff_ov is not None else ())}
+    return [
+        p
+        for p in manifest.visual_bible.resolve_props(shot.props)
+        if p.id.lower() not in unbound_ids and p.plate and project.path(p.plate).is_file()
+    ]
+
+
 def _preview_bind_props(
     project: Project,
     manifest: Manifest,
@@ -4431,15 +4492,7 @@ def _preview_bind_props(
     exclude_param: str | None = None,
     kind: AssetKind = AssetKind.STILL,
 ) -> tuple[list[tuple[str, str]], dict[str, str]]:
-    from mvdirector.planning.resolver import effective_retry_override
-
-    eff_ov = None if _is_shot_user_owned(shot) else effective_retry_override(shot, kind=kind)
-    unbound_ids = {pid.lower() for pid in (eff_ov.unbind_props if eff_ov is not None else ())}
-    prop_items = [
-        p
-        for p in manifest.visual_bible.resolve_props(shot.props)
-        if p.id.lower() not in unbound_ids and p.plate and project.path(p.plate).is_file()
-    ]
+    prop_items = _preview_active_prop_items(project, manifest, shot, kind=kind)
     if not prop_items or tpl is None:
         return [], {}
     prop_slots = _preview_prop_slots(tpl)
@@ -4517,6 +4570,9 @@ def _compose_prompts_for_manifest(
         plate_attached = _has_preview_plate(
             project, manifest, shot, still_tpl, require_shows_singer=True
         )
+        still_prop_count = len(
+            _preview_active_prop_items(project, manifest, shot, kind=AssetKind.STILL)
+        )
         still_pairs = (
             _preview_bound_reference_pairs(
                 project,
@@ -4525,6 +4581,7 @@ def _compose_prompts_for_manifest(
                 still_tpl,
                 plate_attached=plate_attached,
                 overlay_hook=active_hook,
+                prop_slots_needed=still_prop_count,
             )
             if shot.type.shows_singer
             else []
@@ -4610,6 +4667,9 @@ def _compose_prompts_for_manifest(
         video_plate_attached = _has_preview_plate(
             project, manifest, shot, video_tpl, require_shows_singer=False, exclude_param="image"
         )
+        video_prop_count = len(
+            _preview_active_prop_items(project, manifest, shot, kind=AssetKind.VIDEO)
+        )
         video_pairs = _preview_bound_reference_pairs(
             project,
             manifest,
@@ -4619,6 +4679,7 @@ def _compose_prompts_for_manifest(
             exclude_param="image",
             overlay_hook=active_hook,
             require_primary_reference=False,
+            prop_slots_needed=video_prop_count,
         )
         bound_video_props, bound_video_prop_names = _preview_bind_props(
             project,
@@ -5014,10 +5075,14 @@ def _derive_turnaround_qc_score(payload: dict[str, Any], passed: bool) -> float:
     return 1.0 if passed else 0.0
 
 
-def _read_turnaround_qc_sidecar(project: Project, rel_video_path: str) -> TurnaroundQCOut | None:
+_REFERENCE_SHEET_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_REPLACEABLE_REFERENCE_ANGLES = frozenset({"front", "three_quarter", "profile", "face", "back"})
+
+
+def _read_turnaround_qc_sidecar(project: Project, rel_asset_path: str) -> TurnaroundQCOut | None:
     """Safely read a ``<candidate>.qc.json`` sidecar inside ``assets/reference/``."""
-    suffix = Path(rel_video_path).suffix.lower()
-    if suffix not in _DRIVING_VIDEO_SUFFIXES:
+    suffix = Path(rel_asset_path).suffix.lower()
+    if suffix not in _DRIVING_VIDEO_SUFFIXES and suffix not in _REFERENCE_SHEET_IMAGE_SUFFIXES:
         return None
     ref_dir_raw = project.reference_dir
     if ref_dir_raw.is_symlink() or not ref_dir_raw.is_dir():
@@ -5027,18 +5092,18 @@ def _read_turnaround_qc_sidecar(project: Project, rel_video_path: str) -> Turnar
         resolved_ref_dir = ref_dir_raw.resolve()
         if not resolved_ref_dir.is_relative_to(resolved_root):
             return None
-        video_path = project.path(rel_video_path)
-        if video_path.is_symlink():
+        asset_path = project.path(rel_asset_path)
+        if asset_path.is_symlink():
             return None
-        resolved_video = video_path.resolve()
-        if not resolved_video.is_relative_to(resolved_ref_dir):
+        resolved_asset = asset_path.resolve()
+        if not resolved_asset.is_relative_to(resolved_ref_dir):
             return None
     except (MVDError, OSError, ValueError):
         return None
 
     sidecar_candidates = (
-        video_path.with_name(f"{video_path.name}.qc.json"),
-        video_path.with_suffix(".qc.json"),
+        asset_path.with_name(f"{asset_path.name}.qc.json"),
+        asset_path.with_suffix(".qc.json"),
     )
     for sidecar in sidecar_candidates:
         try:
@@ -5113,6 +5178,7 @@ def _collect_turnaround_qc(
         for char in chars:
             for ref_set in char.references.values():
                 _add(ref_set.video)
+                _add(ref_set.sheet)
 
     results: dict[str, TurnaroundQCOut] = {}
     for rel_path in video_paths:
@@ -12043,6 +12109,335 @@ def approve_still_prompts(project_id: str) -> ProjectDetail:
     return build_project_detail(project_id)
 
 
+def _build_reference_audit_judge(project: Project) -> Any | None:
+    """Build a VisionJudge for reference-sheet QC when vision QC is enabled and configured."""
+    if not project.config.qc.vision_enabled:
+        return None
+    llm_cfg = project.config.qc.llm or project.config.llm
+    if not getattr(llm_cfg, "enabled", True):
+        return None
+    try:
+        from mvdirector.qc.vision import VisionJudge
+
+        client = mvd_llm_factory.build_llm(
+            llm_cfg,
+            environ=project.environ() if getattr(project, "_dotenv", None) else None,
+        )
+        if client is None:
+            return None
+        return VisionJudge(client)
+    except (ConfigError, DependencyMissing, MVDError, OSError, ValueError) as exc:
+        logger.debug("Skipping reference-sheet Vision QC (judge unavailable): %s", exc)
+        return None
+
+
+@contextmanager
+def _close_reference_audit_judge(judge: Any | None) -> Iterator[Any | None]:
+    try:
+        yield judge
+    finally:
+        llm = getattr(judge, "_llm", None) if judge is not None else None
+        closer = getattr(llm, "close", None)
+        if callable(closer):
+            with suppress(Exception):
+                closer()
+
+
+def _reference_verdict_score(verdict: Any) -> float:
+    parts = [float(verdict.spec_match), float(verdict.artifact_free)]
+    if verdict.character_match is not None:
+        parts.append(float(verdict.character_match))
+    return sum(parts) / len(parts)
+
+
+def _require_contained_ref_dir(project: Project, *parts: str, create: bool = True) -> Path:
+    """Resolve a directory under ``project.reference_dir``, rejecting symlinks before mkdir."""
+    resolved_root = project.root.resolve()
+    assets_dir = project.root / "assets"
+    if assets_dir.is_symlink():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid character reference directory.",
+        )
+    ref_dir = project.reference_dir
+    if ref_dir.is_symlink():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid character reference directory.",
+        )
+    if create:
+        ref_dir.mkdir(parents=True, exist_ok=True)
+    resolved_ref = ref_dir.resolve()
+    if not resolved_ref.is_relative_to(resolved_root):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid character reference directory.",
+        )
+    cur = ref_dir
+    for seg in parts:
+        if not seg or seg in (".", "..") or "/" in seg or "\\" in seg or "\x00" in seg:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid reference path segment.",
+            )
+        cur = cur / seg
+        if cur.is_symlink():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid character reference directory.",
+            )
+        if create:
+            cur.mkdir(exist_ok=True)
+        if not cur.resolve().is_relative_to(resolved_ref):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid character reference directory.",
+            )
+    return cur
+
+
+def _push_storage_paths(project: Project, paths: Sequence[Path]) -> None:
+    """Sync written reference files/sidecars to remote storage without full scans when possible."""
+    existing = [p for p in paths if p is not None and p.is_file() and not p.is_symlink()]
+    if not existing:
+        return
+    push_file = getattr(project.storage, "push_file", None)
+    if callable(push_file):
+        for p in existing:
+            with suppress(MVDError, OSError):
+                push_file(project.rel(p))
+    else:
+        project.storage.push()
+
+
+def _write_reference_sheet_qc_sidecar(
+    project: Project,
+    image_path: Path,
+    *,
+    passed: bool,
+    verdict: Any,
+    attempts: int = 1,
+) -> Path | None:
+    """Persist ``<image_path>.qc.json`` inside ``assets/reference/`` for UI QC badges."""
+    try:
+        resolved_root = project.root.resolve()
+        if project.reference_dir.is_symlink():
+            return None
+        resolved_ref = project.reference_dir.resolve()
+        if not resolved_ref.is_relative_to(resolved_root):
+            return None
+        resolved_img = image_path.resolve()
+        if image_path.is_symlink() or not resolved_img.is_relative_to(resolved_ref):
+            return None
+        sidecar = resolved_img.with_name(f"{resolved_img.name}.qc.json")
+        if sidecar.is_symlink() or not sidecar.resolve().is_relative_to(resolved_ref):
+            return None
+        payload = {
+            "passed": bool(passed),
+            "score": round(_reference_verdict_score(verdict), 4),
+            "spec_match": round(float(verdict.spec_match), 4),
+            "artifact_free": round(float(verdict.artifact_free), 4),
+            "character_match": (
+                round(float(verdict.character_match), 4)
+                if verdict.character_match is not None
+                else None
+            ),
+            "issues": [str(item) for item in (verdict.issues or [])[:_MAX_TURNAROUND_QC_ISSUES]],
+            "fix": str(verdict.fix or ""),
+            "attempts": int(attempts),
+        }
+        atomic_write(sidecar, json.dumps(payload, indent=2))
+        return sidecar
+    except (MVDError, OSError, ValueError) as exc:
+        logger.debug("Could not write reference-sheet QC sidecar for %s: %s", image_path, exc)
+        return None
+
+
+def _copy_reference_qc_sidecar(project: Project, src_image: Path, dst_image: Path) -> Path | None:
+    """Mirror an audited candidate's ``.qc.json`` sidecar onto the locked reference sheet."""
+    try:
+        resolved_root = project.root.resolve()
+        if project.reference_dir.is_symlink():
+            return None
+        resolved_ref = project.reference_dir.resolve()
+        if not resolved_ref.is_relative_to(resolved_root):
+            return None
+        if src_image.is_symlink() or dst_image.is_symlink():
+            return None
+        src_resolved = src_image.resolve()
+        dst_resolved = dst_image.resolve()
+        if not src_resolved.is_relative_to(resolved_ref) or not dst_resolved.is_relative_to(
+            resolved_ref
+        ):
+            return None
+        src_sidecar = src_resolved.with_name(f"{src_resolved.name}.qc.json")
+        dst_sidecar = dst_resolved.with_name(f"{dst_resolved.name}.qc.json")
+        if dst_sidecar.is_symlink():
+            return None
+        if not src_sidecar.is_file() or src_sidecar.is_symlink():
+            # Locking an unaudited candidate over a previously audited sheet must clear stale QC.
+            if src_resolved != dst_resolved and dst_sidecar.is_file():
+                dst_sidecar.unlink(missing_ok=True)
+                delete_obj = getattr(project.storage, "delete_file", None) or getattr(
+                    project.storage, "delete_object", None
+                )
+                if callable(delete_obj):
+                    with suppress(Exception):
+                        delete_obj(project.rel(dst_sidecar))
+            return None
+        if src_sidecar.resolve() != dst_sidecar.resolve():
+            atomic_write(dst_sidecar, src_sidecar.read_text(encoding="utf-8"))
+        return dst_sidecar
+    except (MVDError, OSError):
+        return None
+
+
+def _audit_reference_candidates(
+    project: Project,
+    manifest: Manifest,
+    candidates: Sequence[Path],
+    *,
+    character_id: str | None = None,
+    state_id: str | None = None,
+    layout: str | None = None,
+    min_score: float = 0.70,
+    judge: Any | None = None,
+    attempts: int = 1,
+    written_sidecars: list[Path] | None = None,
+) -> tuple[Path | None, bool | None, Any | None]:
+    """Run ``mvdirector.generation.reference.audit_reference_sheet`` on candidates and pick best."""
+    if not candidates:
+        return None, None, None
+    if judge is None:
+        return candidates[0], None, None
+    eff_layout = layout or project.config.reference.layout
+    scored: list[tuple[bool, float, Path, Any]] = []
+    for cand in candidates:
+        try:
+            passed, verdict = mvd_reference.audit_reference_sheet(
+                cand,
+                manifest,
+                judge=judge,
+                character_id=character_id,
+                state_id=state_id,
+                layout=eff_layout,
+                min_score=min_score,
+            )
+        except Exception as exc:  # noqa: BLE001 - never crash reference flow on transient VLM errors
+            logger.warning("Reference-sheet Vision QC skipped for %s: %s", cand.name, exc)
+            continue
+        sidecar = _write_reference_sheet_qc_sidecar(
+            project, cand, passed=passed, verdict=verdict, attempts=attempts
+        )
+        if sidecar is not None and written_sidecars is not None:
+            written_sidecars.append(sidecar)
+        scored.append((passed, _reference_verdict_score(verdict), cand, verdict))
+    if not scored:
+        return candidates[0], None, None
+    scored.sort(key=lambda item: (1 if item[0] else 0, item[1]), reverse=True)
+    best_passed, _, best_path, best_verdict = scored[0]
+    return best_path, best_passed, best_verdict
+
+
+def _audit_and_retry_reference_candidates(
+    project: Project,
+    manifest: Manifest,
+    candidates: Sequence[Path],
+    *,
+    character_id: str | None = None,
+    state_id: str | None = None,
+    layout: str | None = None,
+    judge: Any | None = None,
+    cancel_event: threading.Event | None = None,
+    retry_fn: Callable[[], Sequence[Path]] | None = None,
+    written_sidecars: list[Path] | None = None,
+) -> tuple[Path | None, bool | None, Any | None]:
+    """Audit reference sheet candidates and retry once automatically on Vision QC drift.
+
+    Snapshots Attempt 1's best candidate PNG + ``.qc.json`` sidecar before invoking
+    ``retry_fn`` so an in-place overwrite of ``*_candidate_01.png`` by a worse or
+    errored retry never destroys Attempt 1's winning take.
+    """
+    best, passed, best_verdict = _audit_reference_candidates(
+        project,
+        manifest,
+        candidates,
+        character_id=character_id,
+        state_id=state_id,
+        layout=layout,
+        judge=judge,
+        attempts=1,
+        written_sidecars=written_sidecars,
+    )
+    if (
+        judge is not None
+        and passed is False
+        and best is not None
+        and retry_fn is not None
+        and not (cancel_event is not None and cancel_event.is_set())
+    ):
+        backup_token = uuid.uuid4().hex[:8]
+        backup_img: Path | None = None
+        backup_qc: Path | None = None
+        orig_qc = best.with_name(f"{best.name}.qc.json")
+        try:
+            if best.is_file() and not best.is_symlink():
+                backup_img = best.with_name(f".tmp_retry_bak_{backup_token}_{best.name}")
+                shutil.copyfile(best, backup_img)
+            if orig_qc.is_file() and not orig_qc.is_symlink():
+                backup_qc = orig_qc.with_name(f".tmp_retry_bak_{backup_token}_{orig_qc.name}")
+                shutil.copyfile(orig_qc, backup_qc)
+
+            with _fresh_candidate_seeds(project):
+                retry_cands = retry_fn()
+            if retry_cands:
+                r_best, r_passed, r_verdict = _audit_reference_candidates(
+                    project,
+                    manifest,
+                    retry_cands,
+                    character_id=character_id,
+                    state_id=state_id,
+                    layout=layout,
+                    judge=judge,
+                    attempts=2,
+                    written_sidecars=written_sidecars,
+                )
+                retry_is_better = r_best is not None and (
+                    bool(r_passed)
+                    or best_verdict is None
+                    or (
+                        r_verdict is not None
+                        and _reference_verdict_score(r_verdict)
+                        > _reference_verdict_score(best_verdict)
+                    )
+                )
+                if retry_is_better:
+                    return r_best, r_passed, r_verdict
+
+            # Retry failed, returned nothing, or scored no better than Attempt 1: restore Attempt 1.
+            if backup_img is not None and backup_img.is_file():
+                _atomic_copy_file(backup_img, best)
+            if backup_qc is not None and backup_qc.is_file():
+                _atomic_copy_file(backup_qc, orig_qc)
+                if written_sidecars is not None:
+                    written_sidecars.append(orig_qc)
+        finally:
+            if backup_img is not None:
+                backup_img.unlink(missing_ok=True)
+            if backup_qc is not None:
+                backup_qc.unlink(missing_ok=True)
+    return best, passed, best_verdict
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    tmp = dst.with_name(f".tmp_{dst.stem}_{uuid.uuid4().hex[:8]}{dst.suffix}")
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 @serialized
 def generate_reference_sheets(
     project_id: str,
@@ -12101,7 +12496,29 @@ def generate_reference_sheets(
             },
             target=mvd_api.generate_reference_candidates,
         )
-        mvd_api.generate_reference_candidates(scoped, **ref_kwargs)
+        candidates = mvd_api.generate_reference_candidates(scoped, **ref_kwargs)
+        if candidates and scoped.state.has_manifest():
+            manifest = scoped.load_manifest()
+            written_sidecars: list[Path] = []
+            with _close_reference_audit_judge(_build_reference_audit_judge(scoped)) as judge:
+                if judge is not None:
+                    best_cand, _, _ = _audit_and_retry_reference_candidates(
+                        scoped,
+                        manifest,
+                        candidates,
+                        character_id=character,
+                        state_id=state,
+                        judge=judge,
+                        cancel_event=cancel_event,
+                        retry_fn=lambda: mvd_api.generate_reference_candidates(
+                            scoped, **{**ref_kwargs, "count": 1}
+                        ),
+                        written_sidecars=written_sidecars,
+                    )
+                    sync_paths: list[Path] = list(written_sidecars)
+                    if best_cand is not None:
+                        sync_paths.append(best_cand)
+                    _push_storage_paths(scoped, sync_paths)
     _save_project_meta(project_id)
     return build_project_detail(project_id)
 
@@ -12186,6 +12603,17 @@ def lock_reference_sheet(
         character=character,
         single=single,
     )
+    if project.state.has_manifest():
+        with suppress(MVDError):
+            ref_manifest = project.load_manifest()
+            _, char_obj, key, _ = mvd_reference.target_state(ref_manifest, state, character)
+            locked_ref = char_obj.references.get(key)
+            if locked_ref and locked_ref.sheet:
+                copied_sidecar = _copy_reference_qc_sidecar(
+                    project, resolved_img, project.path(locked_ref.sheet)
+                )
+                if copied_sidecar is not None:
+                    _push_storage_paths(project, [copied_sidecar])
     _save_project_meta(project_id)
     return build_project_detail(project_id)
 
@@ -13023,8 +13451,13 @@ def upload_multi_reference_photos(
                     demo_mode=meta["demo_mode"],
                     workload="reference",
                 )
-                with _demo_qc_context(meta["demo_mode"]):
-                    mvd_api.seed_reference_from_photos(
+                with (
+                    _demo_qc_context(meta["demo_mode"]),
+                    _close_reference_audit_judge(
+                        _build_reference_audit_judge(scoped)
+                    ) as audit_judge,
+                ):
+                    seed_res = mvd_api.seed_reference_from_photos(
                         scoped,
                         staged_paths,
                         angles=parsed_angles,
@@ -13034,7 +13467,7 @@ def upload_multi_reference_photos(
                         layout=layout,
                         include_back=include_back,
                         count=count,
-                        lock=lock,
+                        lock=(lock and audit_judge is None),
                         comfy_provider=provider,
                         **_mvd_run_guardrail_kwargs(
                             mvd_api.seed_reference_from_photos,
@@ -13042,7 +13475,60 @@ def upload_multi_reference_photos(
                             cancel_event=cancel_event,
                         ),
                     )
-                scoped.storage.push()
+                    if audit_judge is not None and seed_res.candidates:
+                        manifest = scoped.load_manifest()
+                        seed_layout = cast(
+                            Literal["row", "grid", "columns", "headless_3panel"],
+                            seed_res.layout,
+                        )
+                        written_sidecars: list[Path] = []
+                        best_cand, _, _ = _audit_and_retry_reference_candidates(
+                            scoped,
+                            manifest,
+                            seed_res.candidates,
+                            character_id=clean_character,
+                            state_id=clean_state,
+                            layout=seed_layout,
+                            judge=audit_judge,
+                            cancel_event=cancel_event,
+                            written_sidecars=written_sidecars,
+                            retry_fn=lambda: (
+                                mvd_api.seed_reference_from_photos(
+                                    scoped,
+                                    staged_paths,
+                                    angles=parsed_angles,
+                                    state=clean_state,
+                                    character=clean_character,
+                                    mode="generate",
+                                    layout=seed_layout,
+                                    include_back=include_back,
+                                    count=1,
+                                    lock=False,
+                                    comfy_provider=provider,
+                                    **_mvd_run_guardrail_kwargs(
+                                        mvd_api.seed_reference_from_photos,
+                                        scoped,
+                                        cancel_event=cancel_event,
+                                    ),
+                                ).candidates
+                            ),
+                        )
+                        if lock and best_cand is not None:
+                            _lock_seeded_candidate_to_manifest(
+                                scoped,
+                                best_cand,
+                                layout=seed_layout,
+                                include_back=include_back,
+                                state=clean_state,
+                                character=clean_character,
+                            )
+                        else:
+                            sync_paths = list(written_sidecars)
+                            if best_cand is not None:
+                                sync_paths.append(best_cand)
+                            _push_storage_paths(scoped, sync_paths)
+                    elif not lock:
+                        scoped.storage.push()
     finally:
         for pil in validated_images:
             pil.close()
@@ -13050,6 +13536,61 @@ def upload_multi_reference_photos(
 
     _save_project_meta(project_id)
     return build_project_detail(project_id)
+
+
+def _lock_seeded_candidate_to_manifest(
+    project: Project,
+    candidate_path: Path,
+    *,
+    layout: str,
+    include_back: bool,
+    state: str | None = None,
+    character: str | None = None,
+) -> Path:
+    """Slice and lock a Vision-QC-selected turnaround candidate onto ``project``'s manifest."""
+    from mvdirector.models import ReferenceSet
+
+    chosen = mvd_reference.load_rgb_candidate(candidate_path, "Seeded reference")
+    try:
+        low, high = mvd_reference._ASPECT_RANGE[layout]
+        ratio = chosen.width / chosen.height
+        if not low <= ratio <= high:
+            raise ConfigError(
+                f"{candidate_path.name} is {chosen.width}x{chosen.height}, which does not match "
+                f"'{layout}' layout aspect ratio ({low}..{high})."
+            )
+        with project.edit_manifest() as manifest:
+            char_id, char_obj, key, prefix = mvd_reference.target_state(manifest, state, character)
+            project.reference_dir.mkdir(parents=True, exist_ok=True)
+            sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
+            mvd_reference.atomic_save_png(chosen, sheet_path)
+            _copy_reference_qc_sidecar(project, candidate_path, sheet_path)
+            panel_names = (
+                mvd_reference.SEED_GRID_PANEL_NAMES if (layout == "grid" and include_back) else None
+            )
+            panel_dir = project.path(Path("assets") / "reference" / prefix)
+            panel_dir.mkdir(parents=True, exist_ok=True)
+            panel_rel_map: dict[str, str] = {}
+            for pname, crop in mvd_reference.split_sheet(
+                chosen,
+                layout,
+                project.config.reference.panel_inset,
+                panel_names=panel_names,
+            ).items():
+                dst = panel_dir / f"{prefix}_{pname}.png"
+                mvd_reference.atomic_save_png(crop, dst)
+                panel_rel_map[pname] = project.rel(dst)
+            existing = char_obj.references.get(key)
+            ref_set = ReferenceSet(
+                sheet=project.rel(sheet_path),
+                panels=panel_rel_map,
+                video=existing.video if existing else None,
+            )
+            char_obj.references[key] = ref_set
+            mvd_reference._mirror_primary_reference(manifest, char_id, char_obj, key, ref_set)
+            return sheet_path
+    finally:
+        chosen.close()
 
 
 @serialized
@@ -14529,57 +15070,98 @@ def _ensure_reference_if_needed(
         project,
         cancel_event=cancel_event,
     )
-    locked_any = False
-    if manifest.characters:
-        for char_id, char in manifest.characters.items():
-            if char.default_reference is None:
-                candidates = mvd_api.generate_reference_candidates(
+    with _close_reference_audit_judge(_build_reference_audit_judge(project)) as audit_judge:
+        auto_count = 2 if audit_judge is not None else 1
+        written_sidecars: list[Path] = []
+
+        def _pick_and_lock(
+            candidates: Sequence[Path],
+            *,
+            char_id: str | None = None,
+            state_id: str | None = None,
+        ) -> bool:
+            if not candidates:
+                return False
+            chosen = candidates[0]
+            if audit_judge is not None:
+                best, _, _ = _audit_reference_candidates(
                     project,
-                    character=char_id,
-                    count=1,
-                    comfy_provider=provider,
-                    **ref_guardrails,
+                    manifest,
+                    candidates,
+                    character_id=char_id,
+                    state_id=state_id,
+                    judge=audit_judge,
+                    attempts=1,
+                    written_sidecars=written_sidecars,
                 )
-                if candidates:
-                    mvd_api.lock_reference(project, candidates[0], character=char_id)
-                    locked_any = True
-    elif manifest.character.default_reference is None:
-        candidates = mvd_api.generate_reference_candidates(
-            project, count=1, comfy_provider=provider, **ref_guardrails
-        )
-        if candidates:
-            mvd_api.lock_reference(project, candidates[0])
-            locked_any = True
+                if best is not None:
+                    chosen = best
+            lock_kw: dict[str, Any] = {}
+            if char_id is not None:
+                lock_kw["character"] = char_id
+            if state_id is not None:
+                lock_kw["state"] = state_id
+            mvd_api.lock_reference(project, chosen, **lock_kw)
+            with suppress(MVDError):
+                ref_manifest = project.load_manifest()
+                _, char_obj, key, _ = mvd_reference.target_state(ref_manifest, state_id, char_id)
+                locked_ref = char_obj.references.get(key)
+                if locked_ref and locked_ref.sheet:
+                    copied_sc = _copy_reference_qc_sidecar(
+                        project, chosen, project.path(locked_ref.sheet)
+                    )
+                    if copied_sc is not None:
+                        written_sidecars.append(copied_sc)
+            return True
 
-    if locked_any:
-        manifest = project.load_manifest()
-
-    # Auto-generate missing secondary wardrobe-state sheets used by singer shots so multi-wardrobe
-    # scenes condition on the matching outfit instead of fighting the base sheet's costume.
-    for target_char_id, state_id in _missing_secondary_wardrobe_states(manifest, shot_ids=shot_ids)[
-        :_MAX_AUTO_WARDROBE_SHEETS
-    ]:
-        try:
-            ref_kwargs: dict[str, Any] = {
-                "state": state_id,
-                "count": 1,
-                "comfy_provider": provider,
-                **ref_guardrails,
-            }
-            lock_kwargs: dict[str, Any] = {"state": state_id}
-            if target_char_id is not None:
-                ref_kwargs["character"] = target_char_id
-                lock_kwargs["character"] = target_char_id
-            candidates = mvd_api.generate_reference_candidates(project, **ref_kwargs)
-            if candidates:
-                mvd_api.lock_reference(project, candidates[0], **lock_kwargs)
-        except ConfigError as exc:
-            logger.warning(
-                "Skipping auto wardrobe sheet for character=%s state=%s: %s",
-                target_char_id or "primary",
-                state_id,
-                exc,
+        locked_any = False
+        if manifest.characters:
+            for char_id, char in manifest.characters.items():
+                if char.default_reference is None:
+                    candidates = mvd_api.generate_reference_candidates(
+                        project,
+                        character=char_id,
+                        count=auto_count,
+                        comfy_provider=provider,
+                        **ref_guardrails,
+                    )
+                    if _pick_and_lock(candidates, char_id=char_id):
+                        locked_any = True
+        elif manifest.character.default_reference is None:
+            candidates = mvd_api.generate_reference_candidates(
+                project, count=auto_count, comfy_provider=provider, **ref_guardrails
             )
+            if _pick_and_lock(candidates):
+                locked_any = True
+
+        if locked_any:
+            manifest = project.load_manifest()
+
+        # Auto-generate missing secondary wardrobe-state sheets used by singer shots so
+        # multi-wardrobe scenes condition on the matching outfit instead of the base costume.
+        for target_char_id, state_id in _missing_secondary_wardrobe_states(
+            manifest, shot_ids=shot_ids
+        )[:_MAX_AUTO_WARDROBE_SHEETS]:
+            try:
+                ref_kwargs: dict[str, Any] = {
+                    "state": state_id,
+                    "count": auto_count,
+                    "comfy_provider": provider,
+                    **ref_guardrails,
+                }
+                if target_char_id is not None:
+                    ref_kwargs["character"] = target_char_id
+                candidates = mvd_api.generate_reference_candidates(project, **ref_kwargs)
+                _pick_and_lock(candidates, char_id=target_char_id, state_id=state_id)
+            except ConfigError as exc:
+                logger.warning(
+                    "Skipping auto wardrobe sheet for character=%s state=%s: %s",
+                    target_char_id or "primary",
+                    state_id,
+                    exc,
+                )
+        if written_sidecars:
+            _push_storage_paths(project, written_sidecars)
 
 
 def _require_known_shots(project: Project, shot_ids: list[str] | None) -> None:
