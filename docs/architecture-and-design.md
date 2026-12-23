@@ -167,6 +167,8 @@ In `mvdirector`'s native review policy, `Shot.review` tracks final clip acceptan
 
 Planning progress is reported through four canonical milestones, in order: `stem_lyric_sync` (1. Vocal Separation & Lyric Sync), `audio_analysis` (2. Beat & Section Analysis), `treatment_cast` (3. Visual World & Cast Design) and `shot_planning` (4. Directing Shots). `stem_lyric_sync` is emitted as soon as vocals and lyrics are prepared and is then enriched in place, without a second SSE event, once full analysis finishes. When `apply_tuning` changes `project.yaml` during analysis, the file is pushed to storage alongside `analysis.json` so the UI and remote storage see the auto-tuned `planning.max_lipsync_share`.
 
+Re-planning a project that already has a manifest wipes the plan-derived assets that the new plan invalidates, both locally and in remote storage. *Regenerate Plan* and *Rethink Story* (`phase` `full` / `treatment`) remove cast, set and prop assets (`assets/reference/` except `staged_portraits/`, `assets/plates/`, `assets/props/`) as well as shot and render outputs (stills, videos, draft grids, `output/`, `shorts/`, `shorts.json`, still choices, `assets/sfx/`) and clear `final_render`. *Save & Apply Story to Shots* (`phase` `shots`) keeps cast, set and prop assets and wipes only shot and render outputs. `inputs/`, `project.yaml`, `analysis.json` and branding/cover art are never touched, and a project's first plan never wipes anything. Paths are resolved symlink-free inside the project root, and remote deletion uses one listing plus a batched delete.
+
 ---
 
 ## 4. Pipeline Stage State Machine & Pre-Spend Guardrails

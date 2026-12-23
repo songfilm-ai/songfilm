@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.3] - 2026-12-22
+
+Patch release: wipe stale plan-derived assets on re-plan (#93). Requires **`mvdirector>=2.5.2,<3.0`**. Existing projects and the SQLite schema load unchanged.
+
+### Fixed
+
+- **Stale assets after re-plan (`service.py`):** a successful re-plan of a project that already had a manifest now deletes the plan-derived assets the new plan invalidates, locally and in remote storage, so cloned or re-planned projects no longer show old cast/set/prop galleries, locked sheets, plates, props, stills, videos, renders, `shorts.json`, still choices, `assets/sfx/` or stale `final_render` metadata. `phase` `full`/`treatment` wipes cast, set, prop and shot assets (keeping `assets/reference/staged_portraits/`); `phase` `shots` wipes only shot and render outputs. `inputs/`, `project.yaml`, `analysis.json` and branding are never deleted; first plans, failed or cancelled plans and reused plans never wipe.
+
+### Added
+
+- **`ExecutionHook.on_plan_regenerated(project_id, project, *, phase, ctx)`** (optional, duck-typed): called after a re-plan's wipe, staged-portrait re-apply and storage push, so hosts can clear companion DB/R2 state.
+
 ## [2.5.2] - 2026-12-22
 
 Patch release: canonical planning milestones and auto-tune sync (#91). Requires **`mvdirector>=2.5.2,<3.0`**, which persists the auto-tuned `planning.max_lipsync_share` during `plan`. Existing projects and the SQLite schema load unchanged.
