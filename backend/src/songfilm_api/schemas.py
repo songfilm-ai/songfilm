@@ -2223,6 +2223,16 @@ def strip_project_detail_manifest_decorations(value: Any) -> Any:
     return out if out is not None else value
 
 
+class PreplanTurnaroundOut(BaseModel):
+    character: str | None = None
+    state: str | None = None
+    layout: str = "grid"
+    sheet: str | None = None
+    panels: dict[str, str] = Field(default_factory=dict)
+    qc: TurnaroundQCOut | None = None
+    staged_at: int | None = None
+
+
 class ProjectDetail(BaseModel):
     id: str
     title: str
@@ -2275,6 +2285,7 @@ class ProjectDetail(BaseModel):
     composed_prompts: dict[str, ComposedShotPrompts] = Field(default_factory=dict)
     reference_candidates: list[str] = Field(default_factory=list)
     turnaround_qc: dict[str, TurnaroundQCOut] = Field(default_factory=dict)
+    preplan_turnarounds: dict[str, PreplanTurnaroundOut] = Field(default_factory=dict)
     plate_candidates: list[str] = Field(default_factory=list)
     prop_candidates: list[str] = Field(default_factory=list)
     opening_shot_ids: list[str] = Field(default_factory=list)

@@ -199,6 +199,7 @@ from songfilm_api.schemas import (
     PlanPhase,
     PlanShortsRequest,
     PrepareResultOut,
+    PreplanTurnaroundOut,
     ProjectDetail,
     ProjectProfilesOut,
     ProjectRoutingConfigOut,
@@ -5188,6 +5189,86 @@ def _collect_turnaround_qc(
     return results
 
 
+def _collect_preplan_turnarounds(project: Project) -> dict[str, PreplanTurnaroundOut]:
+    """Read pre-plan synthesized 4-panel turnarounds and their Vision QC verdicts."""
+    resolved_root = project.root.resolve()
+    ref_dir = project.reference_dir
+    staged_root = _staged_portraits_dir(project)
+    meta_path = _staged_portraits_meta_path(project)
+    if ref_dir.is_symlink() or staged_root.is_symlink() or meta_path.is_symlink():
+        return {}
+    try:
+        resolved_ref = ref_dir.resolve()
+        if not resolved_ref.is_relative_to(resolved_root):
+            return {}
+        if not meta_path.resolve().is_relative_to(resolved_ref) or not meta_path.is_file():
+            return {}
+        if meta_path.stat().st_size > 1_048_576:
+            return {}
+        raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    raw_entries = (
+        raw_meta.get("entries")
+        if isinstance(raw_meta, dict) and isinstance(raw_meta.get("entries"), list)
+        else (raw_meta if isinstance(raw_meta, list) else [])
+    )
+    entries = list(raw_entries or ())
+    out: dict[str, PreplanTurnaroundOut] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        sheet_rel = entry.get("preplan_sheet")
+        raw_panels = entry.get("preplan_panels")
+        if not isinstance(sheet_rel, str) and not isinstance(raw_panels, dict):
+            continue
+        valid_sheet: str | None = None
+        if isinstance(sheet_rel, str) and sheet_rel.strip():
+            with suppress(MVDError, OSError):
+                cand = project.path(sheet_rel)
+                if (
+                    not cand.is_symlink()
+                    and cand.resolve().is_relative_to(resolved_ref)
+                    and cand.is_file()
+                ):
+                    valid_sheet = sheet_rel
+        valid_panels: dict[str, str] = {}
+        if isinstance(raw_panels, dict):
+            for ang, prel in raw_panels.items():
+                if ang not in _REPLACEABLE_REFERENCE_ANGLES or not isinstance(prel, str):
+                    continue
+                with suppress(MVDError, OSError):
+                    cand = project.path(prel)
+                    if (
+                        not cand.is_symlink()
+                        and cand.resolve().is_relative_to(resolved_ref)
+                        and cand.is_file()
+                    ):
+                        valid_panels[str(ang)] = prel
+        if not valid_sheet and not valid_panels:
+            continue
+        char_id = entry.get("character") if isinstance(entry.get("character"), str) else None
+        state_id = entry.get("state") if isinstance(entry.get("state"), str) else None
+        key = f"{char_id or 'default'}:{state_id or 'base'}"
+        qc = _read_turnaround_qc_sidecar(project, valid_sheet) if valid_sheet else None
+        raw_staged_at = entry.get("staged_at")
+        staged_at = (
+            raw_staged_at
+            if isinstance(raw_staged_at, int) and not isinstance(raw_staged_at, bool)
+            else None
+        )
+        out[key] = PreplanTurnaroundOut(
+            character=char_id,
+            state=state_id,
+            layout=str(entry.get("preplan_layout") or entry.get("layout") or "grid"),
+            sheet=valid_sheet,
+            panels=valid_panels,
+            qc=qc,
+            staged_at=staged_at,
+        )
+    return out
+
+
 _STARTER_LYRICS_LINES = frozenset(
     {
         "Replace this file with your lyrics, one line per sung line",
@@ -5411,7 +5492,11 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
                 chapters_sidecar_path = project.rel(sidecar_candidate)
     effective_mode = project.config.mode
     reference_candidates = _list_candidate_files(project, project.reference_dir)
+    preplan_turnarounds = _collect_preplan_turnarounds(project)
     turnaround_qc = _collect_turnaround_qc(project, reference_candidates, manifest)
+    for preplan_item in preplan_turnarounds.values():
+        if preplan_item.sheet and preplan_item.qc and preplan_item.sheet not in turnaround_qc:
+            turnaround_qc[preplan_item.sheet] = preplan_item.qc
 
     section_marker_items = [
         SectionMarkerItem(label=m.label, start=m.start, end=m.end)
@@ -5477,6 +5562,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         composed_prompts=composed_prompts,
         reference_candidates=reference_candidates,
         turnaround_qc=turnaround_qc,
+        preplan_turnarounds=preplan_turnarounds,
         plate_candidates=_list_candidate_files(project, project.plates_dir),
         prop_candidates=_list_candidate_files(project, project.props_dir),
         opening_shot_ids=(
@@ -8420,6 +8506,8 @@ _PLAN_WORLD_ASSET_DIRS: tuple[str, ...] = (
 )
 _STAGED_PORTRAITS_REL_DIR = "assets/reference/staged_portraits"
 _STAGED_PORTRAITS_REL_PREFIX = f"{_STAGED_PORTRAITS_REL_DIR}/"
+_PREPLAN_TURNAROUNDS_REL_DIR = "assets/reference/preplan"
+_PREPLAN_TURNAROUNDS_REL_PREFIX = f"{_PREPLAN_TURNAROUNDS_REL_DIR}/"
 
 
 def _resolve_contained_path_no_symlink(root_resolved: Path, raw_rel: str) -> Path | None:
@@ -8500,7 +8588,7 @@ def wipe_local_stale_plan_assets(
                 )
                 children = []
             for child in children:
-                if preserve_staged_portraits and child.name == "staged_portraits":
+                if preserve_staged_portraits and child.name in ("staged_portraits", "preplan"):
                     continue
                 if child.is_symlink():
                     continue
@@ -8535,7 +8623,10 @@ def _is_remote_path_stale_for_plan(
     if clear_world and norm.startswith("assets/reference/"):
         return not (
             preserve_staged_portraits
-            and (norm == _STAGED_PORTRAITS_REL_DIR or norm.startswith(_STAGED_PORTRAITS_REL_PREFIX))
+            and (
+                norm in (_STAGED_PORTRAITS_REL_DIR, _PREPLAN_TURNAROUNDS_REL_DIR)
+                or norm.startswith((_STAGED_PORTRAITS_REL_PREFIX, _PREPLAN_TURNAROUNDS_REL_PREFIX))
+            )
         )
     return False
 
@@ -12429,6 +12520,56 @@ def _audit_and_retry_reference_candidates(
     return best, passed, best_verdict
 
 
+def _norm_staged_slot(character: str | None, state: str | None) -> tuple[str, str]:
+    c = (character or "").strip()
+    s = (state or "").strip()
+    return ("default" if not c or c == "default" else c, "base" if not s or s == "base" else s)
+
+
+def _upsert_staged_portrait_entry(
+    project: Project,
+    *,
+    character: str | None,
+    state: str | None,
+    updater: Callable[[dict[str, Any] | None], dict[str, Any]],
+) -> Path:
+    """Insert or update one ``(character, state)`` record in ``staged_portraits.json``."""
+    _require_contained_ref_dir(project, "staged_portraits", create=True)
+    meta_path = _staged_portraits_meta_path(project)
+    if meta_path.is_symlink():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid staged portraits metadata path.",
+        )
+    pull_file = getattr(project.storage, "pull_file", None)
+    if callable(pull_file):
+        with suppress(Exception):
+            pull_file(project.rel(meta_path))
+
+    entries: list[dict[str, Any]] = []
+    if meta_path.is_file() and not meta_path.is_symlink():
+        with suppress(OSError, ValueError, TypeError):
+            if meta_path.stat().st_size <= 1_048_576:
+                raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("entries"), list):
+                    entries = [item for item in raw["entries"] if isinstance(item, dict)]
+                elif isinstance(raw, list):
+                    entries = [item for item in raw if isinstance(item, dict)]
+    target_slot = _norm_staged_slot(character, state)
+    matched: dict[str, Any] | None = None
+    kept: list[dict[str, Any]] = []
+    for item in entries:
+        item_char = item.get("character") if isinstance(item.get("character"), str) else None
+        item_state = item.get("state") if isinstance(item.get("state"), str) else None
+        if _norm_staged_slot(item_char, item_state) == target_slot:
+            matched = item
+        else:
+            kept.append(item)
+    kept.append(updater(matched))
+    atomic_write(meta_path, json.dumps({"entries": kept}, indent=2))
+    return meta_path
+
+
 def _atomic_copy_file(src: Path, dst: Path) -> None:
     tmp = dst.with_name(f".tmp_{dst.stem}_{uuid.uuid4().hex[:8]}{dst.suffix}")
     try:
@@ -13064,6 +13205,146 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
             staged_root_resolved = staged_root.resolve()
             for entry in entries:
                 raw_files = entry.get("files")
+                preplan_sheet_rel = entry.get("preplan_sheet")
+                preplan_panels_raw = entry.get("preplan_panels")
+                has_preplan = isinstance(preplan_sheet_rel, str) or isinstance(
+                    preplan_panels_raw, dict
+                )
+                has_files = isinstance(raw_files, list) and bool(raw_files)
+
+                if has_files and not isinstance(preplan_sheet_rel, str):
+                    # Entry has staged raw portrait(s) (possibly combined with preplan panel swaps);
+                    # apply raw portraits first below, then overlay any preplan_panels afterwards.
+                    pass
+                elif has_preplan:
+                    raw_char = entry.get("character")
+                    raw_char_name = entry.get("character_name")
+                    raw_state = entry.get("state")
+                    clean_char = (
+                        str(raw_char).strip()
+                        if isinstance(raw_char, str) and raw_char.strip()
+                        else None
+                    )
+                    clean_char_name = (
+                        str(raw_char_name).strip()
+                        if isinstance(raw_char_name, str) and raw_char_name.strip()
+                        else None
+                    )
+                    clean_state = (
+                        str(raw_state).strip()
+                        if isinstance(raw_state, str) and raw_state.strip()
+                        else None
+                    )
+                    try:
+                        if clean_char is not None:
+                            validate_safe_id(clean_char, "character id")
+                        if clean_state is not None:
+                            validate_safe_id(clean_state, "wardrobe state id")
+                    except ValueError:
+                        continue
+                    if clean_char in (None, "default") or not manifest.characters:
+                        preplan_target_char = None
+                    else:
+                        preplan_target_char = manifest.resolve_character_id(clean_char)
+                        if preplan_target_char is None and clean_char_name:
+                            preplan_target_char = manifest.resolve_character_id(clean_char_name)
+                    if (
+                        clean_char not in (None, "default")
+                        and manifest.characters
+                        and preplan_target_char is None
+                    ):
+                        continue
+                    ref_root_resolved = project.reference_dir.resolve()
+                    try:
+                        resolved_char_obj = (
+                            manifest.characters.get(preplan_target_char)
+                            if preplan_target_char is not None and manifest.characters
+                            else manifest.character
+                        )
+                        effective_state = (
+                            None
+                            if (
+                                clean_state == "base"
+                                and (
+                                    resolved_char_obj is None
+                                    or "base" not in resolved_char_obj.wardrobe_ids
+                                )
+                            )
+                            else clean_state
+                        )
+                        char_id, char_obj, key, prefix = mvd_reference.target_state(
+                            manifest, effective_state, preplan_target_char
+                        )
+                        panel_dir = _require_contained_ref_dir(project, prefix, create=True)
+                        copied_panels: dict[str, str] = {}
+                        if isinstance(preplan_panels_raw, dict):
+                            for ang, prel in preplan_panels_raw.items():
+                                if ang not in _REPLACEABLE_REFERENCE_ANGLES or not isinstance(
+                                    prel, str
+                                ):
+                                    continue
+                                src_p = project.path(prel)
+                                if callable(pull_file) and not src_p.is_file():
+                                    with suppress(Exception):
+                                        pull_file(prel)
+                                if (
+                                    src_p.is_symlink()
+                                    or not src_p.resolve().is_relative_to(ref_root_resolved)
+                                    or not src_p.is_file()
+                                ):
+                                    continue
+                                dst_p = panel_dir / f"{prefix}_{ang}.png"
+                                _atomic_copy_file(src_p, dst_p)
+                                copied_panels[str(ang)] = project.rel(dst_p)
+                        sheet_dst_rel: str | None = None
+                        if isinstance(preplan_sheet_rel, str) and preplan_sheet_rel.strip():
+                            src_sheet = project.path(preplan_sheet_rel)
+                            if callable(pull_file) and not src_sheet.is_file():
+                                with suppress(Exception):
+                                    pull_file(preplan_sheet_rel)
+                            if (
+                                not src_sheet.is_symlink()
+                                and src_sheet.resolve().is_relative_to(ref_root_resolved)
+                                and src_sheet.is_file()
+                            ):
+                                ref_base = _require_contained_ref_dir(project, create=True)
+                                dst_sheet = ref_base / f"{prefix}_sheet.png"
+                                _atomic_copy_file(src_sheet, dst_sheet)
+                                _copy_reference_qc_sidecar(project, src_sheet, dst_sheet)
+                                sheet_dst_rel = project.rel(dst_sheet)
+                        if sheet_dst_rel or copied_panels:
+                            fallback_sheet = (
+                                sheet_dst_rel
+                                or copied_panels.get("front")
+                                or copied_panels.get("three_quarter")
+                                or copied_panels.get("face")
+                                or next(iter(copied_panels.values()), None)
+                            )
+                            with project.edit_manifest() as live_manifest:
+                                _, live_char, live_key, _ = mvd_reference.target_state(
+                                    live_manifest, effective_state, preplan_target_char
+                                )
+                                existing = live_char.references.get(live_key)
+                                from mvdirector.models import ReferenceSet
+
+                                ref_set = ReferenceSet(
+                                    sheet=fallback_sheet,
+                                    panels=copied_panels,
+                                    video=existing.video if existing else None,
+                                )
+                                live_char.references[live_key] = ref_set
+                                mvd_reference._mirror_primary_reference(
+                                    live_manifest, char_id, live_char, live_key, ref_set
+                                )
+                            applied += 1
+                    except (MVDError, OSError, ValueError, HTTPException) as exc:
+                        logger.warning(
+                            "Failed to apply preplan turnaround for project %s: %s",
+                            _sanitize_log_value(project_id),
+                            _sanitize_log_value(exc),
+                        )
+                    continue
+
                 if not isinstance(raw_files, list) or not raw_files:
                     continue
                 local_paths: list[Path] = []
@@ -13208,7 +13489,7 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                             lock=entry_lock,
                         )
                     applied += 1
-                except (MVDError, OSError, ValueError) as exc:
+                except (MVDError, OSError, ValueError, HTTPException) as exc:
                     logger.warning(
                         "Failed to apply staged portrait for project %s: %s",
                         _sanitize_log_value(project_id),
@@ -13216,10 +13497,15 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                     )
 
         shutil.rmtree(staged_root, ignore_errors=True)
+        preplan_root = project.reference_dir / "preplan"
+        if not preplan_root.is_symlink() and preplan_root.exists():
+            shutil.rmtree(preplan_root, ignore_errors=True)
         delete_prefix = getattr(project.storage, "delete_prefix", None)
         if callable(delete_prefix):
             with suppress(Exception):
                 delete_prefix(project.rel(staged_root))
+            with suppress(Exception):
+                delete_prefix(_PREPLAN_TURNAROUNDS_REL_DIR)
 
     return applied
 
@@ -13591,6 +13877,309 @@ def _lock_seeded_candidate_to_manifest(
             return sheet_path
     finally:
         chosen.close()
+
+
+@serialized
+def synthesize_character_turnaround(
+    project_id: str,
+    files: Sequence[UploadFile],
+    *,
+    angles: Sequence[str] | None = None,
+    character: str | None = None,
+    character_name: str | None = None,
+    appearance: str | None = None,
+    wardrobe: str | None = None,
+    state: str | None = None,
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = None,
+    include_back: bool = False,
+    count: int = 1,
+    lock: bool = True,
+) -> ProjectDetail:
+    """Synthesize a Vision-QC-audited 4-angle turnaround sheet before OR after Stage 2 Plan."""
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Character reference sheets are not used in visual (characterless) video style.",
+        )
+    if project.state.has_manifest():
+        return upload_multi_reference_photos(
+            project_id,
+            files,
+            angles=angles,
+            state=state,
+            character=character,
+            mode="generate",
+            layout=layout or "grid",
+            include_back=include_back,
+            count=count,
+            lock=lock,
+        )
+
+    clean_state = state.strip() if state and state.strip() else None
+    clean_character = character.strip() if character and character.strip() else None
+    if clean_state is not None:
+        _require_safe_id(clean_state, "wardrobe state id")
+    if clean_character is not None:
+        _require_safe_id(clean_character, "character id")
+    eff_layout: Literal["row", "grid", "columns", "headless_3panel"] = layout or "grid"
+    if eff_layout not in _supported_reference_layouts(project.config):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"layout '{eff_layout}' needs a newer mvdirector than the one installed.",
+        )
+    valid_uploads = [f for f in files if f is not None and (f.filename or "").strip()]
+    if not valid_uploads:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select at least 1 character reference photo.",
+        )
+    if len(valid_uploads) > mvd_reference.MAX_SEED_PHOTOS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"At most {mvd_reference.MAX_SEED_PHOTOS} character reference photos are "
+                f"supported, got {len(valid_uploads)}."
+            ),
+        )
+    parsed_angles = _parse_seed_angles(angles, len(valid_uploads))
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {
+            "project_id": project_id,
+            "kind": "reference_turnaround_preplan",
+            "mode": "generate",
+            "count": len(valid_uploads),
+        },
+        ctx,
+    )
+
+    from mvdirector.models import VisualBible, WardrobeState
+
+    char_key = clean_character or "lead"
+    display_name = sanitize_single_line_text(character_name or char_key, max_chars=120) or char_key
+    clean_app = sanitize_single_line_text(appearance or "", max_chars=1000)
+    clean_wardrobe = sanitize_single_line_text(wardrobe or "", max_chars=600)
+    temp_char = Character(
+        name=display_name,
+        appearance=clean_app or f"{display_name}, matching the uploaded reference photo",
+        wardrobe=(
+            [
+                WardrobeState(
+                    id=clean_state or "base",
+                    description=clean_wardrobe or "matching the uploaded reference photo",
+                )
+            ]
+            if (clean_wardrobe or clean_state)
+            else []
+        ),
+    )
+    temp_manifest = Manifest(
+        title=meta["title"] or project_id,
+        duration=1.0,
+        fps=int(project.config.video.fps),
+        character=temp_char,
+        characters={char_key: temp_char},
+        visual_bible=VisualBible(style=meta.get("music_style") or "cinematic live action"),
+    )
+
+    max_bytes = get_settings().max_upload_bytes
+    validated_images: list[Image.Image] = []
+    ref_base = _require_contained_ref_dir(project, create=True)
+    staging_dir = ref_base / f".preplan_seed_{uuid.uuid4().hex[:8]}"
+    try:
+        for idx, upload in enumerate(valid_uploads, start=1):
+            validated_images.append(
+                style_refs.read_and_validate_image(
+                    upload,
+                    max_upload_bytes=max_bytes,
+                    label=f"Character reference photo #{idx}",
+                )
+            )
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        staged_paths: list[Path] = []
+        for idx, pil in enumerate(validated_images, start=1):
+            p = staging_dir / f"photo_{idx:02d}.png"
+            pil.save(p, format="PNG")
+            staged_paths.append(p)
+
+        op = OperationContext(
+            operation="reference",
+            project_id=project_id,
+            ctx=ctx,
+            demo_mode=meta["demo_mode"],
+            metadata={
+                "character": clean_character,
+                "state": clean_state,
+                "preplan": True,
+                "count": count,
+            },
+        )
+        with (
+            _track_live_progress(
+                project_id,
+                operation="references",
+                label="Synthesizing 4-angle character turnaround",
+                total_items=count,
+            ),
+            _register_active_run_cancel(project_id) as cancel_event,
+            scoped_project(project, op) as scoped,
+            scoped.run_lock(),
+            _fresh_candidate_seeds(scoped),
+        ):
+            templates = load_templates(scoped, ["still"])
+            if not templates["still"].accepts("reference_image"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "The configured still workflow does not accept reference_image "
+                        "conditioning for character turnaround synthesis."
+                    ),
+                )
+            budget_fn = getattr(mvd_api, "_build_run_budget", None)
+            run_budget = budget_fn(scoped) if callable(budget_fn) else None
+            provider = _comfy_provider(
+                project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
+            )
+            written_sidecars: list[Path] = []
+            with (
+                (provider or StaticComfyProvider()).lease(scoped) as client,
+                _demo_qc_context(meta["demo_mode"]),
+                _close_reference_audit_judge(_build_reference_audit_judge(scoped)) as audit_judge,
+            ):
+                seed_res = mvd_reference.seed_from_photos(
+                    scoped,
+                    temp_manifest,
+                    staged_paths,
+                    angles=parsed_angles,
+                    state_id=clean_state,
+                    character_id=char_key,
+                    mode="generate",
+                    layout=eff_layout,
+                    include_back=include_back,
+                    count=count,
+                    lock=False,
+                    comfy=client,
+                    templates=templates,
+                    cancel_event=cancel_event,
+                    budget=run_budget,
+                )
+                if not seed_res.candidates:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="Character turnaround synthesis returned no candidates.",
+                    )
+                seed_layout = cast(
+                    Literal["row", "grid", "columns", "headless_3panel"],
+                    seed_res.layout,
+                )
+                best_cand, _, _ = _audit_and_retry_reference_candidates(
+                    scoped,
+                    temp_manifest,
+                    seed_res.candidates,
+                    character_id=char_key,
+                    state_id=clean_state,
+                    layout=seed_layout,
+                    judge=audit_judge,
+                    cancel_event=cancel_event,
+                    written_sidecars=written_sidecars,
+                    retry_fn=lambda: (
+                        mvd_reference.seed_from_photos(
+                            scoped,
+                            temp_manifest,
+                            staged_paths,
+                            angles=parsed_angles,
+                            state_id=clean_state,
+                            character_id=char_key,
+                            mode="generate",
+                            layout=seed_layout,
+                            include_back=include_back,
+                            count=1,
+                            lock=False,
+                            comfy=client,
+                            templates=templates,
+                            cancel_event=cancel_event,
+                            budget=run_budget,
+                        ).candidates
+                    ),
+                )
+                if best_cand is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="Character turnaround synthesis produced no usable candidate.",
+                    )
+                if lock:
+                    chosen = mvd_reference.load_rgb_candidate(best_cand, "Seeded reference")
+                    try:
+                        low, high = mvd_reference._ASPECT_RANGE[seed_res.layout]
+                        ratio = chosen.width / chosen.height
+                        if not low <= ratio <= high:
+                            raise ConfigError(
+                                f"{best_cand.name} is {chosen.width}x{chosen.height}, which does "
+                                f"not match '{seed_res.layout}' layout aspect ratio "
+                                f"({low}..{high})."
+                            )
+                        safe_char_dir = (
+                            "default" if clean_character in (None, "default") else clean_character
+                        )
+                        state_tag = clean_state or "base"
+                        preplan_dir = _require_contained_ref_dir(
+                            scoped, "preplan", safe_char_dir, create=True
+                        )
+                        sheet_dst = preplan_dir / f"{state_tag}_sheet.png"
+                        mvd_reference.atomic_save_png(chosen, sheet_dst)
+                        _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)
+                        panel_names = (
+                            mvd_reference.SEED_GRID_PANEL_NAMES
+                            if (seed_res.layout == "grid" and include_back)
+                            else None
+                        )
+                        panel_rels: dict[str, str] = {}
+                        for pname, crop in mvd_reference.split_sheet(
+                            chosen,
+                            seed_res.layout,
+                            scoped.config.reference.panel_inset,
+                            panel_names=panel_names,
+                        ).items():
+                            p_dst = preplan_dir / f"{state_tag}_{pname}.png"
+                            mvd_reference.atomic_save_png(crop, p_dst)
+                            panel_rels[pname] = scoped.rel(p_dst)
+                    finally:
+                        chosen.close()
+
+            if lock:
+                with _staged_portraits_lock(scoped):
+                    norm_char = None if clean_character in (None, "default") else clean_character
+                    norm_state = None if clean_state in (None, "base") else clean_state
+                    _upsert_staged_portrait_entry(
+                        scoped,
+                        character=norm_char,
+                        state=norm_state,
+                        updater=lambda _existing: {
+                            "character": norm_char,
+                            "character_name": display_name,
+                            "state": norm_state,
+                            "mode": "generate",
+                            "preplan_layout": seed_res.layout,
+                            "preplan_sheet": scoped.rel(sheet_dst),
+                            "preplan_panels": panel_rels,
+                            "staged_at": _utc_now_ms(),
+                        },
+                    )
+                scoped.storage.push()
+            else:
+                sync_paths = list(seed_res.candidates) + list(written_sidecars)
+                sync_paths.append(best_cand)
+                _push_storage_paths(scoped, sync_paths)
+    finally:
+        for pil in validated_images:
+            pil.close()
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
 
 
 @serialized
