@@ -11511,8 +11511,21 @@ def update_prompts(
         req.reset_affected_approvals
         or (req.visual_bible is not None and req.visual_bible.reset_affected_approvals)
     )
+    use_fast_shot_patch = (
+        req.visual_bible is None
+        and not req.chapters
+        and req.base_plan_id is None
+        and callable(getattr(getattr(project, "state", None), "patch_shots", None))
+    )
 
-    with project.edit_manifest() as manifest:
+    all_shot_ids: list[str] = []
+    has_any_stills = False
+    stills_only = False
+    pending_user_edits: list[tuple[str, str, str, str, str]] = []
+
+    def _apply_updates(manifest: Manifest) -> None:
+        nonlocal bible_dirty, assembly_dirty, synced_exclusions
+        nonlocal all_shot_ids, has_any_stills, stills_only
         # Checked under the manifest edit lock: a save queued behind a re-plan must not write
         # the pre-re-plan draft (bible, wardrobe, matching shot ids) over the fresh plan.
         if req.base_plan_id is not None and req.base_plan_id != _plan_id(project, manifest):
@@ -11882,7 +11895,6 @@ def update_prompts(
                             sh.video.retry_override = None
                             update_shot_spec(sh, motion_action=ch_item.motion_style)
 
-        pending_user_edits: list[tuple[str, str, str, str, str]] = []
         for item in req.shots:
             if item.id not in shot_map:
                 raise HTTPException(
@@ -12305,6 +12317,26 @@ def update_prompts(
         has_any_stills = any(s.still.attempts for s in manifest.shots)
         stills_only = uses_stills_only(manifest, project.config)
 
+    if use_fast_shot_patch:
+        from mvdirector.project import compute_shot_field_diff
+
+        manifest = project.load_manifest()
+        requested_ids = {item.id for item in req.shots}
+        before_dumps = {
+            s.id: s.model_dump(mode="json") for s in manifest.shots if s.id in requested_ids
+        }
+        _apply_updates(manifest)
+        patches: dict[str, dict[str, Any]] = {}
+        for sid, before_dump in before_dumps.items():
+            diff = compute_shot_field_diff(before_dump, manifest.shot(sid).model_dump(mode="json"))
+            if diff:
+                patches[sid] = diff
+        if patches:
+            _apply_fast_shot_patch(project, patches)
+    else:
+        with _edit_manifest_metadata(project) as manifest:
+            _apply_updates(manifest)
+
     still_approvals = dict(meta["still_approvals"])
     video_approvals = dict(meta["video_approvals"])
     prompts_approved: bool = meta["prompts_approved"]
@@ -12361,7 +12393,15 @@ def update_prompts(
             use_llm=False,
             project_id=project_id,
         )
-        project.storage.push()
+        push_paths_fn = getattr(project.storage, "push_paths", None)
+        if callable(push_paths_fn):
+            if (
+                push_paths_fn([CONFIG_FILENAME, Path(project.config.inputs.style).as_posix()])
+                is False
+            ):
+                project.storage.push()
+        else:
+            project.storage.push()
 
     _save_project_meta(
         project_id,
@@ -15642,6 +15682,32 @@ def _fast_reject_shot_in_manifest(
         raise MVDError(str(exc)) from exc
     if record is not None and callable(append_fn):
         append_fn(project.root, record)
+
+
+@contextmanager
+def _edit_manifest_metadata(
+    project: Project, *, lock_wait_seconds: float = 10.0
+) -> Iterator[Manifest]:
+    """Edit and persist manifest JSON under ``run_lock`` without pushing media assets."""
+    edit_meta_fn = getattr(project, "edit_manifest_metadata", None)
+    if callable(edit_meta_fn):
+        with edit_meta_fn(lock_wait_seconds=lock_wait_seconds) as manifest:
+            yield manifest
+        return
+    acquire_lock_fn = getattr(project, "acquire_run_lock", None)
+    load_fn = getattr(project, "load_manifest", None)
+    save_state_fn = getattr(getattr(project, "state", None), "save_manifest", None)
+    if callable(acquire_lock_fn) and callable(load_fn) and callable(save_state_fn):
+        with acquire_lock_fn(wait_seconds=lock_wait_seconds):
+            manifest = load_fn()
+            yield manifest
+            from mvdirector.models import utc_now
+
+            manifest.updated_at = utc_now()
+            save_state_fn(manifest)
+        return
+    with project.edit_manifest() as manifest:
+        yield manifest
 
 
 def _apply_fast_shot_patch(
