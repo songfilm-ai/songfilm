@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.4] - 2026-12-22
+
+Patch release: auto-bind cast and singers when a shot is switched to a singer type, and carry Studio still approvals into mvdirector (#95). Still requires **`mvdirector>=2.5.2,<3.0`**; with `mvdirector` `v2.5.4` installed it also uses the video-specific attempt budget and the `reviewer_approved` flag. Existing projects and the SQLite schema load unchanged.
+
+### Added
+
+- **Auto-bind on singer shot-type toggle** (`service.py`, `assistant.py`): switching a shot to `lipsync` or `performance` (shot edits or the assistant) without a cast keeps a valid legacy `shot.character`, otherwise binds roster members named in the shot's prompts (ordered by first mention, longest name first, capitalized single-word names only) or falls back to the primary character; lip-sync shots also get `singers`. A toggle to `lipsync` resets rear/silhouette/obscured/hands-only face visibility to frontal and framings outside `qc.video.lipsync_framings` to `planning.lipsync_widest_framing`, unless the same request sets them. The still is marked for regeneration when the cast or staging changes.
+- **Studio still approvals reach mvdirector** (`service.py`): approving a QC-passed still (single or *Approve All*) sets `AssetState.reviewer_approved` when `mvdirector` supports it, so video QC treats that still as an approved Frame 1. Choosing another take or selecting a newly repaired still clears it.
+
+### Changed
+
+- **Video attempt budget** (`service.py`): video resets from take selection and upscale re-queues use `attempt_budget(kind=VIDEO)` when `mvdirector` supports it (falling back to the shared budget on older releases).
+
 ## [2.5.3] - 2026-12-22
 
 Patch release: wipe stale plan-derived assets on re-plan (#93). Requires **`mvdirector>=2.5.2,<3.0`**. Existing projects and the SQLite schema load unchanged.
