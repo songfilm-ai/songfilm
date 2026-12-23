@@ -36,7 +36,7 @@ _MULTIPART_UPLOAD_PATH_RE = re.compile(
     r"inputs(?:/(?:stems|tracklist|style-references))?"
     r"|prepare"
     r"|shots/[^/]+/(?:sfx|driving-video|sketch|recolor-mask)"
-    r"|references/(?:upload|upload-multi|detect-members|synthesize-turnaround)"
+    r"|references/(?:upload|upload-multi|detect-members|synthesize-turnaround|replace-panel)"
     r")"
     r"|mix/tracks/upload"
     r")/?$"

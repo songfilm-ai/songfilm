@@ -12579,6 +12579,15 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _atomic_save_pil(pil: Image.Image, dst: Path) -> None:
+    tmp = dst.with_name(f".tmp_{dst.stem}_{uuid.uuid4().hex[:8]}{dst.suffix}")
+    try:
+        pil.save(tmp, format="PNG")
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 @serialized
 def generate_reference_sheets(
     project_id: str,
@@ -13488,6 +13497,58 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                             count=entry_count,
                             lock=entry_lock,
                         )
+                    # Overlay any pre-plan panel replacements stored on the same staged entry.
+                    if isinstance(preplan_panels_raw, dict) and preplan_panels_raw:
+                        ref_root_resolved = project.reference_dir.resolve()
+                        with project.edit_manifest() as live_manifest:
+                            ov_char_id, ov_char, ov_key, ov_prefix = mvd_reference.target_state(
+                                live_manifest, clean_state, target_char
+                            )
+                            ov_panel_dir = _require_contained_ref_dir(
+                                project, ov_prefix, create=True
+                            )
+                            existing_ref = ov_char.references.get(ov_key)
+                            merged_panels = (
+                                dict(existing_ref.panels) if existing_ref is not None else {}
+                            )
+                            changed_any = False
+                            for ang, prel in preplan_panels_raw.items():
+                                if ang not in _REPLACEABLE_REFERENCE_ANGLES or not isinstance(
+                                    prel, str
+                                ):
+                                    continue
+                                src_p = project.path(prel)
+                                if callable(pull_file) and not src_p.is_file():
+                                    with suppress(Exception):
+                                        pull_file(prel)
+                                if (
+                                    src_p.is_symlink()
+                                    or not src_p.resolve().is_relative_to(ref_root_resolved)
+                                    or not src_p.is_file()
+                                ):
+                                    continue
+                                dst_p = ov_panel_dir / f"{ov_prefix}_{ang}.png"
+                                _atomic_copy_file(src_p, dst_p)
+                                merged_panels[str(ang)] = project.rel(dst_p)
+                                changed_any = True
+                            if changed_any:
+                                from mvdirector.models import ReferenceSet
+
+                                sheet_rel = (
+                                    existing_ref.sheet
+                                    if (existing_ref is not None and existing_ref.sheet)
+                                    else merged_panels.get("front")
+                                    or next(iter(merged_panels.values()), None)
+                                )
+                                ov_ref = ReferenceSet(
+                                    sheet=sheet_rel,
+                                    panels=merged_panels,
+                                    video=existing_ref.video if existing_ref else None,
+                                )
+                                ov_char.references[ov_key] = ov_ref
+                                mvd_reference._mirror_primary_reference(
+                                    live_manifest, ov_char_id, ov_char, ov_key, ov_ref
+                                )
                     applied += 1
                 except (MVDError, OSError, ValueError, HTTPException) as exc:
                     logger.warning(
@@ -14177,6 +14238,223 @@ def synthesize_character_turnaround(
         for pil in validated_images:
             pil.close()
         shutil.rmtree(staging_dir, ignore_errors=True)
+
+    _save_project_meta(project_id)
+    return build_project_detail(project_id)
+
+
+def _stage_preplan_panel_file(
+    project: Project,
+    pil: Image.Image,
+    *,
+    angle: str,
+    character: str | None,
+    state: str | None,
+) -> tuple[Path, Path]:
+    """Save one pre-plan angle panel safely under ``assets/reference/preplan/``."""
+    norm_char = None if character in (None, "default") else character
+    norm_state = None if state in (None, "base") else state
+    safe_char_dir = norm_char or "default"
+    state_tag = norm_state or "base"
+    with _staged_portraits_lock(project):
+        preplan_dir = _require_contained_ref_dir(project, "preplan", safe_char_dir, create=True)
+        dst = preplan_dir / f"{state_tag}_{angle}.png"
+        if dst.is_symlink():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid preplan turnaround file path.",
+            )
+        _atomic_save_pil(pil, dst)
+        panel_rel = project.rel(dst)
+
+        def _merge_panel(existing: dict[str, Any] | None) -> dict[str, Any]:
+            if existing is not None:
+                base = dict(existing)
+                panels_map = dict(base.get("preplan_panels") or {})
+                panels_map[angle] = panel_rel
+                base["preplan_panels"] = panels_map
+                if not base.get("preplan_sheet") and not base.get("files") and angle == "front":
+                    base["preplan_sheet"] = panel_rel
+                base["staged_at"] = _utc_now_ms()
+                return base
+            return {
+                "character": norm_char,
+                "state": norm_state,
+                "mode": "direct",
+                "preplan_layout": "grid",
+                "preplan_sheet": panel_rel if angle == "front" else None,
+                "preplan_panels": {angle: panel_rel},
+                "staged_at": _utc_now_ms(),
+            }
+
+        meta_path = _upsert_staged_portrait_entry(
+            project,
+            character=norm_char,
+            state=norm_state,
+            updater=_merge_panel,
+        )
+        return dst, meta_path
+
+
+def stage_early_reference_panel(
+    project_id: str,
+    file: UploadFile,
+    *,
+    angle: str,
+    character: str | None = None,
+    state: str | None = None,
+) -> ProjectDetail:
+    """Unlocked pre-plan panel replacement safe while Stage 2 Plan holds the project lock."""
+    ctx = current_request_context()
+    plan_active_at_entry = is_plan_active(project_id)
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Character reference sheets are not used in visual (characterless) video style.",
+        )
+    clean_angle = angle.strip().lower()
+    if clean_angle not in _REPLACEABLE_REFERENCE_ANGLES:
+        allowed = ", ".join(sorted(_REPLACEABLE_REFERENCE_ANGLES))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported reference angle {angle!r}; expected one of: {allowed}.",
+        )
+    clean_state = state.strip() if state and state.strip() else None
+    clean_character = character.strip() if character and character.strip() else None
+    if clean_state is not None:
+        _require_safe_id(clean_state, "wardrobe state id")
+    if clean_character is not None:
+        _require_safe_id(clean_character, "character id")
+
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {
+            "project_id": project_id,
+            "kind": "reference_panel_replace",
+            "angle": clean_angle,
+        },
+        ctx,
+    )
+    pil = style_refs.read_and_validate_image(
+        file,
+        max_upload_bytes=get_settings().max_upload_bytes,
+        label=f"Character reference {clean_angle} photo",
+    )
+    try:
+        dst, meta_path = _stage_preplan_panel_file(
+            project,
+            pil,
+            angle=clean_angle,
+            character=clean_character,
+            state=clean_state,
+        )
+        _push_storage_paths(project, [dst, meta_path])
+    finally:
+        pil.close()
+
+    if plan_active_at_entry and not is_plan_active(project_id) and project.state.has_manifest():
+        with get_extensions().lock_provider.acquire(project_id, ctx):
+            fresh_project = open_project(project_id)
+            if apply_staged_portraits_to_manifest(project_id, fresh_project) > 0:
+                fresh_project.storage.push()
+                _save_project_meta(project_id)
+
+    return build_project_detail(project_id)
+
+
+@serialized
+def replace_reference_panel(
+    project_id: str,
+    file: UploadFile,
+    *,
+    angle: str,
+    character: str | None = None,
+    state: str | None = None,
+) -> ProjectDetail:
+    """Replace one angle panel (front/three_quarter/profile/face/back) while preserving others."""
+    ctx = current_request_context()
+    _ = get_project_row(project_id)
+    project = open_project(project_id)
+    if project.config.planning.video_style is VideoStyle.VISUAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Character reference sheets are not used in visual (characterless) video style.",
+        )
+    clean_angle = angle.strip().lower()
+    if clean_angle not in _REPLACEABLE_REFERENCE_ANGLES:
+        allowed = ", ".join(sorted(_REPLACEABLE_REFERENCE_ANGLES))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported reference angle {angle!r}; expected one of: {allowed}.",
+        )
+    clean_state = state.strip() if state and state.strip() else None
+    clean_character = character.strip() if character and character.strip() else None
+    if clean_state is not None:
+        _require_safe_id(clean_state, "wardrobe state id")
+    if clean_character is not None:
+        _require_safe_id(clean_character, "character id")
+
+    get_extensions().execution_hook.check_policy(
+        "upload_inputs",
+        {
+            "project_id": project_id,
+            "kind": "reference_panel_replace",
+            "angle": clean_angle,
+        },
+        ctx,
+    )
+
+    pil = style_refs.read_and_validate_image(
+        file,
+        max_upload_bytes=get_settings().max_upload_bytes,
+        label=f"Character reference {clean_angle} photo",
+    )
+    try:
+        if project.state.has_manifest():
+            with project.edit_manifest() as manifest:
+                char_id, target_char, key, prefix = mvd_reference.target_state(
+                    manifest, clean_state, clean_character
+                )
+                panel_dir = _require_contained_ref_dir(project, prefix, create=True)
+                dst = panel_dir / f"{prefix}_{clean_angle}.png"
+                if dst.is_symlink():
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Invalid character reference panel file path.",
+                    )
+                _atomic_save_pil(pil, dst)
+                from mvdirector.models import ReferenceSet
+
+                existing = target_char.references.get(key)
+                merged_panels = dict(existing.panels) if existing is not None else {}
+                merged_panels[clean_angle] = project.rel(dst)
+                sheet_rel = (
+                    existing.sheet
+                    if (existing is not None and existing.sheet)
+                    else merged_panels.get("front") or project.rel(dst)
+                )
+                updated_ref = ReferenceSet(
+                    sheet=sheet_rel,
+                    panels=merged_panels,
+                    video=existing.video if existing is not None else None,
+                )
+                target_char.references[key] = updated_ref
+                mvd_reference._mirror_primary_reference(
+                    manifest, char_id, target_char, key, updated_ref
+                )
+        else:
+            dst, meta_path = _stage_preplan_panel_file(
+                project,
+                pil,
+                angle=clean_angle,
+                character=clean_character,
+                state=clean_state,
+            )
+            _push_storage_paths(project, [dst, meta_path])
+    finally:
+        pil.close()
 
     _save_project_meta(project_id)
     return build_project_detail(project_id)
