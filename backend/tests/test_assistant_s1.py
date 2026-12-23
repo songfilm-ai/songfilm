@@ -562,6 +562,24 @@ def test_bible_rules_only_patch_preserves_approvals_and_sanitizes_controls(
         ).status_code
         == 200
     )
+    from mvdirector.models import AssetStatus, Attempt, QCReport, RetryStrategy
+
+    proj = service.open_project(pid)
+    with proj.edit_manifest() as manifest:
+        sh = manifest.shot(shot_id)
+        sh.video.attempts.append(
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="motion",
+                path=f"assets/videos/{shot_id}_001.mp4",
+                qc=QCReport(passed=True, score=0.95),
+            )
+        )
+        sh.video.status = AssetStatus.PASSED
+        sh.video.selected_attempt = 1
+        service._stamp_asset_approval_metadata(sh.video, sh.type)
     service._save_project_meta(
         pid,
         stage="videos_review",

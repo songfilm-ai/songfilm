@@ -63,6 +63,8 @@ def test_regenerate_batch_preserves_concurrent_approval_on_unrelated_shot(
     orig_generate = service.mvd_api.generate
 
     def _generate_with_concurrent_approval(*args: Any, **kwargs: Any) -> Any:
+        proj_arg = args[0] if args else service.open_project(pid)
+        service._mark_stills_reviewer_approved(proj_arg, [shot_b])
         row = get_project_row(pid)
         updated_approvals = dict(row["still_approvals"])
         updated_approvals[shot_b] = "approved"
@@ -475,6 +477,7 @@ def test_scoped_generate_stills_does_not_reset_concurrent_attempt_on_untargeted_
                     path=f"assets/stills/{shot_b}_a99.png",
                 )
             )
+            service._stamp_asset_approval_metadata(sb.still, sb.type)
         row = get_project_row(pid)
         upd = dict(row["still_approvals"])
         upd[shot_b] = "approved"

@@ -301,8 +301,30 @@ def test_mix_mode_rejects_character_roster_endpoints(client: TestClient) -> None
 
 
 def _approve_everything(pid: str, stage: str = "videos_review") -> list[str]:
+    from mvdirector.models import AssetStatus, Attempt, QCReport, RetryStrategy
+
     proj = service.open_project(pid)
-    sids = [s.id for s in proj.load_manifest().shots]
+    with proj.edit_manifest() as manifest:
+        sids = [s.id for s in manifest.shots]
+        for shot in manifest.shots:
+            for state, rel in (
+                (shot.still, f"assets/stills/{shot.id}_001.png"),
+                (shot.video, f"assets/videos/{shot.id}_001.mp4"),
+            ):
+                if not state.attempts:
+                    state.attempts.append(
+                        Attempt(
+                            number=1,
+                            strategy=RetryStrategy.INITIAL,
+                            seed=1,
+                            prompt="prompt",
+                            path=rel,
+                            qc=QCReport(passed=True, score=0.95),
+                        )
+                    )
+                state.status = AssetStatus.PASSED
+                state.selected_attempt = state.attempts[-1].number
+                service._stamp_asset_approval_metadata(state, shot.type)
     service._save_project_meta(
         pid,
         still_approvals=dict.fromkeys(sids, "approved"),
