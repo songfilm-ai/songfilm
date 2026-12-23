@@ -576,7 +576,7 @@ def test_interactive_video_redo_uses_interactive_redo_attempts_and_legacy_fallba
     )
     refreshed = project.load_manifest().shot(shot_id)
     assert refreshed.video.attempts_allowed == (
-        before_deferred + project.config.attempt_budget(refreshed.start)
+        before_deferred + service._video_attempt_budget(project.config, refreshed.start)
     )
 
 

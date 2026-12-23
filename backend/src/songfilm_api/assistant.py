@@ -1785,6 +1785,10 @@ def apply_shot_fix(
             if spec_updates:
                 update_shot_spec(shot, **spec_updates)
             if req.shot_type is not None and req.shot_type != shot.type:
+                prev_cast = (list(shot.characters), shot.character)
+                still_override = (
+                    cleaned_still if (will_repair_still and still_text_changed) else None
+                )
                 shot.type = req.shot_type
                 if req.shot_type is ShotType.BROLL:
                     shot.wardrobe = None
@@ -1796,18 +1800,29 @@ def apply_shot_fix(
                 elif req.shot_type is ShotType.PERFORMANCE:
                     shot.lock_mouth = bool((shot.lyrics or "").strip())
                     shot.singers = []
+                    service._autobind_characters_on_singer_type_toggle(
+                        manifest, shot, still_text_override=still_override
+                    )
                 elif req.shot_type is ShotType.LIPSYNC:
                     shot.lock_mouth = False
-                    if shot.characters and not shot.singers:
-                        shot.singers = list(shot.characters)
+                    service._autobind_characters_on_singer_type_toggle(
+                        manifest, shot, still_text_override=still_override
+                    )
+                    if service._normalize_lipsync_singability_on_toggle(
+                        shot, project.config, explicit_framing=req.framing is not None
+                    ):
+                        s_changed = True
                 if shot.spec is not None and shot.spec.mouth_state is not None:
                     shot.spec = shot.spec.model_copy(update={"mouth_state": None})
                 service._prune_retry_override(shot.video, clear_camera_move=True)
                 v_changed = True
+                cast_changed = (list(shot.characters), shot.character) != prev_cast
                 if orig_shows_singer != req.shot_type.shows_singer:
                     service._prune_retry_override(
                         shot.still, clear_framing=True, clear_face_visibility=True
                     )
+                    s_changed = True
+                elif cast_changed:
                     s_changed = True
             if req.setting is not None and req.setting.strip():
                 cleaned_setting = req.setting.strip()

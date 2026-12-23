@@ -1614,7 +1614,8 @@ def test_select_still_attempt_supersedes_video_resets_restarts_and_blocks_active
     assert reloaded.video.superseded_through == 2
     assert reloaded.video.active_attempt() is None
     assert reloaded.video.best_attempt() is None
-    expected_budget = proj.config.attempt_budget(reloaded.start)
+    # Video resets use the video-specific budget when installed mvdirector supports it.
+    expected_budget = service._video_attempt_budget(proj.config, reloaded.start)
     assert reloaded.video.attempts_allowed == 2 + expected_budget
     assert seen_kwargs == [
         {
