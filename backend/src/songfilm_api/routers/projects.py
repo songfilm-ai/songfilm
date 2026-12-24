@@ -842,6 +842,37 @@ def upload_multi_references(
     )
 
 
+@router.post("/{project_id}/references/synthesize-turnaround", response_model=ProjectDetail)
+def synthesize_character_turnaround(
+    project_id: str,
+    files: list[UploadFile] = File(...),
+    angles: list[str] | None = Form(default=None),
+    character: str | None = Form(default=None, max_length=64),
+    character_name: str | None = Form(default=None, max_length=120),
+    appearance: str | None = Form(default=None, max_length=1000),
+    wardrobe: str | None = Form(default=None, max_length=600),
+    state: str | None = Form(default=None, max_length=64),
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = Form(default=None),
+    include_back: bool = Form(default=False),
+    count: int = Form(default=1, ge=1, le=4),
+    lock: bool = Form(default=True),
+) -> ProjectDetail:
+    return service.synthesize_character_turnaround(
+        project_id=project_id,
+        files=files,
+        angles=angles,
+        character=character,
+        character_name=character_name,
+        appearance=appearance,
+        wardrobe=wardrobe,
+        state=state,
+        layout=layout,
+        include_back=include_back,
+        count=count,
+        lock=lock,
+    )
+
+
 @router.post("/{project_id}/references/detect-members", response_model=DetectBandMembersResponse)
 def detect_band_members(
     project_id: str,
