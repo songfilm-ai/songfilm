@@ -360,11 +360,14 @@ flowchart TD
    - Click **Approve Shot Plan** (or **Let the AI finish** to hand the rest to Autopilot).
 3. **Characters & Places (`CastAndWorldView`)** *(Standard Song `lipsync`/`narrative` modes)*:
    - Lock 4-panel character reference sheets (`mvd reference`), upload a real lead portrait, or use the **Band Photo Splitter** (MediaPipe face detection + role tagging).
+   - Generated reference sheets are checked by Vision QC (one automatic retry on drift); each candidate shows its QC verdict before you lock it.
+   - API: build a 4-angle turnaround from uploaded photos, even before planning (`POST /api/projects/{id}/references/synthesize-turnaround`), or swap one angle for a real photo (`POST /api/projects/{id}/references/replace-panel`). Pre-plan turnarounds are kept when the plan is regenerated.
    - Generate and lock empty **Places** (set plates, `mvd plates`) and recurring **Key objects** (hero props, `mvd props`).
    - To change one detail of a locked place (move a lamp, add a chair) without regenerating it, click **Edit Plate (In-Place)** on the set card, type the change, and click **Apply In-Place Edit** (`POST /api/projects/{id}/plates/{set_name}/edit`, `mvd plates edit`). Set cards also show the set's **Set dressing** items, the static objects that are baked into every plate of that place.
    - Click **Continue to Storyboard**, or **Let the AI pick & continue** to skip locking.
 4. **Storyboard (`CinemaReviewDesk`, Stills phase)**:
    - Click **Make all pictures** (or **Make this picture only**) with live per-node progress (`LiveGenerationBar`).
+   - An approval stays tied to the exact take and shot type you approved: picking another take, editing the shot's prompts or switching its type sends it back to pending, and switching a shot between lip-sync and another type replaces its clip (earlier takes stay available). Editing a set or prop keeps approvals unless you choose to reset the affected shots.
    - Opening-hook shots (`is_opening`) surface first with an **Opening** badge. Compare multiple takes (`OtherTakes`), inspect `mvdirector` QC badges, approve, redo, or ask the AI (**Ask the AI**) for a one-click prompt fix.
 5. **Video Clips (`CinemaReviewDesk`, Videos phase)**:
    - Review/edit motion prompts, click **Make all clips**, attach optional per-shot diegetic **SFX/foley** with song ducking, inspect lip-sync & temporal QC, and approve all clips.
