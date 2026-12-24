@@ -109,7 +109,8 @@ def test_preview_bound_references_supports_secondary_face_and_priority_order(
         )
         assert "reference_image_2_face" not in [p for p, _ in avoid_pairs]
 
-    # Aliased target nodes must not be double-bound (set_image wins over reference_image_2).
+    # Aliased target nodes must not be double-bound (4-tier order: all character
+    # bodies precede set_image, so reference_image_2 wins node "2" over set_image).
     manifest.shots[0].still_prompt = "Lead and Partner facing camera"
     manifest.shots[0].spec = (
         orig_spec.model_copy(
@@ -139,6 +140,6 @@ def test_preview_bound_references_supports_secondary_face_and_priority_order(
     )
     assert [param for param, _ in aliased_pairs] == [
         "reference_image",
-        "set_image",
+        "reference_image_2",
         "reference_image_2_face",
     ]

@@ -2328,8 +2328,13 @@ class ProjectDetail(BaseModel):
                 if not isinstance(ref_dict, dict):
                     continue
                 vid_path = ref_dict.get("video")
+                sheet_path = ref_dict.get("sheet")
                 if isinstance(vid_path, str) and vid_path in self.turnaround_qc:
                     ref_dict["turnaround_qc"] = self.turnaround_qc[vid_path].model_dump(mode="json")
+                elif isinstance(sheet_path, str) and sheet_path in self.turnaround_qc:
+                    ref_dict["turnaround_qc"] = self.turnaround_qc[sheet_path].model_dump(
+                        mode="json"
+                    )
 
         _inject_refs(manifest_data.get("character"))
         chars = manifest_data.get("characters")
