@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.5] - 2026-12-23
+
+Minor feature release: manifest approval sync, legacy approval backfill, shot-type locks and scoped set/prop edits (#98); faster prompt and bible edits (#99); reference-sheet Vision QC and 4-tier preview parity (#100); pre-plan character turnaround synthesis (#101); and per-angle reference panel replacement (#102). Requires **`mvdirector>=2.5.5,<3.0`**. Existing projects and the SQLite schema load unchanged; legacy projects get a one-time approval backfill on first load.
+
+### Added
+
+- **Approval sync with mvdirector** (`service.py`, #98): still and video approvals record `reviewer_approved`, the approved attempt and shot type on the manifest, clear any rescue suggestion, and set the video review decision. Choosing another take, editing prompts and assistant fixes clear them.
+- **Legacy approval backfill** (`backfill_manifest_approval_schema`, #98): one time per project, approvals from before `approval_schema_version` 1 are reset to pending when the shot fell back from another type, has no reviewable take, restarted its still, or similar.
+- **Read-time approval checks** (`resolve_effective_approvals`, #98): project detail, Approve All, video prompt approval and assembly gating only count approvals whose attempt and shot type still match.
+- **Shot-type locks and engine mismatches** (`service.py`, `assistant.py`, `schemas.py`, #98): explicit shot-type switches set `Shot.user_locked_type`; switching between lip-sync and non-lip-sync supersedes the video (earlier takes stay in the Take Picker). `ProjectDetail.video_engine_mismatches` lists clips rendered for a different type.
+- **Scoped set/prop invalidation** (#98): set and prop edits keep approvals by default; `reset_affected_approvals: true` resets only the shots that use the edited set or prop. `shot_converted` run events are forwarded as project events.
+- **Reference-sheet Vision QC** (`service.py`, `schemas.py`, #100): generated sheets are audited with one automatic retry on drift, keeping the better attempt; verdicts are stored as `.qc.json` sidecars and exposed as `turnaround_qc`. Auto-generated references make two candidates when a judge is configured.
+- **Pre-plan turnaround synthesis** (`POST /api/projects/{id}/references/synthesize-turnaround`, #101): builds a 4-angle character turnaround from uploaded photos before or after planning; pre-plan results are staged under `assets/reference/preplan/`, kept across plan regeneration and applied when the plan is created.
+- **Per-angle panel replacement** (`POST /api/projects/{id}/references/replace-panel`, #102): replaces one reference angle with a real photo and keeps the others; during an active plan the swap is staged and applied afterwards.
+
+### Changed
+
+- **Faster prompt and bible edits** (`service.py`, #99): shot-only prompt edits use a fast patch path and, with text-only bible edits, save the manifest without re-uploading project media (`_edit_manifest_metadata`); config and style writes push only the changed files.
+- **Prompt preview parity** (`service.py`, #100): the Studio preview uses mvdirector's 4-tier reference order (bodies, set plate, props, faces).
+- **mvdirector floor** (`backend/pyproject.toml`): `mvdirector>=2.5.5,<3.0`.
+
 ## [2.5.4] - 2026-12-22
 
 Patch release: auto-bind cast and singers when a shot is switched to a singer type, and carry Studio still approvals into mvdirector (#95). Still requires **`mvdirector>=2.5.2,<3.0`**; with `mvdirector` `v2.5.4` installed it also uses the video-specific attempt budget and the `reviewer_approved` flag. Existing projects and the SQLite schema load unchanged.
