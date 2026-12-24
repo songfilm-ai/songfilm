@@ -704,6 +704,7 @@ class VisualBibleUpdate(StrictSchema):
     rules: list[Annotated[str, StringConstraints(max_length=1000)]] | None = Field(
         default=None, max_length=MAX_LIST_ITEMS
     )
+    reset_affected_approvals: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -766,6 +767,9 @@ class UpdatePromptsRequest(StrictSchema):
     # been re-planned since, the update is rejected with 409 instead of overwriting the new
     # plan with a stale draft. Omit it for edits that don't depend on a particular plan.
     base_plan_id: str | None = Field(default=None, max_length=200)
+    # Explicit opt-in for resetting approvals on shots affected by set/prop edits.
+    # Defaults to False so updating a set photo or prop never silently wipes approvals.
+    reset_affected_approvals: bool = False
 
 
 class GenerateReferenceRequest(StrictSchema):
@@ -2223,6 +2227,16 @@ def strip_project_detail_manifest_decorations(value: Any) -> Any:
     return out if out is not None else value
 
 
+class VideoEngineMismatchOut(BaseModel):
+    """Read-time mismatch between a shot's current type and its selected clip's engine."""
+
+    shot_id: str
+    expected_type: ShotType
+    rendered_type: ShotType | None = None
+    rendered_without_lipsync: bool = False
+    acknowledged: bool = False
+
+
 class ProjectDetail(BaseModel):
     id: str
     title: str
@@ -2272,6 +2286,7 @@ class ProjectDetail(BaseModel):
     # Shot id -> when a reviewer last picked that shot's still from its other takes (ISO time).
     # Clips made before then were made from a different frame.
     still_chosen_at: dict[str, str] = Field(default_factory=dict)
+    video_engine_mismatches: dict[str, VideoEngineMismatchOut] = Field(default_factory=dict)
     composed_prompts: dict[str, ComposedShotPrompts] = Field(default_factory=dict)
     reference_candidates: list[str] = Field(default_factory=list)
     turnaround_qc: dict[str, TurnaroundQCOut] = Field(default_factory=dict)
