@@ -1735,7 +1735,8 @@ def apply_shot_fix(
                     else shot.framing
                 )
             )
-            orig_shows_singer = shot.type.shows_singer
+            orig_shot_type = shot.type
+            orig_shows_singer = orig_shot_type.shows_singer
             still_text_changed = False
             cleaned_still: str | None = None
             if req.still_prompt is not None and req.still_prompt.strip():
@@ -1761,6 +1762,11 @@ def apply_shot_fix(
                             service._prune_retry_override(
                                 shot.still, clear_framing=True, clear_face_visibility=True
                             )
+                            service._supersede_video_on_engine_switch(
+                                project, shot, old_type=prev_fix_type, new_type=shot.type
+                            )
+                            if prev_fix_type.shows_singer != shot.type.shows_singer:
+                                service._clear_asset_approval_metadata(shot.still)
                         spec_updates["still_scene"] = cleaned_still
                     s_changed = True
                     v_changed = True
@@ -1784,7 +1790,9 @@ def apply_shot_fix(
                 v_changed = True
             if spec_updates:
                 update_shot_spec(shot, **spec_updates)
-            if req.shot_type is not None and req.shot_type != shot.type:
+            if req.shot_type is not None and (
+                req.shot_type != shot.type or req.shot_type != orig_shot_type
+            ):
                 prev_cast = (list(shot.characters), shot.character)
                 still_override = (
                     cleaned_still if (will_repair_still and still_text_changed) else None
@@ -1815,6 +1823,9 @@ def apply_shot_fix(
                 if shot.spec is not None and shot.spec.mouth_state is not None:
                     shot.spec = shot.spec.model_copy(update={"mouth_state": None})
                 service._prune_retry_override(shot.video, clear_camera_move=True)
+                service._apply_explicit_shot_type_locks_and_supersede(
+                    project, shot, old_type=orig_shot_type, new_type=req.shot_type
+                )
                 v_changed = True
                 cast_changed = (list(shot.characters), shot.character) != prev_cast
                 if orig_shows_singer != req.shot_type.shows_singer:
@@ -1837,6 +1848,12 @@ def apply_shot_fix(
                 and len(manifest.visual_bible.rules) < MAX_LIST_ITEMS
             ):
                 manifest.visual_bible.rules.append(cleaned_bible_rule)
+
+            if s_changed:
+                service._clear_asset_approval_metadata(shot.still)
+                service._clear_asset_approval_metadata(shot.video)
+            elif v_changed:
+                service._clear_asset_approval_metadata(shot.video)
 
             any_stills = any(s.still.attempts for s in manifest.shots)
             stills_only_flag = service.uses_stills_only(manifest, project.config)

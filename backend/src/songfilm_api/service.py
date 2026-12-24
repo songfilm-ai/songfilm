@@ -229,6 +229,7 @@ from songfilm_api.schemas import (
     UpdateProjectRoutingRequest,
     UpdatePromptsRequest,
     UpdateStudioSettingsRequest,
+    VideoEngineMismatchOut,
     VisualBibleUpdate,
     WorkflowCapabilitiesOut,
     WorkflowProfileInfoOut,
@@ -2056,6 +2057,16 @@ def _publish_run_event(project_id: str, event: dict[str, Any], ctx: RequestConte
             "EventPublisher.publish_run_event failed for project %s",
             _sanitize_log_value(project_id),
         )
+    if event.get("kind") == "shot_converted":
+        _publish_project_event(
+            project_id,
+            "shot_converted",
+            {
+                "shot_id": event.get("shot_id"),
+                "asset": event.get("asset"),
+            },
+            ctx,
+        )
 
 
 def _publish_project_event(
@@ -3797,36 +3808,469 @@ def _video_attempt_budget(config: ProjectConfig, start: float) -> int:
     return config.attempt_budget(start)
 
 
-def _mark_stills_reviewer_approved(project: Project, shot_ids: Sequence[str]) -> None:
-    """Persist ``shot.still.reviewer_approved = True`` on QC-passed stills approved in Studio."""
+def _clear_asset_approval_metadata(state: AssetState) -> None:
+    """Clear reviewer approval bindings on an AssetState across mvdirector versions."""
+    clear_fn = getattr(state, "clear_approval", None)
+    if callable(clear_fn):
+        clear_fn()
+        return
+    state.accepted_by_reviewer = False
+    if "reviewer_approved" in AssetState.model_fields:
+        cast(Any, state).reviewer_approved = False
+    if "reviewer_approved_attempt" in AssetState.model_fields:
+        cast(Any, state).reviewer_approved_attempt = None
+    if "reviewer_approved_shot_type" in AssetState.model_fields:
+        cast(Any, state).reviewer_approved_shot_type = None
+    if "suggested_rescue" in AssetState.model_fields:
+        cast(Any, state).suggested_rescue = None
+
+
+def _stamp_asset_approval_metadata(state: AssetState, shot_type: ShotType) -> bool:
+    """Stamp reviewer approval + (attempt, shot_type) onto ``state``. Returns True if mutated."""
+    changed = False
+    if "reviewer_approved" in AssetState.model_fields and not getattr(
+        state, "reviewer_approved", False
+    ):
+        cast(Any, state).reviewer_approved = True
+        changed = True
+    if (
+        "reviewer_approved_attempt" in AssetState.model_fields
+        and state.selected_attempt is not None
+        and getattr(state, "reviewer_approved_attempt", None) != state.selected_attempt
+    ):
+        cast(Any, state).reviewer_approved_attempt = state.selected_attempt
+        changed = True
+    if (
+        "reviewer_approved_shot_type" in AssetState.model_fields
+        and getattr(state, "reviewer_approved_shot_type", None) != shot_type
+    ):
+        cast(Any, state).reviewer_approved_shot_type = shot_type
+        changed = True
+    if (
+        "suggested_rescue" in AssetState.model_fields
+        and getattr(state, "suggested_rescue", None) is not None
+    ):
+        cast(Any, state).suggested_rescue = None
+        changed = True
+    return changed
+
+
+def _mark_assets_reviewer_approved(
+    project: Project,
+    shot_ids: Sequence[str],
+    *,
+    kind: AssetKind = AssetKind.STILL,
+) -> None:
+    """Persist reviewer approval + (attempt, shot_type) on selected assets without pushing media."""
     if not shot_ids or "reviewer_approved" not in AssetState.model_fields:
         return
-    target_set = set(shot_ids)
-    use_fast_patch = callable(getattr(getattr(project, "state", None), "patch_shots", None))
-    if use_fast_patch:
-        from mvdirector.project import compute_shot_field_diff
+    from mvdirector.project import compute_shot_field_diff
 
-        manifest = project.load_manifest()
-        patches: dict[str, dict[str, Any]] = {}
-        for shot in manifest.shots:
-            if (
-                shot.id not in target_set
-                or shot.still.selected is None
-                or getattr(shot.still, "reviewer_approved", False)
-            ):
-                continue
-            before_dump = shot.model_dump(mode="json")
-            cast(Any, shot.still).reviewer_approved = True
+    target_set = set(shot_ids)
+    manifest = project.load_manifest()
+    patches: dict[str, dict[str, Any]] = {}
+    for shot in manifest.shots:
+        if shot.id not in target_set:
+            continue
+        state = shot.still if kind is AssetKind.STILL else shot.video
+        if state.selected is None or state.selected_attempt is None:
+            continue
+        before_dump = shot.model_dump(mode="json")
+        mutated = _stamp_asset_approval_metadata(state, shot.type)
+        if kind is AssetKind.VIDEO and shot.review.decision is not ReviewDecision.APPROVED:
+            shot.review = Review(
+                required=False,
+                reasons=list(shot.review.reasons),
+                decision=ReviewDecision.APPROVED,
+            )
+            mutated = True
+        if mutated:
             diff = compute_shot_field_diff(before_dump, shot.model_dump(mode="json"))
             if diff:
                 patches[shot.id] = diff
-        if patches:
-            _apply_fast_shot_patch(project, patches)
-    else:
-        with project.edit_manifest() as editable:
-            for shot in editable.shots:
-                if shot.id in target_set and shot.still.selected is not None:
-                    cast(Any, shot.still).reviewer_approved = True
+    if patches:
+        _apply_fast_shot_patch(project, patches)
+
+
+def _mark_stills_reviewer_approved(project: Project, shot_ids: Sequence[str]) -> None:
+    """Persist ``shot.still`` reviewer approval metadata on QC-passed stills approved in Studio."""
+    _mark_assets_reviewer_approved(project, shot_ids, kind=AssetKind.STILL)
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    """Parse an ISO timestamp string or datetime into timezone-aware UTC, or None if invalid."""
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.endswith("Z"):
+            raw = f"{raw[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return None
+
+
+def _is_reviewable_approved_asset(state: AssetState) -> bool:
+    if state.selected_attempt is None or state.selected is None:
+        return False
+    if state.status is AssetStatus.PASSED:
+        return True
+    return state.status is AssetStatus.EXHAUSTED and bool(state.accepted_by_reviewer)
+
+
+def _norm_bible_key(value: str) -> str:
+    """Normalize VisualBible set/prop identifiers matching mvdirector.models.VisualBible."""
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+def _video_approval_timestamps_from_meta(meta: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    raw = meta.get("video_approval_timestamps")
+    return raw if isinstance(raw, Mapping) else None
+
+
+def _still_changed_during_video_run(
+    shot: Shot,
+    before_still_attempts: Mapping[str, int],
+    before_shot_types: Mapping[str, ShotType],
+) -> bool:
+    """True when a video run regenerated a shot's still or converted its shot type."""
+    return len(shot.still.attempts) > before_still_attempts.get(shot.id, 0) or (
+        shot.type != before_shot_types.get(shot.id, shot.type)
+    )
+
+
+def backfill_manifest_approval_schema(
+    project: Project,
+    manifest: Manifest,
+    still_approvals: Mapping[str, str],
+    video_approvals: Mapping[str, str],
+    *,
+    video_approval_timestamps: Mapping[str, str | datetime] | None = None,
+) -> tuple[bool, dict[str, str], dict[str, str]]:
+    """Run the one-time idempotent filtered v0 -> v1 manifest approval backfill.
+
+    Only stamps shots whose manifest state matches a valid approval, resetting suspect legacy
+    approvals to ``"pending"`` so auto-converted cutaways or post-approval replacements are never
+    cemented as creator-approved.
+
+    Rules that reset an existing DB ``"approved"`` to ``"pending"``:
+      (a) ``shot.fallback_from is not None`` (catches auto-converted cutaways & fallbacks);
+      (b) ``selected_attempt is None`` or asset is neither PASSED nor reviewer-accepted EXHAUSTED;
+      (c) stills only: ``shot.still_restarts > 0`` when not already ``is_reviewer_approved``
+          (known conservative trade-off: may reset a legitimately re-approved legacy restart);
+      (d) videos only: ``selected.created_at > video_approval_timestamps[shot.id]`` when a
+          timestamp exists for that shot (missing timestamp strictly skips rule (d), never resets).
+    """
+    next_stills = dict(still_approvals)
+    next_videos = dict(video_approvals)
+    if "approval_schema_version" not in Manifest.model_fields:
+        return False, next_stills, next_videos
+    if int(getattr(manifest, "approval_schema_version", 0) or 0) >= 1:
+        return False, next_stills, next_videos
+
+    stills_only = uses_stills_only(manifest, project.config)
+
+    def _apply_backfill_locked(live: Manifest) -> bool:
+        if int(getattr(live, "approval_schema_version", 0) or 0) >= 1:
+            return False
+        for shot in live.shots:
+            sid = shot.id
+            if next_stills.get(sid) == "approved":
+                still_ok = (
+                    shot.fallback_from is None
+                    and _is_reviewable_approved_asset(shot.still)
+                    and not (
+                        shot.still_restarts > 0
+                        and not getattr(shot.still, "is_reviewer_approved", False)
+                    )
+                )
+                if still_ok:
+                    _stamp_asset_approval_metadata(shot.still, shot.type)
+                else:
+                    next_stills[sid] = "pending"
+                    _clear_asset_approval_metadata(shot.still)
+            if next_videos.get(sid) == "approved":
+                if stills_only:
+                    if next_stills.get(sid) != "approved":
+                        next_videos[sid] = "pending"
+                        _clear_asset_approval_metadata(shot.video)
+                else:
+                    video_ok = shot.fallback_from is None and _is_reviewable_approved_asset(
+                        shot.video
+                    )
+                    if video_ok and video_approval_timestamps is not None:
+                        raw_ts = video_approval_timestamps.get(sid)
+                        approved_dt = _parse_utc_timestamp(raw_ts) if raw_ts is not None else None
+                        selected_attempt = shot.video.selected
+                        created_dt = (
+                            _parse_utc_timestamp(getattr(selected_attempt, "created_at", None))
+                            if selected_attempt is not None
+                            else None
+                        )
+                        if (
+                            approved_dt is not None
+                            and created_dt is not None
+                            and created_dt > approved_dt
+                        ):
+                            video_ok = False
+                    if video_ok:
+                        _stamp_asset_approval_metadata(shot.video, shot.type)
+                    else:
+                        next_videos[sid] = "pending"
+                        _clear_asset_approval_metadata(shot.video)
+        cast(Any, live).approval_schema_version = 1
+        return True
+
+    with project.acquire_run_lock(wait_seconds=10.0):
+        live_manifest = project.load_manifest()
+        did_backfill = _apply_backfill_locked(live_manifest)
+        if did_backfill:
+            from mvdirector.models import utc_now
+
+            live_manifest.updated_at = utc_now()
+            project.state.save_manifest(live_manifest)
+    return did_backfill, next_stills, next_videos
+
+
+def resolve_effective_approvals(
+    manifest: Manifest,
+    config: ProjectConfig,
+    still_approvals: Mapping[str, str],
+    video_approvals: Mapping[str, str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Compute read-time validated approvals against ``manifest`` without mutating storage.
+
+    On ``approval_schema_version >= 1``, DB ``"approved"`` holds only while the manifest asset is
+    ``is_reviewer_approved``, ``reviewer_approved_attempt == selected_attempt``, and type matches
+    (``shows_singer`` parity for stills so ``LIPSYNC <-> PERFORMANCE`` preserves kept stills;
+    exact ``shot.type`` match for videos so Take Picker acceptance suppresses redundant Final
+    mismatch prompts). Even on unbackfilled v0 manifests, DB ``"approved"`` is never valid when
+    ``selected_attempt is None``, ``selected is None``, or ``status is PENDING`` (except video in
+    ``stills_only`` mode).
+    """
+    eff_stills = dict(still_approvals)
+    eff_videos = dict(video_approvals)
+    stills_only = uses_stills_only(manifest, config)
+    schema_ver = int(getattr(manifest, "approval_schema_version", 0) or 0)
+    has_binding_fields = "reviewer_approved_attempt" in AssetState.model_fields
+
+    for shot in manifest.shots:
+        sid = shot.id
+        if eff_stills.get(sid) == "approved":
+            st = shot.still
+            if (
+                st.selected_attempt is None
+                or st.selected is None
+                or st.status is AssetStatus.PENDING
+            ):
+                eff_stills[sid] = "pending"
+            elif schema_ver >= 1 and has_binding_fields:
+                approved_attempt = getattr(st, "reviewer_approved_attempt", None)
+                approved_type = getattr(st, "reviewer_approved_shot_type", None)
+                if not (
+                    getattr(st, "is_reviewer_approved", False)
+                    and approved_attempt == st.selected_attempt
+                    and approved_type is not None
+                    and shot.type.shows_singer == approved_type.shows_singer
+                ):
+                    eff_stills[sid] = "pending"
+
+        if eff_videos.get(sid) == "approved":
+            if stills_only:
+                if eff_stills.get(sid) != "approved":
+                    eff_videos[sid] = "pending"
+            else:
+                vid = shot.video
+                if (
+                    vid.selected_attempt is None
+                    or vid.selected is None
+                    or vid.status is AssetStatus.PENDING
+                ):
+                    eff_videos[sid] = "pending"
+                elif schema_ver >= 1 and has_binding_fields:
+                    approved_attempt = getattr(vid, "reviewer_approved_attempt", None)
+                    approved_type = getattr(vid, "reviewer_approved_shot_type", None)
+                    if not (
+                        getattr(vid, "is_reviewer_approved", False)
+                        and approved_attempt == vid.selected_attempt
+                        and approved_type == shot.type
+                    ):
+                        eff_videos[sid] = "pending"
+    return eff_stills, eff_videos
+
+
+def _supersede_video_on_engine_switch(
+    project: Project,
+    shot: Shot,
+    *,
+    old_type: ShotType,
+    new_type: ShotType,
+) -> bool:
+    """Supersede ``shot.video`` when crossing ``LIPSYNC <-> non-LIPSYNC`` so next batch renders."""
+    if (old_type is ShotType.LIPSYNC) == (new_type is ShotType.LIPSYNC):
+        return False
+    if not (
+        shot.video.attempts
+        or shot.video.selected_attempt is not None
+        or shot.video.status is not AssetStatus.PENDING
+    ):
+        return False
+    reset_kwargs: dict[str, Any] = {}
+    if _mvd_target_accepts(shot.video.reset, "supersede"):
+        reset_kwargs["supersede"] = True
+    if _mvd_target_accepts(shot.video.reset, "reviewer_reset"):
+        reset_kwargs["reviewer_reset"] = True
+    shot.video.reset(_video_attempt_budget(project.config, shot.start), **reset_kwargs)
+    if shot.review.decision is ReviewDecision.APPROVED:
+        shot.review = Review(required=shot.review.required, reasons=list(shot.review.reasons))
+    return True
+
+
+def _apply_explicit_shot_type_locks_and_supersede(
+    project: Project,
+    shot: Shot,
+    *,
+    old_type: ShotType,
+    new_type: ShotType,
+) -> None:
+    """Lock ``shot.user_locked_type``, supersede mismatched video, and sync still approval."""
+    if "user_locked_type" in Shot.model_fields:
+        cast(Any, shot).user_locked_type = True
+    _supersede_video_on_engine_switch(project, shot, old_type=old_type, new_type=new_type)
+    if old_type.shows_singer != new_type.shows_singer:
+        _clear_asset_approval_metadata(shot.still)
+
+
+def _profile_is_lipsync_capable(profile: Any) -> bool:
+    """Model-agnostic capability check aligned with ``ProfileRouter.is_audio_only_profile``."""
+    caps = getattr(profile, "capabilities", None)
+    if caps is None:
+        meta = getattr(profile, "metadata", None)
+        caps = getattr(meta, "capabilities", None)
+    if caps is None:
+        return False
+    if getattr(caps, "modality", None) != "video":
+        return False
+    inputs = set(getattr(caps, "inputs", ()) or ())
+    has_audio_input = bool({"audio_stem", "audio_video", "duet_audio_masks"} & inputs)
+    if not has_audio_input:
+        return False
+    audio_source = getattr(caps, "audio_source", None)
+    if audio_source == "mix":
+        return False
+    return bool(getattr(caps, "outputs_audio", False) or audio_source == "vocals")
+
+
+def compute_video_engine_mismatches(
+    project: Project,
+    manifest: Manifest,
+) -> dict[str, VideoEngineMismatchOut]:
+    """Detect shots whose selected video clip was rendered under a mismatched lip-sync engine.
+
+    Uses ``Attempt.rendered_shot_type`` first and falls back to generic profile capability
+    inspection (``audio_stem`` + ``outputs_audio`` / ``audio_source == 'vocals'``) for legacy
+    manifests without ``rendered_shot_type``.
+    """
+    if uses_stills_only(manifest, project.config):
+        return {}
+    mismatches: dict[str, VideoEngineMismatchOut] = {}
+    profile_cache: dict[str, Any] = {}
+
+    def _lookup_profile(profile_id: str | None) -> Any | None:
+        if not profile_id:
+            return None
+        if profile_id in profile_cache:
+            return profile_cache[profile_id]
+        resolved: Any | None = None
+        with suppress(MVDError, OSError, ValueError):
+            from mvdirector.comfy.router import load_profile_registry
+
+            reg = load_profile_registry(project, [profile_id])
+            resolved = reg.get(profile_id)
+        if resolved is None:
+            with suppress(MVDError, OSError, ValueError):
+                comfy = project.config.comfy
+                wf_dir = Path(comfy.workflows_dir)
+                entry = project.config.profiles.get(profile_id)
+                rel_wf: str | None = None
+                if entry is not None:
+                    direct_path = project.path(wf_dir / entry.workflow)
+                    if entry.workflow in comfy.workflows and not direct_path.is_file():
+                        rel_wf = comfy.workflows[entry.workflow]
+                    else:
+                        rel_wf = entry.workflow
+                elif profile_id in comfy.workflows:
+                    rel_wf = comfy.workflows[profile_id]
+                if rel_wf:
+                    tpl = WorkflowTemplate.load(
+                        profile_id,
+                        project.path(wf_dir / rel_wf),
+                        root=project.root,
+                        environ=project.environ(),
+                    )
+                    resolved = tpl.effective_profile(profile_id=profile_id)
+        profile_cache[profile_id] = resolved
+        return resolved
+
+    for shot in manifest.shots:
+        sel = shot.video.selected
+        if sel is None:
+            continue
+        rendered_type = getattr(sel, "rendered_shot_type", None)
+        if rendered_type is not None:
+            rendered_is_lipsync: bool | None = rendered_type is ShotType.LIPSYNC
+        else:
+            profile = _lookup_profile(getattr(sel, "profile_id", None))
+            rendered_is_lipsync = (
+                _profile_is_lipsync_capable(profile) if profile is not None else None
+            )
+        if rendered_is_lipsync is None:
+            continue
+        expected_is_lipsync = shot.type is ShotType.LIPSYNC
+        if rendered_is_lipsync == expected_is_lipsync:
+            continue
+        approved_attempt = getattr(shot.video, "reviewer_approved_attempt", None)
+        approved_type = getattr(shot.video, "reviewer_approved_shot_type", None)
+        acknowledged = bool(
+            getattr(shot.video, "is_reviewer_approved", False)
+            and shot.video.selected_attempt is not None
+            and approved_attempt == shot.video.selected_attempt
+            and approved_type == shot.type
+        )
+        mismatches[shot.id] = VideoEngineMismatchOut(
+            shot_id=shot.id,
+            expected_type=shot.type,
+            rendered_type=rendered_type,
+            rendered_without_lipsync=(expected_is_lipsync and not rendered_is_lipsync),
+            acknowledged=acknowledged,
+        )
+    return mismatches
+
+
+def affected_shot_ids_for_set_or_prop(
+    manifest: Manifest,
+    *,
+    changed_set_names: Sequence[str] = (),
+    changed_prop_ids: Sequence[str] = (),
+) -> set[str]:
+    """Return shot ids referencing any of the changed set names or prop ids/names."""
+    norm_sets = {k for name in changed_set_names if name and (k := _norm_bible_key(name))}
+    norm_props = {k for prop in changed_prop_ids if prop and (k := _norm_bible_key(prop))}
+    if not norm_sets and not norm_props:
+        return set()
+    affected: set[str] = set()
+    for shot in manifest.shots:
+        if norm_sets and _norm_bible_key(shot.setting or "") in norm_sets:
+            affected.add(shot.id)
+            continue
+        if norm_props and any(_norm_bible_key(p or "") in norm_props for p in (shot.props or ())):
+            affected.add(shot.id)
+    return affected
 
 
 def _resolve_character_mentions_for_shot(
@@ -5508,6 +5952,18 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         lyrics_text,
     )
 
+    eff_still_approvals = dict(meta["still_approvals"])
+    eff_video_approvals = dict(meta["video_approvals"])
+    video_engine_mismatches: dict[str, VideoEngineMismatchOut] = {}
+    if manifest is not None:
+        eff_still_approvals, eff_video_approvals = resolve_effective_approvals(
+            manifest,
+            project.config,
+            eff_still_approvals,
+            eff_video_approvals,
+        )
+        video_engine_mismatches = compute_video_engine_mismatches(project, manifest)
+
     return ProjectDetail(
         id=meta["id"],
         title=meta["title"],
@@ -5520,8 +5976,8 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         stage=meta["stage"],
         prompts_approved=meta["prompts_approved"],
         video_prompts_approved=meta["video_prompts_approved"],
-        still_approvals=meta["still_approvals"],
-        video_approvals=meta["video_approvals"],
+        still_approvals=eff_still_approvals,
+        video_approvals=eff_video_approvals,
         last_events=meta["last_events"],
         assembled_video_path=meta["assembled_video_path"],
         final_render=(
@@ -5559,6 +6015,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         manifest=manifest,
         plan_id=_plan_id(project, manifest) if manifest is not None else None,
         still_chosen_at=_read_still_choices(project) if manifest is not None else {},
+        video_engine_mismatches=video_engine_mismatches,
         composed_prompts=composed_prompts,
         reference_candidates=reference_candidates,
         turnaround_qc=turnaround_qc,
@@ -11201,13 +11658,31 @@ def update_prompts(
         )
 
     bible_dirty = False
-    props_changed = False
     assembly_dirty = False
+    changed_set_names: set[str] = set()
+    changed_prop_ids: set[str] = set()
     still_dirty_shots: set[str] = set()
     video_dirty_shots: set[str] = set()
     synced_exclusions: list[str] | None = None
+    reset_affected_approvals = bool(
+        req.reset_affected_approvals
+        or (req.visual_bible is not None and req.visual_bible.reset_affected_approvals)
+    )
+    use_fast_shot_patch = (
+        req.visual_bible is None
+        and not req.chapters
+        and req.base_plan_id is None
+        and callable(getattr(getattr(project, "state", None), "patch_shots", None))
+    )
 
-    with project.edit_manifest() as manifest:
+    all_shot_ids: list[str] = []
+    has_any_stills = False
+    stills_only = False
+    pending_user_edits: list[tuple[str, str, str, str, str]] = []
+
+    def _apply_updates(manifest: Manifest) -> None:
+        nonlocal bible_dirty, assembly_dirty, synced_exclusions
+        nonlocal all_shot_ids, has_any_stills, stills_only
         # Checked under the manifest edit lock: a save queued behind a re-plan must not write
         # the pre-re-plan draft (bible, wardrobe, matching shot ids) over the fresh plan.
         if req.base_plan_id is not None and req.base_plan_id != _plan_id(project, manifest):
@@ -11419,8 +11894,14 @@ def update_prompts(
                         )
                     )
                 if sanitized_settings != manifest.visual_bible.settings:
+                    old_sets_by_key = {
+                        _norm_bible_key(s.name): s for s in manifest.visual_bible.settings
+                    }
+                    new_sets_by_key = {_norm_bible_key(s.name): s for s in sanitized_settings}
+                    for key in set(old_sets_by_key) | set(new_sets_by_key):
+                        if old_sets_by_key.get(key) != new_sets_by_key.get(key):
+                            changed_set_names.add(key)
                     manifest.visual_bible.settings = sanitized_settings
-                    bible_dirty = True
             if vb.props is not None:
                 existing_prop_paths = {
                     p.plate.strip()
@@ -11441,8 +11922,19 @@ def update_prompts(
                     for p in vb.props
                 ]
                 if sanitized_props != manifest.visual_bible.props:
+                    old_props_by_key = {
+                        _norm_bible_key(p.id): p for p in manifest.visual_bible.props
+                    }
+                    new_props_by_key = {_norm_bible_key(p.id): p for p in sanitized_props}
+                    for key in set(old_props_by_key) | set(new_props_by_key):
+                        old_p = old_props_by_key.get(key)
+                        new_p = new_props_by_key.get(key)
+                        if old_p != new_p:
+                            changed_prop_ids.add(key)
+                            for candidate_p in (old_p, new_p):
+                                if candidate_p is not None and candidate_p.name.strip():
+                                    changed_prop_ids.add(_norm_bible_key(candidate_p.name))
                     manifest.visual_bible.props = sanitized_props
-                    props_changed = True
             if vb.world_facts is not None:
                 converted_facts = [
                     WorldFact(
@@ -11459,7 +11951,7 @@ def update_prompts(
                     bible_dirty = True
             if vb.rules is not None and vb.rules != manifest.visual_bible.rules:
                 manifest.visual_bible.rules = vb.rules
-                if vb.model_fields_set != {"rules"}:
+                if (vb.model_fields_set - {"reset_affected_approvals"}) != {"rules"}:
                     bible_dirty = True
             if vb.exclusions is not None:
                 new_exclusions = normalize_exclusions(vb.exclusions)
@@ -11560,7 +12052,6 @@ def update_prompts(
                             sh.video.retry_override = None
                             update_shot_spec(sh, motion_action=ch_item.motion_style)
 
-        pending_user_edits: list[tuple[str, str, str, str, str]] = []
         for item in req.shots:
             if item.id not in shot_map:
                 raise HTTPException(
@@ -11595,7 +12086,8 @@ def update_prompts(
                 )
             toggled_to_singer = False
             if item.type is not None and item.type != target.type:
-                old_shows_singer = target.type.shows_singer
+                old_type = target.type
+                old_shows_singer = old_type.shows_singer
                 target.type = item.type
                 if item.type is ShotType.BROLL:
                     target.wardrobe = None
@@ -11616,6 +12108,9 @@ def update_prompts(
                 if target.spec is not None and target.spec.mouth_state is not None:
                     target.spec = target.spec.model_copy(update={"mouth_state": None})
                 _prune_retry_override(target.video, clear_camera_move=True)
+                _apply_explicit_shot_type_locks_and_supersede(
+                    project, target, old_type=old_type, new_type=item.type
+                )
                 video_dirty_shots.add(target.id)
                 if old_shows_singer != item.type.shows_singer:
                     _prune_retry_override(
@@ -11704,6 +12199,9 @@ def update_prompts(
                     _prune_retry_override(
                         target.still, clear_framing=True, clear_face_visibility=True
                     )
+                    _supersede_video_on_engine_switch(
+                        project, target, old_type=prev_type_for_mentions, new_type=target.type
+                    )
                 update_shot_spec(target, still_scene=cleaned_still_text)
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
@@ -11771,6 +12269,9 @@ def update_prompts(
                             _prune_retry_override(target.video, clear_camera_move=True)
                             _prune_retry_override(
                                 target.still, clear_framing=True, clear_face_visibility=True
+                            )
+                            _supersede_video_on_engine_switch(
+                                project, target, old_type=prev_spec_type, new_type=target.type
                             )
                         spec_updates["still_scene"] = cleaned_spec_scene
                         target.still.prompt_override = None
@@ -11947,9 +12448,51 @@ def update_prompts(
                         (target.id, target.type.value, axis, before_val, after_val)
                     )
 
+        if (changed_set_names or changed_prop_ids) and reset_affected_approvals and not bible_dirty:
+            affected_scoped = affected_shot_ids_for_set_or_prop(
+                manifest,
+                changed_set_names=sorted(changed_set_names),
+                changed_prop_ids=sorted(changed_prop_ids),
+            )
+            still_dirty_shots.update(affected_scoped)
+            video_dirty_shots.update(affected_scoped)
+
+        if bible_dirty:
+            for sh in manifest.shots:
+                _clear_asset_approval_metadata(sh.still)
+                _clear_asset_approval_metadata(sh.video)
+        else:
+            for sid in still_dirty_shots:
+                if sid in shot_map:
+                    _clear_asset_approval_metadata(shot_map[sid].still)
+                    _clear_asset_approval_metadata(shot_map[sid].video)
+            for sid in video_dirty_shots:
+                if sid in shot_map:
+                    _clear_asset_approval_metadata(shot_map[sid].video)
+
         all_shot_ids = [s.id for s in manifest.shots]
         has_any_stills = any(s.still.attempts for s in manifest.shots)
         stills_only = uses_stills_only(manifest, project.config)
+
+    if use_fast_shot_patch:
+        from mvdirector.project import compute_shot_field_diff
+
+        manifest = project.load_manifest()
+        requested_ids = {item.id for item in req.shots}
+        before_dumps = {
+            s.id: s.model_dump(mode="json") for s in manifest.shots if s.id in requested_ids
+        }
+        _apply_updates(manifest)
+        patches: dict[str, dict[str, Any]] = {}
+        for sid, before_dump in before_dumps.items():
+            diff = compute_shot_field_diff(before_dump, manifest.shot(sid).model_dump(mode="json"))
+            if diff:
+                patches[sid] = diff
+        if patches:
+            _apply_fast_shot_patch(project, patches)
+    else:
+        with _edit_manifest_metadata(project) as manifest:
+            _apply_updates(manifest)
 
     still_approvals = dict(meta["still_approvals"])
     video_approvals = dict(meta["video_approvals"])
@@ -11966,13 +12509,6 @@ def update_prompts(
             prompts_approved = False
             next_stage = "prompts_review"
         elif next_stage in ("video_prompts_review", "videos_review", "assembled"):
-            next_stage = "stills_review"
-    elif props_changed and has_any_stills:
-        for sid in all_shot_ids:
-            still_approvals[sid] = "pending"
-            video_approvals[sid] = "pending"
-        video_prompts_approved = False
-        if next_stage in ("video_prompts_review", "videos_review", "assembled"):
             next_stage = "stills_review"
     else:
         for sid in still_dirty_shots:
@@ -12014,7 +12550,15 @@ def update_prompts(
             use_llm=False,
             project_id=project_id,
         )
-        project.storage.push()
+        push_paths_fn = getattr(project.storage, "push_paths", None)
+        if callable(push_paths_fn):
+            if (
+                push_paths_fn([CONFIG_FILENAME, Path(project.config.inputs.style).as_posix()])
+                is False
+            ):
+                project.storage.push()
+        else:
+            project.storage.push()
 
     _save_project_meta(
         project_id,
@@ -12174,7 +12718,13 @@ def _emit_shot_rejection_prompt_events(
 
 
 def update_bible(project_id: str, req: VisualBibleUpdate) -> ProjectDetail:
-    return update_prompts(project_id, UpdatePromptsRequest(visual_bible=req))
+    return update_prompts(
+        project_id,
+        UpdatePromptsRequest(
+            visual_bible=req,
+            reset_affected_approvals=req.reset_affected_approvals,
+        ),
+    )
 
 
 @serialized
@@ -16583,6 +17133,32 @@ def _fast_reject_shot_in_manifest(
         append_fn(project.root, record)
 
 
+@contextmanager
+def _edit_manifest_metadata(
+    project: Project, *, lock_wait_seconds: float = 10.0
+) -> Iterator[Manifest]:
+    """Edit and persist manifest JSON under ``run_lock`` without pushing media assets."""
+    edit_meta_fn = getattr(project, "edit_manifest_metadata", None)
+    if callable(edit_meta_fn):
+        with edit_meta_fn(lock_wait_seconds=lock_wait_seconds) as manifest:
+            yield manifest
+        return
+    acquire_lock_fn = getattr(project, "acquire_run_lock", None)
+    load_fn = getattr(project, "load_manifest", None)
+    save_state_fn = getattr(getattr(project, "state", None), "save_manifest", None)
+    if callable(acquire_lock_fn) and callable(load_fn) and callable(save_state_fn):
+        with acquire_lock_fn(wait_seconds=lock_wait_seconds):
+            manifest = load_fn()
+            yield manifest
+            from mvdirector.models import utc_now
+
+            manifest.updated_at = utc_now()
+            save_state_fn(manifest)
+        return
+    with project.edit_manifest() as manifest:
+        yield manifest
+
+
 def _apply_fast_shot_patch(
     project: Project,
     shot_updates: Mapping[str, Mapping[str, Any]],
@@ -16664,6 +17240,16 @@ def review_project_still(
                         f"Shot '{shot_id}' does not have a passing or reviewable still to approve."
                     ),
                 )
+            did_backfill, still_approvals, video_approvals = backfill_manifest_approval_schema(
+                project,
+                manifest,
+                still_approvals,
+                video_approvals,
+                video_approval_timestamps=_video_approval_timestamps_from_meta(meta),
+            )
+            if did_backfill:
+                manifest = project.load_manifest()
+                shot = manifest.shot(shot_id)
             if stills_only:
                 mvd_api.approve(project, [shot_id])
                 still_approvals[shot_id] = "approved"
@@ -16676,8 +17262,11 @@ def review_project_still(
                 still_approvals[shot_id] = "approved"
             updated_manifest = project.load_manifest()
             stills_only = uses_stills_only(updated_manifest, project.config)
+            eff_stills, _ = resolve_effective_approvals(
+                updated_manifest, project.config, still_approvals, video_approvals
+            )
             all_stills_approved = bool(updated_manifest.shots) and all(
-                still_approvals.get(s.id) == "approved" for s in updated_manifest.shots
+                eff_stills.get(s.id) == "approved" for s in updated_manifest.shots
             )
             if stills_only and all_stills_approved:
                 video_prompts_approved = True
@@ -16686,12 +17275,18 @@ def review_project_still(
                 if all_stills_approved and meta["stage"] == "stills_review"
                 else meta["stage"]
             )
+            still_updates_map = dict(still_approvals) if did_backfill else {shot_id: "approved"}
+            video_updates_map = (
+                dict(video_approvals)
+                if did_backfill
+                else ({shot_id: "approved"} if stills_only else None)
+            )
             _merge_project_approvals_or_save(
                 project_id,
                 stage=next_stage,
                 video_prompts_approved=video_prompts_approved,
-                still_updates={shot_id: "approved"},
-                video_updates={shot_id: "approved"} if stills_only else None,
+                still_updates=still_updates_map,
+                video_updates=video_updates_map,
                 still_approvals_full=still_approvals,
                 video_approvals_full=video_approvals,
                 last_events=events,
@@ -17072,9 +17667,8 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
                 changed = True
                 state.selected_attempt = attempt
                 state.status = AssetStatus.PASSED
+                _clear_asset_approval_metadata(state)
                 state.accepted_by_reviewer = not (take.qc is not None and take.qc.passed)
-                if hasattr(state, "reviewer_approved"):
-                    cast(Any, state).reviewer_approved = False
                 if hasattr(state, "reviewer_reset"):
                     state.reviewer_reset = False
                 state.upscaled_path = None
@@ -17731,6 +18325,16 @@ def approve_all_stills(
 
     still_approvals = dict(meta["still_approvals"])
     video_approvals = dict(meta["video_approvals"])
+    did_backfill, still_approvals, video_approvals = backfill_manifest_approval_schema(
+        project,
+        manifest,
+        still_approvals,
+        video_approvals,
+        video_approval_timestamps=_video_approval_timestamps_from_meta(meta),
+    )
+    if did_backfill:
+        manifest = project.load_manifest()
+        target_shots = [s for s in manifest.shots if s.id in target_id_set]
     stills_only = uses_stills_only(manifest, project.config)
 
     exhausted_ids = [
@@ -17759,8 +18363,12 @@ def approve_all_stills(
     elif approved_ids:
         _mark_stills_reviewer_approved(project, approved_ids)
 
-    all_approved = bool(manifest.shots) and all(
-        still_approvals.get(s.id) == "approved" for s in manifest.shots
+    updated_manifest = project.load_manifest()
+    eff_stills, _ = resolve_effective_approvals(
+        updated_manifest, project.config, still_approvals, video_approvals
+    )
+    all_approved = bool(updated_manifest.shots) and all(
+        eff_stills.get(s.id) == "approved" for s in updated_manifest.shots
     )
     video_prompts_approved = (
         True if (stills_only and all_approved) else bool(meta["video_prompts_approved"])
@@ -17793,8 +18401,11 @@ def approve_video_prompts(project_id: str) -> ProjectDetail:
     meta = get_project_row(project_id)
     project = open_project(project_id)
     manifest = project.load_manifest()
+    eff_stills, _ = resolve_effective_approvals(
+        manifest, project.config, meta["still_approvals"], meta["video_approvals"]
+    )
 
-    if not all(meta["still_approvals"].get(s.id) == "approved" for s in manifest.shots):
+    if not all(eff_stills.get(s.id) == "approved" for s in manifest.shots):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="All shot stills must be reviewed and approved before approving video prompts.",
@@ -17933,6 +18544,8 @@ def generate_project_videos(
             )
         effective_shot_ids = [canary_shot.id]
 
+    before_still_attempts = {s.id: len(s.still.attempts) for s in manifest.shots}
+    before_shot_types = {s.id: s.type for s in manifest.shots}
     before_video_attempts = {s.id: len(s.video.attempts) for s in manifest.shots}
     events: list[dict[str, Any]] = []
 
@@ -18019,6 +18632,8 @@ def generate_project_videos(
                 with get_extensions().lock_provider.acquire(project_id, ctx):
                     partial_manifest = project.load_manifest()
                     fresh_meta = get_project_row(project_id)
+                    partial_still_approvals = dict(fresh_meta["still_approvals"])
+                    partial_still_updates: dict[str, str] = {}
                     partial_video_approvals = dict(fresh_meta["video_approvals"])
                     partial_video_updates: dict[str, str] = {}
                     claimed_video_set = (
@@ -18027,16 +18642,28 @@ def generate_project_videos(
                     for shot in partial_manifest.shots:
                         if claimed_video_set is not None and shot.id not in claimed_video_set:
                             continue
+                        still_changed_in_run = _still_changed_during_video_run(
+                            shot, before_still_attempts, before_shot_types
+                        )
+                        if still_changed_in_run:
+                            partial_still_approvals[shot.id] = "pending"
+                            partial_still_updates[shot.id] = "pending"
                         regenerated = len(shot.video.attempts) > before_video_attempts.get(
                             shot.id, 0
                         )
-                        if regenerated or shot.id not in partial_video_approvals:
+                        if (
+                            regenerated
+                            or still_changed_in_run
+                            or shot.id not in partial_video_approvals
+                        ):
                             partial_video_approvals[shot.id] = "pending"
                             partial_video_updates[shot.id] = "pending"
                     _merge_project_approvals_or_save(
                         project_id,
                         stage="videos_review",
+                        still_updates=partial_still_updates or None,
                         video_updates=partial_video_updates or None,
+                        still_approvals_full=partial_still_approvals,
                         video_approvals_full=partial_video_approvals,
                         last_events=events[-100:],
                     )
@@ -18044,21 +18671,31 @@ def generate_project_videos(
 
     with get_extensions().lock_provider.acquire(project_id, ctx):
         fresh_meta = get_project_row(project_id)
+        still_approvals = dict(fresh_meta["still_approvals"])
+        still_updates: dict[str, str] = {}
         video_approvals = dict(fresh_meta["video_approvals"])
         video_updates: dict[str, str] = {}
         claimed_video_set = set(claimed_video_ids) if claimed_video_ids is not None else None
         for shot in result.manifest.shots:
             if claimed_video_set is not None and shot.id not in claimed_video_set:
                 continue
+            still_changed_in_run = _still_changed_during_video_run(
+                shot, before_still_attempts, before_shot_types
+            )
+            if still_changed_in_run:
+                still_approvals[shot.id] = "pending"
+                still_updates[shot.id] = "pending"
             regenerated = len(shot.video.attempts) > before_video_attempts.get(shot.id, 0)
-            if regenerated or shot.id not in video_approvals:
+            if regenerated or still_changed_in_run or shot.id not in video_approvals:
                 video_approvals[shot.id] = "pending"
                 video_updates[shot.id] = "pending"
 
         _merge_project_approvals_or_save(
             project_id,
             stage="videos_review",
+            still_updates=still_updates or None,
             video_updates=video_updates or None,
+            still_approvals_full=still_approvals,
             video_approvals_full=video_approvals,
             last_events=events[-100:],
         )
@@ -18110,12 +18747,28 @@ def review_project_video(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Shot '{shot_id}' has no passing or reviewable video clip to approve.",
                 )
-            mvd_api.approve(project, [shot_id])
+            still_approvals = dict(meta["still_approvals"])
+            did_backfill, still_approvals, video_approvals = backfill_manifest_approval_schema(
+                project,
+                manifest,
+                still_approvals,
+                video_approvals,
+                video_approval_timestamps=_video_approval_timestamps_from_meta(meta),
+            )
+            if did_backfill:
+                manifest = project.load_manifest()
+                shot = manifest.shot(shot_id)
+            if shot.video.status is AssetStatus.EXHAUSTED:
+                mvd_api.approve(project, [shot_id])
+            else:
+                _mark_assets_reviewer_approved(project, [shot_id], kind=AssetKind.VIDEO)
             video_approvals[shot_id] = "approved"
             _merge_project_approvals_or_save(
                 project_id,
                 stage=meta["stage"],
-                video_updates={shot_id: "approved"},
+                still_updates=dict(still_approvals) if did_backfill else None,
+                video_updates=dict(video_approvals) if did_backfill else {shot_id: "approved"},
+                still_approvals_full=still_approvals if did_backfill else None,
                 video_approvals_full=video_approvals,
                 last_events=events,
             )
@@ -18214,7 +18867,8 @@ def review_project_video(
         if not regenerate_now:
             return build_project_detail(project_id)
         pre_redo_shot = project.load_manifest().shot(shot_id)
-        before_redo_still_attempts = len(pre_redo_shot.still.attempts)
+        before_redo_still_attempts = {shot_id: len(pre_redo_shot.still.attempts)}
+        before_redo_shot_types = {shot_id: pre_redo_shot.type}
         before_redo_video_attempts = len(pre_redo_shot.video.attempts)
 
     new_events: list[dict[str, Any]] = []
@@ -18297,7 +18951,9 @@ def review_project_video(
                 cancel_video = dict(fresh_meta["video_approvals"])
                 cancel_still_upd: dict[str, str] = {}
                 cancel_video_upd: dict[str, str] = {}
-                if len(partial_shot.still.attempts) > before_redo_still_attempts:
+                if _still_changed_during_video_run(
+                    partial_shot, before_redo_still_attempts, before_redo_shot_types
+                ):
                     cancel_still[shot_id] = "pending"
                     cancel_still_upd[shot_id] = "pending"
                 if len(partial_shot.video.attempts) > before_redo_video_attempts:
@@ -18326,16 +18982,22 @@ def review_project_video(
             raise
 
     with get_extensions().lock_provider.acquire(project_id, ctx):
+        post_redo_shot = project.load_manifest().shot(shot_id)
+        still_changed_in_redo = still_reset or _still_changed_during_video_run(
+            post_redo_shot, before_redo_still_attempts, before_redo_shot_types
+        )
         fresh_meta = get_project_row(project_id)
         final_video = dict(fresh_meta["video_approvals"])
         final_video[shot_id] = "pending"
-        final_still = {**fresh_meta["still_approvals"], shot_id: "pending"} if still_reset else None
+        final_still = (
+            {**fresh_meta["still_approvals"], shot_id: "pending"} if still_changed_in_redo else None
+        )
         next_stage = "videos_review" if fresh_meta["stage"] == "assembled" else fresh_meta["stage"]
         _merge_project_approvals_or_save(
             project_id,
             stage=next_stage,
-            video_prompts_approved=False if still_reset else None,
-            still_updates={shot_id: "pending"} if still_reset else None,
+            video_prompts_approved=False if still_changed_in_redo else None,
+            still_updates={shot_id: "pending"} if still_changed_in_redo else None,
             video_updates={shot_id: "pending"},
             still_approvals_full=final_still,
             video_approvals_full=final_video,
@@ -18806,6 +19468,10 @@ def regenerate_project_shots_batch(
             interactive_attempts = _resolve_interactive_redo_attempts(project, regenerate_now=True)
             assert interactive_attempts is not None
             supports_attempts = "attempts" in inspect.signature(mvd_api.reject).parameters
+            before_batch_still_attempts = {
+                sid: len(manifest.shot(sid).still.attempts) for sid in deduped_ids
+            }
+            before_batch_shot_types = {sid: manifest.shot(sid).type for sid in deduped_ids}
             before_video_attempts = {
                 sid: len(manifest.shot(sid).video.attempts) for sid in deduped_ids
             }
@@ -19168,13 +19834,16 @@ def regenerate_project_shots_batch(
                     cancel_v_still_upd: dict[str, str] = {}
                     cancel_v_video_upd: dict[str, str] = {}
                     for sid in deduped_ids:
+                        p_shot = partial_manifest.shot(sid)
                         if sid in still_approval_updates:
                             merged_still_approvals[sid] = still_approval_updates[sid]
                             cancel_v_still_upd[sid] = still_approval_updates[sid]
-                        if (
-                            len(partial_manifest.shot(sid).video.attempts)
-                            > before_video_attempts[sid]
+                        elif _still_changed_during_video_run(
+                            p_shot, before_batch_still_attempts, before_batch_shot_types
                         ):
+                            merged_still_approvals[sid] = "pending"
+                            cancel_v_still_upd[sid] = "pending"
+                        if len(p_shot.video.attempts) > before_video_attempts[sid]:
                             merged_video_approvals[sid] = "pending"
                             cancel_v_video_upd[sid] = "pending"
                     _merge_project_approvals_or_save(
@@ -19189,6 +19858,7 @@ def regenerate_project_shots_batch(
                     )
                 raise
     with get_extensions().lock_provider.acquire(project_id, ctx):
+        done_manifest = project.load_manifest()
         fresh_meta = get_project_row(project_id)
         merged_still_approvals = dict(fresh_meta["still_approvals"])
         merged_video_approvals = dict(fresh_meta["video_approvals"])
@@ -19198,6 +19868,11 @@ def regenerate_project_shots_batch(
             if sid in still_approval_updates:
                 merged_still_approvals[sid] = still_approval_updates[sid]
                 done_v_still_upd[sid] = still_approval_updates[sid]
+            elif _still_changed_during_video_run(
+                done_manifest.shot(sid), before_batch_still_attempts, before_batch_shot_types
+            ):
+                merged_still_approvals[sid] = "pending"
+                done_v_still_upd[sid] = "pending"
             merged_video_approvals[sid] = "pending"
             done_v_video_upd[sid] = "pending"
         _merge_project_approvals_or_save(
@@ -19245,10 +19920,45 @@ def approve_all_videos(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Generate video clips first before approving them.",
         )
-    mvd_api.approve(project, ready_ids)
 
     video_approvals = dict(meta["video_approvals"])
     still_approvals = dict(meta["still_approvals"])
+    did_backfill, still_approvals, video_approvals = backfill_manifest_approval_schema(
+        project,
+        manifest,
+        still_approvals,
+        video_approvals,
+        video_approval_timestamps=_video_approval_timestamps_from_meta(meta),
+    )
+    if did_backfill:
+        manifest = project.load_manifest()
+        if validated_chapters:
+            target_id_set = set(manifest.shots_for_chapters(validated_chapters))
+            target_shots = [s for s in manifest.shots if s.id in target_id_set]
+        else:
+            target_shots = list(manifest.shots)
+        if stills_only:
+            ready_ids = [s.id for s in target_shots if s.still.selected is not None]
+        else:
+            ready_ids = [s.id for s in target_shots if s.video.selected is not None]
+    if stills_only:
+        mvd_api.approve(project, ready_ids)
+    else:
+        exhausted_video_ids = [
+            s.id
+            for s in target_shots
+            if s.video.selected is not None and s.video.status is AssetStatus.EXHAUSTED
+        ]
+        passed_video_ids = [
+            s.id
+            for s in target_shots
+            if s.video.selected is not None and s.video.status is not AssetStatus.EXHAUSTED
+        ]
+        if exhausted_video_ids:
+            mvd_api.approve(project, exhausted_video_ids)
+        if passed_video_ids:
+            _mark_assets_reviewer_approved(project, passed_video_ids, kind=AssetKind.VIDEO)
+
     for sid in ready_ids:
         video_approvals[sid] = "approved"
         if stills_only:
@@ -19291,16 +20001,50 @@ def _ensure_videos_ready_for_upscale(manifest: Manifest) -> None:
 
 
 def _ensure_all_videos_approved(
-    project: Project, manifest: Manifest, meta: dict[str, Any], action_label: str
+    project: Project,
+    manifest: Manifest,
+    meta: dict[str, Any],
+    action_label: str,
+    *,
+    allow_cancelled_regen_pending: bool = False,
 ) -> None:
     stills_only = uses_stills_only(manifest, project.config)
-    approval_map = meta["still_approvals"] if stills_only else meta["video_approvals"]
+    seeded_stills = dict(meta["still_approvals"])
+    seeded_videos = dict(meta["video_approvals"])
+    for s in manifest.shots:
+        if s.review.decision is ReviewDecision.APPROVED:
+            if stills_only and s.id not in seeded_stills:
+                seeded_stills[s.id] = "approved"
+            elif not stills_only and s.id not in seeded_videos:
+                seeded_videos[s.id] = "approved"
+    eff_stills, eff_videos = resolve_effective_approvals(
+        manifest, project.config, seeded_stills, seeded_videos
+    )
+    if allow_cancelled_regen_pending and not stills_only:
+        schema_ver = int(getattr(manifest, "approval_schema_version", 0) or 0)
+        has_binding = "reviewer_approved_attempt" in AssetState.model_fields
+        for s in manifest.shots:
+            vid = s.video
+            if (
+                eff_videos.get(s.id) != "approved"
+                and seeded_videos.get(s.id) == "approved"
+                and vid.status is AssetStatus.PENDING
+                and vid.selected_attempt is not None
+                and vid.selected is not None
+                and (
+                    schema_ver < 1
+                    or not has_binding
+                    or (
+                        getattr(vid, "is_reviewer_approved", False)
+                        and getattr(vid, "reviewer_approved_attempt", None) == vid.selected_attempt
+                        and getattr(vid, "reviewer_approved_shot_type", None) == s.type
+                    )
+                )
+            ):
+                eff_videos[s.id] = "approved"
+    approval_map = eff_stills if stills_only else eff_videos
     asset_label = "hero stills" if stills_only else "video clips"
-    unapproved = [
-        s.id
-        for s in manifest.shots
-        if approval_map.get(s.id) != "approved" and s.review.decision is not ReviewDecision.APPROVED
-    ]
+    unapproved = [s.id for s in manifest.shots if approval_map.get(s.id) != "approved"]
     if unapproved:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -19985,11 +20729,33 @@ def start_final_render(
             detail="Plan and approve all video clips before starting the offline final render.",
         )
     manifest = project.load_manifest()
-    _ensure_all_videos_approved(project, manifest, meta, "offline final render")
-
     width, height = FINAL_RENDER_DIMENSIONS[resolution]
     workflow_caps = _inspect_workflow_capabilities(project)
     mode: Any = "upscale" if workflow_caps.upscale_ready else "regenerate"
+    if (
+        mode == "upscale"
+        and not uses_stills_only(manifest, project.config)
+        and any(
+            s.video.status is AssetStatus.PENDING
+            and meta["video_approvals"].get(s.id) == "approved"
+            for s in manifest.shots
+        )
+    ):
+        _ensure_videos_ready_for_upscale(manifest)
+    prev_fr = meta.get("final_render")
+    allow_cancelled_regen_pending = bool(
+        mode == "regenerate"
+        and isinstance(prev_fr, Mapping)
+        and prev_fr.get("mode") == "regenerate"
+        and prev_fr.get("status") == "cancelled"
+    )
+    _ensure_all_videos_approved(
+        project,
+        manifest,
+        meta,
+        "offline final render",
+        allow_cancelled_regen_pending=allow_cancelled_regen_pending,
+    )
     if mode == "upscale" and not uses_stills_only(manifest, project.config):
         # Re-read: the approval step above may have updated review decisions on disk.
         _ensure_videos_ready_for_upscale(project.load_manifest())
