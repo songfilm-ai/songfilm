@@ -873,6 +873,31 @@ def synthesize_character_turnaround(
     )
 
 
+@router.post("/{project_id}/references/replace-panel", response_model=ProjectDetail)
+def replace_reference_panel(
+    project_id: str,
+    file: UploadFile = File(...),
+    angle: Literal["front", "three_quarter", "profile", "face", "back"] = Form(...),
+    character: str | None = Form(default=None, max_length=64),
+    state: str | None = Form(default=None, max_length=64),
+) -> ProjectDetail:
+    if service.is_plan_active(project_id):
+        return service.stage_early_reference_panel(
+            project_id=project_id,
+            file=file,
+            angle=angle,
+            character=character,
+            state=state,
+        )
+    return service.replace_reference_panel(
+        project_id=project_id,
+        file=file,
+        angle=angle,
+        character=character,
+        state=state,
+    )
+
+
 @router.post("/{project_id}/references/detect-members", response_model=DetectBandMembersResponse)
 def detect_band_members(
     project_id: str,
