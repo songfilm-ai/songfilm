@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from mvdirector.errors import ComfyResourceError, LLMQuotaError, MVDError, ProjectLocked
 
@@ -194,8 +194,33 @@ def create_app(
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
+        index_path = static_root / "index.html"
+        index_cache: dict[str, Any] = {"sig": None, "body": b""}
+
+        def _load_index_html() -> bytes:
+            try:
+                if index_path.is_symlink():
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+                resolved_index = index_path.resolve()
+                if not resolved_index.is_relative_to(static_root):
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+                st = resolved_index.stat()
+            except OSError:
+                if index_cache["sig"] is not None:
+                    return index_cache["body"]
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="Not Found"
+                ) from None
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+            if index_cache["sig"] != sig:
+                index_cache["body"] = resolved_index.read_bytes()
+                index_cache["sig"] = sig
+            return index_cache["body"]
+
+        _load_index_html()
+
         @app.get("/{full_path:path}", include_in_schema=False)
-        def serve_spa(full_path: str) -> FileResponse:
+        async def serve_spa(full_path: str) -> Response:
             if full_path == "api" or full_path.startswith("api/"):
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
             if full_path and "\x00" not in full_path:
@@ -206,8 +231,10 @@ def create_app(
                     # e.g. ENAMETOOLONG for an absurdly long client route.
                     servable = False
                 if servable:
+                    if candidate == index_path:
+                        return HTMLResponse(content=_load_index_html())
                     return FileResponse(candidate)
-            return FileResponse(static_root / "index.html")
+            return HTMLResponse(content=_load_index_html())
 
     return app
 
