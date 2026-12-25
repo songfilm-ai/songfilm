@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Assembled cut staleness:** assembling a cut writes `<cut>.selection.json` next to the MP4 with a fingerprint of each shot's selected clip, timing, and transition. `ProjectDetail` gains `assembled_video_version` (an opaque cache-busting token combining the sidecar build timestamp when present with the cut file's mtime/size), `assembled_video_stale`, and `assembled_stale_shot_ids`, so a take promoted or redone after assembly shows the cut as out of date instead of silently serving the old MP4. Legacy and MIX cuts without a selection sidecar still derive `assembled_video_version` from the local cut file's mtime/size when available and are never flagged as stale.
+
 ## [2.5.5] - 2026-12-23
 
 Minor feature release: manifest approval sync, legacy approval backfill, shot-type locks and scoped set/prop edits (#98); faster prompt and bible edits (#99); reference-sheet Vision QC and 4-tier preview parity (#100); pre-plan character turnaround synthesis (#101); and per-angle reference panel replacement (#102). Requires **`mvdirector>=2.5.5,<3.0`**. Existing projects and the SQLite schema load unchanged; legacy projects get a one-time approval backfill on first load.

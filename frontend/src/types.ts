@@ -1054,6 +1054,9 @@ export interface ProjectDetail {
   video_approvals: Record<string, string>;
   last_events: RunEventItem[];
   assembled_video_path?: string | null;
+  assembled_video_version?: string | null;
+  assembled_video_stale?: boolean;
+  assembled_stale_shot_ids?: string[];
   final_render?: FinalRenderJob | null;
   autopilot?: AutopilotJob | null;
   max_lipsync_share?: number | null;
