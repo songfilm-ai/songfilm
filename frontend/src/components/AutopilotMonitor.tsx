@@ -17,6 +17,7 @@ import { api, projectFileUrl } from "../api";
 import { getActiveAttempt, type ProjectDetail } from "../types";
 import { LiveGenerationBar } from "./LiveGenerationBar";
 import { friendlyName, shotLabel } from "../lib/friendlyLabels";
+import { assembledPreviewCacheKey } from "../lib/draftPreviewUtils";
 import { resolveShotLyrics } from "../lib/shotLyrics";
 
 interface AutopilotMonitorProps {
@@ -60,7 +61,7 @@ export const AutopilotMonitor: React.FC<AutopilotMonitorProps> = ({
   const shots = project.manifest?.shots ?? [];
   const previewUrl =
     isCompleted && project.assembled_video_path
-      ? projectFileUrl(project.id, project.assembled_video_path, project.updated_at)
+      ? projectFileUrl(project.id, project.assembled_video_path, assembledPreviewCacheKey(project))
       : null;
 
   const handlePause = async () => {
@@ -238,8 +239,28 @@ export const AutopilotMonitor: React.FC<AutopilotMonitorProps> = ({
 
         {/* Completed Preview Player */}
         {previewUrl && (
-          <div className="rounded-2xl overflow-hidden border border-[#2E2B26] bg-[#0D0C0A] aspect-video">
-            <video src={previewUrl} controls playsInline preload="metadata" className="w-full h-full" />
+          <div className="rounded-2xl overflow-hidden border border-[#2E2B26] bg-[#0D0C0A]">
+            {project.assembled_video_stale && (
+              <div
+                role="status"
+                className="px-4 py-2.5 bg-[#F0A500]/12 border-b border-[#F0A500]/35 flex items-center gap-2 text-xs text-[#F8C85C]"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-[#F0A500] shrink-0" />
+                <span>
+                  Draft preview is out of date — rebuild in Finish to include your latest clip
+                  changes.
+                </span>
+              </div>
+            )}
+            <div className="aspect-video">
+              <video
+                src={previewUrl}
+                controls
+                playsInline
+                preload="metadata"
+                className="w-full h-full"
+              />
+            </div>
           </div>
         )}
 

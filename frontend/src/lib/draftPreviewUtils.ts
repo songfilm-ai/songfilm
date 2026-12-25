@@ -23,3 +23,15 @@ export function shouldAutoBuildDraftPreview(input: AutoBuildDraftPreviewInput): 
   if (input.lastAutoAttemptProjectId === input.projectId) return false;
   return true;
 }
+
+/**
+ * Return the cache-busting key for an assembled draft preview URL.
+ * Prefers the cut-pinned `assembled_video_version` over `updated_at` so unrelated project edits
+ * do not make a stale cut look freshly rebuilt, while in-place rewrites still bust caches.
+ */
+export function assembledPreviewCacheKey(project: {
+  assembled_video_version?: string | null;
+  updated_at?: string | null;
+}): string | undefined {
+  return project.assembled_video_version || project.updated_at || undefined;
+}

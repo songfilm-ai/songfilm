@@ -2266,20 +2266,21 @@ class ProjectDetail(BaseModel):
     assembled_video_version: str | None = Field(
         default=None,
         description=(
-            "When the assembled cut at assembled_video_path was built (UTC ISO); use it as the "
-            "media cache key. None for cuts built before selection tracking."
+            "Opaque cache-busting version token for the cut at assembled_video_path (incorporating "
+            "the sidecar build timestamp when present and the cut file's mtime/size); use it as "
+            "the media cache key. None when no cut file or selection sidecar is available."
         ),
     )
     assembled_video_stale: bool = Field(
         default=False,
         description=(
-            "True when a shot's selected clip, timing or transition changed after the assembled "
+            "True when a shot's selected clip, timing, or transition changed after the assembled "
             "cut was built, so the cut no longer matches the current selection."
         ),
     )
     assembled_stale_shot_ids: list[str] = Field(
         default_factory=list,
-        description="Shots whose clip, timing or transition changed since the cut was built.",
+        description="Shots whose clip, timing, or transition changed since the cut was built.",
     )
     final_render: FinalRenderJob | None = None
     autopilot: AutopilotJob | None = None
