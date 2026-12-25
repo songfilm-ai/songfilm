@@ -13,7 +13,7 @@ import os
 import stat
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from typing import Any
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
@@ -255,7 +255,10 @@ def create_app(
                 return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
             return HTMLResponse(content=body, headers=headers)
 
-        _load_index_html(force_stat=True)
+        # Warm the cache at startup, but never fail app construction: a rejected (symlinked or
+        # non-regular) index.html must surface as a per-request 404, not take down the API.
+        with suppress(HTTPException):
+            _load_index_html(force_stat=True)
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str, request: Request) -> Response:

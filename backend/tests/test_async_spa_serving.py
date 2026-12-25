@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 """Tests ensuring SPA index.html and /api/health stay non-blocking on the asyncio event loop."""
 
 from __future__ import annotations
@@ -168,5 +172,26 @@ def test_serve_spa_adversarial_symlinks_null_bytes_and_long_paths(
             r_idx_sym = await client.get("/")
             assert r_idx_sym.status_code == 404
             assert "top-secret" not in r_idx_sym.text
+
+    asyncio.run(_run())
+
+
+def test_symlinked_index_html_at_startup_does_not_crash_app(tmp_path: Path) -> None:
+    """A rejected index.html at boot must 404 per request, not break create_app / the API."""
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    real_index = tmp_path / "real_index.html"
+    real_index.write_text("<!doctype html><html><body>outside</body></html>", "utf-8")
+    (static_dir / "index.html").symlink_to(real_index)
+    app = create_app(settings=Settings(data_dir=tmp_path / "data", static_dir=static_dir))
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            r_health = await client.get("/api/health")
+            assert r_health.status_code == 200
+            r_root = await client.get("/")
+            assert r_root.status_code == 404
+            assert "outside" not in r_root.text
 
     asyncio.run(_run())
