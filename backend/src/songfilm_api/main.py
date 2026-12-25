@@ -6,18 +6,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
+import stat
+import time
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from typing import Any
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from mvdirector.errors import ComfyResourceError, LLMQuotaError, MVDError, ProjectLocked
 
@@ -157,7 +160,7 @@ def create_app(
         )
 
     @app.get("/api/health")
-    def health() -> dict[str, str]:
+    async def health() -> dict[str, str]:
         return {
             "status": "ok",
             "version": __version__,
@@ -194,8 +197,71 @@ def create_app(
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
+        index_path = static_root / "index.html"
+        index_cache: dict[str, Any] = {
+            "sig": None,
+            "body": b"",
+            "etag": "",
+            "checked_at": 0.0,
+        }
+        index_stat_ttl_seconds = 1.0
+
+        def _load_index_html(*, force_stat: bool = False) -> tuple[bytes, str]:
+            now = time.monotonic()
+            if (
+                not force_stat
+                and index_cache["sig"] is not None
+                and (now - float(index_cache["checked_at"])) < index_stat_ttl_seconds
+            ):
+                return index_cache["body"], index_cache["etag"]
+            try:
+                st = os.lstat(index_path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                if index_cache["sig"] != sig:
+                    body = index_path.read_bytes()
+                    etag = f'W/"{hashlib.sha256(body).hexdigest()[:16]}"'
+                    index_cache["body"] = body
+                    index_cache["etag"] = etag
+                    index_cache["sig"] = sig
+                index_cache["checked_at"] = now
+            except OSError:
+                if index_cache["sig"] is not None:
+                    index_cache["checked_at"] = now
+                    return index_cache["body"], index_cache["etag"]
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="Not Found"
+                ) from None
+            return index_cache["body"], index_cache["etag"]
+
+        def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+            if not if_none_match or not etag:
+                return False
+            raw_target = etag[2:] if etag.startswith("W/") else etag
+            for part in if_none_match.split(","):
+                tok = part.strip()
+                if tok == "*":
+                    return True
+                tok_clean = tok[2:] if tok.startswith("W/") else tok
+                if tok_clean == raw_target:
+                    return True
+            return False
+
+        def _index_response(request: Request) -> Response:
+            body, etag = _load_index_html()
+            headers = {"ETag": etag, "Cache-Control": "no-cache"}
+            if _etag_matches(request.headers.get("if-none-match"), etag):
+                return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+            return HTMLResponse(content=body, headers=headers)
+
+        # Warm the cache at startup, but never fail app construction: a rejected (symlinked or
+        # non-regular) index.html must surface as a per-request 404, not take down the API.
+        with suppress(HTTPException):
+            _load_index_html(force_stat=True)
+
         @app.get("/{full_path:path}", include_in_schema=False)
-        def serve_spa(full_path: str) -> FileResponse:
+        async def serve_spa(full_path: str, request: Request) -> Response:
             if full_path == "api" or full_path.startswith("api/"):
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
             if full_path and "\x00" not in full_path:
@@ -206,8 +272,10 @@ def create_app(
                     # e.g. ENAMETOOLONG for an absurdly long client route.
                     servable = False
                 if servable:
+                    if candidate == index_path:
+                        return _index_response(request)
                     return FileResponse(candidate)
-            return FileResponse(static_root / "index.html")
+            return _index_response(request)
 
     return app
 
