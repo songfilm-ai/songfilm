@@ -5765,6 +5765,79 @@ def _safe_title(title: str) -> str:
     return "".join(c if c.isalnum() else "_" for c in title).strip("_") or "video"
 
 
+_ASSEMBLY_SELECTION_SUFFIX = ".selection.json"
+
+
+def _assembly_selection_sidecar(project: Project, assembled_rel: str) -> Path:
+    return project.path(assembled_rel).with_suffix(_ASSEMBLY_SELECTION_SUFFIX)
+
+
+def _assembly_selection_fingerprints(manifest: Manifest) -> dict[str, str]:
+    """Per-shot fingerprint of what the assembler cuts: the clip, its timing and transition."""
+    out: dict[str, str] = {}
+    for shot in manifest.shots:
+        clip = shot.video.selected or shot.still.selected
+        payload = json.dumps(
+            [
+                clip.path if clip is not None else None,
+                round(float(shot.start), 3),
+                round(float(shot.end), 3),
+                shot.transition_in,
+            ],
+            separators=(",", ":"),
+        )
+        out[shot.id] = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    return out
+
+
+def _write_assembly_selection_sidecar(
+    project: Project, assembled_rel: str, manifest: Manifest
+) -> Path | None:
+    """Record which clip selection an assembled cut was built from (for staleness checks)."""
+    try:
+        sidecar = _assembly_selection_sidecar(project, assembled_rel)
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "assembled_at": _utc_now_ms(),
+            "output": assembled_rel,
+            "shots": _assembly_selection_fingerprints(manifest),
+        }
+        tmp = sidecar.with_suffix(sidecar.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, sidecar)
+        return sidecar
+    except (OSError, MVDError):
+        logger.warning("Could not write assembly selection sidecar.", exc_info=True)
+        return None
+
+
+def _assembled_cut_staleness(
+    project: Project, assembled_rel: str | None, manifest: Manifest | None
+) -> tuple[str | None, bool, list[str]]:
+    """Return (assembled_at, stale, changed shot ids) for the current assembled cut."""
+    if not assembled_rel or manifest is None:
+        return None, False, []
+    try:
+        sidecar = _assembly_selection_sidecar(project, assembled_rel)
+        if not sidecar.is_file() or sidecar.stat().st_size > 2 * 1024 * 1024:
+            return None, False, []
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError, MVDError):
+        return None, False, []
+    if not isinstance(data, dict) or data.get("output") != assembled_rel:
+        return None, False, []
+    built = data.get("shots")
+    assembled_at = data.get("assembled_at") if isinstance(data.get("assembled_at"), str) else None
+    if not isinstance(built, dict):
+        return assembled_at, False, []
+    current = _assembly_selection_fingerprints(manifest)
+    changed = [sid for sid, fp in current.items() if built.get(sid) != fp]
+    removed = [sid for sid in built if sid not in current]
+    stale_ids = changed + removed
+    return assembled_at, bool(stale_ids), stale_ids
+
+
 def build_project_detail(project_id: str) -> ProjectDetail:
     try:
         return _build_project_detail_unlocked(project_id)
@@ -5934,6 +6007,9 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
             )
             if sidecar_candidate.is_file():
                 chapters_sidecar_path = project.rel(sidecar_candidate)
+    assembled_version, assembled_stale, assembled_stale_ids = _assembled_cut_staleness(
+        project, meta.get("assembled_video_path"), manifest
+    )
     effective_mode = project.config.mode
     reference_candidates = _list_candidate_files(project, project.reference_dir)
     preplan_turnarounds = _collect_preplan_turnarounds(project)
@@ -5980,6 +6056,9 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         video_approvals=eff_video_approvals,
         last_events=meta["last_events"],
         assembled_video_path=meta["assembled_video_path"],
+        assembled_video_version=assembled_version,
+        assembled_video_stale=assembled_stale,
+        assembled_stale_shot_ids=assembled_stale_ids,
         final_render=(
             FinalRenderJob.model_validate(meta["final_render"])
             if meta.get("final_render")
@@ -20158,6 +20237,12 @@ def assemble_project_video(
             project_id, scoped, assemble_kwargs, demo_mode=bool(meta["demo_mode"])
         )
     rel_output = project.rel(output_path)
+    # Fingerprint the selection this cut was built from (the pre-assembly manifest), so a take
+    # promoted or redone afterwards shows the cut as out of date instead of silently stale.
+    if manifest.mode is not ProjectMode.MIX:
+        sidecar = _write_assembly_selection_sidecar(project, rel_output, manifest)
+        if sidecar is not None:
+            _push_storage_paths(project, [sidecar])
 
     with get_extensions().lock_provider.acquire(project_id, ctx):
         fresh_meta = get_project_row(project_id)

@@ -2263,6 +2263,24 @@ class ProjectDetail(BaseModel):
     video_approvals: dict[str, str]
     last_events: list[dict[str, Any]]
     assembled_video_path: str | None = None
+    assembled_video_version: str | None = Field(
+        default=None,
+        description=(
+            "When the assembled cut at assembled_video_path was built (UTC ISO); use it as the "
+            "media cache key. None for cuts built before selection tracking."
+        ),
+    )
+    assembled_video_stale: bool = Field(
+        default=False,
+        description=(
+            "True when a shot's selected clip, timing or transition changed after the assembled "
+            "cut was built, so the cut no longer matches the current selection."
+        ),
+    )
+    assembled_stale_shot_ids: list[str] = Field(
+        default_factory=list,
+        description="Shots whose clip, timing or transition changed since the cut was built.",
+    )
     final_render: FinalRenderJob | None = None
     autopilot: AutopilotJob | None = None
     max_lipsync_share: float | None = 0.45
