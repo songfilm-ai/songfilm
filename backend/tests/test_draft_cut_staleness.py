@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+
 from fastapi.testclient import TestClient
 
 from songfilm_api import service
@@ -66,3 +68,17 @@ def test_cut_without_selection_sidecar_is_not_flagged(client: TestClient) -> Non
     detail = client.get(f"/api/projects/{pid}").json()
     assert detail["assembled_video_version"] is None
     assert detail["assembled_video_stale"] is False
+
+
+def test_in_place_post_pass_rewrite_changes_the_cache_key(client: TestClient) -> None:
+    """A post-pass that rewrites the MP4 in place (captions, watermark) must bust the cache."""
+    pid = _assembled_demo_project(client)
+    detail = client.get(f"/api/projects/{pid}").json()
+    before = detail["assembled_video_version"]
+    out = service.open_project(pid).path(detail["assembled_video_path"])
+    out.write_bytes(out.read_bytes() + b"\0")
+    st = out.stat()
+    os.utime(out, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    after = client.get(f"/api/projects/{pid}").json()
+    assert after["assembled_video_version"] != before
+    assert after["assembled_video_stale"] is False

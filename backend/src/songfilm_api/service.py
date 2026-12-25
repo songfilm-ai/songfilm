@@ -5829,6 +5829,13 @@ def _assembled_cut_staleness(
         return None, False, []
     built = data.get("shots")
     assembled_at = data.get("assembled_at") if isinstance(data.get("assembled_at"), str) else None
+    if assembled_at is not None:
+        # Post-passes (captions, FX, watermark) rewrite the MP4 in place after the sidecar is
+        # written; fold the file's own mtime/size into the key so a client that fetched the cut
+        # mid-post-pass never keeps that copy cached under an unchanged key.
+        with suppress(OSError):
+            st = project.path(assembled_rel).stat()
+            assembled_at = f"{assembled_at}~{st.st_mtime_ns:x}-{st.st_size:x}"
     if not isinstance(built, dict):
         return assembled_at, False, []
     current = _assembly_selection_fingerprints(manifest)
