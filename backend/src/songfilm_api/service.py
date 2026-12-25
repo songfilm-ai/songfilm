@@ -14435,6 +14435,23 @@ def upload_multi_reference_photos(
     return build_project_detail(project_id)
 
 
+def _assign_grid_panels_by_content(
+    panels: dict[str, Image.Image], *, layout: str
+) -> dict[str, Image.Image]:
+    """Rebind 2x2 turnaround crops to slots by content (mvdirector>=2.5.7), else keep them.
+
+    Image models often put the back or a profile+back figure in the "face" quadrant; binding
+    positionally fed back-of-head crops into face identity slots.
+    """
+    assign = getattr(mvd_reference, "assign_grid_panels_by_content", None)
+    if layout != "grid" or not callable(assign):
+        return panels
+    rebound, warnings = assign(panels)
+    for warning in warnings:
+        logger.warning("Turnaround panel check: %s", warning)
+    return dict(rebound)
+
+
 def _lock_seeded_candidate_to_manifest(
     project: Project,
     candidate_path: Path,
@@ -14468,12 +14485,16 @@ def _lock_seeded_candidate_to_manifest(
             panel_dir = project.path(Path("assets") / "reference" / prefix)
             panel_dir.mkdir(parents=True, exist_ok=True)
             panel_rel_map: dict[str, str] = {}
-            for pname, crop in mvd_reference.split_sheet(
-                chosen,
-                layout,
-                project.config.reference.panel_inset,
-                panel_names=panel_names,
-            ).items():
+            split_panels = _assign_grid_panels_by_content(
+                mvd_reference.split_sheet(
+                    chosen,
+                    layout,
+                    project.config.reference.panel_inset,
+                    panel_names=panel_names,
+                ),
+                layout=layout,
+            )
+            for pname, crop in split_panels.items():
                 dst = panel_dir / f"{prefix}_{pname}.png"
                 mvd_reference.atomic_save_png(crop, dst)
                 panel_rel_map[pname] = project.rel(dst)
@@ -14748,12 +14769,16 @@ def synthesize_character_turnaround(
                             else None
                         )
                         panel_rels: dict[str, str] = {}
-                        for pname, crop in mvd_reference.split_sheet(
-                            chosen,
-                            seed_res.layout,
-                            scoped.config.reference.panel_inset,
-                            panel_names=panel_names,
-                        ).items():
+                        split_panels = _assign_grid_panels_by_content(
+                            mvd_reference.split_sheet(
+                                chosen,
+                                seed_res.layout,
+                                scoped.config.reference.panel_inset,
+                                panel_names=panel_names,
+                            ),
+                            layout=seed_res.layout,
+                        )
+                        for pname, crop in split_panels.items():
                             p_dst = preplan_dir / f"{state_tag}_{pname}.png"
                             mvd_reference.atomic_save_png(crop, p_dst)
                             panel_rels[pname] = scoped.rel(p_dst)

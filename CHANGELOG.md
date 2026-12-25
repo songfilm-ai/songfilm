@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Turnaround panels bound by content:** locking a 2x2 turnaround sheet (seeded or pre-plan synthesized) now rebinds the four crops to `front` / `profile` / `back` / `face` by what each shows, through mvdirector's `assign_grid_panels_by_content` (mvdirector>=2.5.7; older versions keep the positional split). Back-of-head and multi-figure crops no longer land in face identity slots.
+
 ## [2.5.5] - 2026-12-23
 
 Minor feature release: manifest approval sync, legacy approval backfill, shot-type locks and scoped set/prop edits (#98); faster prompt and bible edits (#99); reference-sheet Vision QC and 4-tier preview parity (#100); pre-plan character turnaround synthesis (#101); and per-angle reference panel replacement (#102). Requires **`mvdirector>=2.5.5,<3.0`**. Existing projects and the SQLite schema load unchanged; legacy projects get a one-time approval backfill on first load.
