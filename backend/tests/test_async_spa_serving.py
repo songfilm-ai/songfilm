@@ -1,13 +1,15 @@
-"""Tests ensuring SPA index.html serving stays non-blocking on the asyncio event loop."""
+"""Tests ensuring SPA index.html and /api/health stay non-blocking on the asyncio event loop."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from pathlib import Path
 
 import anyio
 import httpx
+import pytest
 
 from songfilm_api.config import Settings
 from songfilm_api.main import create_app
@@ -27,11 +29,19 @@ def _make_spa_app(tmp_path: Path):
     return create_app(settings=settings), static_dir
 
 
-def test_serve_spa_is_async_and_handles_routes_and_cache_invalidation(tmp_path: Path) -> None:
+def test_serve_spa_and_health_are_async_with_etag_and_cache_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+
     app, static_dir = _make_spa_app(tmp_path)
     spa_routes = [r for r in app.routes if getattr(r, "path", None) == "/{full_path:path}"]
+    health_routes = [r for r in app.routes if getattr(r, "path", None) == "/api/health"]
     assert len(spa_routes) == 1
+    assert len(health_routes) == 1
     assert inspect.iscoroutinefunction(spa_routes[0].endpoint)
+    assert inspect.iscoroutinefunction(health_routes[0].endpoint)
 
     async def _run() -> None:
         transport = httpx.ASGITransport(app=app)
@@ -39,7 +49,16 @@ def test_serve_spa_is_async_and_handles_routes_and_cache_invalidation(tmp_path: 
             r_root = await client.get("/")
             assert r_root.status_code == 200
             assert "text/html" in r_root.headers.get("content-type", "")
+            assert r_root.headers.get("cache-control") == "no-cache"
+            etag_v1 = r_root.headers.get("etag")
+            assert etag_v1 and etag_v1.startswith('W/"')
             assert "v1" in r_root.text
+
+            # Matching If-None-Match returns 304 Not Modified without body.
+            r_304 = await client.get("/", headers={"If-None-Match": etag_v1})
+            assert r_304.status_code == 304
+            assert r_304.headers.get("etag") == etag_v1
+            assert r_304.content == b""
 
             r_spa = await client.get("/projects/proj_demo_123")
             assert r_spa.status_code == 200
@@ -55,19 +74,28 @@ def test_serve_spa_is_async_and_handles_routes_and_cache_invalidation(tmp_path: 
             r_trav = await client.get("/../secret.txt")
             assert "top-secret" not in r_trav.text
 
-            # Updating index.html on disk refreshes the cached HTML body.
+            # Updating index.html refreshes cached HTML & ETag once stat TTL elapses.
             (static_dir / "index.html").write_text(
                 "<!doctype html><html><body>v2-updated</body></html>", "utf-8"
             )
-            r_updated = await client.get("/")
+            clock["now"] += 2.0
+            r_updated = await client.get("/", headers={"If-None-Match": etag_v1})
             assert r_updated.status_code == 200
             assert "v2-updated" in r_updated.text
+            assert r_updated.headers.get("etag") != etag_v1
+
+            # Transient disappearance of index.html falls back cleanly to cached HTML (no 500).
+            (static_dir / "index.html").unlink()
+            clock["now"] += 2.0
+            r_fallback = await client.get("/")
+            assert r_fallback.status_code == 200
+            assert "v2-updated" in r_fallback.text
 
     asyncio.run(_run())
 
 
-def test_serve_spa_root_succeeds_when_anyio_threadpool_is_saturated(tmp_path: Path) -> None:
-    """GET / must respond on the event loop even when all sync worker threads are busy."""
+def test_serve_spa_and_health_succeed_when_anyio_threadpool_is_saturated(tmp_path: Path) -> None:
+    """GET / and /api/health must respond on the event loop even when all sync threads are busy."""
     app, _ = _make_spa_app(tmp_path)
 
     async def _run() -> None:
@@ -75,25 +103,26 @@ def test_serve_spa_root_succeeds_when_anyio_threadpool_is_saturated(tmp_path: Pa
         original_tokens = limiter.total_tokens
         limiter.total_tokens = 1
         try:
-            # Occupy the single threadpool token so any sync `def` route would deadlock/hang.
             await limiter.acquire()
             try:
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(
                     transport=transport, base_url="http://testserver"
                 ) as client:
-                    # Stress 100 concurrent SPA requests while the sync threadpool is 100% blocked.
+                    # Stress 100 concurrent SPA + health requests while threadpool is 100% blocked.
                     resps = await asyncio.wait_for(
                         asyncio.gather(
+                            client.get("/api/health"),
                             *(
                                 client.get("/" if i % 2 == 0 else f"/projects/proj_{i}")
                                 for i in range(100)
-                            )
+                            ),
                         ),
                         timeout=3.0,
                     )
-                    assert len(resps) == 100
-                    assert all(r.status_code == 200 and "v1" in r.text for r in resps)
+                    assert resps[0].status_code == 200
+                    assert len(resps) == 101
+                    assert all(r.status_code == 200 and "v1" in r.text for r in resps[1:])
             finally:
                 limiter.release()
         finally:
@@ -102,8 +131,13 @@ def test_serve_spa_root_succeeds_when_anyio_threadpool_is_saturated(tmp_path: Pa
     asyncio.run(_run())
 
 
-def test_serve_spa_adversarial_symlinks_null_bytes_and_long_paths(tmp_path: Path) -> None:
+def test_serve_spa_adversarial_symlinks_null_bytes_and_long_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Adversarial inputs must never escape static_root or crash with 500."""
+    clock = {"now": 2000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+
     app, static_dir = _make_spa_app(tmp_path)
     secret = tmp_path / "secret.txt"
     (static_dir / "leak.txt").symlink_to(secret)
@@ -127,9 +161,10 @@ def test_serve_spa_adversarial_symlinks_null_bytes_and_long_paths(tmp_path: Path
             assert r_null.status_code == 200
             assert "v1" in r_null.text
 
-            # Replacing index.html with a symlink outside static_root must return 404.
+            # Replacing index.html with a symlink outside static_root must return 404 after TTL.
             (static_dir / "index.html").unlink()
             (static_dir / "index.html").symlink_to(secret)
+            clock["now"] += 2.0
             r_idx_sym = await client.get("/")
             assert r_idx_sym.status_code == 404
             assert "top-secret" not in r_idx_sym.text
