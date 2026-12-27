@@ -47,7 +47,7 @@ import { LiveGenerationBar } from "./LiveGenerationBar";
 import { ShortsGeneratorPanel } from "./ShortsGeneratorPanel";
 import { SimpleMarkdown } from "./SimpleMarkdown";
 import { shotLabel } from "../lib/friendlyLabels";
-import { shouldAutoBuildDraftPreview } from "../lib/draftPreviewUtils";
+import { assembledPreviewCacheKey, shouldAutoBuildDraftPreview } from "../lib/draftPreviewUtils";
 
 interface StageAssembleProps {
   project: ProjectDetail;
@@ -404,8 +404,11 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   };
 
   const previewUrl = project.assembled_video_path
-    ? projectFileUrl(project.id, project.assembled_video_path, project.updated_at)
+    ? projectFileUrl(project.id, project.assembled_video_path, assembledPreviewCacheKey(project))
     : null;
+  const isDraftCutStale = Boolean(project.assembled_video_stale);
+  const staleShotIds = project.assembled_stale_shot_ids ?? [];
+  const staleShotIdSet = new Set(staleShotIds);
 
   const finalMasterUrl =
     finalRender?.status === "completed" && finalRender.output_path
@@ -1029,6 +1032,33 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
       {/* Draft Preview Player */}
       {previewUrl ? (
         <div className="bg-[#1D1B18] border border-[#2E2B26] rounded-2xl overflow-hidden shadow-2xl">
+          {isDraftCutStale && (
+            <div
+              role="status"
+              className="px-5 py-3 bg-[#F0A500]/12 border-b border-[#F0A500]/35 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-2.5 text-xs text-[#F8C85C]">
+                <AlertTriangle className="w-4 h-4 text-[#F0A500] shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold text-[#F4EFE6]">
+                    Draft preview is out of date.
+                  </span>{" "}
+                  {staleShotIds.length > 0
+                    ? `Changed since this cut was built: ${staleShotIds.slice(0, 6).map(shotLabel).join(", ")}${staleShotIds.length > 6 ? ` (+${staleShotIds.length - 6} more)` : ""}.`
+                    : "One or more shot selections changed after this cut was built."}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={assembling}
+                onClick={() => handleAssemble(!allVideosApproved)}
+                className="px-3.5 py-1.5 rounded-lg bg-[#F0A500] hover:bg-[#F8C85C] text-[#141311] text-xs font-bold transition cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                {assembling ? "Rebuilding preview..." : "Rebuild preview"}
+              </button>
+            </div>
+          )}
+
           <div className="aspect-video bg-[#0D0C0A]">
             <video
               ref={previewVideoRef}
@@ -1043,13 +1073,22 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
 
           <div className="p-5 flex flex-wrap items-center justify-between gap-4 border-t border-[#2E2B26]">
             <div className="flex items-center gap-2">
-              <CheckCircle2 className="w-5 h-5 text-[#2DD4BF]" />
+              {isDraftCutStale ? (
+                <AlertTriangle className="w-5 h-5 text-[#F0A500]" />
+              ) : (
+                <CheckCircle2 className="w-5 h-5 text-[#2DD4BF]" />
+              )}
               <div>
-                <div className="text-sm font-bold text-[#F4EFE6] flex items-center gap-2">
+                <div className="text-sm font-bold text-[#F4EFE6] flex flex-wrap items-center gap-2">
                   <span>{project.title} — Draft Preview Cut</span>
                   <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#F0A500]/15 border border-[#F0A500]/35 text-[#F8C85C] font-semibold">
                     Preview Res
                   </span>
+                  {isDraftCutStale && (
+                    <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#F0A500]/20 border border-[#F0A500]/50 text-[#F8C85C] font-semibold">
+                      Out of date
+                    </span>
+                  )}
                 </div>
                 <div className="text-xs text-[#A8A095]">
                   {manifest.duration.toFixed(1)}s · {manifest.fps} fps ·{" "}
@@ -1126,17 +1165,28 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
             <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-2">
               {shots.map((shot) => {
                 const shotLyrics = resolveShotLyrics(shot, project.analysis);
+                const isShotStale = staleShotIdSet.has(shot.id);
                 return (
                   <button
                     key={shot.id}
                     type="button"
                     title={shotLyrics ? `"${shotLyrics}"` : undefined}
                     onClick={() => seekTo(shot.start)}
-                    className="p-2.5 rounded-xl bg-[#12110F] hover:bg-[#26231F] border border-[#2E2B26] hover:border-[#F26430]/70 text-left transition cursor-pointer group"
+                    className={`p-2.5 rounded-xl bg-[#12110F] hover:bg-[#26231F] border ${
+                      isShotStale
+                        ? "border-[#F0A500]/60 hover:border-[#F0A500]"
+                        : "border-[#2E2B26] hover:border-[#F26430]/70"
+                    } text-left transition cursor-pointer group`}
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-1">
                       <span className="text-xs font-bold text-[#60A5FA]">{shotLabel(shot.id)}</span>
-                      <Play className="w-3 h-3 text-[#7D766D] group-hover:text-[#F26430]" />
+                      {isShotStale ? (
+                        <span className="text-[9px] uppercase tracking-wider font-semibold text-[#F8C85C]">
+                          Changed
+                        </span>
+                      ) : (
+                        <Play className="w-3 h-3 text-[#7D766D] group-hover:text-[#F26430]" />
+                      )}
                     </div>
                     <div className="text-[11px] text-[#E6DFD3] mt-1 flex items-center justify-between gap-1">
                       <span>

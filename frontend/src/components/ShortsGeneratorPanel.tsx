@@ -83,7 +83,7 @@ export const ShortsGeneratorPanel: React.FC<ShortsGeneratorPanelProps> = ({ proj
   const [reframeMode, setReframeMode] = useState<ShortsReframeMode>("crop");
   const [clipCount, setClipCount] = useState<number | "auto">("auto");
 
-  const sourceFingerprint = `${project.id}:${project.assembled_video_path ?? ""}:${project.final_render?.status ?? ""}:${project.final_render?.output_path ?? ""}`;
+  const sourceFingerprint = `${project.id}:${project.assembled_video_path ?? ""}:${project.assembled_video_version ?? ""}:${project.final_render?.status ?? ""}:${project.final_render?.output_path ?? ""}`;
 
   useEffect(() => {
     let canceled = false;
