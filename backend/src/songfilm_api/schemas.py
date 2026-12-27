@@ -2284,7 +2284,7 @@ class ProjectDetail(BaseModel):
     )
     final_render: FinalRenderJob | None = None
     autopilot: AutopilotJob | None = None
-    max_lipsync_share: float | None = 0.45
+    max_lipsync_share: float | None = 0.35
     max_broll_share: float | None = None
     video_style: VideoStyle = VideoStyle.LIPSYNC
     section_markers: list[SectionMarkerItem] = Field(default_factory=list)

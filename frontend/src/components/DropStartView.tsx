@@ -23,6 +23,10 @@ import {
 import { api, projectFileUrl } from "../api";
 import { useSpeechDictation } from "../hooks/useSpeechDictation";
 import { mergeIncomingLyrics } from "../lib/inputDraftSync";
+import {
+  SINGING_SHARE_PRESET_VALUES,
+  normalizeLipsyncShareOption,
+} from "../lib/lipsyncShare";
 import { stageLabel } from "../lib/stepGuide";
 import { MAX_MUSIC_STYLE_CHARS, MAX_VIBE_CHARS, splitStyleFields } from "../lib/styleFields";
 import type { ProjectDetail, ProjectMode, ProjectSummary, VideoStyle } from "../types";
@@ -92,9 +96,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   );
   const [lyrics, setLyrics] = useState(project?.inputs.lyrics_text ?? "");
   const [lipsyncShare, setLipsyncShare] = useState<string>(() =>
-    project?.max_lipsync_share === null
-      ? "unlimited"
-      : String(project?.max_lipsync_share ?? 0.45)
+    normalizeLipsyncShareOption(project?.max_lipsync_share)
   );
   const [performersAlwaysOnScreen, setPerformersAlwaysOnScreen] = useState<boolean>(
     () => project?.max_broll_share === 0
@@ -184,11 +186,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     setVibe(hydrated.vibe);
     setExclusions(project?.inputs.exclusions ?? project?.exclusions ?? []);
     setLyrics(project?.inputs.lyrics_text ?? "");
-    setLipsyncShare(
-      project?.max_lipsync_share === null
-        ? "unlimited"
-        : String(project?.max_lipsync_share ?? 0.45)
-    );
+    setLipsyncShare(normalizeLipsyncShareOption(project?.max_lipsync_share));
     setPerformersAlwaysOnScreen(project?.max_broll_share === 0);
     const hasVocals = Boolean(project?.inputs.has_vocals);
     const nextVideoStyle = project?.video_style ?? "lipsync";
@@ -1341,10 +1339,17 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                           onChange={(e) => setLipsyncShare(e.target.value)}
                           className="w-full px-2.5 py-2 rounded-lg bg-[#1D1B18] border border-[#2E2B26] text-[#F4EFE6]"
                         >
-                          <option value="0.45">Balanced: about half the shots (recommended)</option>
+                          <option value="0.35">Hybrid: about a third of shots (35% — recommended)</option>
+                          <option value="0.45">Balanced (45%)</option>
                           <option value="0.7">Mostly the singer (70%)</option>
                           <option value="0.2">Mostly other shots (20%)</option>
                           <option value="unlimited">Every sung line</option>
+                          {!SINGING_SHARE_PRESET_VALUES.has(lipsyncShare) &&
+                            Number.isFinite(Number(lipsyncShare)) && (
+                              <option value={lipsyncShare}>
+                                Custom ({Math.round(Number(lipsyncShare) * 100)}%)
+                              </option>
+                            )}
                         </select>
                       </label>
                     )}
