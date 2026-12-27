@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal
 from mvdirector import models as _mvd_models
 from mvdirector.config import (
     MixConfig,
+    PlanningConfig,
     PolicyConfig,
     ProfileEntryConfig,
     ProfileEscalationRule,
@@ -2284,7 +2285,7 @@ class ProjectDetail(BaseModel):
     )
     final_render: FinalRenderJob | None = None
     autopilot: AutopilotJob | None = None
-    max_lipsync_share: float | None = 0.35
+    max_lipsync_share: float | None = PlanningConfig.model_fields["max_lipsync_share"].default
     max_broll_share: float | None = None
     video_style: VideoStyle = VideoStyle.LIPSYNC
     section_markers: list[SectionMarkerItem] = Field(default_factory=list)

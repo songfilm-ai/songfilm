@@ -28,7 +28,9 @@ import { useSpeechDictation } from "../hooks/useSpeechDictation";
 import { mergeIncomingLyrics } from "../lib/inputDraftSync";
 import {
   SINGING_SHARE_PRESET_VALUES,
+  formatLipsyncSharePercent,
   normalizeLipsyncShareOption,
+  resolveLipsyncShareUpdate,
 } from "../lib/lipsyncShare";
 import type {
   MixConfigUpdate,
@@ -258,14 +260,14 @@ export const StageInputs: React.FC<StageInputsProps> = ({
     try {
       let updated: ProjectDetail;
       const mixPatch = projectMode === "mix" ? buildMixConfigPatch() : undefined;
-      const isUnlimitedLipsync =
-        projectMode === "standard" && lipsyncSharePreset === "unlimited";
-      const parsedLipsyncShare: number | null | undefined =
-        projectMode !== "standard"
-          ? undefined
-          : isUnlimitedLipsync
-            ? null
-            : Number(lipsyncSharePreset);
+      const lipsyncUpdate =
+        projectMode === "standard"
+          ? resolveLipsyncShareUpdate(lipsyncSharePreset, project.max_lipsync_share, true)
+          : { shouldSend: false, value: null };
+      const isUnlimitedLipsync = lipsyncUpdate.shouldSend && lipsyncUpdate.value === null;
+      const parsedLipsyncShare: number | null | undefined = lipsyncUpdate.shouldSend
+        ? lipsyncUpdate.value
+        : undefined;
       const parsedBrollShare: number | null | undefined =
         projectMode !== "standard"
           ? undefined
@@ -549,12 +551,11 @@ export const StageInputs: React.FC<StageInputsProps> = ({
     }
     setPlanning(true);
     try {
-      const maxLipsyncShare =
+      const planLipsyncUpdate =
         projectMode === "standard" && videoStyle === "lipsync"
-          ? lipsyncSharePreset === "unlimited"
-            ? null
-            : Number(lipsyncSharePreset)
-          : undefined;
+          ? resolveLipsyncShareUpdate(lipsyncSharePreset, saved.max_lipsync_share, true)
+          : { shouldSend: false, value: null };
+      const maxLipsyncShare = planLipsyncUpdate.shouldSend ? planLipsyncUpdate.value : undefined;
       const trimmedBrollFloor = brollMinClipSeconds.trim();
       const maxBrollFloor = project.pipeline_settings?.min_clip_seconds ?? 2.5;
       let parsedBrollFloor: number | null = null;
@@ -1575,7 +1576,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
                       {!SINGING_SHARE_PRESET_VALUES.has(lipsyncSharePreset) &&
                         Number.isFinite(Number(lipsyncSharePreset)) && (
                           <option value={lipsyncSharePreset}>
-                            Custom ({Math.round(Number(lipsyncSharePreset) * 100)}%)
+                            Custom ({formatLipsyncSharePercent(lipsyncSharePreset)}%)
                           </option>
                         )}
                     </select>

@@ -397,3 +397,17 @@ def test_real_unmocked_plan_autotunes_and_persists_max_lipsync_share_for_rap(
 
     reloaded = load_config(service.open_project(pid).root / CONFIG_FILENAME)
     assert reloaded.planning.max_lipsync_share == pytest.approx(0.6)
+
+    # Omitting max_lipsync_share on POST /plan preserves stock defaults and auto-tunes rap to 0.6.
+    pid_omitted = _create_demo_project(client, title="Real Rap Omitted Share Auto-Tune")
+    patch2 = client.patch(
+        f"/api/projects/{pid_omitted}/inputs",
+        json={
+            "music_style": "boom bap hip-hop rap, 94 BPM, gritty underground drums",
+            "lyrics": rap_lyrics,
+        },
+    )
+    assert patch2.status_code == 200, patch2.text
+    plan_omitted = client.post(f"/api/projects/{pid_omitted}/plan", json={"force": True})
+    assert plan_omitted.status_code == 200, plan_omitted.text
+    assert plan_omitted.json()["max_lipsync_share"] == pytest.approx(0.6)
