@@ -77,6 +77,7 @@ from mvdirector.config import (
     LLMConfig,
     MixConfig,
     ProjectConfig,
+    ReferenceConfig,
     VideoQCConfig,
     merged_project_environ,
 )
@@ -224,6 +225,7 @@ from songfilm_api.schemas import (
     TestLlmResponse,
     TuneAdjustmentOut,
     TuneResultOut,
+    TurnaroundPanelSource,
     TurnaroundQCOut,
     UpdatePipelineSettingsRequest,
     UpdateProjectRoutingRequest,
@@ -5534,6 +5536,109 @@ def _derive_turnaround_qc_score(payload: dict[str, Any], passed: bool) -> float:
 
 _REFERENCE_SHEET_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _REPLACEABLE_REFERENCE_ANGLES = frozenset({"front", "three_quarter", "profile", "face", "back"})
+_PANEL_SOURCE_ANGLES = _REPLACEABLE_REFERENCE_ANGLES | frozenset({"side"})
+_VALID_PANEL_SOURCES = frozenset({"original", "ai_generated"})
+
+
+def _panel_sources_sidecar_path(sheet_path: Path) -> Path:
+    return sheet_path.with_suffix(".panel_sources.json")
+
+
+def _sanitize_panel_sources(raw: Any) -> dict[str, TurnaroundPanelSource]:
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        ang: cast(TurnaroundPanelSource, src)
+        for ang, src in raw.items()
+        if isinstance(ang, str)
+        and ang in _PANEL_SOURCE_ANGLES
+        and isinstance(src, str)
+        and src in _VALID_PANEL_SOURCES
+    }
+
+
+def _safe_ref_sidecar(project: Project, asset_path: Path, sidecar: Path) -> Path | None:
+    ref_dir = project.reference_dir
+    if ref_dir.is_symlink() or asset_path.is_symlink() or sidecar.is_symlink():
+        return None
+    try:
+        resolved_ref = ref_dir.resolve()
+        if not resolved_ref.is_relative_to(project.root.resolve()):
+            return None
+        if not asset_path.resolve().is_relative_to(resolved_ref):
+            return None
+        if not sidecar.parent.resolve().is_relative_to(resolved_ref):
+            return None
+        return sidecar
+    except (MVDError, OSError, ValueError):
+        return None
+
+
+def _write_panel_sources_sidecar(
+    project: Project, sheet_path: Path, panel_sources: Mapping[str, str]
+) -> Path | None:
+    clean = _sanitize_panel_sources(panel_sources)
+    if not clean:
+        return None
+    sidecar = _safe_ref_sidecar(project, sheet_path, _panel_sources_sidecar_path(sheet_path))
+    if sidecar is None:
+        return None
+    with suppress(MVDError, OSError, ValueError):
+        atomic_write(sidecar, json.dumps({"panel_sources": clean}, indent=2))
+        return sidecar
+    return None
+
+
+def _read_panel_sources_sidecar(
+    project: Project, rel_asset_path: str
+) -> dict[str, TurnaroundPanelSource]:
+    if not rel_asset_path or not isinstance(rel_asset_path, str):
+        return {}
+    try:
+        asset_path = project.path(rel_asset_path)
+        sidecar = _safe_ref_sidecar(project, asset_path, _panel_sources_sidecar_path(asset_path))
+        if sidecar is None or not sidecar.is_file() or sidecar.stat().st_size > 65_536:
+            return {}
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (MVDError, OSError, ValueError, TypeError):
+        return {}
+    raw = payload.get("panel_sources") if isinstance(payload, dict) else payload
+    return _sanitize_panel_sources(raw if isinstance(raw, Mapping) else payload)
+
+
+def _unlink_qc_sidecar_if_present(project: Project, sheet_path: Path) -> None:
+    with suppress(MVDError, OSError):
+        sidecar = _safe_ref_sidecar(
+            project, sheet_path, mvd_reference.turnaround_qc_sidecar_path(sheet_path)
+        )
+        if sidecar is not None and sidecar.is_file():
+            sidecar.unlink(missing_ok=True)
+        if sidecar is not None:
+            delete_file = getattr(project.storage, "delete_file", None)
+            if callable(delete_file):
+                with suppress(Exception):
+                    delete_file(project.rel(sidecar))
+
+
+def _collect_reference_panel_sources(
+    project: Project,
+    manifest: Manifest | None,
+    preplan_turnarounds: Mapping[str, PreplanTurnaroundOut],
+) -> dict[str, dict[str, TurnaroundPanelSource]]:
+    results: dict[str, dict[str, TurnaroundPanelSource]] = {}
+    if manifest is not None:
+        seen_sheets: set[str] = set()
+        for ch in (manifest.character, *manifest.characters.values()):
+            for ref in ch.references.values():
+                if ref.sheet and ref.sheet not in seen_sheets:
+                    seen_sheets.add(ref.sheet)
+                    sources = _read_panel_sources_sidecar(project, ref.sheet)
+                    if sources:
+                        results[ref.sheet] = sources
+    for item in preplan_turnarounds.values():
+        if item.sheet and item.panel_sources and item.sheet not in results:
+            results[item.sheet] = dict(item.panel_sources)
+    return results
 
 
 def _read_turnaround_qc_sidecar(project: Project, rel_asset_path: str) -> TurnaroundQCOut | None:
@@ -5755,6 +5860,18 @@ def _collect_preplan_turnarounds(project: Project) -> dict[str, PreplanTurnaroun
         char_id = entry.get("character") if isinstance(entry.get("character"), str) else None
         state_id = entry.get("state") if isinstance(entry.get("state"), str) else None
         key = f"{char_id or 'default'}:{state_id or 'base'}"
+        entry_mode: Literal["direct", "generate"] = (
+            "direct" if entry.get("mode") == "direct" else "generate"
+        )
+        panel_sources = _sanitize_panel_sources(entry.get("panel_sources"))
+        if not panel_sources and valid_sheet:
+            panel_sources = _read_panel_sources_sidecar(project, valid_sheet)
+        raw_warnings = entry.get("warnings")
+        warnings_list = (
+            [str(w).strip()[:300] for w in raw_warnings[:8] if isinstance(w, str) and w.strip()]
+            if isinstance(raw_warnings, list)
+            else []
+        )
         qc = _read_turnaround_qc_sidecar(project, valid_sheet) if valid_sheet else None
         raw_staged_at = entry.get("staged_at")
         staged_at = (
@@ -5765,9 +5882,12 @@ def _collect_preplan_turnarounds(project: Project) -> dict[str, PreplanTurnaroun
         out[key] = PreplanTurnaroundOut(
             character=char_id,
             state=state_id,
+            mode=entry_mode,
             layout=str(entry.get("preplan_layout") or entry.get("layout") or "grid"),
             sheet=valid_sheet,
             panels=valid_panels,
+            panel_sources=panel_sources,
+            warnings=warnings_list,
             qc=qc,
             staged_at=staged_at,
         )
@@ -6165,6 +6285,9 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     for preplan_item in preplan_turnarounds.values():
         if preplan_item.sheet and preplan_item.qc and preplan_item.sheet not in turnaround_qc:
             turnaround_qc[preplan_item.sheet] = preplan_item.qc
+    reference_panel_sources = _collect_reference_panel_sources(
+        project, manifest, preplan_turnarounds
+    )
 
     section_marker_items = [
         SectionMarkerItem(label=m.label, start=m.start, end=m.end)
@@ -6246,6 +6369,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         composed_prompts=composed_prompts,
         reference_candidates=reference_candidates,
         turnaround_qc=turnaround_qc,
+        reference_panel_sources=reference_panel_sources,
         preplan_turnarounds=preplan_turnarounds,
         plate_candidates=_list_candidate_files(project, project.plates_dir),
         prop_candidates=_list_candidate_files(project, project.props_dir),
@@ -13534,12 +13658,377 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
 
 
 def _atomic_save_pil(pil: Image.Image, dst: Path) -> None:
+    if dst.is_symlink():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid character reference image path.",
+        )
+    clean = pil.convert("RGB")
+    clean.info.clear()
     tmp = dst.with_name(f".tmp_{dst.stem}_{uuid.uuid4().hex[:8]}{dst.suffix}")
     try:
-        pil.save(tmp, format="PNG")
+        clean.save(tmp, format="PNG")
         os.replace(tmp, dst)
     finally:
+        clean.close()
         tmp.unlink(missing_ok=True)
+
+
+_NON_PHOTOREALISTIC_STYLE_MARKERS: tuple[str, ...] = (
+    "anime",
+    "cel animation",
+    "2d animation",
+    "3d animation",
+    "3d render",
+    "cartoon",
+    "chibi",
+    "stylized 2d",
+    "stylized 3d",
+    "stylized illustration",
+    "hand-painted",
+    "watercolor",
+    "oil painting",
+    "comic book",
+    "graphic novel",
+    "manga",
+    "pixel art",
+    "claymation",
+    "stop-motion",
+    "puppet",
+    "marionette",
+    "cel shaded",
+    "cel-shaded",
+    "storybook",
+)
+
+
+def _is_non_photorealistic_style(
+    *texts: str | None,
+    is_realistic_style: bool | None = None,
+) -> bool:
+    """Return True when the project's visual style is non-photorealistic / stylized."""
+    if is_realistic_style is False:
+        return True
+    if is_realistic_style is True:
+        return False
+    combined = " ".join(t.strip() for t in texts if isinstance(t, str) and t.strip())
+    if not combined:
+        return False
+    if mvd_prompts.has_stylized_proportions(combined):
+        return True
+    low = combined.lower()
+    return any(marker in low for marker in _NON_PHOTOREALISTIC_STYLE_MARKERS)
+
+
+def _project_preplan_style_texts(project: Project, meta: Mapping[str, Any]) -> list[str]:
+    """Collect pre-plan visual style hints from project metadata and ``inputs/style.md``."""
+    texts: list[str] = []
+    for key in ("music_style", "director_guidance"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            texts.append(val.strip())
+    style_path = project.root / "inputs" / "style.md"
+    with suppress(OSError):
+        if (
+            not style_path.is_symlink()
+            and style_path.is_file()
+            and style_path.stat().st_size <= 65_536
+        ):
+            texts.append(style_path.read_text(encoding="utf-8", errors="ignore"))
+    return texts
+
+
+def _resolve_preserve_uploaded_angles(
+    *,
+    requested: bool | None,
+    clean_state: str | None,
+    clean_wardrobe: str | None,
+    style_texts: Sequence[str | None],
+    is_realistic_style: bool | None = None,
+) -> tuple[bool, list[str]]:
+    """Resolve effective ``preserve_uploaded_angles`` plus any style/wardrobe warnings."""
+    has_wardrobe_override = (clean_state is not None and clean_state != "base") or bool(
+        (clean_wardrobe or "").strip()
+    )
+    is_stylized = _is_non_photorealistic_style(*style_texts, is_realistic_style=is_realistic_style)
+    reasons: list[str] = []
+    if has_wardrobe_override:
+        reasons.append("a non-base wardrobe override was requested")
+    if is_stylized:
+        reasons.append("the project uses a non-photorealistic visual style")
+    reason_text = " and ".join(reasons)
+
+    if requested is None:
+        if reasons:
+            return (
+                False,
+                [
+                    f"Restyling all 4 turnaround angles automatically because {reason_text}. "
+                    "Pass preserve_uploaded_angles=true to keep uploaded real photos verbatim."
+                ],
+            )
+        return True, []
+    if requested:
+        if reasons:
+            return (
+                True,
+                [
+                    f"Uploaded real photo(s) were preserved verbatim even though {reason_text}. "
+                    "Enable restyling if you want all 4 angles restyled to match."
+                ],
+            )
+        return True, []
+    return False, []
+
+
+def _default_angle_order_for_layout(layout: str) -> tuple[str, ...]:
+    if layout == "headless_3panel":
+        return mvd_reference.HEADLESS_3PANEL_NAMES
+    if layout == "columns":
+        return ("front", "profile", "face", "back", "three_quarter")
+    return ("front", "three_quarter", "profile", "face", "back")
+
+
+def _map_uploaded_images_to_angles(
+    images: Sequence[Image.Image],
+    parsed_angles: Sequence[str] | None,
+    *,
+    layout: str,
+) -> dict[str, Image.Image]:
+    """Map uploaded PIL images to canonical turnaround angle slot names."""
+    default_order = _default_angle_order_for_layout(layout)
+    mapped: dict[str, Image.Image] = {}
+    for idx, img in enumerate(images):
+        angle_name = (
+            parsed_angles[idx]
+            if parsed_angles is not None
+            else (default_order[idx] if idx < len(default_order) else None)
+        )
+        if angle_name is None:
+            continue
+        mapped[angle_name] = img
+    return mapped
+
+
+def _compose_turnaround_sheet_from_panels(
+    panels: Mapping[str, Image.Image],
+    *,
+    layout: str,
+    config: ReferenceConfig,
+    include_back: bool = False,
+) -> Image.Image:
+    """Compose a turnaround preview sheet from ordered panel images via ``_compose_photo_grid``."""
+    if layout == "headless_3panel":
+        order: tuple[str, ...] = ("front", "side", "back")
+    elif layout == "columns":
+        order = ("face", "profile", "front", "back", "three_quarter")
+    elif layout == "grid" and include_back:
+        order = ("front", "three_quarter", "profile", "back", "face")
+    else:
+        order = ("front", "three_quarter", "profile", "face", "back")
+
+    ordered_imgs = [panels[name] for name in order if name in panels]
+    for name, img in panels.items():
+        if name not in order:
+            ordered_imgs.append(img)
+
+    grid: tuple[int, int] | None = None
+    if layout == "headless_3panel" and len(ordered_imgs) <= 3:
+        sheet_size = (
+            config.size()
+            if config.layout == "headless_3panel"
+            else ReferenceConfig(layout="headless_3panel").size()
+        )
+        grid = (3, 1)
+    elif len(ordered_imgs) <= 4:
+        sheet_size = (
+            config.size() if config.layout == "grid" else ReferenceConfig(layout="grid").size()
+        )
+    else:
+        cols = (len(ordered_imgs) + 1) // 2
+        sheet_size = (cols * 512, 1024)
+    sheet_img = mvd_reference._compose_photo_grid(
+        ordered_imgs,
+        sheet_size,
+        background=config.background,
+        grid=grid,
+    )
+    sheet_img.info.clear()
+    return sheet_img
+
+
+def _apply_verbatim_originals_to_panels(
+    base_panels: Mapping[str, Image.Image],
+    uploaded_by_angle: Mapping[str, Image.Image],
+) -> tuple[dict[str, Image.Image], dict[str, TurnaroundPanelSource], list[Image.Image]]:
+    """Overlay uploaded original photos verbatim + auto-derive ``face`` crop from ``front``.
+
+    Returns ``(merged_panels, panel_sources, owned_derived_images)``. Caller is responsible for
+    closing every image in ``owned_derived_images``.
+    """
+    merged: dict[str, Image.Image] = dict(base_panels)
+    sources: dict[str, TurnaroundPanelSource] = {
+        ang: "ai_generated" for ang in base_panels if ang in _PANEL_SOURCE_ANGLES
+    }
+    owned_derived: list[Image.Image] = []
+    for angle, orig_pil in uploaded_by_angle.items():
+        merged[angle] = orig_pil
+        if angle in _PANEL_SOURCE_ANGLES:
+            sources[angle] = "original"
+    if "front" in uploaded_by_angle and "face" not in uploaded_by_angle:
+        derived_face = band_photo.derive_face_closeup_panel(uploaded_by_angle["front"])
+        owned_derived.append(derived_face)
+        merged["face"] = derived_face
+        sources["face"] = "original"
+    return merged, sources, owned_derived
+
+
+def _apply_postplan_panel_preservation_and_sources(
+    project: Project,
+    *,
+    state: str | None,
+    character: str | None,
+    layout: str,
+    include_back: bool,
+    uploaded_by_angle: Mapping[str, Image.Image],
+    preserve_originals: bool,
+    mode: Literal["direct", "generate"],
+) -> None:
+    """Apply verbatim angle preservation, face-crop derivation, grid re-compose, and provenance."""
+    from mvdirector.models import ReferenceSet
+
+    owned_images: list[Image.Image] = []
+    try:
+        with project.edit_manifest() as manifest:
+            char_id, char_obj, key, prefix = mvd_reference.target_state(manifest, state, character)
+            existing = char_obj.references.get(key)
+            if existing is None:
+                return
+            panel_dir = _require_contained_ref_dir(project, prefix, create=True)
+            ref_base = _require_contained_ref_dir(project, create=True)
+            sheet_path = (
+                project.path(existing.sheet) if existing.sheet else ref_base / f"{prefix}_sheet.png"
+            )
+            if sheet_path.is_symlink():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Invalid character reference sheet path.",
+                )
+
+            if mode == "generate" and (not preserve_originals or not uploaded_by_angle):
+                all_ai: dict[str, TurnaroundPanelSource] = {
+                    ang: "ai_generated" for ang in existing.panels if ang in _PANEL_SOURCE_ANGLES
+                }
+                _write_panel_sources_sidecar(project, sheet_path, all_ai)
+                return
+
+            base_panels: dict[str, Image.Image] = {}
+            if mode == "generate":
+                for ang, prel in existing.panels.items():
+                    with suppress(MVDError, OSError):
+                        p_path = project.path(prel)
+                        if not p_path.is_symlink() and p_path.is_file():
+                            with Image.open(p_path) as opened:
+                                rgb = opened.convert("RGB")
+                                rgb.info.clear()
+                                base_panels[ang] = rgb
+                                owned_images.append(rgb)
+
+            merged_panels, panel_sources, derived_imgs = _apply_verbatim_originals_to_panels(
+                base_panels, uploaded_by_angle
+            )
+            owned_images.extend(derived_imgs)
+            panel_rel_map = dict(existing.panels)
+            for ang, pil_img in merged_panels.items():
+                if (
+                    mode == "direct"
+                    or ang in uploaded_by_angle
+                    or (ang == "face" and panel_sources.get("face") == "original")
+                ):
+                    dst = panel_dir / f"{prefix}_{ang}.png"
+                    _atomic_save_pil(pil_img, dst)
+                    panel_rel_map[ang] = project.rel(dst)
+
+            sheet_img = _compose_turnaround_sheet_from_panels(
+                merged_panels,
+                layout=layout,
+                config=project.config.reference,
+                include_back=include_back,
+            )
+            owned_images.append(sheet_img)
+            _atomic_save_pil(sheet_img, sheet_path)
+            if mode == "direct":
+                _unlink_qc_sidecar_if_present(project, sheet_path)
+            updated_ref = ReferenceSet(
+                sheet=project.rel(sheet_path),
+                panels=panel_rel_map,
+                video=existing.video,
+            )
+            char_obj.references[key] = updated_ref
+            mvd_reference._mirror_primary_reference(manifest, char_id, char_obj, key, updated_ref)
+            _write_panel_sources_sidecar(project, sheet_path, panel_sources)
+    finally:
+        for img in owned_images:
+            with suppress(Exception):
+                img.close()
+
+
+def _record_single_original_panel_sources(
+    project: Project,
+    *,
+    state: str | None,
+    character: str | None,
+    push: bool = False,
+) -> None:
+    """Record ``original`` provenance for a single locked creator portrait."""
+    with suppress(MVDError, OSError):
+        live_manifest = project.load_manifest()
+        _, locked_char, locked_key, _ = mvd_reference.target_state(live_manifest, state, character)
+        locked_ref = locked_char.references.get(locked_key)
+        if locked_ref is None or not locked_ref.sheet:
+            return
+        sources: dict[str, TurnaroundPanelSource] = {
+            ang: "original" for ang in locked_ref.panels if ang in _PANEL_SOURCE_ANGLES
+        } or {"front": "original"}
+        sidecar = _write_panel_sources_sidecar(project, project.path(locked_ref.sheet), sources)
+        if push and sidecar is not None:
+            _push_storage_paths(project, [sidecar])
+
+
+def _apply_staged_paths_preservation(
+    project: Project,
+    local_paths: Sequence[Path],
+    *,
+    parsed_angles: Sequence[str] | None,
+    state: str | None,
+    character: str | None,
+    layout: str,
+    include_back: bool,
+    preserve_originals: bool,
+    mode: Literal["direct", "generate"],
+) -> None:
+    """Load staged portrait PNGs and apply verbatim preservation + provenance post-plan."""
+    opened_staged: list[Image.Image] = []
+    try:
+        for lp in local_paths:
+            with Image.open(lp) as o_im:
+                rgb = o_im.convert("RGB")
+                rgb.info.clear()
+                opened_staged.append(rgb)
+        mapped = _map_uploaded_images_to_angles(opened_staged, parsed_angles, layout=layout)
+        _apply_postplan_panel_preservation_and_sources(
+            project,
+            state=state,
+            character=character,
+            layout=layout,
+            include_back=include_back,
+            uploaded_by_angle=mapped,
+            preserve_originals=preserve_originals,
+            mode=mode,
+        )
+    finally:
+        for im in opened_staged:
+            im.close()
 
 
 @serialized
@@ -13829,6 +14318,9 @@ def upload_reference_sheet(
                 state=clean_state,
                 character=clean_character,
             )
+        _record_single_original_panel_sources(
+            project, state=clean_state, character=clean_character, push=True
+        )
     finally:
         pil.close()
         tmp_path.unlink(missing_ok=True)
@@ -13915,6 +14407,7 @@ def stage_early_character_portrait(
     count: int = 1,
     lock: bool = True,
     is_multi: bool | None = None,
+    preserve_uploaded_angles: bool | None = None,
 ) -> ProjectDetail:
     """Stage early character portrait upload(s) without acquiring the project run lock."""
     ctx = current_request_context()
@@ -14084,6 +14577,7 @@ def stage_early_character_portrait(
                     "include_back": bool(include_back),
                     "count": int(count),
                     "lock": bool(lock),
+                    "preserve_uploaded_angles": preserve_uploaded_angles,
                     "files": saved_rels,
                     "staged_at": _utc_now_ms(),
                 }
@@ -14299,6 +14793,27 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                 mvd_reference._mirror_primary_reference(
                                     live_manifest, char_id, live_char, live_key, ref_set
                                 )
+                            if fallback_sheet:
+                                entry_sources = _sanitize_panel_sources(entry.get("panel_sources"))
+                                if not entry_sources and isinstance(preplan_sheet_rel, str):
+                                    entry_sources = _read_panel_sources_sidecar(
+                                        project, preplan_sheet_rel
+                                    )
+                                if not entry_sources and entry.get("mode") == "direct":
+                                    entry_sources = {
+                                        ang: "original"
+                                        for ang in copied_panels
+                                        if ang in _PANEL_SOURCE_ANGLES
+                                    }
+                                if entry_sources:
+                                    filtered_sources = {
+                                        ang: src
+                                        for ang, src in entry_sources.items()
+                                        if ang in copied_panels
+                                    } or entry_sources
+                                    _write_panel_sources_sidecar(
+                                        project, project.path(fallback_sheet), filtered_sources
+                                    )
                             applied += 1
                     except (MVDError, OSError, ValueError, HTTPException) as exc:
                         logger.warning(
@@ -14395,6 +14910,10 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                 entry_include_back = bool(entry.get("include_back", True))
                 entry_count = int(entry.get("count", 1) or 1)
                 entry_lock = bool(entry.get("lock", True))
+                raw_preserve = entry.get("preserve_uploaded_angles")
+                entry_preserve: bool | None = (
+                    bool(raw_preserve) if isinstance(raw_preserve, bool) else None
+                )
 
                 try:
                     if not is_multi_entry:
@@ -14408,6 +14927,7 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                         if is_single:
                             with Image.open(local_paths[0]) as opened_pil:
                                 rgb_pil = opened_pil.convert("RGB")
+                                rgb_pil.info.clear()
                                 try:
                                     _attach_auto_face_panel(
                                         project,
@@ -14417,6 +14937,9 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                     )
                                 finally:
                                     rgb_pil.close()
+                        _record_single_original_panel_sources(
+                            project, state=clean_state, character=target_char
+                        )
                     elif entry_mode == "generate":
                         provider = _comfy_provider(
                             project_id,
@@ -14425,7 +14948,7 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                             workload="reference",
                         )
                         with _demo_qc_context(bool(meta["demo_mode"])):
-                            mvd_api.seed_reference_from_photos(
+                            seed_res = mvd_api.seed_reference_from_photos(
                                 project,
                                 local_paths,
                                 angles=parsed_angles,
@@ -14438,8 +14961,27 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                 lock=entry_lock,
                                 comfy_provider=provider,
                             )
+                        if entry_lock:
+                            eff_pres, _ = _resolve_preserve_uploaded_angles(
+                                requested=entry_preserve,
+                                clean_state=clean_state,
+                                clean_wardrobe="",
+                                style_texts=[manifest.visual_bible.style],
+                                is_realistic_style=manifest.visual_bible.is_realistic_style,
+                            )
+                            _apply_staged_paths_preservation(
+                                project,
+                                local_paths,
+                                parsed_angles=parsed_angles,
+                                state=clean_state,
+                                character=target_char,
+                                layout=seed_res.layout,
+                                include_back=entry_include_back,
+                                preserve_originals=eff_pres,
+                                mode="generate",
+                            )
                     else:
-                        mvd_api.seed_reference_from_photos(
+                        seed_res = mvd_api.seed_reference_from_photos(
                             project,
                             local_paths,
                             angles=parsed_angles,
@@ -14451,6 +14993,18 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                             count=entry_count,
                             lock=entry_lock,
                         )
+                        if entry_lock:
+                            _apply_staged_paths_preservation(
+                                project,
+                                local_paths,
+                                parsed_angles=parsed_angles,
+                                state=clean_state,
+                                character=target_char,
+                                layout=seed_res.layout,
+                                include_back=entry_include_back,
+                                preserve_originals=True,
+                                mode="direct",
+                            )
                     # Overlay any pre-plan panel replacements stored on the same staged entry.
                     if isinstance(preplan_panels_raw, dict) and preplan_panels_raw:
                         ref_root_resolved = project.reference_dir.resolve()
@@ -14503,6 +15057,14 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                 mvd_reference._mirror_primary_reference(
                                     live_manifest, ov_char_id, ov_char, ov_key, ov_ref
                                 )
+                                if sheet_rel:
+                                    cur_sources = _read_panel_sources_sidecar(project, sheet_rel)
+                                    for ang in preplan_panels_raw:
+                                        if ang in _PANEL_SOURCE_ANGLES and ang in merged_panels:
+                                            cur_sources[str(ang)] = "original"
+                                    _write_panel_sources_sidecar(
+                                        project, project.path(sheet_rel), cur_sources
+                                    )
                     applied += 1
                 except (MVDError, OSError, ValueError, HTTPException) as exc:
                     logger.warning(
@@ -14634,6 +15196,7 @@ def upload_multi_reference_photos(
     include_back: bool = True,
     count: int = 1,
     lock: bool = True,
+    preserve_uploaded_angles: bool | None = None,
 ) -> ProjectDetail:
     ctx = current_request_context()
     meta = get_project_row(project_id)
@@ -14647,6 +15210,11 @@ def upload_multi_reference_photos(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Plan the project before uploading character reference photos.",
+        )
+    if mode not in ("direct", "generate"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported turnaround mode {mode!r}; expected 'direct' or 'generate'.",
         )
     clean_state = state.strip() if state and state.strip() else None
     clean_character = character.strip() if character and character.strip() else None
@@ -14689,8 +15257,8 @@ def upload_multi_reference_photos(
 
     max_bytes = get_settings().max_upload_bytes
     validated_images: list[Image.Image] = []
-    project.reference_dir.mkdir(parents=True, exist_ok=True)
-    staging_dir = project.reference_dir / f".seed_upload_{uuid.uuid4().hex[:8]}"
+    ref_base = _require_contained_ref_dir(project, create=True)
+    staging_dir = ref_base / f".seed_upload_{uuid.uuid4().hex[:8]}"
     try:
         for idx, upload in enumerate(valid_uploads, start=1):
             validated_images.append(
@@ -14704,11 +15272,11 @@ def upload_multi_reference_photos(
         staged_paths: list[Path] = []
         for idx, pil in enumerate(validated_images, start=1):
             staged_path = staging_dir / f"photo_{idx:02d}.png"
-            pil.save(staged_path, format="PNG")
+            _atomic_save_pil(pil, staged_path)
             staged_paths.append(staged_path)
 
         if mode == "direct":
-            mvd_api.seed_reference_from_photos(
+            seed_res = mvd_api.seed_reference_from_photos(
                 project,
                 staged_paths,
                 angles=parsed_angles,
@@ -14720,8 +15288,31 @@ def upload_multi_reference_photos(
                 count=count,
                 lock=lock,
             )
+            if lock:
+                eff_layout = seed_res.layout or layout or "grid"
+                uploaded_by_angle = _map_uploaded_images_to_angles(
+                    validated_images, parsed_angles, layout=eff_layout
+                )
+                _apply_postplan_panel_preservation_and_sources(
+                    project,
+                    state=clean_state,
+                    character=clean_character,
+                    layout=eff_layout,
+                    include_back=include_back,
+                    uploaded_by_angle=uploaded_by_angle,
+                    preserve_originals=True,
+                    mode="direct",
+                )
             project.storage.push()
         else:
+            loaded_manifest = project.load_manifest()
+            effective_preserve, _ = _resolve_preserve_uploaded_angles(
+                requested=preserve_uploaded_angles,
+                clean_state=clean_state,
+                clean_wardrobe="",
+                style_texts=[loaded_manifest.visual_bible.style],
+                is_realistic_style=loaded_manifest.visual_bible.is_realistic_style,
+            )
             op = OperationContext(
                 operation="reference",
                 project_id=project_id,
@@ -14776,12 +15367,15 @@ def upload_multi_reference_photos(
                             cancel_event=cancel_event,
                         ),
                     )
+                    seed_layout = cast(
+                        Literal["row", "grid", "columns", "headless_3panel"],
+                        seed_res.layout,
+                    )
+                    uploaded_by_angle = _map_uploaded_images_to_angles(
+                        validated_images, parsed_angles, layout=seed_layout
+                    )
                     if audit_judge is not None and seed_res.candidates:
                         manifest = scoped.load_manifest()
-                        seed_layout = cast(
-                            Literal["row", "grid", "columns", "headless_3panel"],
-                            seed_res.layout,
-                        )
                         written_sidecars: list[Path] = []
                         audit_source_photos = _select_audit_source_photos(
                             staged_paths, parsed_angles
@@ -14827,12 +15421,35 @@ def upload_multi_reference_photos(
                                 state=clean_state,
                                 character=clean_character,
                             )
+                            _apply_postplan_panel_preservation_and_sources(
+                                scoped,
+                                state=clean_state,
+                                character=clean_character,
+                                layout=seed_layout,
+                                include_back=include_back,
+                                uploaded_by_angle=uploaded_by_angle,
+                                preserve_originals=effective_preserve,
+                                mode="generate",
+                            )
+                            scoped.storage.push()
                         else:
                             sync_paths = list(written_sidecars)
                             if best_cand is not None:
                                 sync_paths.append(best_cand)
                             _push_storage_paths(scoped, sync_paths)
-                    elif not lock:
+                    elif lock:
+                        _apply_postplan_panel_preservation_and_sources(
+                            scoped,
+                            state=clean_state,
+                            character=clean_character,
+                            layout=seed_layout,
+                            include_back=include_back,
+                            uploaded_by_angle=uploaded_by_angle,
+                            preserve_originals=effective_preserve,
+                            mode="generate",
+                        )
+                        scoped.storage.push()
+                    else:
                         scoped.storage.push()
     finally:
         for pil in validated_images:
@@ -14930,12 +15547,14 @@ def synthesize_character_turnaround(
     appearance: str | None = None,
     wardrobe: str | None = None,
     state: str | None = None,
+    mode: Literal["direct", "generate"] = "generate",
+    preserve_uploaded_angles: bool | None = None,
     layout: Literal["row", "grid", "columns", "headless_3panel"] | None = None,
     include_back: bool = False,
     count: int = 1,
     lock: bool = True,
 ) -> ProjectDetail:
-    """Synthesize a Vision-QC-audited 4-angle turnaround sheet before OR after Stage 2 Plan."""
+    """Build or synthesize a 4-angle character turnaround sheet before OR after Stage 2 Plan."""
     ctx = current_request_context()
     meta = get_project_row(project_id)
     project = open_project(project_id)
@@ -14944,6 +15563,11 @@ def synthesize_character_turnaround(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Character reference sheets are not used in visual (characterless) video style.",
         )
+    if mode not in ("direct", "generate"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported turnaround mode {mode!r}; expected 'direct' or 'generate'.",
+        )
     if project.state.has_manifest():
         return upload_multi_reference_photos(
             project_id,
@@ -14951,11 +15575,12 @@ def synthesize_character_turnaround(
             angles=angles,
             state=state,
             character=character,
-            mode="generate",
+            mode=mode,
             layout=layout or "grid",
             include_back=include_back,
             count=count,
             lock=lock,
+            preserve_uploaded_angles=preserve_uploaded_angles,
         )
 
     clean_state = state.strip() if state and state.strip() else None
@@ -14990,43 +15615,20 @@ def synthesize_character_turnaround(
         {
             "project_id": project_id,
             "kind": "reference_turnaround_preplan",
-            "mode": "generate",
+            "mode": mode,
             "count": len(valid_uploads),
         },
         ctx,
     )
 
-    from mvdirector.models import VisualBible, WardrobeState
-
     char_key = clean_character or "lead"
     display_name = sanitize_single_line_text(character_name or char_key, max_chars=120) or char_key
     clean_app = sanitize_single_line_text(appearance or "", max_chars=1000)
     clean_wardrobe = sanitize_single_line_text(wardrobe or "", max_chars=600)
-    temp_char = Character(
-        name=display_name,
-        appearance=clean_app or f"{display_name}, matching the uploaded reference photo",
-        wardrobe=(
-            [
-                WardrobeState(
-                    id=clean_state or "base",
-                    description=clean_wardrobe or "matching the uploaded reference photo",
-                )
-            ]
-            if (clean_wardrobe or clean_state)
-            else []
-        ),
-    )
-    temp_manifest = Manifest(
-        title=meta["title"] or project_id,
-        duration=1.0,
-        fps=int(project.config.video.fps),
-        character=temp_char,
-        characters={char_key: temp_char},
-        visual_bible=VisualBible(style=meta.get("music_style") or "cinematic live action"),
-    )
 
     max_bytes = get_settings().max_upload_bytes
     validated_images: list[Image.Image] = []
+    derived_images: list[Image.Image] = []
     ref_base = _require_contained_ref_dir(project, create=True)
     staging_dir = ref_base / f".preplan_seed_{uuid.uuid4().hex[:8]}"
     try:
@@ -15038,11 +15640,105 @@ def synthesize_character_turnaround(
                     label=f"Character reference photo #{idx}",
                 )
             )
+
+        uploaded_by_angle = _map_uploaded_images_to_angles(
+            validated_images, parsed_angles, layout=eff_layout
+        )
+
+        # Direct multi-angle bypass: synchronous, <2s, zero GPU job or AI drift.
+        if mode == "direct":
+            direct_panels, panel_sources, owned_derived = _apply_verbatim_originals_to_panels(
+                {}, uploaded_by_angle
+            )
+            derived_images.extend(owned_derived)
+            sheet_img = _compose_turnaround_sheet_from_panels(
+                direct_panels,
+                layout=eff_layout,
+                config=project.config.reference,
+                include_back=include_back,
+            )
+            derived_images.append(sheet_img)
+            safe_char_dir = "default" if clean_character in (None, "default") else clean_character
+            state_tag = clean_state or "base"
+            norm_char = None if clean_character in (None, "default") else clean_character
+            norm_state = None if clean_state in (None, "base") else clean_state
+            written_paths: list[Path] = []
+            with _staged_portraits_lock(project):
+                preplan_dir = _require_contained_ref_dir(
+                    project, "preplan", safe_char_dir, create=True
+                )
+                sheet_dst = preplan_dir / f"{state_tag}_sheet.png"
+                _atomic_save_pil(sheet_img, sheet_dst)
+                _unlink_qc_sidecar_if_present(project, sheet_dst)
+                written_paths.append(sheet_dst)
+                panel_rels: dict[str, str] = {}
+                for pname, pimg in direct_panels.items():
+                    p_dst = preplan_dir / f"{state_tag}_{pname}.png"
+                    _atomic_save_pil(pimg, p_dst)
+                    panel_rels[pname] = project.rel(p_dst)
+                    written_paths.append(p_dst)
+                sidecar_path = _write_panel_sources_sidecar(project, sheet_dst, panel_sources)
+                if sidecar_path is not None:
+                    written_paths.append(sidecar_path)
+                meta_path = _upsert_staged_portrait_entry(
+                    project,
+                    character=norm_char,
+                    state=norm_state,
+                    updater=lambda _existing: {
+                        "character": norm_char,
+                        "character_name": display_name,
+                        "state": norm_state,
+                        "mode": "direct",
+                        "preplan_layout": eff_layout,
+                        "preplan_sheet": project.rel(sheet_dst),
+                        "preplan_panels": panel_rels,
+                        "panel_sources": panel_sources,
+                        "warnings": [],
+                        "staged_at": _utc_now_ms(),
+                    },
+                )
+                written_paths.append(meta_path)
+            _push_storage_paths(project, written_paths)
+            _save_project_meta(project_id)
+            return build_project_detail(project_id)
+
+        from mvdirector.models import VisualBible, WardrobeState
+
+        style_texts = _project_preplan_style_texts(project, meta)
+        effective_preserve, preserve_warnings = _resolve_preserve_uploaded_angles(
+            requested=preserve_uploaded_angles,
+            clean_state=clean_state,
+            clean_wardrobe=clean_wardrobe,
+            style_texts=style_texts,
+        )
+        temp_char = Character(
+            name=display_name,
+            appearance=clean_app or f"{display_name}, matching the uploaded reference photo",
+            wardrobe=(
+                [
+                    WardrobeState(
+                        id=clean_state or "base",
+                        description=clean_wardrobe or "matching the uploaded reference photo",
+                    )
+                ]
+                if (clean_wardrobe or clean_state)
+                else []
+            ),
+        )
+        temp_manifest = Manifest(
+            title=meta["title"] or project_id,
+            duration=1.0,
+            fps=int(project.config.video.fps),
+            character=temp_char,
+            characters={char_key: temp_char},
+            visual_bible=VisualBible(style=meta.get("music_style") or "cinematic live action"),
+        )
+
         staging_dir.mkdir(parents=True, exist_ok=True)
         staged_paths: list[Path] = []
         for idx, pil in enumerate(validated_images, start=1):
             p = staging_dir / f"photo_{idx:02d}.png"
-            pil.save(p, format="PNG")
+            _atomic_save_pil(pil, p)
             staged_paths.append(p)
 
         op = OperationContext(
@@ -15085,6 +15781,7 @@ def synthesize_character_turnaround(
                 project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
             )
             written_sidecars: list[Path] = []
+            panel_sources_out: dict[str, TurnaroundPanelSource] = {}
             with (
                 (provider or StaticComfyProvider()).lease(scoped) as client,
                 _demo_qc_context(meta["demo_mode"]),
@@ -15172,14 +15869,11 @@ def synthesize_character_turnaround(
                             scoped, "preplan", safe_char_dir, create=True
                         )
                         sheet_dst = preplan_dir / f"{state_tag}_sheet.png"
-                        mvd_reference.atomic_save_png(chosen, sheet_dst)
-                        _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)
                         panel_names = (
                             mvd_reference.SEED_GRID_PANEL_NAMES
                             if (seed_res.layout == "grid" and include_back)
                             else None
                         )
-                        panel_rels: dict[str, str] = {}
                         split_panels = _assign_grid_panels_by_content(
                             mvd_reference.split_sheet(
                                 chosen,
@@ -15189,10 +15883,39 @@ def synthesize_character_turnaround(
                             ),
                             layout=seed_res.layout,
                         )
-                        for pname, crop in split_panels.items():
-                            p_dst = preplan_dir / f"{state_tag}_{pname}.png"
-                            mvd_reference.atomic_save_png(crop, p_dst)
-                            panel_rels[pname] = scoped.rel(p_dst)
+                        panel_rels = {}
+                        if effective_preserve:
+                            gen_uploaded_map = _map_uploaded_images_to_angles(
+                                validated_images, parsed_angles, layout=seed_res.layout
+                            )
+                            (
+                                final_panels,
+                                panel_sources_out,
+                                owned_derived,
+                            ) = _apply_verbatim_originals_to_panels(split_panels, gen_uploaded_map)
+                            derived_images.extend(owned_derived)
+                            for pname, crop in final_panels.items():
+                                p_dst = preplan_dir / f"{state_tag}_{pname}.png"
+                                _atomic_save_pil(crop, p_dst)
+                                panel_rels[pname] = scoped.rel(p_dst)
+                            recomposed_sheet = _compose_turnaround_sheet_from_panels(
+                                final_panels,
+                                layout=seed_res.layout,
+                                config=scoped.config.reference,
+                                include_back=include_back,
+                            )
+                            derived_images.append(recomposed_sheet)
+                            _atomic_save_pil(recomposed_sheet, sheet_dst)
+                        else:
+                            _atomic_save_pil(chosen, sheet_dst)
+                            for pname, crop in split_panels.items():
+                                p_dst = preplan_dir / f"{state_tag}_{pname}.png"
+                                _atomic_save_pil(crop, p_dst)
+                                panel_rels[pname] = scoped.rel(p_dst)
+                                if pname in _PANEL_SOURCE_ANGLES:
+                                    panel_sources_out[pname] = "ai_generated"
+                        _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)
+                        _write_panel_sources_sidecar(scoped, sheet_dst, panel_sources_out)
                     finally:
                         chosen.close()
 
@@ -15212,6 +15935,8 @@ def synthesize_character_turnaround(
                             "preplan_layout": seed_res.layout,
                             "preplan_sheet": scoped.rel(sheet_dst),
                             "preplan_panels": panel_rels,
+                            "panel_sources": panel_sources_out,
+                            "warnings": preserve_warnings,
                             "staged_at": _utc_now_ms(),
                         },
                     )
@@ -15221,8 +15946,12 @@ def synthesize_character_turnaround(
                 sync_paths.append(best_cand)
                 _push_storage_paths(scoped, sync_paths)
     finally:
+        for pil in derived_images:
+            with suppress(Exception):
+                pil.close()
         for pil in validated_images:
-            pil.close()
+            with suppress(Exception):
+                pil.close()
         shutil.rmtree(staging_dir, ignore_errors=True)
 
     _save_project_meta(project_id)
@@ -15259,8 +15988,25 @@ def _stage_preplan_panel_file(
                 panels_map = dict(base.get("preplan_panels") or {})
                 panels_map[angle] = panel_rel
                 base["preplan_panels"] = panels_map
+                sources_map = _sanitize_panel_sources(base.get("panel_sources"))
+                if not sources_map:
+                    fallback_src: TurnaroundPanelSource = (
+                        "original" if base.get("mode") == "direct" else "ai_generated"
+                    )
+                    for existing_ang in panels_map:
+                        if existing_ang in _PANEL_SOURCE_ANGLES:
+                            sources_map[str(existing_ang)] = fallback_src
+                if angle in _PANEL_SOURCE_ANGLES:
+                    sources_map[angle] = "original"
+                base["panel_sources"] = sources_map
                 if not base.get("preplan_sheet") and not base.get("files") and angle == "front":
                     base["preplan_sheet"] = panel_rel
+                sheet_rel_existing = base.get("preplan_sheet")
+                if isinstance(sheet_rel_existing, str) and sheet_rel_existing.strip():
+                    with suppress(MVDError):
+                        _write_panel_sources_sidecar(
+                            project, project.path(sheet_rel_existing), sources_map
+                        )
                 base["staged_at"] = _utc_now_ms()
                 return base
             return {
@@ -15270,6 +16016,7 @@ def _stage_preplan_panel_file(
                 "preplan_layout": "grid",
                 "preplan_sheet": panel_rel if angle == "front" else None,
                 "preplan_panels": {angle: panel_rel},
+                "panel_sources": ({angle: "original"} if angle in _PANEL_SOURCE_ANGLES else {}),
                 "staged_at": _utc_now_ms(),
             }
 
@@ -15430,6 +16177,16 @@ def replace_reference_panel(
                 mvd_reference._mirror_primary_reference(
                     manifest, char_id, target_char, key, updated_ref
                 )
+                if sheet_rel:
+                    cur_sources = _read_panel_sources_sidecar(project, sheet_rel)
+                    if not cur_sources:
+                        for existing_ang in merged_panels:
+                            if existing_ang in _PANEL_SOURCE_ANGLES:
+                                cur_sources[existing_ang] = "ai_generated"
+                    if clean_angle in _PANEL_SOURCE_ANGLES:
+                        cur_sources[clean_angle] = "original"
+                    _write_panel_sources_sidecar(project, project.path(sheet_rel), cur_sources)
+            project.storage.push()
         else:
             dst, meta_path = _stage_preplan_panel_file(
                 project,

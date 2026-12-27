@@ -238,6 +238,7 @@ def read_and_validate_image(
                 )
             transposed = ImageOps.exif_transpose(opened)
             pil = transposed.convert("RGB")
+            pil.info.clear()
     except HTTPException:
         raise
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
@@ -247,6 +248,7 @@ def read_and_validate_image(
         ) from exc
 
     pil.thumbnail((_MAX_IMAGE_SIDE, _MAX_IMAGE_SIDE))
+    pil.info.clear()
     return pil
 
 

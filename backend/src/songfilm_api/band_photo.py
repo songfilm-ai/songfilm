@@ -160,7 +160,7 @@ def crop_primary_face_panel(pil: Image.Image) -> Image.Image | None:
     boxes, _ = detect_faces_in_image(pil)
     if not boxes:
         return None
-    # MediaPipeFaceAnalyzer sorts detections by height_fraction descending; boxes[0] is primary.
+    # Face analyzer sorts detections by height_fraction descending; boxes[0] is primary.
     fx1, fy1, fx2, fy2 = boxes[0]
     fw = max(1, fx2 - fx1)
     fh = max(1, fy2 - fy1)
@@ -175,7 +175,52 @@ def crop_primary_face_panel(pil: Image.Image) -> Image.Image | None:
     cy2 = min(height, fy2 + pad_bottom)
     if cx2 - cx1 < 32 or cy2 - cy1 < 32:
         return None
-    return pil.convert("RGB").crop((cx1, cy1, cx2, cy2))
+    cropped = pil.convert("RGB").crop((cx1, cy1, cx2, cy2))
+    cropped.info.clear()
+    return cropped
+
+
+def derive_face_closeup_panel(pil: Image.Image) -> Image.Image:
+    """Derive a sharp face close-up crop from a front portrait with center-upper fallback.
+
+    Uses the face bounding-box detector when available and a face is found; otherwise falls back
+    deterministically to an aspect-safe center-upper headshot crop so direct and verbatim
+    turnarounds always populate a clean ``face`` close-up panel without AI synthesis.
+    """
+    rgb = pil.convert("RGB")
+    width, height = rgb.size
+    if width < 16 or height < 16:
+        out = rgb.copy()
+        out.info.clear()
+        return out
+
+    boxes, _ = detect_faces_in_image(rgb)
+    if boxes:
+        fx1, fy1, fx2, fy2 = boxes[0]
+        fw = max(1, fx2 - fx1)
+        fh = max(1, fy2 - fy1)
+        pad_x = int(round(fw * 0.45))
+        pad_top = int(round(fh * 0.55))
+        pad_bottom = int(round(fh * 0.45))
+        cx1 = max(0, fx1 - pad_x)
+        cy1 = max(0, fy1 - pad_top)
+        cx2 = min(width, fx2 + pad_x)
+        cy2 = min(height, fy2 + pad_bottom)
+        min_side = min(32, width, height)
+        if cx2 - cx1 >= min_side and cy2 - cy1 >= min_side:
+            cropped = rgb.crop((cx1, cy1, cx2, cy2))
+            cropped.info.clear()
+            return cropped
+
+    # Deterministic center-upper fallback when face detection is unavailable or finds no face.
+    side = max(8, min(int(round(width * 0.60)), int(round(height * 0.60)), width, height))
+    cx1 = max(0, (width - side) // 2)
+    cx2 = min(width, cx1 + side)
+    cy1 = max(0, min(height - side, int(round(height * 0.06))))
+    cy2 = min(height, cy1 + side)
+    fallback = rgb.crop((cx1, cy1, cx2, cy2))
+    fallback.info.clear()
+    return fallback
 
 
 def validate_crop_box(

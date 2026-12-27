@@ -812,6 +812,7 @@ def upload_multi_references(
     include_back: bool = Form(default=True),
     count: int = Form(default=1, ge=1, le=8),
     lock: bool = Form(default=True),
+    preserve_uploaded_angles: bool | None = Form(default=None),
 ) -> ProjectDetail:
     if service.is_plan_active(project_id):
         return service.stage_early_character_portrait(
@@ -827,6 +828,7 @@ def upload_multi_references(
             count=count,
             lock=lock,
             is_multi=True,
+            preserve_uploaded_angles=preserve_uploaded_angles,
         )
     return service.upload_multi_reference_photos(
         project_id=project_id,
@@ -839,6 +841,7 @@ def upload_multi_references(
         include_back=include_back,
         count=count,
         lock=lock,
+        preserve_uploaded_angles=preserve_uploaded_angles,
     )
 
 
@@ -852,6 +855,8 @@ def synthesize_character_turnaround(
     appearance: str | None = Form(default=None, max_length=1000),
     wardrobe: str | None = Form(default=None, max_length=600),
     state: str | None = Form(default=None, max_length=64),
+    mode: Literal["direct", "generate"] = Form(default="generate"),
+    preserve_uploaded_angles: bool | None = Form(default=None),
     layout: Literal["row", "grid", "columns", "headless_3panel"] | None = Form(default=None),
     include_back: bool = Form(default=False),
     count: int = Form(default=1, ge=1, le=4),
@@ -866,6 +871,8 @@ def synthesize_character_turnaround(
         appearance=appearance,
         wardrobe=wardrobe,
         state=state,
+        mode=mode,
+        preserve_uploaded_angles=preserve_uploaded_angles,
         layout=layout,
         include_back=include_back,
         count=count,
