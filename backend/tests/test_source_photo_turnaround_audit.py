@@ -446,6 +446,11 @@ def test_retry_exception_restores_attempt1_transient_errors_dedup_and_sidecar_bo
                 raise LLMError("upstream 503")
 
         retry_ran = {"n": 0}
+
+        def _unexpected_retry() -> list[Path]:
+            retry_ran["n"] += 1
+            return [cand]
+
         best_err, passed_err, verdict_err = service._audit_and_retry_reference_candidates(
             proj,
             manifest,
@@ -454,7 +459,7 @@ def test_retry_exception_restores_attempt1_transient_errors_dedup_and_sidecar_bo
             layout="grid",
             judge=VisionJudge(_TransientErrLLM()),  # type: ignore[arg-type]
             source_photos=[src],
-            retry_fn=lambda: retry_ran.__setitem__("n", retry_ran["n"] + 1) or [cand],
+            retry_fn=_unexpected_retry,
         )
         assert best_err == cand and passed_err is None and verdict_err is None
         assert retry_ran["n"] == 0
