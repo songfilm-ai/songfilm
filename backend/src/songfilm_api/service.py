@@ -13011,10 +13011,12 @@ def _close_reference_audit_judge(judge: Any | None) -> Iterator[Any | None]:
                 closer()
 
 
-def _reference_verdict_score(verdict: Any) -> float:
+def _reference_verdict_score(verdict: Any, *, require_character_match: bool = False) -> float:
     parts = [float(verdict.spec_match), float(verdict.artifact_free)]
     if verdict.character_match is not None:
         parts.append(float(verdict.character_match))
+    elif require_character_match:
+        parts.append(0.0)
     return sum(parts) / len(parts)
 
 
@@ -13194,9 +13196,24 @@ def _write_reference_sheet_qc_sidecar(
             )
             or ""
         )
+        if not passed and not reason:
+            clean_fix = (
+                sanitize_single_line_text(
+                    str(getattr(verdict, "fix", "") or ""),
+                    max_chars=_MAX_TURNAROUND_QC_REASON_CHARS,
+                )
+                or ""
+            )
+            if clean_fix:
+                reason = clean_fix
+            elif source_photo_audit == "applied" and verdict.character_match is None:
+                reason = "Source-photo identity match score was omitted by Vision QC."
+        require_char_match = source_photo_audit == "applied"
         payload = {
             "passed": bool(passed),
-            "score": round(_reference_verdict_score(verdict), 4),
+            "score": round(
+                _reference_verdict_score(verdict, require_character_match=require_char_match), 4
+            ),
             "spec_match": round(float(verdict.spec_match), 4),
             "artifact_free": round(float(verdict.artifact_free), 4),
             "character_match": (
@@ -13329,7 +13346,16 @@ def _audit_reference_candidates(
         )
         if sidecar is not None and written_sidecars is not None:
             written_sidecars.append(sidecar)
-        scored.append((passed, _reference_verdict_score(verdict), cand, verdict))
+        scored.append(
+            (
+                passed,
+                _reference_verdict_score(
+                    verdict, require_character_match=(source_photo_audit == "applied")
+                ),
+                cand,
+                verdict,
+            )
+        )
     if not scored:
         return candidates[0], None, None
     scored.sort(key=lambda item: (1 if item[0] else 0, item[1]), reverse=True)
@@ -13415,13 +13441,20 @@ def _audit_and_retry_reference_candidates(
                         written_sidecars=written_sidecars,
                         source_photos=source_photos,
                     )
+                    require_char_match = bool(source_photos) and bool(
+                        getattr(project.config.qc, "vision_identity", True)
+                    )
                     retry_is_better = r_best is not None and (
                         bool(r_passed)
                         or best_verdict is None
                         or (
                             r_verdict is not None
-                            and _reference_verdict_score(r_verdict)
-                            > _reference_verdict_score(best_verdict)
+                            and _reference_verdict_score(
+                                r_verdict, require_character_match=require_char_match
+                            )
+                            > _reference_verdict_score(
+                                best_verdict, require_character_match=require_char_match
+                            )
                         )
                     )
                     if retry_is_better:

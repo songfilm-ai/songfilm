@@ -539,3 +539,105 @@ def test_retry_exception_restores_attempt1_transient_errors_dedup_and_sidecar_bo
         assert qc_unknown.reason == ""
         assert qc_unknown.source_photo_audit is None
         assert qc_unknown.source_photo_count == 0
+
+
+def test_source_photo_audit_missing_character_match_triggers_retry_and_penalizes_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Omitted character_match=None with source photos fails closed, records reason, and retries."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    with TestClient(app) as tc:
+        pid = tc.post("/api/projects", json={"title": "Null Identity Score"}).json()["id"]
+        proj = service.open_project(pid)
+        lead = Character(name="Nova", appearance="Short dark hair.")
+        manifest = Manifest(
+            title="Null Identity Score",
+            duration=4.0,
+            fps=24,
+            character=lead,
+            characters={"lead": lead},
+            shots=[],
+            visual_bible=VisualBible(style="cinematic"),
+        )
+        proj.save_manifest(manifest)
+
+        cand = _write_png(
+            proj.reference_dir / "lead_seed_candidate_01.png", size=(512, 512), color=(20, 40, 60)
+        )
+        src = _write_png(tmp_path / "src.png", size=(128, 128))
+
+        # 1. Single attempt without retry: character_match=None fails closed with penalized score
+        #    and an explicit fallback reason when issues/summary are empty.
+        null_llm = _StubVisionLLM(
+            [
+                VisionVerdict(
+                    observed_summary="",
+                    spec_match=0.96,
+                    artifact_free=0.90,
+                    character_match=None,
+                )
+            ]
+        )
+        best_single, passed_single, _ = service._audit_reference_candidates(
+            proj,
+            manifest,
+            [cand],
+            character_id="lead",
+            layout="grid",
+            judge=VisionJudge(null_llm),  # type: ignore[arg-type]
+            source_photos=[src],
+        )
+        assert best_single == cand and passed_single is False
+        qc_single = service._read_turnaround_qc_sidecar(proj, proj.rel(cand))
+        assert qc_single is not None
+        assert qc_single.passed is False
+        assert qc_single.source_photo_audit == "applied"
+        assert abs(qc_single.score - 0.62) < 1e-4  # (0.96 + 0.90 + 0.0) / 3
+        assert "omitted" in qc_single.reason.lower()
+
+        # 2. Retry flow: Attempt 2 with an actual identity score (0.65 -> avg 0.75) beats
+        #    Attempt 1 whose character_match was omitted (avg 0.62), even though both fail < 0.70.
+        retry_llm = _StubVisionLLM(
+            [
+                VisionVerdict(
+                    observed_summary="",
+                    spec_match=0.96,
+                    artifact_free=0.90,
+                    character_match=None,
+                ),
+                VisionVerdict(
+                    observed_summary="",
+                    spec_match=0.80,
+                    artifact_free=0.80,
+                    character_match=0.65,
+                    issues=["Subtle cheekbone narrowing vs source photo."],
+                ),
+            ]
+        )
+        retry_calls = {"n": 0}
+
+        def _retry_gen() -> list[Path]:
+            retry_calls["n"] += 1
+            _write_png(cand, size=(512, 512), color=(210, 180, 150))
+            return [cand]
+
+        best_retry, passed_retry, verdict_retry = service._audit_and_retry_reference_candidates(
+            proj,
+            manifest,
+            [cand],
+            character_id="lead",
+            layout="grid",
+            judge=VisionJudge(retry_llm),  # type: ignore[arg-type]
+            source_photos=[src],
+            retry_fn=_retry_gen,
+        )
+        assert retry_calls["n"] == 1
+        assert best_retry == cand and passed_retry is False
+        assert verdict_retry is not None and verdict_retry.character_match == 0.65
+        with Image.open(cand) as img:
+            assert img.getpixel((5, 5)) == (210, 180, 150)
+        qc_retry = service._read_turnaround_qc_sidecar(proj, proj.rel(cand))
+        assert qc_retry is not None
+        assert qc_retry.attempts == 2
+        assert abs(qc_retry.score - 0.75) < 1e-4
+        assert "cheekbone" in qc_retry.reason.lower()
