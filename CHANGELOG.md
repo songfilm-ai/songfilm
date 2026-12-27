@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-27
+
+Minor release: the 35% hybrid singing-share default, and support for mvdirector 2.7.0 transitions. Requires `mvdirector>=2.7.0`.
+
+### Changed
+
+- **Singing-on-camera default is now 35% (hybrid/narrative)** (#108). `ProjectDetail.max_lipsync_share` takes its default from the installed mvdirector `PlanningConfig`. The Stage 1 and drop-start pickers recommend "Hybrid / narrative (35%)", keep "Balanced (45%)", and add a custom percentage. The UI sends a share only when the user changes it, so genre auto-tuning (rap lifts to 60%) keeps working for untouched projects.
+- **mvdirector floor:** `backend/pyproject.toml` now requires `mvdirector>=2.7.0,<3.0`.
+
+### Fixed
+
+- **mvdirector 2.7.0 transitions** (#108): `TransitionMode` (API schema and frontend type) accepts `whip_right` and `dip_black`, and the Stage 5 picker offers "Whip Pan (Right)" and "Dip to Black". Without this, `PipelineSettings` failed type-checking against mvdirector 2.7.0. A test now checks that `TransitionMode` covers every mvdirector `VideoConfig.transition` value.
+
 ## [2.6.0] - 2026-12-27
 
 Minor release: assembled-cut staleness tracking with new `ProjectDetail` fields (#105) and content-bound turnaround panels (#104). Requires `mvdirector>=2.6.0`.
