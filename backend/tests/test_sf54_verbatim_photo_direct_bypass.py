@@ -90,6 +90,46 @@ def _mean_rgb(path: Path) -> tuple[float, float, float]:
     )
 
 
+def _save_manifest(proj: Any, title: str, *, char_id: str = "lead", name: str = "Lead") -> None:
+    lead = Character(name=name, appearance="Short hair")
+    proj.save_manifest(
+        Manifest(
+            title=title,
+            duration=4.0,
+            fps=24,
+            character=lead,
+            characters={char_id: lead},
+            shots=[],
+            visual_bible=VisualBible(style="cinematic live action"),
+        )
+    )
+
+
+def _img_file(
+    name: str, size: tuple[int, int] = (256, 256), color: tuple[int, int, int] = (90, 130, 180)
+) -> tuple[str, tuple[str, bytes, str]]:
+    return ("files", (name, _png_bytes(size, color), "image/png"))
+
+
+def _post_synth(tc: TestClient, pid: str, data: dict[str, Any], files: list[Any]) -> Any:
+    return tc.post(f"/api/projects/{pid}/references/synthesize-turnaround", data=data, files=files)
+
+
+def _post_multi(tc: TestClient, pid: str, data: dict[str, Any], files: list[Any]) -> Any:
+    return tc.post(f"/api/projects/{pid}/references/upload-multi", data=data, files=files)
+
+
+def _stub_seed_result(cand: Path, layout: str | None) -> mvd_reference.SeedReferenceResult:
+    return mvd_reference.SeedReferenceResult(
+        reference=None,
+        sheet=None,
+        panels={},
+        candidates=[cand],
+        mode="generate",
+        layout=layout or "grid",
+    )
+
+
 def _assert_no_exif_metadata(path: Path) -> None:
     raw = path.read_bytes()
     assert b"SecretCameraMake" not in raw
@@ -103,42 +143,21 @@ def test_derive_face_closeup_panel_uses_detected_bbox_and_center_upper_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Face close-up uses detected face bbox when available and center-upper fallback otherwise."""
-    portrait = Image.new("RGB", (400, 500), (40, 40, 40))
-    try:
-        # Paint a distinct bright region around a face at (150, 120, 250, 220).
+    with Image.new("RGB", (400, 500), (40, 40, 40)) as portrait:
         for x in range(150, 250):
             for y in range(120, 220):
                 portrait.putpixel((x, y), (240, 180, 120))
-
         monkeypatch.setattr(
-            band_photo,
-            "detect_faces_in_image",
-            lambda _im: ([(150, 120, 250, 220)], None),
+            band_photo, "detect_faces_in_image", lambda _im: ([(150, 120, 250, 220)], None)
         )
-        detected_crop = band_photo.derive_face_closeup_panel(portrait)
-        try:
-            assert detected_crop.width == 190  # 100 + 2*45
-            assert detected_crop.height == 200  # 100 + 55 + 45
-            assert detected_crop.getpixel((95, 100)) == (240, 180, 120)
-            assert not detected_crop.info
-        finally:
-            detected_crop.close()
-
-        # Simulate missing face detector / zero detections -> deterministic center-upper fallback.
+        with band_photo.derive_face_closeup_panel(portrait) as detected_crop:
+            assert (detected_crop.width, detected_crop.height) == (190, 200)
+            assert detected_crop.getpixel((95, 100)) == (240, 180, 120) and not detected_crop.info
         monkeypatch.setattr(
-            band_photo,
-            "detect_faces_in_image",
-            lambda _im: ([], "Face detection unavailable"),
+            band_photo, "detect_faces_in_image", lambda _im: ([], "Face detection unavailable")
         )
-        fallback_crop = band_photo.derive_face_closeup_panel(portrait)
-        try:
-            assert fallback_crop.width == 240
-            assert fallback_crop.height == 240
-            assert not fallback_crop.info
-        finally:
-            fallback_crop.close()
-    finally:
-        portrait.close()
+        with band_photo.derive_face_closeup_panel(portrait) as fallback_crop:
+            assert fallback_crop.size == (240, 240) and not fallback_crop.info
 
 
 def test_preplan_direct_mode_zero_gpu_exif_strip_face_crop_replan_and_manifest_binding(
@@ -167,16 +186,17 @@ def test_preplan_direct_mode_zero_gpu_exif_strip_face_crop_replan_and_manifest_b
         front_jpg = _jpeg_with_exif_and_gps((320, 400), (210, 45, 35))
         profile_png = _png_bytes((320, 400), (35, 165, 220))
 
-        resp = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={
+        resp = _post_synth(
+            tc,
+            pid,
+            {
                 "mode": "direct",
                 "character": "lead",
                 "character_name": "Alex",
                 "state": "base",
                 "angles": ["front", "profile"],
             },
-            files=[
+            [
                 ("files", ("front.jpg", front_jpg, "image/jpeg")),
                 ("files", ("profile.png", profile_png, "image/png")),
             ],
@@ -184,22 +204,23 @@ def test_preplan_direct_mode_zero_gpu_exif_strip_face_crop_replan_and_manifest_b
         assert resp.status_code == 200, resp.text
         body = resp.json()
         preplan = body["preplan_turnarounds"]["lead:base"]
-        assert preplan["mode"] == "direct"
+        assert (
+            preplan["mode"] == "direct" and preplan["qc"] is None and preplan["sheet"] is not None
+        )
         assert set(preplan["panels"].keys()) == {"front", "profile", "face"}
         assert preplan["panel_sources"] == {
             "front": "original",
             "profile": "original",
             "face": "original",
         }
-        assert preplan["sheet"] is not None
         assert body["reference_panel_sources"][preplan["sheet"]] == preplan["panel_sources"]
-        assert preplan["qc"] is None
 
         # Verify EXIF/GPS stripped on every written PNG and verbatim colors preserved.
-        sheet_path = proj.path(preplan["sheet"])
-        front_path = proj.path(preplan["panels"]["front"])
-        profile_path = proj.path(preplan["panels"]["profile"])
-        face_path = proj.path(preplan["panels"]["face"])
+        sheet_path, front_path = proj.path(preplan["sheet"]), proj.path(preplan["panels"]["front"])
+        profile_path, face_path = (
+            proj.path(preplan["panels"]["profile"]),
+            proj.path(preplan["panels"]["face"]),
+        )
         for asset_path in (sheet_path, front_path, profile_path, face_path):
             assert asset_path.is_file()
             _assert_no_exif_metadata(asset_path)
@@ -208,25 +229,24 @@ def test_preplan_direct_mode_zero_gpu_exif_strip_face_crop_replan_and_manifest_b
         assert fr > 195 and fg < 60 and fb < 50
         pr, pg, pb = _mean_rgb(profile_path)
         assert pr < 50 and pg > 150 and pb > 205
-        # Auto-derived face crop is cropped directly from front.
         cr, cg, cb = _mean_rgb(face_path)
         assert cr > 195 and cg < 60 and cb < 50
 
         # Explicit 4-angle upload including 'face' keeps user's uploaded 'face' verbatim!
-        explicit_face = _png_bytes((240, 240), (45, 225, 65))
-        resp4 = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={
+        resp4 = _post_synth(
+            tc,
+            pid,
+            {
                 "mode": "direct",
                 "character": "lead",
                 "character_name": "Alex",
                 "angles": ["front", "three_quarter", "profile", "face"],
             },
-            files=[
+            [
                 ("files", ("front.jpg", front_jpg, "image/jpeg")),
                 ("files", ("3q.png", _png_bytes((320, 400), (140, 90, 200)), "image/png")),
                 ("files", ("profile.png", profile_png, "image/png")),
-                ("files", ("face.png", explicit_face, "image/png")),
+                ("files", ("face.png", _png_bytes((240, 240), (45, 225, 65)), "image/png")),
             ],
         )
         assert resp4.status_code == 200, resp4.text
@@ -235,32 +255,20 @@ def test_preplan_direct_mode_zero_gpu_exif_strip_face_crop_replan_and_manifest_b
         er, eg, eb = _mean_rgb(proj.path(preplan4["panels"]["face"]))
         assert eg > 210 and er < 60 and eb < 80
 
-        # Re-plan stale wipe preserves preplan/ when preserve_staged_portraits=True.
         service.wipe_stale_plan_assets(proj, phase="full", preserve_staged_portraits=True)
         assert proj.path(preplan4["sheet"]).is_file()
 
-        # Post-plan manifest binding preserves sheet, panels, and panel_sources sidecar!
-        lead_char = Character(name="Alex", appearance="Short wavy hair")
-        proj.save_manifest(
-            Manifest(
-                title="Direct Bypass Track",
-                duration=4.0,
-                fps=24,
-                character=lead_char,
-                characters={"vocalist": lead_char},
-                shots=[],
-                visual_bible=VisualBible(style="cinematic live action"),
-            )
-        )
-        applied = service.apply_staged_portraits_to_manifest(pid, proj)
-        assert applied == 1
+        _save_manifest(proj, "Direct Bypass Track", char_id="vocalist", name="Alex")
+        assert service.apply_staged_portraits_to_manifest(pid, proj) == 1
         locked = proj.load_manifest().characters["vocalist"].references["base"]
-        assert locked.sheet is not None
-        assert set(locked.panels.keys()) == {"front", "three_quarter", "profile", "face"}
-        # Restore load_templates only for post-plan manifest detail prompt composition.
+        assert locked.sheet is not None and set(locked.panels.keys()) == {
+            "front",
+            "three_quarter",
+            "profile",
+            "face",
+        }
         monkeypatch.setattr(service, "load_templates", orig_load_templates)
-        detail = service.build_project_detail(pid)
-        assert detail.reference_panel_sources[locked.sheet] == {
+        assert service.build_project_detail(pid).reference_panel_sources[locked.sheet] == {
             "front": "original",
             "three_quarter": "original",
             "profile": "original",
@@ -283,18 +291,7 @@ def test_generate_mode_preserve_uploaded_angles_true_vs_false_and_style_wardrobe
     ) -> mvd_reference.SeedReferenceResult:
         del manifest, photos
         cand = _write_four_color_grid(project.reference_dir / "lead_seed_01.png")
-        return mvd_reference.SeedReferenceResult(
-            reference=None,
-            sheet=None,
-            panels={},
-            candidates=[cand],
-            mode="generate",
-            layout=kwargs.get("layout") or "grid",
-        )
-
-    def _fake_audit(sheet_path: Path, manifest: Any, **kwargs: Any) -> tuple[bool, VisionVerdict]:
-        del sheet_path, manifest, kwargs
-        return True, VisionVerdict(spec_match=0.94, artifact_free=0.92, character_match=0.95)
+        return _stub_seed_result(cand, kwargs.get("layout"))
 
     monkeypatch.setattr(service, "_comfy_provider", lambda *a, **k: _FakeProvider())
     monkeypatch.setattr(
@@ -302,7 +299,14 @@ def test_generate_mode_preserve_uploaded_angles_true_vs_false_and_style_wardrobe
     )
     monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: object())
     monkeypatch.setattr(mvd_reference, "seed_from_photos", _fake_seed)
-    monkeypatch.setattr(mvd_reference, "audit_reference_sheet", _fake_audit)
+    monkeypatch.setattr(
+        mvd_reference,
+        "audit_reference_sheet",
+        lambda *_a, **_k: (
+            True,
+            VisionVerdict(spec_match=0.94, artifact_free=0.92, character_match=0.95),
+        ),
+    )
     monkeypatch.setattr(band_photo, "detect_faces_in_image", lambda _im: ([], "fallback"))
 
     with TestClient(app) as tc:
@@ -312,47 +316,44 @@ def test_generate_mode_preserve_uploaded_angles_true_vs_false_and_style_wardrobe
         ).json()["id"]
         proj = service.open_project(pid)
         orig_front = _jpeg_with_exif_and_gps((320, 320), (235, 25, 25))
+        front_file = [("files", ("front.jpg", orig_front, "image/jpeg"))]
 
         # 1. Default photorealistic + base wardrobe -> preserves original front + derived face!
-        r_keep = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={"character": "lead", "mode": "generate", "layout": "grid"},
-            files=[("files", ("front.jpg", orig_front, "image/jpeg"))],
+        r_keep = _post_synth(
+            tc, pid, {"character": "lead", "mode": "generate", "layout": "grid"}, front_file
         )
         assert r_keep.status_code == 200, r_keep.text
         preplan_keep = r_keep.json()["preplan_turnarounds"]["lead:base"]
-        assert preplan_keep["mode"] == "generate"
-        assert preplan_keep["qc"]["passed"] is True
+        assert preplan_keep["mode"] == "generate" and preplan_keep["qc"]["passed"] is True
         assert preplan_keep["warnings"] == []
-        assert preplan_keep["panel_sources"]["front"] == "original"
-        assert preplan_keep["panel_sources"]["face"] == "original"
-        assert preplan_keep["panel_sources"]["profile"] == "ai_generated"
-        assert preplan_keep["panel_sources"]["three_quarter"] == "ai_generated"
-        # Front & derived face carry the original red photo pixels (EXIF-stripped), not AI blue!
+        assert preplan_keep["panel_sources"] == {
+            "front": "original",
+            "face": "original",
+            "profile": "ai_generated",
+            "three_quarter": "ai_generated",
+        }
         fr, fg, fb = _mean_rgb(proj.path(preplan_keep["panels"]["front"]))
-        assert fr > 220 and fg < 40 and fb < 40
         cr, cg, cb = _mean_rgb(proj.path(preplan_keep["panels"]["face"]))
-        assert cr > 220 and cg < 40 and cb < 40
+        assert fr > 220 and fg < 40 and fb < 40 and cr > 220 and cg < 40 and cb < 40
         _assert_no_exif_metadata(proj.path(preplan_keep["panels"]["front"]))
         _assert_no_exif_metadata(proj.path(preplan_keep["sheet"]))
 
         # 2. Explicit preserve_uploaded_angles=false -> restyles all 4 angles via AI!
-        r_restyle = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={
+        r_restyle = _post_synth(
+            tc,
+            pid,
+            {
                 "character": "lead",
                 "mode": "generate",
                 "preserve_uploaded_angles": "false",
                 "layout": "grid",
             },
-            files=[("files", ("front.jpg", orig_front, "image/jpeg"))],
+            front_file,
         )
         assert r_restyle.status_code == 200, r_restyle.text
         preplan_restyle = r_restyle.json()["preplan_turnarounds"]["lead:base"]
         assert all(src == "ai_generated" for src in preplan_restyle["panel_sources"].values())
-        # Front panel is now AI-synthesized (not bright pure red).
-        r_ai, _, _ = _mean_rgb(proj.path(preplan_restyle["panels"]["front"]))
-        assert r_ai < 210
+        assert _mean_rgb(proj.path(preplan_restyle["panels"]["front"]))[0] < 210
 
         # 3. Replacing one AI panel with a real photo updates ONLY that panel to "original".
         r_rep = tc.post(
@@ -362,20 +363,20 @@ def test_generate_mode_preserve_uploaded_angles_true_vs_false_and_style_wardrobe
         )
         assert r_rep.status_code == 200, r_rep.text
         rep_sources = r_rep.json()["preplan_turnarounds"]["lead:base"]["panel_sources"]
-        assert rep_sources["profile"] == "original"
-        assert rep_sources["front"] == "ai_generated"
+        assert rep_sources["profile"] == "original" and rep_sources["front"] == "ai_generated"
 
         # 4. Non-base wardrobe override without explicit flag -> auto-restyles + warns!
-        r_wardrobe = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={
+        r_wardrobe = _post_synth(
+            tc,
+            pid,
+            {
                 "character": "lead",
                 "state": "concert_jacket",
                 "wardrobe": "metallic silver stage coat",
                 "mode": "generate",
                 "layout": "grid",
             },
-            files=[("files", ("front.jpg", orig_front, "image/jpeg"))],
+            front_file,
         )
         assert r_wardrobe.status_code == 200, r_wardrobe.text
         preplan_wb = r_wardrobe.json()["preplan_turnarounds"]["lead:concert_jacket"]
@@ -385,15 +386,10 @@ def test_generate_mode_preserve_uploaded_angles_true_vs_false_and_style_wardrobe
         # 5. Non-photorealistic project style without explicit flag -> auto-restyles + warns!
         pid_anime = tc.post(
             "/api/projects",
-            json={
-                "title": "Stylized Track",
-                "music_style": "hand-painted 2D anime cel animation",
-            },
+            json={"title": "Stylized Track", "music_style": "hand-painted 2D anime cel animation"},
         ).json()["id"]
-        r_anime = tc.post(
-            f"/api/projects/{pid_anime}/references/synthesize-turnaround",
-            data={"character": "lead", "mode": "generate", "layout": "grid"},
-            files=[("files", ("front.jpg", orig_front, "image/jpeg"))],
+        r_anime = _post_synth(
+            tc, pid_anime, {"character": "lead", "mode": "generate", "layout": "grid"}, front_file
         )
         assert r_anime.status_code == 200, r_anime.text
         preplan_anime = r_anime.json()["preplan_turnarounds"]["lead:base"]
@@ -401,15 +397,16 @@ def test_generate_mode_preserve_uploaded_angles_true_vs_false_and_style_wardrobe
         assert any("non-photorealistic" in w.lower() for w in preplan_anime["warnings"])
 
         # 6. Explicit preserve_uploaded_angles=true on stylized project -> preserves + warns!
-        r_anime_keep = tc.post(
-            f"/api/projects/{pid_anime}/references/synthesize-turnaround",
-            data={
+        r_anime_keep = _post_synth(
+            tc,
+            pid_anime,
+            {
                 "character": "lead",
                 "mode": "generate",
                 "preserve_uploaded_angles": "true",
                 "layout": "grid",
             },
-            files=[("files", ("front.jpg", orig_front, "image/jpeg"))],
+            front_file,
         )
         assert r_anime_keep.status_code == 200, r_anime_keep.text
         preplan_ak = r_anime_keep.json()["preplan_turnarounds"]["lead:base"]
@@ -427,29 +424,19 @@ def test_postplan_upload_multi_direct_and_generate_preserve_uploaded_angles(
     with TestClient(app) as tc:
         pid = tc.post("/api/projects", json={"title": "Postplan Multi"}).json()["id"]
         proj = service.open_project(pid)
-        lead = Character(name="Jordan", appearance="Short dark hair")
-        proj.save_manifest(
-            Manifest(
-                title="Postplan Multi",
-                duration=4.0,
-                fps=24,
-                character=lead,
-                characters={"lead": lead},
-                shots=[],
-                visual_bible=VisualBible(style="cinematic live action"),
-            )
-        )
+        _save_manifest(proj, "Postplan Multi", name="Jordan")
 
         # Direct mode post-plan: 2 real photos -> auto-derives face + sets all "original".
-        r_direct = tc.post(
-            f"/api/projects/{pid}/references/upload-multi",
-            data={"character": "lead", "mode": "direct", "angles": ["front", "profile"]},
-            files=[
+        r_direct = _post_multi(
+            tc,
+            pid,
+            {"character": "lead", "mode": "direct", "angles": ["front", "profile"]},
+            [
                 (
                     "files",
                     ("front.jpg", _jpeg_with_exif_and_gps((320, 320), (220, 30, 30)), "image/jpeg"),
                 ),
-                ("files", ("profile.png", _png_bytes((320, 320), (30, 180, 210)), "image/png")),
+                _img_file("profile.png", (320, 320), (30, 180, 210)),
             ],
         )
         assert r_direct.status_code == 200, r_direct.text
@@ -464,21 +451,14 @@ def test_postplan_upload_multi_direct_and_generate_preserve_uploaded_angles(
         _assert_no_exif_metadata(proj.path(locked_d.panels["front"]))
 
         # Generate mode post-plan with preserve_uploaded_angles=True preserves front & face!
-        def _fake_api_seed(
-            project: Any, photos: Any, **kwargs: Any
-        ) -> mvd_reference.SeedReferenceResult:
-            del photos
-            cand = _write_four_color_grid(project.reference_dir / "lead_post_seed.png")
-            return mvd_reference.SeedReferenceResult(
-                reference=None,
-                sheet=None,
-                panels={},
-                candidates=[cand],
-                mode="generate",
-                layout=kwargs.get("layout") or "grid",
-            )
-
-        monkeypatch.setattr(service.mvd_api, "seed_reference_from_photos", _fake_api_seed)
+        monkeypatch.setattr(
+            service.mvd_api,
+            "seed_reference_from_photos",
+            lambda project, _photos, **kw: _stub_seed_result(
+                _write_four_color_grid(project.reference_dir / "lead_post_seed.png"),
+                kw.get("layout"),
+            ),
+        )
         monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: object())
         monkeypatch.setattr(
             mvd_reference,
@@ -488,26 +468,27 @@ def test_postplan_upload_multi_direct_and_generate_preserve_uploaded_angles(
                 VisionVerdict(spec_match=0.95, artifact_free=0.94, character_match=0.95),
             ),
         )
-
-        r_gen = tc.post(
-            f"/api/projects/{pid}/references/upload-multi",
-            data={
+        r_gen = _post_multi(
+            tc,
+            pid,
+            {
                 "character": "lead",
                 "mode": "generate",
                 "layout": "grid",
                 "include_back": "false",
                 "preserve_uploaded_angles": "true",
             },
-            files=[("files", ("front.png", _png_bytes((256, 256), (240, 20, 20)), "image/png"))],
+            [("files", ("front.png", _png_bytes((256, 256), (240, 20, 20)), "image/png"))],
         )
         assert r_gen.status_code == 200, r_gen.text
         locked_g = proj.load_manifest().characters["lead"].references["base"]
         assert locked_g.sheet is not None
-        sources_g = r_gen.json()["reference_panel_sources"][locked_g.sheet]
-        assert sources_g["front"] == "original"
-        assert sources_g["face"] == "original"
-        assert sources_g["profile"] == "ai_generated"
-        assert sources_g["three_quarter"] == "ai_generated"
+        assert r_gen.json()["reference_panel_sources"][locked_g.sheet] == {
+            "front": "original",
+            "face": "original",
+            "profile": "ai_generated",
+            "three_quarter": "ai_generated",
+        }
         fr, fg, fb = _mean_rgb(proj.path(locked_g.panels["front"]))
         assert fr > 225 and fg < 35 and fb < 35
 
@@ -520,53 +501,45 @@ def test_direct_mode_rejects_symlinks_path_traversal_corrupt_and_oversized_uploa
     with TestClient(app) as tc:
         pid = tc.post("/api/projects", json={"title": "Security Direct"}).json()["id"]
         proj = service.open_project(pid)
+        img_file = [("files", ("front.png", _png_bytes(), "image/png"))]
 
-        # 1. Path traversal in character or state rejected with 400.
-        r_trav = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={"mode": "direct", "character": "../escape"},
-            files=[("files", ("front.png", _png_bytes(), "image/png"))],
+        assert (
+            _post_synth(tc, pid, {"mode": "direct", "character": "../escape"}, img_file).status_code
+            == 400
         )
-        assert r_trav.status_code == 400
-
-        # 2. Corrupt image rejected with 400.
-        r_corrupt = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={"mode": "direct", "character": "lead"},
-            files=[("files", ("corrupt.png", b"not-a-valid-png-payload", "image/png"))],
+        assert (
+            _post_synth(
+                tc,
+                pid,
+                {"mode": "direct", "character": "lead"},
+                [("files", ("c.png", b"bad", "image/png"))],
+            ).status_code
+            == 400
         )
-        assert r_corrupt.status_code == 400
-
-        # 3. Symlinked preplan directory rejected with 403 before any write.
         outside = tmp_path / "outside"
         outside.mkdir()
         preplan_root = proj.reference_dir / "preplan"
         preplan_root.mkdir(parents=True, exist_ok=True)
         (preplan_root / "lead").symlink_to(outside)
-        r_sym = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={"mode": "direct", "character": "lead"},
-            files=[("files", ("front.png", _png_bytes(), "image/png"))],
+        assert (
+            _post_synth(tc, pid, {"mode": "direct", "character": "lead"}, img_file).status_code
+            == 403
         )
-        assert r_sym.status_code == 403
         assert not any(outside.iterdir())
         (preplan_root / "lead").unlink()
 
-        # 4. Oversized upload rejected with 413.
         monkeypatch.setattr(style_refs, "_MAX_IMAGE_UPLOAD_BYTES", 128)
-        r_big = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={"mode": "direct", "character": "lead"},
-            files=[("files", ("big.png", _png_bytes((256, 256)), "image/png"))],
+        assert (
+            _post_synth(tc, pid, {"mode": "direct", "character": "lead"}, img_file).status_code
+            == 413
         )
-        assert r_big.status_code == 413
 
 
 def test_derive_face_closeup_panel_handles_extreme_aspects_modes_out_of_bounds_and_multi_face(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Face close-up handles extreme aspect ratios, image modes, bad bboxes, and multi-face."""
-    # Extreme aspect ratios, tiny images, and non-RGB modes produce clean RGB crops with empty info.
+    monkeypatch.setattr(band_photo, "detect_faces_in_image", lambda _im: ([], None))
     for size, mode, color in [
         ((2000, 200), "RGB", (120, 80, 40)),
         ((200, 2000), "RGB", (120, 80, 40)),
@@ -577,18 +550,10 @@ def test_derive_face_closeup_panel_handles_extreme_aspects_modes_out_of_bounds_a
         ((300, 300), "P", 120),
         ((300, 300), "CMYK", (10, 20, 30, 40)),
     ]:
-        monkeypatch.setattr(band_photo, "detect_faces_in_image", lambda _im: ([], None))
-        with Image.new(mode, size, color) as im:
-            out = band_photo.derive_face_closeup_panel(im)
-            try:
-                assert out.mode == "RGB"
-                assert out.width >= 8 and out.height >= 8
-                assert not out.info
-            finally:
-                out.close()
+        with Image.new(mode, size, color) as im, band_photo.derive_face_closeup_panel(im) as out:
+            assert out.mode == "RGB" and out.width >= 8 and out.height >= 8 and not out.info
 
     with Image.new("RGB", (400, 400), (40, 40, 40)) as portrait:
-        # Completely offscreen, inverted, and zero-area bboxes fall back to 240x240 center-upper.
         for bad_boxes in (
             [(-500, 100, -10, 200)],
             [(450, 100, 600, 250)],
@@ -598,35 +563,23 @@ def test_derive_face_closeup_panel_handles_extreme_aspects_modes_out_of_bounds_a
             monkeypatch.setattr(
                 band_photo, "detect_faces_in_image", lambda _im, b=bad_boxes: (b, None)
             )
-            out = band_photo.derive_face_closeup_panel(portrait)
-            try:
+            with band_photo.derive_face_closeup_panel(portrait) as out:
                 assert out.size == (240, 240)
-            finally:
-                out.close()
 
-        # Partially offscreen huge bbox clamps to visible region instead of inflating padding.
         monkeypatch.setattr(
             band_photo, "detect_faces_in_image", lambda _im: ([(-1000, -1000, 50, 50)], None)
         )
-        clamped = band_photo.derive_face_closeup_panel(portrait)
-        try:
+        with band_photo.derive_face_closeup_panel(portrait) as clamped:
             assert clamped.width < 120 and clamped.height < 120
-        finally:
-            clamped.close()
 
-        # Degenerate first box skipped; unsorted multi-face picks largest face (150,120,250,220).
         monkeypatch.setattr(
             band_photo,
             "detect_faces_in_image",
             lambda _im: ([(0, 0, 0, 0), (10, 10, 40, 40), (150, 120, 250, 220)], None),
         )
-        multi = band_photo.derive_face_closeup_panel(portrait)
-        try:
+        with band_photo.derive_face_closeup_panel(portrait) as multi:
             assert multi.size == (190, 200)
-        finally:
-            multi.close()
 
-        # Equal-area multi-face tie-breaks to the most central face.
         for x in range(160, 240):
             for y in range(160, 240):
                 portrait.putpixel((x, y), (250, 210, 90))
@@ -635,11 +588,8 @@ def test_derive_face_closeup_panel_handles_extreme_aspects_modes_out_of_bounds_a
             "detect_faces_in_image",
             lambda _im: ([(10, 10, 90, 90), (160, 160, 240, 240)], None),
         )
-        central = band_photo.derive_face_closeup_panel(portrait)
-        try:
+        with band_photo.derive_face_closeup_panel(portrait) as central:
             assert central.getpixel((central.width // 2, central.height // 2)) == (250, 210, 90)
-        finally:
-            central.close()
 
 
 def test_postplan_unlabeled_direct_side_angle_r2_sync_and_headless_3panel(
@@ -654,12 +604,13 @@ def test_postplan_unlabeled_direct_side_angle_r2_sync_and_headless_3panel(
         proj = service.open_project(pid)
 
         # 1. Pre-plan 'side' angle is kept in preplan_turnarounds AND manifest binding.
-        r_side = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={"mode": "direct", "character": "lead", "angles": ["front", "side"]},
-            files=[
-                ("files", ("front.png", _png_bytes((240, 240), (220, 30, 30)), "image/png")),
-                ("files", ("side.png", _png_bytes((240, 240), (30, 200, 220)), "image/png")),
+        r_side = _post_synth(
+            tc,
+            pid,
+            {"mode": "direct", "character": "lead", "angles": ["front", "side"]},
+            [
+                _img_file("front.png", (240, 240), (220, 30, 30)),
+                _img_file("side.png", (240, 240), (30, 200, 220)),
             ],
         )
         assert r_side.status_code == 200, r_side.text
@@ -697,17 +648,18 @@ def test_postplan_unlabeled_direct_side_angle_r2_sync_and_headless_3panel(
         qc_b = sheet_path.with_suffix(".qc.json")
         qc_a.write_text('{"passed": true, "score": 0.9}', encoding="utf-8")
         qc_b.write_text('{"passed": true, "score": 0.9}', encoding="utf-8")
-        r_direct_clear = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={
+        r_direct_clear = _post_synth(
+            tc,
+            pid,
+            {
                 "mode": "direct",
                 "character": "lead",
                 "layout": "headless_3panel",
                 "angles": ["front", "side"],
             },
-            files=[
-                ("files", ("front.png", _png_bytes((240, 240), (220, 30, 30)), "image/png")),
-                ("files", ("side.png", _png_bytes((240, 240), (30, 200, 220)), "image/png")),
+            [
+                _img_file("front.png", (240, 240), (220, 30, 30)),
+                _img_file("side.png", (240, 240), (30, 200, 220)),
             ],
         )
         assert r_direct_clear.status_code == 200, r_direct_clear.text
@@ -716,44 +668,37 @@ def test_postplan_unlabeled_direct_side_angle_r2_sync_and_headless_3panel(
         assert any(
             rel.endswith(".qc.json") and not rel.endswith(".png.qc.json") for rel in deleted_rels
         )
-        # headless_3panel does not auto-derive a face panel.
-        pre_hl = r_direct_clear.json()["preplan_turnarounds"]["lead:base"]
-        assert set(pre_hl["panels"].keys()) == {"front", "side"}
+        assert set(r_direct_clear.json()["preplan_turnarounds"]["lead:base"]["panels"].keys()) == {
+            "front",
+            "side",
+        }
 
         monkeypatch.setattr(service, "open_project", orig_open)
 
         # 4. Bind preplan 'side' to manifest cleanly, then verify unlabeled post-plan direct upload!
-        lead = Character(name="Lead", appearance="Short hair")
-        proj.save_manifest(
-            Manifest(
-                title="QA Edge Track",
-                duration=4.0,
-                fps=24,
-                character=lead,
-                characters={"lead": lead},
-                shots=[],
-                visual_bible=VisualBible(style="cinematic live action"),
-            )
-        )
+        _save_manifest(proj, "QA Edge Track")
         assert service.apply_staged_portraits_to_manifest(pid, proj) == 1
         assert set(proj.load_manifest().characters["lead"].references["base"].panels.keys()) == {
             "front",
             "side",
         }
 
-        # Unlabeled 2-photo post-plan direct upload maps to front+profile+face with no stale panels.
-        r_unlabeled = tc.post(
-            f"/api/projects/{pid}/references/upload-multi",
-            data={"character": "lead", "mode": "direct"},
-            files=[
-                ("files", ("p1.png", _png_bytes((200, 200), (230, 30, 30)), "image/png")),
-                ("files", ("p2.png", _png_bytes((200, 200), (30, 30, 230)), "image/png")),
+        r_unlabeled = _post_multi(
+            tc,
+            pid,
+            {"character": "lead", "mode": "direct"},
+            [
+                _img_file("p1.png", (200, 200), (230, 30, 30)),
+                _img_file("p2.png", (200, 200), (30, 30, 230)),
             ],
         )
         assert r_unlabeled.status_code == 200, r_unlabeled.text
         locked = proj.load_manifest().characters["lead"].references["base"]
-        assert set(locked.panels.keys()) == {"front", "profile", "face"}
-        assert locked.sheet is not None
+        assert locked.sheet is not None and set(locked.panels.keys()) == {
+            "front",
+            "profile",
+            "face",
+        }
         assert r_unlabeled.json()["reference_panel_sources"][locked.sheet] == {
             "front": "original",
             "profile": "original",
@@ -841,60 +786,50 @@ def test_direct_mode_png_metadata_strip_orientation_spoofed_sidecars_and_concurr
         pid = tc.post("/api/projects", json={"title": "Metadata & Stress"}).json()["id"]
         proj = service.open_project(pid)
 
-        r = tc.post(
-            f"/api/projects/{pid}/references/synthesize-turnaround",
-            data={"mode": "direct", "character": "lead", "angles": ["front", "profile"]},
-            files=[
+        r = _post_synth(
+            tc,
+            pid,
+            {"mode": "direct", "character": "lead", "angles": ["front", "profile"]},
+            [
                 ("files", ("front.jpg", rich_jpg, "image/jpeg")),
                 ("files", ("prof.png", rich_png, "image/png")),
             ],
         )
         assert r.status_code == 200, r.text
         pre = r.json()["preplan_turnarounds"]["lead:base"]
-        # Both images were 300x150 with Orientation=6 -> transposed upright to 150x300!
-        with Image.open(proj.path(pre["panels"]["front"])) as f_im:
-            assert f_im.size == (150, 300)
-        with Image.open(proj.path(pre["panels"]["profile"])) as p_im:
-            assert p_im.size == (150, 300)
+        with (
+            Image.open(proj.path(pre["panels"]["front"])) as f_im,
+            Image.open(proj.path(pre["panels"]["profile"])) as p_im,
+        ):
+            assert f_im.size == (150, 300) and p_im.size == (150, 300)
         for rel in (pre["sheet"], *pre["panels"].values()):
             raw = proj.path(rel).read_bytes()
             assert set(_png_chunks(raw)) <= {"IHDR", "IDAT", "IEND"}
-            for secret in (
-                b"SecretTextMeta",
-                b"SecretItxtMeta",
-                b"SecretPngExif",
-                b"SecretJpgMake",
-                b"SECRET_ICC",
-                b"SecretXMP",
-            ):
-                assert secret not in raw
+            assert not any(
+                s in raw
+                for s in (
+                    b"SecretTextMeta",
+                    b"SecretItxtMeta",
+                    b"SecretPngExif",
+                    b"SecretJpgMake",
+                    b"SECRET_ICC",
+                    b"SecretXMP",
+                )
+            )
 
-        # Boundary checks: duplicate angles, invalid mode, invalid angle, mismatched count.
+        one_img = [_img_file("a.png")]
         assert (
-            tc.post(
-                f"/api/projects/{pid}/references/synthesize-turnaround",
-                data={"mode": "direct", "angles": ["front", "front"]},
-                files=[
-                    ("files", ("a.png", _png_bytes(), "image/png")),
-                    ("files", ("b.png", _png_bytes(), "image/png")),
-                ],
+            _post_synth(
+                tc,
+                pid,
+                {"mode": "direct", "angles": ["front", "front"]},
+                [_img_file("a.png"), _img_file("b.png")],
             ).status_code
             == 400
         )
+        assert _post_synth(tc, pid, {"mode": "bogus"}, one_img).status_code == 422
         assert (
-            tc.post(
-                f"/api/projects/{pid}/references/synthesize-turnaround",
-                data={"mode": "bogus"},
-                files=[("files", ("a.png", _png_bytes(), "image/png"))],
-            ).status_code
-            == 422
-        )
-        assert (
-            tc.post(
-                f"/api/projects/{pid}/references/synthesize-turnaround",
-                data={"mode": "direct", "angles": ["../etc"]},
-                files=[("files", ("a.png", _png_bytes(), "image/png"))],
-            ).status_code
+            _post_synth(tc, pid, {"mode": "direct", "angles": ["../etc"]}, one_img).status_code
             == 400
         )
 
@@ -920,24 +855,154 @@ def test_direct_mode_png_metadata_strip_orientation_spoofed_sidecars_and_concurr
 
         def _upload_slot(idx: int) -> int:
             img = _png_bytes((200, 200), ((idx * 31) % 255, 110, 170))
-            res = tc.post(
-                f"/api/projects/{pid_stress}/references/synthesize-turnaround",
-                data={
-                    "mode": "direct",
-                    "character": f"member_{idx}",
-                    "angles": ["front", "profile"],
-                },
-                files=[
+            return _post_synth(
+                tc,
+                pid_stress,
+                {"mode": "direct", "character": f"member_{idx}", "angles": ["front", "profile"]},
+                [
                     ("files", (f"f{idx}.png", img, "image/png")),
                     ("files", (f"p{idx}.png", img, "image/png")),
                 ],
-            )
-            return res.status_code
+            ).status_code
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             statuses = list(pool.map(_upload_slot, range(8)))
-        elapsed = time.monotonic() - t0
-        assert statuses == [200] * 8
-        assert elapsed < 10.0
-        stress_detail = tc.get(f"/api/projects/{pid_stress}").json()
-        assert len(stress_detail["preplan_turnarounds"]) == 8
+        assert statuses == [200] * 8 and (time.monotonic() - t0) < 10.0
+        assert len(tc.get(f"/api/projects/{pid_stress}").json()["preplan_turnarounds"]) == 8
+
+
+def test_compose_turnaround_sheet_layouts_roundtrip_and_unlabeled_six_photo_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """grid/row/columns sheets match split_sheet & _ASPECT_RANGE; 6+ keeps sheet."""
+    from mvdirector.config import ReferenceConfig
+
+    palette = {
+        "front": (230, 30, 30),
+        "profile": (30, 210, 40),
+        "three_quarter": (30, 60, 230),
+        "face": (235, 190, 20),
+        "back": (190, 30, 220),
+    }
+    cases = [
+        ("grid", False, mvd_reference.PANEL_NAMES),
+        ("grid", True, mvd_reference.SEED_GRID_PANEL_NAMES),
+        ("row", False, mvd_reference.PANEL_NAMES),
+        ("columns", False, mvd_reference.COLUMNS_PANEL_NAMES),
+    ]
+    for layout, include_back, expected_names in cases:
+        imgs = {name: Image.new("RGB", (256, 256), palette[name]) for name in expected_names}
+        try:
+            with service._compose_turnaround_sheet_from_panels(
+                imgs,
+                layout=layout,
+                config=ReferenceConfig(layout=layout),
+                include_back=include_back,
+            ) as sheet:
+                low, high = mvd_reference._ASPECT_RANGE[layout]
+                assert low <= (sheet.width / sheet.height) <= high
+                pnames = (
+                    mvd_reference.SEED_GRID_PANEL_NAMES
+                    if (layout == "grid" and include_back)
+                    else None
+                )
+                split = mvd_reference.split_sheet(sheet, layout, 0.04, panel_names=pnames)
+                assert tuple(split.keys()) == expected_names
+                for ang in expected_names:
+                    px = split[ang].getpixel((split[ang].width // 2, split[ang].height // 2))
+                    for ch_got, ch_exp in zip(px, palette[ang], strict=True):
+                        assert abs(ch_got - ch_exp) <= 5, f"{layout}/{ang}: {px} != {palette[ang]}"
+        finally:
+            for im in imgs.values():
+                im.close()
+
+    # Post-plan direct mode with 6 unlabeled photos keeps mvdirector's 6-photo composite sheet!
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(band_photo, "detect_faces_in_image", lambda _im: ([], "fallback"))
+    with TestClient(app) as tc:
+        pid = tc.post("/api/projects", json={"title": "Six Photo Direct"}).json()["id"]
+        proj = service.open_project(pid)
+        _save_manifest(proj, "Six Photo Direct")
+        files = [_img_file(f"p{i}.png", (200, 200), (30 * i, 120, 200)) for i in range(1, 7)]
+        r6 = _post_multi(tc, pid, {"character": "lead", "mode": "direct"}, files)
+        assert r6.status_code == 200, r6.text
+        locked = proj.load_manifest().characters["lead"].references["base"]
+        assert locked.sheet is not None
+        with Image.open(proj.path(locked.sheet)) as sh:
+            # 6 photos -> 3x2 grid = (1536, 1024), NOT overwritten with 2x2 (1024, 1024)!
+            assert sh.size == (1536, 1024)
+
+
+def test_lock_reference_sheet_resets_panel_sources_and_commit_band_members_marks_originals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """lock_reference_sheet resets stale provenance; commit_band_members marks originals."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    with TestClient(app) as tc:
+        pid = tc.post("/api/projects", json={"title": "Lock & Band Provenance"}).json()["id"]
+        proj = service.open_project(pid)
+        _save_manifest(proj, "Lock & Band Provenance")
+        # 1. Start with direct original panels -> panel_sources all "original".
+        monkeypatch.setattr(band_photo, "detect_faces_in_image", lambda _im: ([], "fallback"))
+        r_dir = _post_multi(
+            tc,
+            pid,
+            {"character": "lead", "mode": "direct", "angles": ["front", "profile"]},
+            [
+                _img_file("f.png", (200, 200), (220, 30, 30)),
+                _img_file("p.png", (200, 200), (30, 180, 220)),
+            ],
+        )
+        assert r_dir.status_code == 200
+        sheet_rel = proj.load_manifest().characters["lead"].references["base"].sheet
+        assert sheet_rel is not None
+        assert r_dir.json()["reference_panel_sources"][sheet_rel]["front"] == "original"
+
+        # 2. Lock an AI candidate sheet (matching default 'row' layout) -> resets to "ai_generated"!
+        ai_cand = _write_four_color_grid(proj.reference_dir / "lead_ai_cand.png", size=(2048, 512))
+        r_lock = tc.post(
+            f"/api/projects/{pid}/references/lock",
+            json={"image_path": proj.rel(ai_cand), "character": "lead"},
+        )
+        assert r_lock.status_code == 200, r_lock.text
+        locked_sheet = proj.load_manifest().characters["lead"].references["base"].sheet
+        assert locked_sheet is not None
+        locked_sources = r_lock.json()["reference_panel_sources"][locked_sheet]
+        assert locked_sources and all(v == "ai_generated" for v in locked_sources.values())
+
+        # 3. commit_band_members marks each member's front & auto-cropped face as "original"!
+        monkeypatch.setattr(
+            band_photo, "detect_faces_in_image", lambda _im: ([(60, 40, 120, 100)], None)
+        )
+        r_det = tc.post(
+            f"/api/projects/{pid}/references/detect-members",
+            files={"file": ("band.png", _png_bytes((600, 300), (140, 100, 180)), "image/png")},
+        )
+        assert r_det.status_code == 200, r_det.text
+        upload_id = r_det.json()["upload_id"]
+        r_com = tc.post(
+            f"/api/projects/{pid}/references/commit-members",
+            json={
+                "upload_id": upload_id,
+                "members": [
+                    {
+                        "id": "singer",
+                        "name": "Singer",
+                        "crop_box": {"x1": 0, "y1": 0, "x2": 280, "y2": 280},
+                    },
+                    {
+                        "id": "bassist",
+                        "name": "Bassist",
+                        "crop_box": {"x1": 300, "y1": 0, "x2": 580, "y2": 280},
+                    },
+                ],
+            },
+        )
+        assert r_com.status_code == 200, r_com.text
+        detail_sources = r_com.json()["reference_panel_sources"]
+        manifest_after = proj.load_manifest()
+        for cid in ("singer", "bassist"):
+            ref = manifest_after.characters[cid].references["base"]
+            assert ref.sheet is not None
+            assert detail_sources[ref.sheet]["front"] == "original"
+            assert detail_sources[ref.sheet]["face"] == "original"
