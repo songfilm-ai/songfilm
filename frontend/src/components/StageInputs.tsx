@@ -26,6 +26,12 @@ import {
 import { api, projectFileUrl } from "../api";
 import { useSpeechDictation } from "../hooks/useSpeechDictation";
 import { mergeIncomingLyrics } from "../lib/inputDraftSync";
+import {
+  SINGING_SHARE_PRESET_VALUES,
+  formatLipsyncSharePercent,
+  normalizeLipsyncShareOption,
+  resolveLipsyncShareUpdate,
+} from "../lib/lipsyncShare";
 import type {
   MixConfigUpdate,
   ProjectDetail,
@@ -108,9 +114,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
     project.pipeline_settings?.vocals ?? "auto"
   );
   const [lipsyncSharePreset, setLipsyncSharePreset] = useState<string>(() =>
-    project.max_lipsync_share === null
-      ? "unlimited"
-      : String(project.max_lipsync_share ?? 0.45)
+    normalizeLipsyncShareOption(project.max_lipsync_share)
   );
   const [performersAlwaysOnScreen, setPerformersAlwaysOnScreen] = useState<boolean>(
     () => project.max_broll_share === 0
@@ -165,11 +169,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
     setExclusions(project.inputs.exclusions ?? project.exclusions ?? []);
     setVideoStyle(project.video_style ?? "lipsync");
     setVocalsMode(project.pipeline_settings?.vocals ?? "auto");
-    setLipsyncSharePreset(
-      project.max_lipsync_share === null
-        ? "unlimited"
-        : String(project.max_lipsync_share ?? 0.45)
-    );
+    setLipsyncSharePreset(normalizeLipsyncShareOption(project.max_lipsync_share));
     setPerformersAlwaysOnScreen(project.max_broll_share === 0);
     if (project.mix_config) {
       setVisualSource(project.mix_config.visual_source);
@@ -260,14 +260,14 @@ export const StageInputs: React.FC<StageInputsProps> = ({
     try {
       let updated: ProjectDetail;
       const mixPatch = projectMode === "mix" ? buildMixConfigPatch() : undefined;
-      const isUnlimitedLipsync =
-        projectMode === "standard" && lipsyncSharePreset === "unlimited";
-      const parsedLipsyncShare: number | null | undefined =
-        projectMode !== "standard"
-          ? undefined
-          : isUnlimitedLipsync
-            ? null
-            : Number(lipsyncSharePreset);
+      const lipsyncUpdate =
+        projectMode === "standard"
+          ? resolveLipsyncShareUpdate(lipsyncSharePreset, project.max_lipsync_share, true)
+          : { shouldSend: false, value: null };
+      const isUnlimitedLipsync = lipsyncUpdate.shouldSend && lipsyncUpdate.value === null;
+      const parsedLipsyncShare: number | null | undefined = lipsyncUpdate.shouldSend
+        ? lipsyncUpdate.value
+        : undefined;
       const parsedBrollShare: number | null | undefined =
         projectMode !== "standard"
           ? undefined
@@ -551,12 +551,11 @@ export const StageInputs: React.FC<StageInputsProps> = ({
     }
     setPlanning(true);
     try {
-      const maxLipsyncShare =
+      const planLipsyncUpdate =
         projectMode === "standard" && videoStyle === "lipsync"
-          ? lipsyncSharePreset === "unlimited"
-            ? null
-            : Number(lipsyncSharePreset)
-          : undefined;
+          ? resolveLipsyncShareUpdate(lipsyncSharePreset, saved.max_lipsync_share, true)
+          : { shouldSend: false, value: null };
+      const maxLipsyncShare = planLipsyncUpdate.shouldSend ? planLipsyncUpdate.value : undefined;
       const trimmedBrollFloor = brollMinClipSeconds.trim();
       const maxBrollFloor = project.pipeline_settings?.min_clip_seconds ?? 2.5;
       let parsedBrollFloor: number | null = null;
@@ -1569,15 +1568,17 @@ export const StageInputs: React.FC<StageInputsProps> = ({
                       title="mvdirector 0.3+ max_lipsync_share: caps singing-to-camera shots and turns the rest into cutaways with the vocal playing."
                       className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                     >
-                      <option value="0.45">Hybrid (45% default)</option>
+                      <option value="0.35">Hybrid / narrative (35% default)</option>
+                      <option value="0.45">Balanced (45%)</option>
                       <option value="0.7">Performance-heavy (70%)</option>
                       <option value="0.2">Narrative / cutaways (20%)</option>
                       <option value="unlimited">All sung shots (100%)</option>
-                      {!["0.45", "0.7", "0.2", "unlimited"].includes(lipsyncSharePreset) && (
-                        <option value={lipsyncSharePreset}>
-                          Custom ({Math.round(Number(lipsyncSharePreset) * 100)}%)
-                        </option>
-                      )}
+                      {!SINGING_SHARE_PRESET_VALUES.has(lipsyncSharePreset) &&
+                        Number.isFinite(Number(lipsyncSharePreset)) && (
+                          <option value={lipsyncSharePreset}>
+                            Custom ({formatLipsyncSharePercent(lipsyncSharePreset)}%)
+                          </option>
+                        )}
                     </select>
                   </label>
                   <label className="flex items-center gap-2 text-xs text-slate-300">

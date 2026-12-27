@@ -1307,6 +1307,7 @@ def test_upload_limit_is_configurable(client: TestClient, tmp_path: Path) -> Non
 
 
 def test_mvdirector_v03_planning_cleanup_and_fallback_context(client: TestClient) -> None:
+    from mvdirector.config import PlanningConfig
     from mvdirector.models import ReviewReason, ShotType
     from mvdirector.project import Project
 
@@ -1318,7 +1319,9 @@ def test_mvdirector_v03_planning_cleanup_and_fallback_context(client: TestClient
     )
     assert create_res.status_code == 201
     pid = create_res.json()["id"]
-    assert create_res.json()["max_lipsync_share"] == pytest.approx(0.45)
+    assert create_res.json()["max_lipsync_share"] == pytest.approx(
+        PlanningConfig.model_fields["max_lipsync_share"].default
+    )
 
     assert client.post(f"/api/projects/{pid}/inputs/sample").status_code == 200
 

@@ -357,13 +357,16 @@ def test_real_unmocked_plan_autotunes_and_persists_max_lipsync_share_for_rap(
     client: TestClient,
 ) -> None:
     """End-to-end integration test with real unmocked ``mvdirector.api.plan``:
-    planning a rap track with default ``max_lipsync_share=0.45`` auto-tunes to ``0.6``,
+    planning a rap track with the stock default ``max_lipsync_share`` auto-tunes to ``0.6``,
     returns ``0.6`` in ``POST /plan`` and ``GET /projects/{id}``, and persists ``0.6``
     into ``project.yaml``."""
     import inspect
 
+    from mvdirector.config import PlanningConfig
+
     if "apply_adjustments_to_yaml" not in inspect.getsource(service.mvd_api.plan):
         pytest.skip("Installed mvdirector predates post-plan max_lipsync_share writeback.")
+    default_share = PlanningConfig.model_fields["max_lipsync_share"].default
     pid = _create_demo_project(client, title="Real Rap Auto-Tune Integration")
     rap_lyrics = (
         "[Verse 1]\n"
@@ -383,7 +386,7 @@ def test_real_unmocked_plan_autotunes_and_persists_max_lipsync_share_for_rap(
 
     plan_res = client.post(
         f"/api/projects/{pid}/plan",
-        json={"force": True, "max_lipsync_share": 0.45},
+        json={"force": True, "max_lipsync_share": default_share},
     )
     assert plan_res.status_code == 200, plan_res.text
     assert plan_res.json()["max_lipsync_share"] == pytest.approx(0.6)
@@ -394,3 +397,17 @@ def test_real_unmocked_plan_autotunes_and_persists_max_lipsync_share_for_rap(
 
     reloaded = load_config(service.open_project(pid).root / CONFIG_FILENAME)
     assert reloaded.planning.max_lipsync_share == pytest.approx(0.6)
+
+    # Omitting max_lipsync_share on POST /plan preserves stock defaults and auto-tunes rap to 0.6.
+    pid_omitted = _create_demo_project(client, title="Real Rap Omitted Share Auto-Tune")
+    patch2 = client.patch(
+        f"/api/projects/{pid_omitted}/inputs",
+        json={
+            "music_style": "boom bap hip-hop rap, 94 BPM, gritty underground drums",
+            "lyrics": rap_lyrics,
+        },
+    )
+    assert patch2.status_code == 200, patch2.text
+    plan_omitted = client.post(f"/api/projects/{pid_omitted}/plan", json={"force": True})
+    assert plan_omitted.status_code == 200, plan_omitted.text
+    assert plan_omitted.json()["max_lipsync_share"] == pytest.approx(0.6)

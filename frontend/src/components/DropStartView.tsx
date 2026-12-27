@@ -23,6 +23,12 @@ import {
 import { api, projectFileUrl } from "../api";
 import { useSpeechDictation } from "../hooks/useSpeechDictation";
 import { mergeIncomingLyrics } from "../lib/inputDraftSync";
+import {
+  SINGING_SHARE_PRESET_VALUES,
+  formatLipsyncSharePercent,
+  normalizeLipsyncShareOption,
+  resolveLipsyncShareUpdate,
+} from "../lib/lipsyncShare";
 import { stageLabel } from "../lib/stepGuide";
 import { MAX_MUSIC_STYLE_CHARS, MAX_VIBE_CHARS, splitStyleFields } from "../lib/styleFields";
 import type { ProjectDetail, ProjectMode, ProjectSummary, VideoStyle } from "../types";
@@ -92,9 +98,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   );
   const [lyrics, setLyrics] = useState(project?.inputs.lyrics_text ?? "");
   const [lipsyncShare, setLipsyncShare] = useState<string>(() =>
-    project?.max_lipsync_share === null
-      ? "unlimited"
-      : String(project?.max_lipsync_share ?? 0.45)
+    normalizeLipsyncShareOption(project?.max_lipsync_share)
   );
   const [performersAlwaysOnScreen, setPerformersAlwaysOnScreen] = useState<boolean>(
     () => project?.max_broll_share === 0
@@ -113,6 +117,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
               (project?.video_style ?? "lipsync") === "lipsync")
         )
   );
+  const userTouchedLipsyncShareRef = useRef(false);
   const userTouchedPhraseDpRef = useRef(false);
   const userTouchedPreferVocalOnsetRef = useRef(false);
   const [showMore, setShowMore] = useState(false);
@@ -146,6 +151,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   const exclusionsRef = useRef(exclusions);
   const modeRef = useRef(mode);
   const videoStyleRef = useRef(videoStyle);
+  const lipsyncShareRef = useRef(lipsyncShare);
   const performersAlwaysOnScreenRef = useRef(performersAlwaysOnScreen);
   lyricsRef.current = lyrics;
   musicStyleRef.current = musicStyle;
@@ -153,6 +159,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   exclusionsRef.current = exclusions;
   modeRef.current = mode;
   videoStyleRef.current = videoStyle;
+  lipsyncShareRef.current = lipsyncShare;
   performersAlwaysOnScreenRef.current = performersAlwaysOnScreen;
 
   useEffect(
@@ -171,6 +178,11 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     if (project && justCreatedProjectIdRef.current === project.id) {
       justCreatedProjectIdRef.current = null;
       setLyrics((prev) => mergeIncomingLyrics(prev, project.inputs.lyrics_text));
+      if (!userTouchedLipsyncShareRef.current) {
+        const syncedShare = normalizeLipsyncShareOption(project.max_lipsync_share);
+        lipsyncShareRef.current = syncedShare;
+        setLipsyncShare(syncedShare);
+      }
       return;
     }
     busyOpRef.current += 1;
@@ -184,14 +196,13 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     setVibe(hydrated.vibe);
     setExclusions(project?.inputs.exclusions ?? project?.exclusions ?? []);
     setLyrics(project?.inputs.lyrics_text ?? "");
-    setLipsyncShare(
-      project?.max_lipsync_share === null
-        ? "unlimited"
-        : String(project?.max_lipsync_share ?? 0.45)
-    );
+    const nextShare = normalizeLipsyncShareOption(project?.max_lipsync_share);
+    lipsyncShareRef.current = nextShare;
+    setLipsyncShare(nextShare);
     setPerformersAlwaysOnScreen(project?.max_broll_share === 0);
     const hasVocals = Boolean(project?.inputs.has_vocals);
     const nextVideoStyle = project?.video_style ?? "lipsync";
+    userTouchedLipsyncShareRef.current = false;
     userTouchedPhraseDpRef.current = false;
     userTouchedPreferVocalOnsetRef.current = false;
     setPhraseDp(
@@ -224,6 +235,22 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
     performersAlwaysOnScreenRef.current = serverBroll === 0;
     setPerformersAlwaysOnScreen(serverBroll === 0);
   }, [project?.id, project?.max_broll_share]);
+
+  const lastSyncedLipsyncProjectIdRef = useRef<string | null>(project?.id ?? null);
+  useEffect(() => {
+    const nextProjectId = project?.id ?? null;
+    if (nextProjectId !== lastSyncedLipsyncProjectIdRef.current) {
+      lastSyncedLipsyncProjectIdRef.current = nextProjectId;
+      return;
+    }
+    if (nextProjectId && (activeAutoSavesByProjectRef.current.get(nextProjectId) ?? 0) > 0) {
+      return;
+    }
+    if (userTouchedLipsyncShareRef.current) return;
+    const syncedShare = normalizeLipsyncShareOption(project?.max_lipsync_share);
+    lipsyncShareRef.current = syncedShare;
+    setLipsyncShare(syncedShare);
+  }, [project?.id, project?.max_lipsync_share]);
 
   useEffect(() => {
     if (project?.stage !== "inputs") return;
@@ -325,17 +352,30 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       video_style: initStyle,
     });
     if (!isCurrentOp(opToken, null)) return null;
-    if (initMode === "standard" && initStyle !== "visual" && initAlwaysOnScreen) {
+    const initLipsyncUpdate =
+      initMode === "standard" && initStyle === "lipsync"
+        ? resolveLipsyncShareUpdate(
+            lipsyncShareRef.current,
+            created.max_lipsync_share,
+            userTouchedLipsyncShareRef.current
+          )
+        : { shouldSend: false, value: null };
+    const shouldWriteBroll = initMode === "standard" && initStyle !== "visual" && initAlwaysOnScreen;
+    if (shouldWriteBroll || initLipsyncUpdate.shouldSend) {
       try {
         created = await api.updateTextInputs(created.id, {
           lyrics: initLyrics,
           music_style: initMusicStyle,
           director_guidance: initVibe,
           exclusions: initExclusions,
-          max_broll_share: 0,
+          ...(shouldWriteBroll ? { max_broll_share: 0 } : {}),
+          ...(initLipsyncUpdate.shouldSend ? { max_lipsync_share: initLipsyncUpdate.value } : {}),
         });
+        if (initLipsyncUpdate.shouldSend) {
+          userTouchedLipsyncShareRef.current = false;
+        }
       } catch {
-        // Non-blocking: local checkbox stays checked and explicit submit retries.
+        // Non-blocking: local controls stay intact and explicit submit retries.
       }
       if (!isCurrentOp(opToken, null)) return null;
     }
@@ -627,15 +667,29 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
       modeOverride,
       styleOverride
     );
+    const effectiveMode = modeOverride ?? modeRef.current;
+    const effectiveStyle = styleOverride ?? videoStyleRef.current;
+    const lipsyncUpdate =
+      effectiveMode === "standard" && effectiveStyle === "lipsync"
+        ? resolveLipsyncShareUpdate(
+            lipsyncShareRef.current,
+            target.max_lipsync_share,
+            userTouchedLipsyncShareRef.current
+          )
+        : { shouldSend: false, value: null };
     const updated = await api.updateTextInputs(target.id, {
       lyrics: lyricsRef.current,
       music_style: musicStyleRef.current.trim(),
       director_guidance: (vibeOverride ?? vibeRef.current).trim(),
       exclusions: exclusionsOverride ?? exclusionsRef.current,
       ...(brollUpdate !== undefined ? { max_broll_share: brollUpdate } : {}),
+      ...(lipsyncUpdate.shouldSend ? { max_lipsync_share: lipsyncUpdate.value } : {}),
     });
     if (isCurrentOp(opToken, target.id)) {
       lastSavedBrollRef.current = updated.max_broll_share ?? null;
+      if (lipsyncUpdate.shouldSend) {
+        userTouchedLipsyncShareRef.current = false;
+      }
     }
     return updated;
   };
@@ -762,6 +816,14 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
         activeMode,
         activeStyle
       );
+      const lipsyncUpdateBeforePersist =
+        activeMode === "standard" && activeStyle === "lipsync"
+          ? resolveLipsyncShareUpdate(
+              lipsyncShareRef.current,
+              project.max_lipsync_share,
+              userTouchedLipsyncShareRef.current
+            )
+          : { shouldSend: false, value: null };
       await persistTextInputs(
         project,
         opToken,
@@ -775,12 +837,9 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
         return;
       }
       setBusyLabel("Listening to your song and planning the shots...");
-      const maxShare =
-        activeMode === "standard" && activeStyle === "lipsync"
-          ? lipsyncShare === "unlimited"
-            ? null
-            : Number(lipsyncShare)
-          : undefined;
+      const maxShare = lipsyncUpdateBeforePersist.shouldSend
+        ? lipsyncUpdateBeforePersist.value
+        : undefined;
       const planned = await api.planProject(targetId, true, maxShare, activeStyle, {
         phrase_dp_slicing: phraseDp,
         prefer_vocal_onset: preferVocalOnset,
@@ -1338,13 +1397,24 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                         <span className="text-[#E6DFD3] font-semibold">How much singing on camera</span>
                         <select
                           value={lipsyncShare}
-                          onChange={(e) => setLipsyncShare(e.target.value)}
+                          onChange={(e) => {
+                            userTouchedLipsyncShareRef.current = true;
+                            lipsyncShareRef.current = e.target.value;
+                            setLipsyncShare(e.target.value);
+                          }}
                           className="w-full px-2.5 py-2 rounded-lg bg-[#1D1B18] border border-[#2E2B26] text-[#F4EFE6]"
                         >
-                          <option value="0.45">Balanced: about half the shots (recommended)</option>
+                          <option value="0.35">Hybrid: about a third of shots (35% — recommended)</option>
+                          <option value="0.45">Balanced (45%)</option>
                           <option value="0.7">Mostly the singer (70%)</option>
                           <option value="0.2">Mostly other shots (20%)</option>
                           <option value="unlimited">Every sung line</option>
+                          {!SINGING_SHARE_PRESET_VALUES.has(lipsyncShare) &&
+                            Number.isFinite(Number(lipsyncShare)) && (
+                              <option value={lipsyncShare}>
+                                Custom ({formatLipsyncSharePercent(lipsyncShare)}%)
+                              </option>
+                            )}
                         </select>
                       </label>
                     )}

@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal
 from mvdirector import models as _mvd_models
 from mvdirector.config import (
     MixConfig,
+    PlanningConfig,
     PolicyConfig,
     ProfileEntryConfig,
     ProfileEscalationRule,
@@ -1379,7 +1380,8 @@ class ProjectSummary(BaseModel):
     updated_at: str
 
 
-TransitionMode = Literal["cut", "blend", "whip", "flash"]
+# Mirrors mvdirector ``VideoConfig.transition`` (whip_right / dip_black since mvdirector 2.7.0).
+TransitionMode = Literal["cut", "blend", "whip", "whip_right", "flash", "dip_black"]
 ColorGradePreset = Literal[
     "none",
     "kodak_2383",
@@ -2284,7 +2286,7 @@ class ProjectDetail(BaseModel):
     )
     final_render: FinalRenderJob | None = None
     autopilot: AutopilotJob | None = None
-    max_lipsync_share: float | None = 0.45
+    max_lipsync_share: float | None = PlanningConfig.model_fields["max_lipsync_share"].default
     max_broll_share: float | None = None
     video_style: VideoStyle = VideoStyle.LIPSYNC
     section_markers: list[SectionMarkerItem] = Field(default_factory=list)

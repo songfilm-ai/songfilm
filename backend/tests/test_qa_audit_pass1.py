@@ -698,3 +698,15 @@ def test_symlink_rejection_before_resolve_for_band_photo_and_style_refs(
     with pytest.raises(HTTPException) as exc2:
         style_refs.resolve_style_reference(proj, "ref_link.png")
     assert exc2.value.status_code == 404
+
+
+def test_transition_mode_tracks_mvdirector_video_transition() -> None:
+    """songfilm's TransitionMode must accept every mvdirector VideoConfig.transition value."""
+    import typing
+
+    from mvdirector.config import VideoConfig
+
+    from songfilm_api.schemas import TransitionMode
+
+    mvd_modes = set(typing.get_args(VideoConfig.model_fields["transition"].annotation))
+    assert mvd_modes <= set(typing.get_args(TransitionMode))
