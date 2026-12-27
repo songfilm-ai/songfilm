@@ -5607,13 +5607,16 @@ def _read_turnaround_qc_sidecar(project: Project, rel_asset_path: str) -> Turnar
                         break
         raw_reason = payload.get("reason")
         reason = (
-            sanitize_single_line_text(raw_reason, max_chars=_MAX_TURNAROUND_QC_REASON_CHARS)
+            (sanitize_single_line_text(raw_reason, max_chars=_MAX_TURNAROUND_QC_REASON_CHARS) or "")
             if isinstance(raw_reason, str)
             else ""
         )
         if not reason and issues:
-            reason = sanitize_single_line_text(
-                "; ".join(issues), max_chars=_MAX_TURNAROUND_QC_REASON_CHARS
+            reason = (
+                sanitize_single_line_text(
+                    "; ".join(issues), max_chars=_MAX_TURNAROUND_QC_REASON_CHARS
+                )
+                or ""
             )
         raw_attempts = payload.get("attempts")
         attempts = (
@@ -13082,18 +13085,43 @@ def _select_audit_source_photos(
     """Select up to ``MAX_AUDIT_SOURCE_PHOTOS`` uploaded photos for ground-truth sheet audit."""
     if not photos:
         return []
-    items = list(photos)
+    # Deduplicate identical regular source files while leaving symlinks/invalid paths intact so
+    # mvdirector's validate_audit_source_photos() still rejects them with ConfigError.
+    deduped_items: list[Path] = []
+    deduped_angles: list[str] | None = (
+        [] if (angles is not None and len(angles) == len(photos)) else None
+    )
+    seen_inodes: set[tuple[int, int]] = set()
+    for idx, raw_photo in enumerate(photos):
+        photo = Path(raw_photo)
+        is_dup = False
+        try:
+            st = os.lstat(photo)
+            if stat.S_ISREG(st.st_mode):
+                inode_key = (st.st_dev, st.st_ino)
+                if inode_key in seen_inodes:
+                    is_dup = True
+                else:
+                    seen_inodes.add(inode_key)
+        except (OSError, ValueError):
+            pass
+        if is_dup:
+            continue
+        deduped_items.append(photo)
+        if deduped_angles is not None and angles is not None:
+            deduped_angles.append(str(angles[idx]))
+
     max_sources = int(getattr(mvd_reference, "MAX_AUDIT_SOURCE_PHOTOS", 4))
-    if len(items) <= max_sources:
-        return items
-    if angles is not None and len(angles) == len(items):
+    if len(deduped_items) <= max_sources:
+        return deduped_items
+    if deduped_angles is not None and len(deduped_angles) == len(deduped_items):
         priority = {name: idx for idx, name in enumerate(_SOURCE_PHOTO_AUDIT_ANGLE_PRIORITY)}
         ranked = sorted(
-            range(len(items)),
-            key=lambda i: (priority.get(str(angles[i]).strip().lower(), len(priority)), i),
+            range(len(deduped_items)),
+            key=lambda i: (priority.get(deduped_angles[i].strip().lower(), len(priority)), i),
         )
-        return [items[i] for i in ranked[:max_sources]]
-    return items[:max_sources]
+        return [deduped_items[i] for i in ranked[:max_sources]]
+    return deduped_items[:max_sources]
 
 
 def _resolve_source_photo_audit_plan(
@@ -13152,13 +13180,19 @@ def _write_reference_sheet_qc_sidecar(
                 )
             )
         ]
-        raw_summary = sanitize_single_line_text(
-            str(getattr(verdict, "observed_summary", "") or ""),
-            max_chars=_MAX_TURNAROUND_QC_REASON_CHARS,
+        raw_summary = (
+            sanitize_single_line_text(
+                str(getattr(verdict, "observed_summary", "") or ""),
+                max_chars=_MAX_TURNAROUND_QC_REASON_CHARS,
+            )
+            or ""
         )
-        reason = sanitize_single_line_text(
-            "; ".join(clean_issues) if clean_issues else raw_summary,
-            max_chars=_MAX_TURNAROUND_QC_REASON_CHARS,
+        reason = (
+            sanitize_single_line_text(
+                "; ".join(clean_issues) if clean_issues else raw_summary,
+                max_chars=_MAX_TURNAROUND_QC_REASON_CHARS,
+            )
+            or ""
         )
         payload = {
             "passed": bool(passed),
@@ -13346,6 +13380,17 @@ def _audit_and_retry_reference_candidates(
         backup_img: Path | None = None
         backup_qc: Path | None = None
         orig_qc = best.with_name(f"{best.name}.qc.json")
+
+        def _restore_attempt1(*, mark_two_attempts: bool) -> None:
+            if backup_img is not None and backup_img.is_file():
+                _atomic_copy_file(backup_img, best)
+            if backup_qc is not None and backup_qc.is_file():
+                _atomic_copy_file(backup_qc, orig_qc)
+                if mark_two_attempts:
+                    _update_reference_qc_sidecar_attempts(orig_qc, attempts=2)
+                if written_sidecars is not None:
+                    written_sidecars.append(orig_qc)
+
         try:
             if best.is_file() and not best.is_symlink():
                 backup_img = best.with_name(f".tmp_retry_bak_{backup_token}_{best.name}")
@@ -13354,42 +13399,40 @@ def _audit_and_retry_reference_candidates(
                 backup_qc = orig_qc.with_name(f".tmp_retry_bak_{backup_token}_{orig_qc.name}")
                 shutil.copyfile(orig_qc, backup_qc)
 
-            with _fresh_candidate_seeds(project):
-                retry_cands = retry_fn()
-            if retry_cands:
-                r_best, r_passed, r_verdict = _audit_reference_candidates(
-                    project,
-                    manifest,
-                    retry_cands,
-                    character_id=character_id,
-                    state_id=state_id,
-                    layout=layout,
-                    judge=judge,
-                    attempts=2,
-                    written_sidecars=written_sidecars,
-                    source_photos=source_photos,
-                )
-                retry_is_better = r_best is not None and (
-                    bool(r_passed)
-                    or best_verdict is None
-                    or (
-                        r_verdict is not None
-                        and _reference_verdict_score(r_verdict)
-                        > _reference_verdict_score(best_verdict)
+            try:
+                with _fresh_candidate_seeds(project):
+                    retry_cands = retry_fn()
+                if retry_cands:
+                    r_best, r_passed, r_verdict = _audit_reference_candidates(
+                        project,
+                        manifest,
+                        retry_cands,
+                        character_id=character_id,
+                        state_id=state_id,
+                        layout=layout,
+                        judge=judge,
+                        attempts=2,
+                        written_sidecars=written_sidecars,
+                        source_photos=source_photos,
                     )
-                )
-                if retry_is_better:
-                    return r_best, r_passed, r_verdict
+                    retry_is_better = r_best is not None and (
+                        bool(r_passed)
+                        or best_verdict is None
+                        or (
+                            r_verdict is not None
+                            and _reference_verdict_score(r_verdict)
+                            > _reference_verdict_score(best_verdict)
+                        )
+                    )
+                    if retry_is_better:
+                        return r_best, r_passed, r_verdict
+            except BaseException:
+                # Never leave Attempt 1 clobbered if retry_fn or Attempt 2 audit raises.
+                _restore_attempt1(mark_two_attempts=False)
+                raise
 
             # Retry failed, returned nothing, or scored no better than Attempt 1: restore Attempt 1.
-            if backup_img is not None and backup_img.is_file():
-                _atomic_copy_file(backup_img, best)
-            if backup_qc is not None and backup_qc.is_file():
-                _atomic_copy_file(backup_qc, orig_qc)
-                if retry_cands:
-                    _update_reference_qc_sidecar_attempts(orig_qc, attempts=2)
-                if written_sidecars is not None:
-                    written_sidecars.append(orig_qc)
+            _restore_attempt1(mark_two_attempts=bool(retry_cands))
         finally:
             if backup_img is not None:
                 backup_img.unlink(missing_ok=True)
