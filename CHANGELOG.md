@@ -6,12 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
+## [2.6.0] - 2026-12-27
 
-- **Turnaround panels bound by content:** locking a 2x2 turnaround sheet (seeded or pre-plan synthesized) now rebinds the four crops to `front` / `profile` / `back` / `face` by what each shows, through mvdirector's `assign_grid_panels_by_content` (mvdirector>=2.6.0; older versions keep the positional split). Back-of-head and multi-figure crops no longer land in face identity slots.
+Minor release: assembled-cut staleness tracking with new `ProjectDetail` fields (#105) and content-bound turnaround panels (#104). Requires `mvdirector>=2.6.0`.
+
 ### Added
 
 - **Assembled cut staleness:** assembling a cut writes `<cut>.selection.json` next to the MP4 with a fingerprint of each shot's selected clip, timing, and transition. `ProjectDetail` gains `assembled_video_version` (an opaque cache-busting token combining the sidecar build timestamp when present with the cut file's mtime/size), `assembled_video_stale`, and `assembled_stale_shot_ids`, so a take promoted or redone after assembly shows the cut as out of date instead of silently serving the old MP4. Legacy and MIX cuts without a selection sidecar still derive `assembled_video_version` from the local cut file's mtime/size when available and are never flagged as stale.
+
+### Fixed
+
+- **Turnaround panels bound by content:** locking a 2x2 turnaround sheet (seeded or pre-plan synthesized) now rebinds the four crops to `front` / `profile` / `back` / `face` by what each shows, through mvdirector's `assign_grid_panels_by_content` (mvdirector>=2.6.0; older versions keep the positional split). Back-of-head and multi-figure crops no longer land in face identity slots.
+
+### Changed
+
+- **mvdirector floor:** `backend/pyproject.toml` now requires `mvdirector>=2.6.0,<3.0`.
 
 ## [2.5.5] - 2026-12-23
 

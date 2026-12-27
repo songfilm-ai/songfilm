@@ -43,7 +43,7 @@ flowchart TB
     end
 
     subgraph Engines["Python Engines + External Providers"]
-        MVD["mvdirector (>=2.1.0,<3.0)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
+        MVD["mvdirector (>=2.6.0,<3.0)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
         WS["weaveshift (>=1.0.0)\n(track analysis, transition scoring, render, cue sheets)"]
         Providers["Execution Backends\nDemoComfyProvider | Local Ollama + ComfyUI (or local GGUF)\n| Cloud LLMs + Remote GPU ComfyUI"]
     end
@@ -127,6 +127,8 @@ erDiagram
         string video_approvals_json "JSON map: shot_id -> pending|approved|rejected"
         string last_events_json "JSON array of RunEvent dicts"
         string assembled_video_path "Relative path e.g. output/Title.mp4"
+        string assembled_video_version "Opaque cut cache-busting token (selection sidecar build time + file mtime/size)"
+        bool assembled_video_stale "True when a take was promoted/redone after the cut was assembled"
         string final_render_json "Optional offline FinalRenderJob state"
         string autopilot_json "Optional AutopilotJob state"
     }
@@ -264,6 +266,8 @@ How SongFilm wires `mvdirector` to the active backend depending on `demo_mode`, 
   - Generated reference sheets pass a Vision QC audit (`audit_reference_sheet`) with one automatic retry on drift; the better attempt is kept and its verdict is stored in a `.qc.json` sidecar and shown as `turnaround_qc`. The Studio prompt preview uses mvdirector's 4-tier reference order (bodies, set plate, props, faces).
   - `POST /api/projects/{id}/references/synthesize-turnaround` builds a 4-angle character turnaround from uploaded photos, before or after planning. Pre-plan results are staged under `assets/reference/preplan/`, survive plan regeneration and are applied to the manifest when the plan is created.
   - `POST /api/projects/{id}/references/replace-panel` swaps one angle panel (`front`, `three_quarter`, `profile`, `face`, `back`) for a real photo and keeps the other angles; while a plan is running the swap is staged and applied when it finishes.
+  - Locking a 2x2 turnaround sheet (seeded or pre-plan synthesized) rebinds the four crops to `front` / `profile` / `back` / `face` by content through mvdirector's `assign_grid_panels_by_content`, so back-of-head and multi-figure crops never land in face identity slots (positional split on mvdirector < 2.6.0).
+  - Assembling a cut writes `<cut>.selection.json` with a fingerprint of each shot's selected clip, timing and transition; `ProjectDetail.assembled_video_stale` / `assembled_stale_shot_ids` flag a cut whose takes changed afterwards, and `assembled_video_version` keys the player URL to the cut itself.
   - Shot-only prompt edits and text-only bible edits save the manifest without re-uploading project media (`_edit_manifest_metadata`).
 - **Non-Destructive Audio Polish ([`audio_polish.py`](../backend/src/songfilm_api/audio_polish.py))**:
   - Runs two-pass FFmpeg EBU R128 mastering (`streaming` -14 LUFS, `punchy` -11 LUFS, `warm` -14 LUFS) into `inputs/mix.wav` while backing up the untouched original to `inputs/.mix_original.wav` (served via `GET /api/projects/{id}/inputs/polish/original` for loudness-matched A/B listening and one-click revert).
