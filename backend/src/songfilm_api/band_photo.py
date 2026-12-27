@@ -196,21 +196,37 @@ def derive_face_closeup_panel(pil: Image.Image) -> Image.Image:
 
     boxes, _ = detect_faces_in_image(rgb)
     if boxes:
-        fx1, fy1, fx2, fy2 = boxes[0]
-        fw = max(1, fx2 - fx1)
-        fh = max(1, fy2 - fy1)
-        pad_x = int(round(fw * 0.45))
-        pad_top = int(round(fh * 0.55))
-        pad_bottom = int(round(fh * 0.45))
-        cx1 = max(0, fx1 - pad_x)
-        cy1 = max(0, fy1 - pad_top)
-        cx2 = min(width, fx2 + pad_x)
-        cy2 = min(height, fy2 + pad_bottom)
-        min_side = min(32, width, height)
-        if cx2 - cx1 >= min_side and cy2 - cy1 >= min_side:
-            cropped = rgb.crop((cx1, cy1, cx2, cy2))
-            cropped.info.clear()
-            return cropped
+        valid_clamped: list[tuple[int, int, int, int]] = []
+        for raw_x1, raw_y1, raw_x2, raw_y2 in boxes:
+            fx1 = max(0, min(width, int(raw_x1)))
+            fy1 = max(0, min(height, int(raw_y1)))
+            fx2 = max(0, min(width, int(raw_x2)))
+            fy2 = max(0, min(height, int(raw_y2)))
+            if fx2 - fx1 >= 4 and fy2 - fy1 >= 4:
+                valid_clamped.append((fx1, fy1, fx2, fy2))
+        if valid_clamped:
+            cx_mid, cy_mid = width / 2.0, height / 2.0
+            fx1, fy1, fx2, fy2 = max(
+                valid_clamped,
+                key=lambda b: (
+                    (b[2] - b[0]) * (b[3] - b[1]),
+                    -(((b[0] + b[2]) / 2.0 - cx_mid) ** 2 + ((b[1] + b[3]) / 2.0 - cy_mid) ** 2),
+                ),
+            )
+            fw = fx2 - fx1
+            fh = fy2 - fy1
+            pad_x = int(round(fw * 0.45))
+            pad_top = int(round(fh * 0.55))
+            pad_bottom = int(round(fh * 0.45))
+            cx1 = max(0, fx1 - pad_x)
+            cy1 = max(0, fy1 - pad_top)
+            cx2 = min(width, fx2 + pad_x)
+            cy2 = min(height, fy2 + pad_bottom)
+            min_side = min(32, width, height)
+            if cx2 - cx1 >= min_side and cy2 - cy1 >= min_side:
+                cropped = rgb.crop((cx1, cy1, cx2, cy2))
+                cropped.info.clear()
+                return cropped
 
     # Deterministic center-upper fallback when face detection is unavailable or finds no face.
     side = max(8, min(int(round(width * 0.60)), int(round(height * 0.60)), width, height))

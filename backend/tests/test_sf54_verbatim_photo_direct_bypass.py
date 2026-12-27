@@ -560,3 +560,384 @@ def test_direct_mode_rejects_symlinks_path_traversal_corrupt_and_oversized_uploa
             files=[("files", ("big.png", _png_bytes((256, 256)), "image/png"))],
         )
         assert r_big.status_code == 413
+
+
+def test_derive_face_closeup_panel_handles_extreme_aspects_modes_out_of_bounds_and_multi_face(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Face close-up handles extreme aspect ratios, image modes, bad bboxes, and multi-face."""
+    # Extreme aspect ratios, tiny images, and non-RGB modes produce clean RGB crops with empty info.
+    for size, mode, color in [
+        ((2000, 200), "RGB", (120, 80, 40)),
+        ((200, 2000), "RGB", (120, 80, 40)),
+        ((16, 16), "RGB", (120, 80, 40)),
+        ((12, 12), "RGB", (120, 80, 40)),
+        ((300, 300), "RGBA", (120, 80, 40, 128)),
+        ((300, 300), "LA", (120, 128)),
+        ((300, 300), "P", 120),
+        ((300, 300), "CMYK", (10, 20, 30, 40)),
+    ]:
+        monkeypatch.setattr(band_photo, "detect_faces_in_image", lambda _im: ([], None))
+        with Image.new(mode, size, color) as im:
+            out = band_photo.derive_face_closeup_panel(im)
+            try:
+                assert out.mode == "RGB"
+                assert out.width >= 8 and out.height >= 8
+                assert not out.info
+            finally:
+                out.close()
+
+    with Image.new("RGB", (400, 400), (40, 40, 40)) as portrait:
+        # Completely offscreen, inverted, and zero-area bboxes fall back to 240x240 center-upper.
+        for bad_boxes in (
+            [(-500, 100, -10, 200)],
+            [(450, 100, 600, 250)],
+            [(200, 200, 200, 200)],
+            [(300, 300, 100, 100)],
+        ):
+            monkeypatch.setattr(
+                band_photo, "detect_faces_in_image", lambda _im, b=bad_boxes: (b, None)
+            )
+            out = band_photo.derive_face_closeup_panel(portrait)
+            try:
+                assert out.size == (240, 240)
+            finally:
+                out.close()
+
+        # Partially offscreen huge bbox clamps to visible region instead of inflating padding.
+        monkeypatch.setattr(
+            band_photo, "detect_faces_in_image", lambda _im: ([(-1000, -1000, 50, 50)], None)
+        )
+        clamped = band_photo.derive_face_closeup_panel(portrait)
+        try:
+            assert clamped.width < 120 and clamped.height < 120
+        finally:
+            clamped.close()
+
+        # Degenerate first box skipped; unsorted multi-face picks largest face (150,120,250,220).
+        monkeypatch.setattr(
+            band_photo,
+            "detect_faces_in_image",
+            lambda _im: ([(0, 0, 0, 0), (10, 10, 40, 40), (150, 120, 250, 220)], None),
+        )
+        multi = band_photo.derive_face_closeup_panel(portrait)
+        try:
+            assert multi.size == (190, 200)
+        finally:
+            multi.close()
+
+        # Equal-area multi-face tie-breaks to the most central face.
+        for x in range(160, 240):
+            for y in range(160, 240):
+                portrait.putpixel((x, y), (250, 210, 90))
+        monkeypatch.setattr(
+            band_photo,
+            "detect_faces_in_image",
+            lambda _im: ([(10, 10, 90, 90), (160, 160, 240, 240)], None),
+        )
+        central = band_photo.derive_face_closeup_panel(portrait)
+        try:
+            assert central.getpixel((central.width // 2, central.height // 2)) == (250, 210, 90)
+        finally:
+            central.close()
+
+
+def test_postplan_unlabeled_direct_side_angle_r2_sync_and_headless_3panel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify unlabeled direct mapping, side angle, R2 sidecar sync/delete, and headless_3panel."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(band_photo, "detect_faces_in_image", lambda _im: ([], "fallback"))
+
+    with TestClient(app) as tc:
+        pid = tc.post("/api/projects", json={"title": "QA Edge Track"}).json()["id"]
+        proj = service.open_project(pid)
+
+        # 1. Pre-plan 'side' angle is kept in preplan_turnarounds AND manifest binding.
+        r_side = tc.post(
+            f"/api/projects/{pid}/references/synthesize-turnaround",
+            data={"mode": "direct", "character": "lead", "angles": ["front", "side"]},
+            files=[
+                ("files", ("front.png", _png_bytes((240, 240), (220, 30, 30)), "image/png")),
+                ("files", ("side.png", _png_bytes((240, 240), (30, 200, 220)), "image/png")),
+            ],
+        )
+        assert r_side.status_code == 200, r_side.text
+        pre_side = r_side.json()["preplan_turnarounds"]["lead:base"]
+        assert set(pre_side["panels"].keys()) == {"front", "side", "face"}
+        assert pre_side["panel_sources"] == {
+            "front": "original",
+            "side": "original",
+            "face": "original",
+        }
+
+        # 2. Pre-plan replace-panel pushes updated .panel_sources.json sidecar to remote storage.
+        pushed_rels: list[str] = []
+        deleted_rels: list[str] = []
+        orig_open = service.open_project
+
+        def _open_with_storage_spy(project_id: str, *args: Any, **kwargs: Any) -> Any:
+            p = orig_open(project_id, *args, **kwargs)
+            p.storage.push_file = lambda rel: pushed_rels.append(str(rel))
+            p.storage.delete_object = lambda rel: deleted_rels.append(str(rel))
+            return p
+
+        monkeypatch.setattr(service, "open_project", _open_with_storage_spy)
+        r_rep = tc.post(
+            f"/api/projects/{pid}/references/replace-panel",
+            data={"character": "lead", "state": "base", "angle": "profile"},
+            files={"file": ("prof.png", _png_bytes((240, 240), (40, 220, 40)), "image/png")},
+        )
+        assert r_rep.status_code == 200, r_rep.text
+        assert any(rel.endswith(".panel_sources.json") for rel in pushed_rels)
+
+        # 3. Switching to direct deletes BOTH .png.qc.json & .qc.json locally and via delete_object.
+        sheet_path = proj.path(pre_side["sheet"])
+        qc_a = sheet_path.with_name(f"{sheet_path.name}.qc.json")
+        qc_b = sheet_path.with_suffix(".qc.json")
+        qc_a.write_text('{"passed": true, "score": 0.9}', encoding="utf-8")
+        qc_b.write_text('{"passed": true, "score": 0.9}', encoding="utf-8")
+        r_direct_clear = tc.post(
+            f"/api/projects/{pid}/references/synthesize-turnaround",
+            data={
+                "mode": "direct",
+                "character": "lead",
+                "layout": "headless_3panel",
+                "angles": ["front", "side"],
+            },
+            files=[
+                ("files", ("front.png", _png_bytes((240, 240), (220, 30, 30)), "image/png")),
+                ("files", ("side.png", _png_bytes((240, 240), (30, 200, 220)), "image/png")),
+            ],
+        )
+        assert r_direct_clear.status_code == 200, r_direct_clear.text
+        assert not qc_a.exists() and not qc_b.exists()
+        assert any(rel.endswith(".png.qc.json") for rel in deleted_rels)
+        assert any(
+            rel.endswith(".qc.json") and not rel.endswith(".png.qc.json") for rel in deleted_rels
+        )
+        # headless_3panel does not auto-derive a face panel.
+        pre_hl = r_direct_clear.json()["preplan_turnarounds"]["lead:base"]
+        assert set(pre_hl["panels"].keys()) == {"front", "side"}
+
+        monkeypatch.setattr(service, "open_project", orig_open)
+
+        # 4. Bind preplan 'side' to manifest cleanly, then verify unlabeled post-plan direct upload!
+        lead = Character(name="Lead", appearance="Short hair")
+        proj.save_manifest(
+            Manifest(
+                title="QA Edge Track",
+                duration=4.0,
+                fps=24,
+                character=lead,
+                characters={"lead": lead},
+                shots=[],
+                visual_bible=VisualBible(style="cinematic live action"),
+            )
+        )
+        assert service.apply_staged_portraits_to_manifest(pid, proj) == 1
+        assert set(proj.load_manifest().characters["lead"].references["base"].panels.keys()) == {
+            "front",
+            "side",
+        }
+
+        # Unlabeled 2-photo post-plan direct upload maps to front+profile+face with no stale panels.
+        r_unlabeled = tc.post(
+            f"/api/projects/{pid}/references/upload-multi",
+            data={"character": "lead", "mode": "direct"},
+            files=[
+                ("files", ("p1.png", _png_bytes((200, 200), (230, 30, 30)), "image/png")),
+                ("files", ("p2.png", _png_bytes((200, 200), (30, 30, 230)), "image/png")),
+            ],
+        )
+        assert r_unlabeled.status_code == 200, r_unlabeled.text
+        locked = proj.load_manifest().characters["lead"].references["base"]
+        assert set(locked.panels.keys()) == {"front", "profile", "face"}
+        assert locked.sheet is not None
+        assert r_unlabeled.json()["reference_panel_sources"][locked.sheet] == {
+            "front": "original",
+            "profile": "original",
+            "face": "original",
+        }
+
+
+def test_style_detection_generalized_negations_word_boundaries_and_variants() -> None:
+    """Style classifier avoids negated/substring false positives and catches common art styles."""
+    for realistic_text in (
+        "cinematic live action 35mm film",
+        "photorealistic live-action, no anime, not cartoon",
+        "avoid 3d render and non-cartoon look, gritty documentary",
+        "industrial manganese factory music video, live action",
+        "realistic thriller, gritty live-action — not a puppet look",
+        "dramatic live-action performance about a political puppeteer",
+    ):
+        assert service._is_non_photorealistic_style(realistic_text) is False, realistic_text
+
+    for stylized_text in (
+        "stop motion clay animation",
+        "hand painted watercolor fable",
+        "stylized 3d animated musical",
+        "rotoscoped ink visual world",
+        "low poly voxel arcade world",
+        "ukiyo-e woodblock print look",
+        "anime cel shaded cyberpunk",
+    ):
+        assert service._is_non_photorealistic_style(stylized_text) is True, stylized_text
+
+
+def test_direct_mode_png_metadata_strip_orientation_spoofed_sidecars_and_concurrent_stress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PNG/JPEG metadata strip, EXIF transpose, spoofed sidecar safety, and concurrency."""
+    import struct
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from PIL import PngImagePlugin
+
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(band_photo, "detect_faces_in_image", lambda _im: ([], "fallback"))
+
+    # Craft PNG with eXIf (Orientation=6), tEXt, zTXt, and iTXt chunks.
+    meta = PngImagePlugin.PngInfo()
+    meta.add_text("Author", "SecretTextMeta")
+    meta.add_text("SecretZ", "SecretZtxtMeta", zip=True)
+    meta.add_itxt("SecretI", "SecretItxtMeta")
+    png_exif = Image.Exif()
+    png_exif[271] = "SecretPngExif"
+    png_exif[274] = 6
+    png_buf = io.BytesIO()
+    with Image.new("RGB", (300, 150), (200, 50, 50)) as im:
+        im.save(png_buf, format="PNG", pnginfo=meta, exif=png_exif.tobytes())
+    rich_png = png_buf.getvalue()
+
+    # Craft JPEG with Orientation=6, GPS EXIF, ICC profile, and injected APP1 XMP segment.
+    jpg_exif = Image.Exif()
+    jpg_exif[271] = "SecretJpgMake"
+    jpg_exif[274] = 6
+    jpg_exif[34853] = {1: "N", 2: (37.0, 46.0, 30.0), 3: "W"}
+    jpg_buf = io.BytesIO()
+    with Image.new("RGB", (300, 150), (50, 180, 210)) as im:
+        im.save(jpg_buf, format="JPEG", exif=jpg_exif.tobytes(), icc_profile=b"SECRET_ICC" * 8)
+    xmp = b"http://ns.adobe.com/xap/1.0/\x00<x:xmpmeta>SecretXMP</x:xmpmeta>"
+    rich_jpg = (
+        jpg_buf.getvalue()[:2]
+        + b"\xff\xe1"
+        + struct.pack(">H", len(xmp) + 2)
+        + xmp
+        + jpg_buf.getvalue()[2:]
+    )
+
+    def _png_chunks(raw: bytes) -> list[str]:
+        pos = 8
+        out: list[str] = []
+        while pos < len(raw):
+            length = struct.unpack(">I", raw[pos : pos + 4])[0]
+            out.append(raw[pos + 4 : pos + 8].decode("ascii"))
+            pos += 12 + length
+        return out
+
+    with TestClient(app) as tc:
+        pid = tc.post("/api/projects", json={"title": "Metadata & Stress"}).json()["id"]
+        proj = service.open_project(pid)
+
+        r = tc.post(
+            f"/api/projects/{pid}/references/synthesize-turnaround",
+            data={"mode": "direct", "character": "lead", "angles": ["front", "profile"]},
+            files=[
+                ("files", ("front.jpg", rich_jpg, "image/jpeg")),
+                ("files", ("prof.png", rich_png, "image/png")),
+            ],
+        )
+        assert r.status_code == 200, r.text
+        pre = r.json()["preplan_turnarounds"]["lead:base"]
+        # Both images were 300x150 with Orientation=6 -> transposed upright to 150x300!
+        with Image.open(proj.path(pre["panels"]["front"])) as f_im:
+            assert f_im.size == (150, 300)
+        with Image.open(proj.path(pre["panels"]["profile"])) as p_im:
+            assert p_im.size == (150, 300)
+        for rel in (pre["sheet"], *pre["panels"].values()):
+            raw = proj.path(rel).read_bytes()
+            assert set(_png_chunks(raw)) <= {"IHDR", "IDAT", "IEND"}
+            for secret in (
+                b"SecretTextMeta",
+                b"SecretItxtMeta",
+                b"SecretPngExif",
+                b"SecretJpgMake",
+                b"SECRET_ICC",
+                b"SecretXMP",
+            ):
+                assert secret not in raw
+
+        # Boundary checks: duplicate angles, invalid mode, invalid angle, mismatched count.
+        assert (
+            tc.post(
+                f"/api/projects/{pid}/references/synthesize-turnaround",
+                data={"mode": "direct", "angles": ["front", "front"]},
+                files=[
+                    ("files", ("a.png", _png_bytes(), "image/png")),
+                    ("files", ("b.png", _png_bytes(), "image/png")),
+                ],
+            ).status_code
+            == 400
+        )
+        assert (
+            tc.post(
+                f"/api/projects/{pid}/references/synthesize-turnaround",
+                data={"mode": "bogus"},
+                files=[("files", ("a.png", _png_bytes(), "image/png"))],
+            ).status_code
+            == 422
+        )
+        assert (
+            tc.post(
+                f"/api/projects/{pid}/references/synthesize-turnaround",
+                data={"mode": "direct", "angles": ["../etc"]},
+                files=[("files", ("a.png", _png_bytes(), "image/png"))],
+            ).status_code
+            == 400
+        )
+
+        # Spoofed/oversized/symlinked .panel_sources.json sidecars are safely sanitized or ignored.
+        sidecar = service._panel_sources_sidecar_path(proj.path(pre["sheet"]))
+        sidecar.write_text(
+            '{"panel_sources": {"front": "original", "../pwn": "original", "profile": "spoofed"}}',
+            encoding="utf-8",
+        )
+        assert service._read_panel_sources_sidecar(proj, pre["sheet"]) == {"front": "original"}
+        sidecar.write_text("x" * 70_000, encoding="utf-8")
+        assert service._read_panel_sources_sidecar(proj, pre["sheet"]) == {}
+        sidecar.unlink()
+        outside_json = tmp_path / "outside.json"
+        outside_json.write_text('{"panel_sources": {"front": "original"}}', encoding="utf-8")
+        sidecar.symlink_to(outside_json)
+        assert service._read_panel_sources_sidecar(proj, pre["sheet"]) == {}
+        sidecar.unlink()
+
+        # Concurrent stress: 8 parallel mode='direct' uploads across distinct character slots.
+        pid_stress = tc.post("/api/projects", json={"title": "Concurrent Stress"}).json()["id"]
+        t0 = time.monotonic()
+
+        def _upload_slot(idx: int) -> int:
+            img = _png_bytes((200, 200), ((idx * 31) % 255, 110, 170))
+            res = tc.post(
+                f"/api/projects/{pid_stress}/references/synthesize-turnaround",
+                data={
+                    "mode": "direct",
+                    "character": f"member_{idx}",
+                    "angles": ["front", "profile"],
+                },
+                files=[
+                    ("files", (f"f{idx}.png", img, "image/png")),
+                    ("files", (f"p{idx}.png", img, "image/png")),
+                ],
+            )
+            return res.status_code
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            statuses = list(pool.map(_upload_slot, range(8)))
+        elapsed = time.monotonic() - t0
+        assert statuses == [200] * 8
+        assert elapsed < 10.0
+        stress_detail = tc.get(f"/api/projects/{pid_stress}").json()
+        assert len(stress_detail["preplan_turnarounds"]) == 8
