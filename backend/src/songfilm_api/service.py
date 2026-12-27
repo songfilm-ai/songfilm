@@ -275,6 +275,18 @@ _DRIVING_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 _MAX_TURNAROUND_QC_BYTES = 256 * 1024  # 256 KiB
 _MAX_TURNAROUND_QC_ISSUES = 20
 _MAX_TURNAROUND_QC_ISSUE_CHARS = 300
+_MAX_TURNAROUND_QC_REASON_CHARS = 400
+_VALID_SOURCE_PHOTO_AUDIT_STATES: frozenset[str] = frozenset(
+    {"applied", "skipped_identity_disabled", "not_applicable"}
+)
+_SOURCE_PHOTO_AUDIT_ANGLE_PRIORITY: tuple[str, ...] = (
+    "front",
+    "face",
+    "three_quarter",
+    "profile",
+    "side",
+    "back",
+)
 DEFAULT_VOCALS_REL = "inputs/vocals.wav"
 DEFAULT_LYRICS_REL = "inputs/lyrics.txt"
 # SongFilm targets single-endpoint ComfyUI servers; parallel multi-pod concurrency is disabled.
@@ -5593,7 +5605,53 @@ def _read_turnaround_qc_sidecar(project: Project, rel_asset_path: str) -> Turnar
                     issues.append(cleaned)
                     if len(issues) >= _MAX_TURNAROUND_QC_ISSUES:
                         break
-        return TurnaroundQCOut(passed=passed, score=score, issues=issues)
+        raw_reason = payload.get("reason")
+        reason = (
+            sanitize_single_line_text(raw_reason, max_chars=_MAX_TURNAROUND_QC_REASON_CHARS)
+            if isinstance(raw_reason, str)
+            else ""
+        )
+        if not reason and issues:
+            reason = sanitize_single_line_text(
+                "; ".join(issues), max_chars=_MAX_TURNAROUND_QC_REASON_CHARS
+            )
+        raw_attempts = payload.get("attempts")
+        attempts = (
+            int(raw_attempts)
+            if isinstance(raw_attempts, int)
+            and not isinstance(raw_attempts, bool)
+            and raw_attempts >= 1
+            else None
+        )
+        raw_source_audit = payload.get("source_photo_audit")
+        source_photo_audit = (
+            cast(
+                Literal["applied", "skipped_identity_disabled", "not_applicable"],
+                raw_source_audit,
+            )
+            if isinstance(raw_source_audit, str)
+            and raw_source_audit in _VALID_SOURCE_PHOTO_AUDIT_STATES
+            else None
+        )
+        raw_source_count = payload.get("source_photo_count")
+        max_sources = int(getattr(mvd_reference, "MAX_AUDIT_SOURCE_PHOTOS", 4))
+        source_photo_count = (
+            min(max_sources, int(raw_source_count))
+            if source_photo_audit == "applied"
+            and isinstance(raw_source_count, int)
+            and not isinstance(raw_source_count, bool)
+            and raw_source_count >= 0
+            else 0
+        )
+        return TurnaroundQCOut(
+            passed=passed,
+            score=score,
+            issues=issues,
+            reason=reason,
+            attempts=attempts,
+            source_photo_audit=source_photo_audit,
+            source_photo_count=source_photo_count,
+        )
     return None
 
 
@@ -13017,6 +13075,48 @@ def _push_storage_paths(project: Project, paths: Sequence[Path]) -> None:
         project.storage.push()
 
 
+def _select_audit_source_photos(
+    photos: Sequence[Path] | None,
+    angles: Sequence[str] | None = None,
+) -> list[Path]:
+    """Select up to ``MAX_AUDIT_SOURCE_PHOTOS`` uploaded photos for ground-truth sheet audit."""
+    if not photos:
+        return []
+    items = list(photos)
+    max_sources = int(getattr(mvd_reference, "MAX_AUDIT_SOURCE_PHOTOS", 4))
+    if len(items) <= max_sources:
+        return items
+    if angles is not None and len(angles) == len(items):
+        priority = {name: idx for idx, name in enumerate(_SOURCE_PHOTO_AUDIT_ANGLE_PRIORITY)}
+        ranked = sorted(
+            range(len(items)),
+            key=lambda i: (priority.get(str(angles[i]).strip().lower(), len(priority)), i),
+        )
+        return [items[i] for i in ranked[:max_sources]]
+    return items[:max_sources]
+
+
+def _resolve_source_photo_audit_plan(
+    project: Project,
+    source_photos: Sequence[Path] | None,
+) -> tuple[
+    list[Path] | None,
+    Literal["applied", "skipped_identity_disabled", "not_applicable"],
+    int,
+]:
+    """Decide whether uploaded source photos are passed to Vision QC or gated by identity config."""
+    if not source_photos:
+        return None, "not_applicable", 0
+    if not bool(getattr(project.config.qc, "vision_identity", True)):
+        logger.info(
+            "Skipping source-photo visual ground-truth audit (qc.vision_identity is disabled); "
+            "running cross-panel reference sheet QC only."
+        )
+        return None, "skipped_identity_disabled", 0
+    selected = _select_audit_source_photos(source_photos)
+    return selected, "applied", len(selected)
+
+
 def _write_reference_sheet_qc_sidecar(
     project: Project,
     image_path: Path,
@@ -13024,6 +13124,10 @@ def _write_reference_sheet_qc_sidecar(
     passed: bool,
     verdict: Any,
     attempts: int = 1,
+    source_photo_audit: Literal[
+        "applied", "skipped_identity_disabled", "not_applicable"
+    ] = "not_applicable",
+    source_photo_count: int = 0,
 ) -> Path | None:
     """Persist ``<image_path>.qc.json`` inside ``assets/reference/`` for UI QC badges."""
     try:
@@ -13039,6 +13143,23 @@ def _write_reference_sheet_qc_sidecar(
         sidecar = resolved_img.with_name(f"{resolved_img.name}.qc.json")
         if sidecar.is_symlink() or not sidecar.resolve().is_relative_to(resolved_ref):
             return None
+        clean_issues = [
+            cleaned
+            for item in (verdict.issues or [])[:_MAX_TURNAROUND_QC_ISSUES]
+            if (
+                cleaned := sanitize_single_line_text(
+                    str(item), max_chars=_MAX_TURNAROUND_QC_ISSUE_CHARS
+                )
+            )
+        ]
+        raw_summary = sanitize_single_line_text(
+            str(getattr(verdict, "observed_summary", "") or ""),
+            max_chars=_MAX_TURNAROUND_QC_REASON_CHARS,
+        )
+        reason = sanitize_single_line_text(
+            "; ".join(clean_issues) if clean_issues else raw_summary,
+            max_chars=_MAX_TURNAROUND_QC_REASON_CHARS,
+        )
         payload = {
             "passed": bool(passed),
             "score": round(_reference_verdict_score(verdict), 4),
@@ -13049,15 +13170,34 @@ def _write_reference_sheet_qc_sidecar(
                 if verdict.character_match is not None
                 else None
             ),
-            "issues": [str(item) for item in (verdict.issues or [])[:_MAX_TURNAROUND_QC_ISSUES]],
+            "issues": clean_issues,
             "fix": str(verdict.fix or ""),
+            "reason": reason,
             "attempts": int(attempts),
+            "source_photo_audit": source_photo_audit,
+            "source_photo_count": (
+                int(source_photo_count) if source_photo_audit == "applied" else 0
+            ),
         }
         atomic_write(sidecar, json.dumps(payload, indent=2))
         return sidecar
     except (MVDError, OSError, ValueError) as exc:
         logger.debug("Could not write reference-sheet QC sidecar for %s: %s", image_path, exc)
         return None
+
+
+def _update_reference_qc_sidecar_attempts(sidecar: Path, *, attempts: int) -> None:
+    """Update the ``attempts`` count on a restored reference-sheet ``.qc.json`` sidecar."""
+    if sidecar.is_symlink() or not sidecar.is_file():
+        return
+    try:
+        raw = json.loads(sidecar.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        raw["attempts"] = int(attempts)
+        atomic_write(sidecar, json.dumps(raw, indent=2))
+    except (OSError, ValueError):
+        return
 
 
 def _copy_reference_qc_sidecar(project: Project, src_image: Path, dst_image: Path) -> Path | None:
@@ -13111,6 +13251,7 @@ def _audit_reference_candidates(
     judge: Any | None = None,
     attempts: int = 1,
     written_sidecars: list[Path] | None = None,
+    source_photos: Sequence[Path] | None = None,
 ) -> tuple[Path | None, bool | None, Any | None]:
     """Run ``mvdirector.generation.reference.audit_reference_sheet`` on candidates and pick best."""
     if not candidates:
@@ -13118,23 +13259,39 @@ def _audit_reference_candidates(
     if judge is None:
         return candidates[0], None, None
     eff_layout = layout or project.config.reference.layout
+    audit_sources, source_photo_audit, source_photo_count = _resolve_source_photo_audit_plan(
+        project, source_photos
+    )
     scored: list[tuple[bool, float, Path, Any]] = []
     for cand in candidates:
+        audit_kwargs: dict[str, Any] = {
+            "judge": judge,
+            "character_id": character_id,
+            "state_id": state_id,
+            "layout": eff_layout,
+            "min_score": min_score,
+        }
+        if audit_sources:
+            audit_kwargs["source_photos"] = audit_sources
         try:
             passed, verdict = mvd_reference.audit_reference_sheet(
                 cand,
                 manifest,
-                judge=judge,
-                character_id=character_id,
-                state_id=state_id,
-                layout=eff_layout,
-                min_score=min_score,
+                **audit_kwargs,
             )
+        except ConfigError:
+            raise
         except Exception as exc:  # noqa: BLE001 - never crash reference flow on transient VLM errors
             logger.warning("Reference-sheet Vision QC skipped for %s: %s", cand.name, exc)
             continue
         sidecar = _write_reference_sheet_qc_sidecar(
-            project, cand, passed=passed, verdict=verdict, attempts=attempts
+            project,
+            cand,
+            passed=passed,
+            verdict=verdict,
+            attempts=attempts,
+            source_photo_audit=source_photo_audit,
+            source_photo_count=source_photo_count,
         )
         if sidecar is not None and written_sidecars is not None:
             written_sidecars.append(sidecar)
@@ -13158,6 +13315,7 @@ def _audit_and_retry_reference_candidates(
     cancel_event: threading.Event | None = None,
     retry_fn: Callable[[], Sequence[Path]] | None = None,
     written_sidecars: list[Path] | None = None,
+    source_photos: Sequence[Path] | None = None,
 ) -> tuple[Path | None, bool | None, Any | None]:
     """Audit reference sheet candidates and retry once automatically on Vision QC drift.
 
@@ -13175,6 +13333,7 @@ def _audit_and_retry_reference_candidates(
         judge=judge,
         attempts=1,
         written_sidecars=written_sidecars,
+        source_photos=source_photos,
     )
     if (
         judge is not None
@@ -13208,6 +13367,7 @@ def _audit_and_retry_reference_candidates(
                     judge=judge,
                     attempts=2,
                     written_sidecars=written_sidecars,
+                    source_photos=source_photos,
                 )
                 retry_is_better = r_best is not None and (
                     bool(r_passed)
@@ -13226,6 +13386,8 @@ def _audit_and_retry_reference_candidates(
                 _atomic_copy_file(backup_img, best)
             if backup_qc is not None and backup_qc.is_file():
                 _atomic_copy_file(backup_qc, orig_qc)
+                if retry_cands:
+                    _update_reference_qc_sidecar_attempts(orig_qc, attempts=2)
                 if written_sidecars is not None:
                     written_sidecars.append(orig_qc)
         finally:
@@ -14545,6 +14707,9 @@ def upload_multi_reference_photos(
                             seed_res.layout,
                         )
                         written_sidecars: list[Path] = []
+                        audit_source_photos = _select_audit_source_photos(
+                            staged_paths, parsed_angles
+                        )
                         best_cand, _, _ = _audit_and_retry_reference_candidates(
                             scoped,
                             manifest,
@@ -14555,6 +14720,7 @@ def upload_multi_reference_photos(
                             judge=audit_judge,
                             cancel_event=cancel_event,
                             written_sidecars=written_sidecars,
+                            source_photos=audit_source_photos,
                             retry_fn=lambda: (
                                 mvd_api.seed_reference_from_photos(
                                     scoped,
@@ -14812,6 +14978,7 @@ def synthesize_character_turnaround(
                 "character": clean_character,
                 "state": clean_state,
                 "preplan": True,
+                "seed_photos": len(staged_paths),
                 "count": count,
             },
         )
@@ -14873,6 +15040,7 @@ def synthesize_character_turnaround(
                     Literal["row", "grid", "columns", "headless_3panel"],
                     seed_res.layout,
                 )
+                audit_source_photos = _select_audit_source_photos(staged_paths, parsed_angles)
                 best_cand, _, _ = _audit_and_retry_reference_candidates(
                     scoped,
                     temp_manifest,
@@ -14883,6 +15051,7 @@ def synthesize_character_turnaround(
                     judge=audit_judge,
                     cancel_event=cancel_event,
                     written_sidecars=written_sidecars,
+                    source_photos=audit_source_photos,
                     retry_fn=lambda: (
                         mvd_reference.seed_from_photos(
                             scoped,

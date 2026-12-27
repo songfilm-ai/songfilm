@@ -1,0 +1,381 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Tests for SF-53: threading source_photos through turnaround synthesis, retry, and .qc.json."""
+
+from __future__ import annotations
+
+import io
+import json
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from mvdirector.comfy.workflow import Binding, WorkflowBindings, WorkflowTemplate
+from mvdirector.errors import ConfigError
+from mvdirector.generation import reference as mvd_reference
+from mvdirector.models import Character, Manifest, VisualBible
+from mvdirector.qc.vision import VisionJudge, VisionVerdict
+from PIL import Image
+
+from songfilm_api import service
+from songfilm_api.main import app
+
+
+def _png_bytes(
+    size: tuple[int, int] = (256, 256), color: tuple[int, int, int] = (90, 130, 180)
+) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _write_png(
+    path: Path, size: tuple[int, int] = (1024, 1024), color: tuple[int, int, int] = (80, 120, 160)
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, color).save(path, format="PNG")
+    return path
+
+
+def _make_ref_still_template() -> WorkflowTemplate:
+    return WorkflowTemplate(
+        name="ref_still",
+        graph={"1": {}},
+        bindings=WorkflowBindings(
+            workflow="ref_still.json",
+            inputs={"reference_image": [Binding(node="1", field="image")]},
+        ),
+    )
+
+
+class _StubVisionLLM:
+    def __init__(self, verdicts: list[VisionVerdict]) -> None:
+        self.verdicts = list(verdicts)
+        self.calls: list[list[dict[str, Any]]] = []
+
+    def complete_json(
+        self, system: str, content: list[dict[str, Any]], schema: Any, **kwargs: Any
+    ) -> VisionVerdict:
+        del system, schema, kwargs
+        self.calls.append(list(content))
+        return self.verdicts[min(len(self.calls) - 1, len(self.verdicts) - 1)]
+
+
+def test_upload_multi_generate_threads_source_photos_retries_drift_and_persists_qc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post-plan upload-multi(mode='generate') passes source photos into audit_reference_sheet."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    with TestClient(app) as tc:
+        pid = tc.post("/api/projects", json={"title": "Source Photo Postplan"}).json()["id"]
+        proj = service.open_project(pid)
+        lead = Character(name="Aria", appearance="Warm skin tone, dark eyes, wavy hair.")
+        proj.save_manifest(
+            Manifest(
+                title="Source Photo Postplan",
+                duration=4.0,
+                fps=24,
+                character=lead,
+                characters={"lead": lead},
+                shots=[],
+                visual_bible=VisualBible(style="cinematic live action"),
+            )
+        )
+
+        seed_calls = {"n": 0}
+
+        def _fake_seed_api(
+            project: Any, photos: Any, **kwargs: Any
+        ) -> mvd_reference.SeedReferenceResult:
+            del photos
+            seed_calls["n"] += 1
+            cand = _write_png(
+                project.reference_dir / f"lead_seed_{seed_calls['n']}.png",
+                size=(1024, 1024),
+                color=(30 * seed_calls["n"], 110, 140),
+            )
+            return mvd_reference.SeedReferenceResult(
+                reference=None,
+                sheet=None,
+                panels={},
+                candidates=[cand],
+                mode="generate",
+                layout=kwargs.get("layout") or "grid",
+            )
+
+        llm = _StubVisionLLM(
+            [
+                VisionVerdict(
+                    observed_summary="Lookalike face with green eyes instead of dark brown.",
+                    spec_match=0.90,
+                    artifact_free=0.92,
+                    character_match=0.35,
+                    issues=["Eye color drifted from brown in source photo to green."],
+                    fix="Preserve the source photo's dark brown eyes and nose shape.",
+                ),
+                VisionVerdict(
+                    observed_summary="All four panels match the source photo identity.",
+                    spec_match=0.93,
+                    artifact_free=0.91,
+                    character_match=0.94,
+                ),
+            ]
+        )
+
+        monkeypatch.setattr(service.mvd_api, "seed_reference_from_photos", _fake_seed_api)
+        monkeypatch.setattr(
+            service,
+            "_build_reference_audit_judge",
+            lambda _p: VisionJudge(llm),  # type: ignore[arg-type]
+        )
+
+        resp = tc.post(
+            f"/api/projects/{pid}/references/upload-multi",
+            data={"character": "lead", "mode": "generate", "layout": "grid", "lock": "true"},
+            files=[("files", ("portrait.png", _png_bytes((256, 256)), "image/png"))],
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+
+        # Attempt 1 drifted -> retried -> Attempt 2 passed!
+        assert seed_calls["n"] == 2
+        assert len(llm.calls) == 2
+        for call_content in llm.calls:
+            texts = [blk["text"] for blk in call_content if blk["type"] == "text"]
+            assert texts[0] == "UPLOADED SOURCE PHOTO (ground truth identity):"
+            assert texts[1] == "CANDIDATE character reference turnaround sheet:"
+
+        # Locked sheet copied Attempt 2's .qc.json with accurate metadata.
+        locked_sheet = proj.load_manifest().characters["lead"].references["base"].sheet
+        assert locked_sheet is not None
+        qc = body["turnaround_qc"][locked_sheet]
+        assert qc["passed"] is True
+        assert qc["attempts"] == 2
+        assert qc["source_photo_audit"] == "applied"
+        assert qc["source_photo_count"] == 1
+        assert "match the source photo" in qc["reason"]
+
+
+@pytest.mark.parametrize("attempt2_scores_higher", [True, False])
+def test_preplan_turnaround_retains_higher_scoring_candidate_when_attempt2_still_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attempt2_scores_higher: bool
+) -> None:
+    """When both attempts fail against source photo, retain higher-scoring image & truthful QC."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    with TestClient(app) as tc:
+        pid = tc.post(
+            "/api/projects",
+            json={"title": f"Double Fail {attempt2_scores_higher}"},
+        ).json()["id"]
+        proj = service.open_project(pid)
+
+        class _FakeProvider:
+            def lease(self, _proj: Any) -> Any:
+                return nullcontext(object())
+
+        cand_path = proj.reference_dir / "lead_seed_candidate_01.png"
+        seed_calls = {"n": 0}
+        colors = {1: (25, 45, 65), 2: (195, 165, 135)}
+
+        def _fake_seed(
+            project: Any, manifest: Any, photos: Any, **kwargs: Any
+        ) -> mvd_reference.SeedReferenceResult:
+            del project, manifest, photos
+            seed_calls["n"] += 1
+            # Reuse the same candidate filename to verify in-place snapshot/restore too!
+            _write_png(cand_path, size=(1024, 1024), color=colors[seed_calls["n"]])
+            return mvd_reference.SeedReferenceResult(
+                reference=None,
+                sheet=None,
+                panels={},
+                candidates=[cand_path],
+                mode="generate",
+                layout=kwargs.get("layout") or "grid",
+            )
+
+        v1 = VisionVerdict(
+            spec_match=0.80,
+            artifact_free=0.80,
+            character_match=0.50,  # avg 0.70
+            issues=["Attempt 1 jawline slightly narrow vs source photo."],
+            fix="Widen jawline to match source photo.",
+        )
+        v2 = (
+            VisionVerdict(
+                spec_match=0.85,
+                artifact_free=0.84,
+                character_match=0.62,  # avg 0.77 > 0.70, still failed (< 0.70 char)
+                issues=["Attempt 2 eye spacing slightly wide vs source photo."],
+                fix="Align eye spacing with source photo.",
+            )
+            if attempt2_scores_higher
+            else VisionVerdict(
+                spec_match=0.60,
+                artifact_free=0.60,
+                character_match=0.30,  # avg 0.50 < 0.70
+                issues=["Attempt 2 shifted to a different person."],
+                fix="Match source photo identity.",
+            )
+        )
+        llm = _StubVisionLLM([v1, v2])
+
+        monkeypatch.setattr(service, "_comfy_provider", lambda *a, **k: _FakeProvider())
+        monkeypatch.setattr(
+            service, "load_templates", lambda _p, _n: {"still": _make_ref_still_template()}
+        )
+        monkeypatch.setattr(
+            service,
+            "_build_reference_audit_judge",
+            lambda _p: VisionJudge(llm),  # type: ignore[arg-type]
+        )
+        monkeypatch.setattr(mvd_reference, "seed_from_photos", _fake_seed)
+
+        resp = tc.post(
+            f"/api/projects/{pid}/references/synthesize-turnaround",
+            data={"character": "lead", "state": "base", "layout": "grid"},
+            files=[("files", ("portrait.png", _png_bytes((256, 256)), "image/png"))],
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert seed_calls["n"] == 2
+        assert len(llm.calls) == 2
+
+        preplan = body["preplan_turnarounds"]["lead:base"]
+        qc = preplan["qc"]
+        assert qc["passed"] is False
+        assert qc["attempts"] == 2
+        assert qc["source_photo_audit"] == "applied"
+        assert qc["source_photo_count"] == 1
+
+        # Verify winning image pixels AND sidecar JSON match the higher-scoring attempt!
+        locked_sheet = proj.path(preplan["sheet"])
+        with Image.open(locked_sheet) as img:
+            px = img.getpixel((10, 10))
+        sidecar_raw = json.loads(
+            locked_sheet.with_name(f"{locked_sheet.name}.qc.json").read_text(encoding="utf-8")
+        )
+        if attempt2_scores_higher:
+            assert px == colors[2]
+            assert "Attempt 2 eye spacing" in qc["reason"]
+            assert sidecar_raw["attempts"] == 2
+            assert abs(sidecar_raw["character_match"] - 0.62) < 1e-4
+        else:
+            assert px == colors[1]
+            assert "Attempt 1 jawline" in qc["reason"]
+            assert sidecar_raw["attempts"] == 2
+            assert abs(sidecar_raw["character_match"] - 0.50) < 1e-4
+
+
+def test_source_photo_audit_gated_off_when_vision_identity_disabled_and_caps_over_4_photos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """qc.vision_identity=False skips source photos (records metadata); >4 photos caps at 4."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    with TestClient(app) as tc:
+        pid = tc.post("/api/projects", json={"title": "Gated & Cap"}).json()["id"]
+        proj = service.open_project(pid)
+        lead = Character(name="Nova", appearance="Short dark hair.")
+        manifest = Manifest(
+            title="Gated & Cap",
+            duration=4.0,
+            fps=24,
+            character=lead,
+            characters={"lead": lead},
+            shots=[],
+            visual_bible=VisualBible(style="cinematic"),
+        )
+        proj.save_manifest(manifest)
+
+        cand = _write_png(proj.reference_dir / "lead_seed_candidate_01.png", size=(1024, 1024))
+        sources = [_write_png(tmp_path / f"src_{i}.png", size=(128, 128)) for i in range(6)]
+        llm = _StubVisionLLM(
+            [
+                VisionVerdict(
+                    observed_summary="Panels are consistent.",
+                    spec_match=0.92,
+                    artifact_free=0.91,
+                    character_match=0.90,
+                )
+            ]
+        )
+
+        # 1. vision_identity=False -> source_photos NOT sent, sidecar records skipped state.
+        proj.config.qc.vision_identity = False
+        best, passed, _ = service._audit_reference_candidates(
+            proj,
+            manifest,
+            [cand],
+            character_id="lead",
+            layout="grid",
+            judge=VisionJudge(llm),  # type: ignore[arg-type]
+            source_photos=sources[:2],
+        )
+        assert best == cand and passed is True
+        assert len(llm.calls) == 1
+        assert [b["type"] for b in llm.calls[0]] == ["text", "image", "text"]
+        assert llm.calls[0][0]["text"] == "CANDIDATE character reference turnaround sheet:"
+        qc_gated = service._read_turnaround_qc_sidecar(proj, proj.rel(cand))
+        assert qc_gated is not None
+        assert qc_gated.source_photo_audit == "skipped_identity_disabled"
+        assert qc_gated.source_photo_count == 0
+
+        # 2. vision_identity=True with 6 photos -> cleanly capped to 4 (no ConfigError!).
+        proj.config.qc.vision_identity = True
+        llm.calls.clear()
+        best2, passed2, _ = service._audit_reference_candidates(
+            proj,
+            manifest,
+            [cand],
+            character_id="lead",
+            layout="grid",
+            judge=VisionJudge(llm),  # type: ignore[arg-type]
+            source_photos=sources,
+        )
+        assert best2 == cand and passed2 is True
+        img_blocks = [b for b in llm.calls[0] if b["type"] == "image"]
+        assert len(img_blocks) == 5  # 4 capped source photos + 1 candidate sheet
+        qc_applied = service._read_turnaround_qc_sidecar(proj, proj.rel(cand))
+        assert qc_applied is not None
+        assert qc_applied.source_photo_audit == "applied"
+        assert qc_applied.source_photo_count == 4
+
+        # 3. Angle prioritization picks identity-rich angles first when >4 photos supplied.
+        selected = service._select_audit_source_photos(
+            sources,
+            angles=["back", "side", "front", "profile", "face", "three_quarter"],
+        )
+        assert selected == [sources[2], sources[4], sources[5], sources[3]]
+
+        # 4. Text-only audit (source_photos=None) writes source_photo_audit="not_applicable".
+        llm.calls.clear()
+        service._audit_reference_candidates(
+            proj,
+            manifest,
+            [cand],
+            character_id="lead",
+            layout="grid",
+            judge=VisionJudge(llm),  # type: ignore[arg-type]
+            source_photos=None,
+        )
+        qc_na = service._read_turnaround_qc_sidecar(proj, proj.rel(cand))
+        assert qc_na is not None
+        assert qc_na.source_photo_audit == "not_applicable"
+        assert qc_na.source_photo_count == 0
+
+        # 5. Symlinked source photo raises ConfigError (not silently swallowed!).
+        symlink_src = tmp_path / "symlink_src.png"
+        symlink_src.symlink_to(sources[0])
+        with pytest.raises(ConfigError, match="symlink"):
+            service._audit_reference_candidates(
+                proj,
+                manifest,
+                [cand],
+                character_id="lead",
+                layout="grid",
+                judge=VisionJudge(llm),  # type: ignore[arg-type]
+                source_photos=[symlink_src],
+            )
