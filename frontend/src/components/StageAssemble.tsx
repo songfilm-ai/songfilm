@@ -711,8 +711,10 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
                   >
                     <option value="cut">Hard Cut</option>
                     <option value="blend">Cross-Blend</option>
-                    <option value="whip">Whip Pan</option>
+                    <option value="whip">Whip Pan (Left)</option>
+                    <option value="whip_right">Whip Pan (Right)</option>
                     <option value="flash">Flash</option>
+                    <option value="dip_black">Dip to Black</option>
                   </select>
                   {transition !== "cut" && (
                     <input

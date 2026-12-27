@@ -28,7 +28,7 @@ export type ReferenceBackground = "white" | "grey";
 export type LetterboxAspect = "none" | "21:9" | "2.39:1";
 export type DraftGridLayout = "auto" | "2x2" | "3x2";
 export type DraftGridMode = "sheet" | "stills" | "r2v" | "both";
-export type TransitionMode = "cut" | "blend" | "whip" | "flash";
+export type TransitionMode = "cut" | "blend" | "whip" | "whip_right" | "flash" | "dip_black";
 export type ColorGradePreset =
   | "none"
   | "kodak_2383"

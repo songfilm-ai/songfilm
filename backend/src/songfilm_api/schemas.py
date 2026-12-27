@@ -1380,7 +1380,8 @@ class ProjectSummary(BaseModel):
     updated_at: str
 
 
-TransitionMode = Literal["cut", "blend", "whip", "flash"]
+# Mirrors mvdirector ``VideoConfig.transition`` (whip_right / dip_black since mvdirector 2.7.0).
+TransitionMode = Literal["cut", "blend", "whip", "whip_right", "flash", "dip_black"]
 ColorGradePreset = Literal[
     "none",
     "kodak_2383",
