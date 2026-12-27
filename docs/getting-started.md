@@ -150,10 +150,10 @@ docker run --rm -p 127.0.0.1:8000:8000 -v songfilm-data:/data songfilm
 
 Open **`http://localhost:8000`**. The `127.0.0.1:` prefix keeps the unauthenticated app off your local network.
 
-- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.6.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
+- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.7.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
   ```bash
   docker build \
-    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.6.0" \
+    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.7.0" \
     --build-arg WEAVESHIFT_SPEC="git+https://github.com/songfilm-ai/weaveshift.git@main" \
     -t songfilm .
   ```
@@ -350,7 +350,7 @@ flowchart TD
    - Choose a look: **Singer performance** (`lipsync`), **Story** (`narrative`), or **Mood visuals** (characterless `visual`). Under **More options**, switch to **Video for a long mix** (continuous DJ sets / album mixes with chapters, loop units, and Now-Playing HUD).
    - Optionally drop a **Suno / DAW multi-stem pack** (`.zip` or multiple stems), run **Audio Polish** (non-destructive two-pass FFmpeg EBU R128 mastering with loudness-matched A/B compare), run **Prepare Stems & Lyrics (`mvd prepare`)**, or **Profile & Match Pacing (`mvd tune`)**.
    - Add lyrics, style notes (or dictate via microphone), style reference moodboard images, and global exclusions (`Do Not Show`); all of these live under **More options**. A compound exclusion such as `cash and jewelry` is dropped when its parts are already listed.
-   - Pick a **Singers** mode (`auto`, `solo`, `multi`) and an optional **Singing on Camera** share (`max_lipsync_share`, 0–1, or unlimited). Both are saved with the project inputs (`PATCH /api/projects/{id}/inputs` or the multipart `/inputs` upload) and survive re-uploads.
+   - Pick a **Singers** mode (`auto`, `solo`, `multi`) and an optional **Singing on Camera** share (`max_lipsync_share`, 0–1, or unlimited; the default is the 35% hybrid/narrative mix, and untouched projects keep genre auto-tuning). Both are saved with the project inputs (`PATCH /api/projects/{id}/inputs` or the multipart `/inputs` upload) and survive re-uploads.
    - **Section boundaries:** if automatic lyric timing puts a `[Section]` in the wrong place, set its start/end seconds (`PATCH /api/projects/{id}/section-markers`, up to 64 markers; requires mvdirector `>=2.4.0`). Matching lines are re-timed immediately (`timing_source: manual`), and any marker that matches no `[Section]` header or contradicts lyric order comes back in `unmatched_section_markers`. Removing a saved marker invalidates the analysis so automatic timing is rebuilt on the next plan; saving an empty list when none were set changes nothing.
    - Click **Go step by step** (analyze & plan) or **Make my video** (Autopilot).
 2. **Shot Plan (`BlueprintView`)**:
