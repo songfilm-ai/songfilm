@@ -251,10 +251,13 @@ def test_preplan_turnaround_retains_higher_scoring_candidate_when_attempt2_still
         assert qc["source_photo_audit"] == "applied"
         assert qc["source_photo_count"] == 1
 
-        # Verify winning image pixels AND sidecar JSON match the higher-scoring attempt!
+        # Verify winning AI candidate pixels (synthesized profile panel) AND sidecar JSON match
+        # the higher-scoring attempt, while SF-54 preserves the uploaded front portrait verbatim.
         locked_sheet = proj.path(preplan["sheet"])
-        with Image.open(locked_sheet) as img:
-            px = img.getpixel((10, 10))
+        with Image.open(proj.path(preplan["panels"]["profile"])) as ai_panel:
+            px = ai_panel.getpixel((10, 10))
+        with Image.open(proj.path(preplan["panels"]["front"])) as front_panel:
+            assert front_panel.getpixel((10, 10)) == (90, 130, 180)
         sidecar_raw = json.loads(
             locked_sheet.with_name(f"{locked_sheet.name}.qc.json").read_text(encoding="utf-8")
         )

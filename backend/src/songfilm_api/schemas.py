@@ -2250,12 +2250,18 @@ class VideoEngineMismatchOut(BaseModel):
     acknowledged: bool = False
 
 
+TurnaroundPanelSource = Literal["original", "ai_generated"]
+
+
 class PreplanTurnaroundOut(BaseModel):
     character: str | None = None
     state: str | None = None
+    mode: Literal["direct", "generate"] = "generate"
     layout: str = "grid"
     sheet: str | None = None
     panels: dict[str, str] = Field(default_factory=dict)
+    panel_sources: dict[str, TurnaroundPanelSource] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
     qc: TurnaroundQCOut | None = None
     staged_at: int | None = None
 
@@ -2332,6 +2338,9 @@ class ProjectDetail(BaseModel):
     composed_prompts: dict[str, ComposedShotPrompts] = Field(default_factory=dict)
     reference_candidates: list[str] = Field(default_factory=list)
     turnaround_qc: dict[str, TurnaroundQCOut] = Field(default_factory=dict)
+    reference_panel_sources: dict[str, dict[str, TurnaroundPanelSource]] = Field(
+        default_factory=dict
+    )
     preplan_turnarounds: dict[str, PreplanTurnaroundOut] = Field(default_factory=dict)
     plate_candidates: list[str] = Field(default_factory=list)
     prop_candidates: list[str] = Field(default_factory=list)
