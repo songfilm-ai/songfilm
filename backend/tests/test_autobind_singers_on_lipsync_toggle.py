@@ -696,12 +696,22 @@ def test_shot_prompt_update_singers_validation_and_section_vocalist_sync(
         assert s_ov_after.singers == ["lead_b"]
         assert "lead_b" in s_ov_after.characters
 
-        # 4d. Contradictory explicit characters + singers and unknown singer ID reject with 400.
+        # 4d. Contradictory explicit characters + singers (both changed and unchanged characters),
+        #     unknown singer ID, and >8-member cap overflow all reject cleanly with 400.
         res_conflict = tc.put(
             f"/api/projects/{pid}/prompts",
             json={"shots": [{"id": "s01", "characters": ["lead_a"], "singers": ["lead_b"]}]},
         )
         assert res_conflict.status_code == 400
+
+        # Unchanged echoed characters=["lead_a", "lead_b"] + conflicting singers=["lead_c"] -> 400.
+        res_conflict_unchanged = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={
+                "shots": [{"id": "s01", "characters": ["lead_a", "lead_b"], "singers": ["lead_c"]}]
+            },
+        )
+        assert res_conflict_unchanged.status_code == 400
 
         res_unknown = tc.put(
             f"/api/projects/{pid}/prompts",
@@ -709,7 +719,45 @@ def test_shot_prompt_update_singers_validation_and_section_vocalist_sync(
         )
         assert res_unknown.status_code == 400
 
-        # 4e. Non-LIPSYNC toggle clears singers even if echoed in payload.
+        # Exceeding MAX_SIMULTANEOUS_MEMBERS when adding an unframed singer rejects with 400.
+        nine_roster = {
+            f"m{i}": Character(name=f"Member {i}", appearance=f"Performer {i}")
+            for i in range(1, 10)
+        }
+        m_cap, s_cap = _make_manifest(
+            still_prompt="Ensemble on stage.",
+            shot_type=ShotType.LIPSYNC,
+            characters=[f"m{i}" for i in range(1, 9)],
+            character="m1",
+            roster=nine_roster,
+        )
+        s_cap.singers = ["m1"]
+        Project.open(proj_root).save_manifest(m_cap)
+        res_cap = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "singers": ["m9"]}]},
+        )
+        assert res_cap.status_code == 400
+
+        # 4e. Non-LIPSYNC toggle clears singers even if echoed in payload; toggling back to LIPSYNC
+        #     with UI-echoed singers=[] still binds the section vocalist cleanly.
+        m_echo, s_echo = _make_manifest(
+            still_prompt="Aria stands beside Bram under tungsten spotlights.",
+            shot_type=ShotType.PERFORMANCE,
+            characters=["lead_a", "lead_b"],
+            character="lead_a",
+            roster=trio_roster,
+        )
+        s_echo.section = "Verse 1: Aria"
+        Project.open(proj_root).save_manifest(m_echo)
+        res_echo_toggle = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "type": "lipsync", "singers": []}]},
+        )
+        assert res_echo_toggle.status_code == 200, res_echo_toggle.text
+        s_echo_after = Project.open(proj_root).load_manifest().shots[0]
+        assert s_echo_after.singers == ["lead_a"]
+
         res_perf = tc.put(
             f"/api/projects/{pid}/prompts",
             json={"shots": [{"id": "s01", "type": "performance", "singers": ["lead_a"]}]},

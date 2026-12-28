@@ -12627,7 +12627,9 @@ def update_prompts(
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             chars_explicitly_changed = False
-            explicit_singers_supplied = item.singers is not None
+            explicit_singers_supplied = item.singers is not None and not (
+                toggled_to_singer and not item.singers
+            )
             if item.characters is not None and (
                 target.type is not ShotType.BROLL or not item.characters
             ):
@@ -12802,7 +12804,7 @@ def update_prompts(
                     video_dirty_shots.add(target.id)
                 elif list(target.singers) != prev_singers:
                     video_dirty_shots.add(target.id)
-            if item.singers is not None:
+            if explicit_singers_supplied and item.singers is not None:
                 if target.type is not ShotType.LIPSYNC:
                     if target.singers:
                         target.singers = []
@@ -12829,7 +12831,8 @@ def update_prompts(
                         elif raw_sid not in next_singers:
                             next_singers.append(raw_sid)
                     next_singers = next_singers[:MAX_SIMULTANEOUS_MEMBERS]
-                    if chars_explicitly_changed and next_singers:
+                    explicit_cast_constrained = bool(item.characters) or chars_explicitly_changed
+                    if explicit_cast_constrained and next_singers:
                         missing_explicit = [
                             cid for cid in next_singers if cid not in set(target.characters)
                         ]
@@ -12846,10 +12849,19 @@ def update_prompts(
                             cid for cid in next_singers if cid not in set(target.characters)
                         ]
                         if missing_cast:
-                            merged_cast = [
-                                *target.characters,
-                                *missing_cast,
-                            ][:MAX_SIMULTANEOUS_MEMBERS]
+                            if (
+                                len(target.characters) + len(missing_cast)
+                                > MAX_SIMULTANEOUS_MEMBERS
+                            ):
+                                raise HTTPException(
+                                    status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail=(
+                                        f"Adding singers {missing_cast} would exceed the "
+                                        f"{MAX_SIMULTANEOUS_MEMBERS}-member frame cap for shot "
+                                        f"'{target.id}'; remove another character first."
+                                    ),
+                                )
+                            merged_cast = [*target.characters, *missing_cast]
                             if merged_cast != target.characters:
                                 target.characters = merged_cast
                                 if not target.character and target.characters:
