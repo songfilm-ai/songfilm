@@ -9,7 +9,7 @@ from __future__ import annotations
 import io
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import pytest
 from fastapi.testclient import TestClient
@@ -81,7 +81,7 @@ def _make_ref_still_template() -> WorkflowTemplate:
 def _mean_rgb(path: Path) -> tuple[float, float, float]:
     with Image.open(path) as im:
         rgb = im.convert("RGB")
-        px = list(rgb.get_flattened_data())
+        px = cast(list[tuple[int, int, int]], list(rgb.get_flattened_data()))
     n = max(1, len(px))
     return (
         sum(p[0] for p in px) / n,
@@ -540,7 +540,7 @@ def test_derive_face_closeup_panel_handles_extreme_aspects_modes_out_of_bounds_a
 ) -> None:
     """Face close-up handles extreme aspect ratios, image modes, bad bboxes, and multi-face."""
     monkeypatch.setattr(band_photo, "detect_faces_in_image", lambda _im: ([], None))
-    for size, mode, color in [
+    samples: list[tuple[tuple[int, int], str, int | tuple[int, ...]]] = [
         ((2000, 200), "RGB", (120, 80, 40)),
         ((200, 2000), "RGB", (120, 80, 40)),
         ((16, 16), "RGB", (120, 80, 40)),
@@ -549,7 +549,8 @@ def test_derive_face_closeup_panel_handles_extreme_aspects_modes_out_of_bounds_a
         ((300, 300), "LA", (120, 128)),
         ((300, 300), "P", 120),
         ((300, 300), "CMYK", (10, 20, 30, 40)),
-    ]:
+    ]
+    for size, mode, color in samples:
         with Image.new(mode, size, color) as im, band_photo.derive_face_closeup_panel(im) as out:
             assert out.mode == "RGB" and out.width >= 8 and out.height >= 8 and not out.info
 
@@ -629,8 +630,9 @@ def test_postplan_unlabeled_direct_side_angle_r2_sync_and_headless_3panel(
 
         def _open_with_storage_spy(project_id: str, *args: Any, **kwargs: Any) -> Any:
             p = orig_open(project_id, *args, **kwargs)
-            p.storage.push_file = lambda rel: pushed_rels.append(str(rel))
-            p.storage.delete_object = lambda rel: deleted_rels.append(str(rel))
+            storage_any: Any = p.storage
+            storage_any.push_file = lambda rel: pushed_rels.append(str(rel))
+            storage_any.delete_object = lambda rel: deleted_rels.append(str(rel))
             return p
 
         monkeypatch.setattr(service, "open_project", _open_with_storage_spy)
@@ -884,7 +886,9 @@ def test_compose_turnaround_sheet_layouts_roundtrip_and_unlabeled_six_photo_pres
         "face": (235, 190, 20),
         "back": (190, 30, 220),
     }
-    cases = [
+    cases: list[
+        tuple[Literal["row", "grid", "columns", "headless_3panel"], bool, tuple[str, ...]]
+    ] = [
         ("grid", False, mvd_reference.PANEL_NAMES),
         ("grid", True, mvd_reference.SEED_GRID_PANEL_NAMES),
         ("row", False, mvd_reference.PANEL_NAMES),
@@ -910,6 +914,7 @@ def test_compose_turnaround_sheet_layouts_roundtrip_and_unlabeled_six_photo_pres
                 assert tuple(split.keys()) == expected_names
                 for ang in expected_names:
                     px = split[ang].getpixel((split[ang].width // 2, split[ang].height // 2))
+                    assert isinstance(px, tuple)
                     for ch_got, ch_exp in zip(px, palette[ang], strict=True):
                         assert abs(ch_got - ch_exp) <= 5, f"{layout}/{ang}: {px} != {palette[ang]}"
         finally:
