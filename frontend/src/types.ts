@@ -430,6 +430,25 @@ export interface TurnaroundQC {
   passed: boolean;
   score: number;
   issues: string[];
+  reason?: string;
+  attempts?: number | null;
+  source_photo_audit?: "applied" | "skipped_identity_disabled" | "not_applicable" | null;
+  source_photo_count?: number;
+}
+
+export type TurnaroundPanelSource = "original" | "ai_generated";
+
+export interface PreplanTurnaround {
+  character?: string | null;
+  state?: string | null;
+  mode?: ReferenceSeedMode;
+  layout?: string;
+  sheet?: string | null;
+  panels: Record<string, string>;
+  panel_sources?: Record<string, TurnaroundPanelSource>;
+  warnings?: string[];
+  qc?: TurnaroundQC | null;
+  staged_at?: number | null;
 }
 
 export interface ReferenceSet {
@@ -1091,6 +1110,8 @@ export interface ProjectDetail {
   composed_prompts: Record<string, ComposedShotPrompts>;
   reference_candidates: string[];
   turnaround_qc?: Record<string, TurnaroundQC>;
+  reference_panel_sources?: Record<string, Record<string, TurnaroundPanelSource>>;
+  preplan_turnarounds?: Record<string, PreplanTurnaround>;
   plate_candidates: string[];
   prop_candidates?: string[];
   opening_shot_ids?: string[];

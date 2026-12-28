@@ -4,7 +4,6 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Images,
@@ -54,10 +53,17 @@ import {
   type ReferenceBackground,
   type ReferenceSeedMode,
   type ReferenceSheetLayout,
-  type TurnaroundQC,
 } from "../types";
+import {
+  isTurnaroundGenerationAvailable,
+  resolveLockedTurnaroundQc,
+  resolveSinglePortraitUploadMode,
+  shouldFallbackToDirectUpload,
+} from "../lib/turnaroundQc";
+import { useStudioConfig } from "../studio";
 import { BandPhotoModal } from "./BandPhotoModal";
 import { LiveGenerationBar } from "./LiveGenerationBar";
+import { TurnaroundQcBadge } from "./TurnaroundQcBadge";
 import { friendlyName } from "../lib/friendlyLabels";
 
 interface CastAndWorldViewProps {
@@ -83,34 +89,6 @@ const REFERENCE_BG_LABELS: Record<ReferenceBackground, string> = {
   grey: "18% Mid-Gray flat-lit",
 };
 
-function renderTurnaroundQcBadge(qc: TurnaroundQC) {
-  const tooltip =
-    qc.issues.length > 0
-      ? qc.issues.join(" · ")
-      : qc.passed
-        ? `Turnaround Vision QC passed (score ${qc.score.toFixed(2)})`
-        : `Turnaround Vision QC failed (score ${qc.score.toFixed(2)})`;
-  return (
-    <span
-      title={tooltip}
-      className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold inline-flex items-center gap-1 ${
-        qc.passed
-          ? "bg-[#1FB6A6]/15 border-[#1FB6A6]/40 text-[#6CE5D7]"
-          : "bg-[#E5534B]/15 border-[#E5534B]/40 text-[#F6A6A1]"
-      }`}
-    >
-      {qc.passed ? (
-        <CheckCircle2 className="w-3 h-3 shrink-0" />
-      ) : (
-        <AlertTriangle className="w-3 h-3 shrink-0" />
-      )}
-      <span>
-        {qc.passed ? "QC Pass" : "QC Fail"} · {qc.score.toFixed(2)}
-      </span>
-    </span>
-  );
-}
-
 function createSafeImagePreviewUrl(file: File): string | null {
   const mime = safeSeedImageMimeType(file);
   if (!mime) return null;
@@ -123,6 +101,14 @@ function createSafeImagePreviewUrl(file: File): string | null {
 }
 
 export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onUpdated }) => {
+  const { features } = useStudioConfig();
+  const [studioMediaConfigured, setStudioMediaConfigured] = useState<boolean | null>(
+    features.allowDemoMode ? null : true
+  );
+  const canGenerateTurnaround = isTurnaroundGenerationAvailable(project, {
+    allowDemoMode: features.allowDemoMode,
+    studioMediaConfigured,
+  });
   const manifest = project.manifest;
   const [selectedCharacter, setSelectedCharacter] = useState("");
   const [selectedWardrobe, setSelectedWardrobe] = useState("");
@@ -142,7 +128,9 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
   const [newMemberAppearance, setNewMemberAppearance] = useState("");
   const [savingMember, setSavingMember] = useState(false);
   const [stagedPhotos, setStagedPhotos] = useState<StagedSeedPhoto[]>([]);
-  const [seedMode, setSeedMode] = useState<ReferenceSeedMode>("direct");
+  const [seedMode, setSeedMode] = useState<ReferenceSeedMode>(() =>
+    canGenerateTurnaround ? "generate" : "direct"
+  );
   const [seedIncludeBack, setSeedIncludeBack] = useState(true);
   const [editingPlateSet, setEditingPlateSet] = useState<string | null>(null);
   const [plateEditInstruction, setPlateEditInstruction] = useState("");
@@ -150,6 +138,63 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
   const multiUploadInputRef = useRef<HTMLInputElement | null>(null);
   const bandUploadInputRef = useRef<HTMLInputElement | null>(null);
   const stagedUrlsRef = useRef<string[]>([]);
+  const userTouchedSeedModeRef = useRef(false);
+  const mountedRef = useRef(true);
+  const activeProjectIdRef = useRef(project.id);
+  const refUploadReqIdRef = useRef(0);
+  activeProjectIdRef.current = project.id;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!features.allowDemoMode) {
+      setStudioMediaConfigured(true);
+      return;
+    }
+    if (project.demo_mode) {
+      setStudioMediaConfigured(false);
+      return;
+    }
+    let canceled = false;
+    const targetProjectId = project.id;
+    api
+      .getStudioSettings()
+      .then((studio) => {
+        if (canceled || activeProjectIdRef.current !== targetProjectId) return;
+        const mediaUrl = String(
+          studio.provider_configs?.[studio.media_engine_id]?.base_url ?? ""
+        ).trim();
+        setStudioMediaConfigured(Boolean(mediaUrl));
+      })
+      .catch(() => {
+        if (canceled || activeProjectIdRef.current !== targetProjectId) return;
+        setStudioMediaConfigured(false);
+      });
+    return () => {
+      canceled = true;
+    };
+  }, [features.allowDemoMode, project.id, project.demo_mode]);
+
+  useEffect(() => {
+    refUploadReqIdRef.current += 1;
+    userTouchedSeedModeRef.current = false;
+    setSeedMode(canGenerateTurnaround ? "generate" : "direct");
+    setBusy((prev) => (prev === "upload-ref" || prev === "upload-multi" ? null : prev));
+    setError(null);
+  }, [project.id]);
+
+  useEffect(() => {
+    if (!userTouchedSeedModeRef.current) {
+      setSeedMode(canGenerateTurnaround ? "generate" : "direct");
+    }
+  }, [canGenerateTurnaround]);
+
+  const effectiveSeedMode: ReferenceSeedMode = canGenerateTurnaround ? seedMode : "direct";
 
   useEffect(() => {
     stagedUrlsRef.current = stagedPhotos.map((p) => p.previewUrl);
@@ -485,19 +530,56 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    const targetProjectId = project.id;
+    const reqId = ++refUploadReqIdRef.current;
+    const isStale = () =>
+      !mountedRef.current ||
+      activeProjectIdRef.current !== targetProjectId ||
+      refUploadReqIdRef.current !== reqId;
+    const charArg = selectedCharacter || undefined;
+    const stateArg = selectedWardrobe || undefined;
     setError(null);
     setBusy("upload-ref");
     try {
-      const updated = await api.uploadReference(project.id, file, {
-        character: selectedCharacter || undefined,
-        state: selectedWardrobe || undefined,
-        single: true,
-      });
+      const uploadMode = resolveSinglePortraitUploadMode(canGenerateTurnaround, effectiveSeedMode);
+      let updated: ProjectDetail;
+      if (uploadMode === "generate") {
+        try {
+          updated = await api.synthesizeCharacterTurnaround(targetProjectId, [file], {
+            character: charArg,
+            state: stateArg,
+            mode: "generate",
+            preserve_uploaded_angles: true,
+            lock: true,
+          });
+        } catch (synthErr) {
+          if (isStale()) return;
+          if (!shouldFallbackToDirectUpload(synthErr)) {
+            throw synthErr;
+          }
+          updated = await api.uploadReference(targetProjectId, file, {
+            character: charArg,
+            state: stateArg,
+            single: true,
+          });
+        }
+      } else {
+        updated = await api.uploadReference(targetProjectId, file, {
+          character: charArg,
+          state: stateArg,
+          single: true,
+        });
+      }
+      if (isStale()) return;
       onUpdated(updated, false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to upload reference photo");
+      if (!isStale()) {
+        setError(err instanceof Error ? err.message : "Failed to upload reference photo");
+      }
     } finally {
-      setBusy(null);
+      if (!isStale()) {
+        setBusy(null);
+      }
     }
   };
 
@@ -546,7 +628,7 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
       }
       const defaults = defaultSeedAnglesForCount(
         combined.length,
-        seedMode === "generate" && seedIncludeBack ? "columns" : "grid"
+        effectiveSeedMode === "generate" && seedIncludeBack ? "columns" : "grid"
       );
       const used = new Set(prev.map((p) => p.angle).filter(Boolean));
       const allPrevAuto = prev.every((p) => Boolean(p.angle)) || prev.length === 0;
@@ -587,29 +669,41 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
       setError(check.error);
       return;
     }
+    const targetProjectId = project.id;
+    const reqId = ++refUploadReqIdRef.current;
+    const isStale = () =>
+      !mountedRef.current ||
+      activeProjectIdRef.current !== targetProjectId ||
+      refUploadReqIdRef.current !== reqId;
     setError(null);
     setBusy("upload-multi");
     try {
       const angles =
         stagedPhotos.length <= 5 ? stagedPhotos.map((p) => p.angle.trim()) : undefined;
       const updated = await api.uploadReferencesMulti(
-        project.id,
+        targetProjectId,
         stagedPhotos.map((p) => p.file),
         {
           angles,
           character: selectedCharacter || undefined,
           state: selectedWardrobe || undefined,
-          mode: seedMode,
-          include_back: seedMode === "generate" ? seedIncludeBack : true,
+          mode: effectiveSeedMode,
+          include_back: effectiveSeedMode === "generate" ? seedIncludeBack : true,
           lock: true,
+          preserve_uploaded_angles: true,
         }
       );
+      if (isStale()) return;
       clearStagedPhotos();
       onUpdated(updated, false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to seed reference sheet from photos");
+      if (!isStale()) {
+        setError(err instanceof Error ? err.message : "Failed to seed reference sheet from photos");
+      }
     } finally {
-      setBusy(null);
+      if (!isStale()) {
+        setBusy(null);
+      }
     }
   };
 
@@ -790,7 +884,7 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
           busy === "plates" ||
           busy === "props" ||
           busy === "autolock" ||
-          (busy === "upload-multi" && seedMode === "generate") ||
+          ((busy === "upload-multi" || busy === "upload-ref") && effectiveSeedMode === "generate") ||
           Boolean(busy?.startsWith("turnaround:"))
         }
         allowInterrupt={!project.demo_mode}
@@ -960,11 +1054,38 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
               type="button"
               disabled={Boolean(busy)}
               onClick={() => uploadInputRef.current?.click()}
+              title={
+                effectiveSeedMode === "generate"
+                  ? "Upload a portrait to synthesize and lock a 4-panel turnaround sheet"
+                  : "Upload a portrait and lock it directly as the character reference"
+              }
               className="px-3.5 py-1.5 rounded-xl bg-[#26231F] hover:bg-[#332F29] border border-[#3A3630] text-[#F4EFE6] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <Upload className="w-3.5 h-3.5 text-[#2DD4BF]" />
-              {busy === "upload-ref" ? "Uploading..." : "Upload Photo"}
+              {busy === "upload-ref"
+                ? effectiveSeedMode === "generate"
+                  ? "Synthesizing..."
+                  : "Uploading..."
+                : effectiveSeedMode === "generate"
+                  ? "Upload Photo (4-Panel)"
+                  : "Upload Photo (Direct)"}
             </button>
+            {canGenerateTurnaround && (
+              <select
+                aria-label="Portrait upload mode"
+                title="Choose whether uploaded portraits synthesize a 4-panel turnaround sheet or lock directly"
+                value={effectiveSeedMode}
+                disabled={Boolean(busy)}
+                onChange={(e) => {
+                  userTouchedSeedModeRef.current = true;
+                  setSeedMode(e.target.value as ReferenceSeedMode);
+                }}
+                className="px-2 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-[11px] text-[#E6DFD3]"
+              >
+                <option value="generate">Auto 4-Panel</option>
+                <option value="direct">Direct Lock</option>
+              </select>
+            )}
             <button
               type="button"
               disabled={Boolean(busy)}
@@ -1166,16 +1287,21 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
                 <label className="inline-flex items-center gap-1.5 text-[#D8D1C6]">
                   <span>Mode:</span>
                   <select
-                    value={seedMode}
+                    value={effectiveSeedMode}
                     disabled={Boolean(busy)}
-                    onChange={(e) => setSeedMode(e.target.value as ReferenceSeedMode)}
+                    onChange={(e) => {
+                      userTouchedSeedModeRef.current = true;
+                      setSeedMode(e.target.value as ReferenceSeedMode);
+                    }}
                     className="px-2 py-1 rounded-lg bg-[#12110F] border border-[#2E2B26] text-[#F4EFE6]"
                   >
                     <option value="direct">Direct Collage &amp; Panels (Instant, No GPU)</option>
-                    <option value="generate">Make a character sheet from my photos</option>
+                    {canGenerateTurnaround && (
+                      <option value="generate">Make a character sheet from my photos</option>
+                    )}
                   </select>
                 </label>
-                {seedMode === "generate" && (
+                {effectiveSeedMode === "generate" && (
                   <label className="inline-flex items-center gap-1.5 text-[#D8D1C6] cursor-pointer">
                     <input
                       type="checkbox"
@@ -1197,7 +1323,7 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
                 <Sparkles className="w-3.5 h-3.5" />
                 {busy === "upload-multi"
                   ? "Building Sheet..."
-                  : seedMode === "generate"
+                  : effectiveSeedMode === "generate"
                     ? "Synthesize Locked Sheet"
                     : "Build Reference Sheet"}
               </button>
@@ -1238,10 +1364,11 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
                   Locked Turnaround Panels ({activeCharacter?.name || "Primary"} · {activeRefKey || "base"})
                 </span>
                 {(() => {
-                  const lockedQc =
-                    activeLockedRef.turnaround_qc ??
-                    (activeLockedRef.video ? project.turnaround_qc?.[activeLockedRef.video] : undefined);
-                  return lockedQc ? renderTurnaroundQcBadge(lockedQc) : null;
+                  const lockedQc = resolveLockedTurnaroundQc(
+                    activeLockedRef,
+                    project.turnaround_qc
+                  );
+                  return lockedQc ? <TurnaroundQcBadge qc={lockedQc} /> : null;
                 })()}
               </div>
               {activeLockedRef.sheet && (
@@ -1338,7 +1465,7 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
                     )}
                     {candQc && (
                       <div className="absolute top-2 right-2">
-                        {renderTurnaroundQcBadge(candQc)}
+                        <TurnaroundQcBadge qc={candQc} />
                       </div>
                     )}
                   </div>

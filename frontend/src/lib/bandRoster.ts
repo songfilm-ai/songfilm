@@ -138,6 +138,61 @@ export function uniqueMemberId(base: string, existing: ReadonlySet<string>): str
   return `${normalized}_${n}`;
 }
 
+/**
+ * Derive collision-free character slugs for every entry in a pre-plan band lineup.
+ * The first member with a given role keeps its normalized slug (so existing staged assets stay
+ * linked when another member is added later), and duplicate roles receive a ``_${idx + 1}``
+ * (or unique) suffix so two members sharing a role never overwrite each other's pre-plan slot.
+ */
+export function deriveBandLineupCharacterSlugs(
+  lineup: ReadonlyArray<Pick<BandLineupEntry, "role">>
+): string[] {
+  const used = new Set<string>();
+  return lineup.map((entry, idx) => {
+    const base = slugifyMemberId(entry.role || `member_${idx + 1}`, `member_${idx + 1}`);
+    let candidate = base;
+    if (used.has(candidate.toLowerCase())) {
+      candidate = `${base}_${idx + 1}`;
+      let suffix = 2;
+      while (used.has(candidate.toLowerCase())) {
+        candidate = `${base}_${idx + 1}_${suffix}`;
+        suffix += 1;
+      }
+    }
+    used.add(candidate.toLowerCase());
+    return candidate;
+  });
+}
+
+export interface PreplanTurnaroundEntryLike {
+  character?: string | null;
+  state?: string | null;
+  mode?: "direct" | "generate";
+  sheet?: string | null;
+  panels?: Record<string, string>;
+}
+
+/**
+ * Resolve any staged pre-plan turnaround entry matching a lineup member's disambiguated slug.
+ */
+export function findPreplanTurnaroundForMember<T extends PreplanTurnaroundEntryLike>(
+  preplanTurnarounds: Readonly<Record<string, T>> | null | undefined,
+  memberSlug: string
+): T | null {
+  if (!preplanTurnarounds || !memberSlug) return null;
+  const direct = preplanTurnarounds[`${memberSlug}:base`];
+  if (direct) return direct;
+  const target = memberSlug.toLowerCase();
+  for (const entry of Object.values(preplanTurnarounds)) {
+    if (!entry) continue;
+    const entryChar = (entry.character || "default").toLowerCase();
+    if (entryChar === target) {
+      return entry;
+    }
+  }
+  return null;
+}
+
 export function extractManifestRoster(manifest: ManifestLike | null | undefined): EditableBandMember[] {
   if (!manifest) return [];
   const entries = Object.entries(manifest.characters ?? {});
