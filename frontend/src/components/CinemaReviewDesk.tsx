@@ -43,12 +43,16 @@ import {
 import { extractStoryElements, type ShotBindingState } from "../lib/storyMentions";
 import { isOpeningShot, orderShotsForReview } from "../lib/reviewQueue";
 import {
+  FULL_MEDIA_RECT,
   clampDragBox,
+  computeContainedMediaRect,
   isEditableShortcutTarget,
+  mouthBoxKey,
   resolveClipFps,
   resolveThumbTestBox,
   seekVideoToRelativeTime,
   stepVideoByFrames,
+  type ContainedMediaRect,
   type NormalizedBox,
 } from "../lib/lipsyncQaUtils";
 import { resolveShotLyrics } from "../lib/shotLyrics";
@@ -137,6 +141,7 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
   const [cinemaVideoEl, setCinemaVideoEl] = useState<HTMLVideoElement | null>(null);
   const [thumbTestOn, setThumbTestOn] = useState(false);
   const [thumbBox, setThumbBox] = useState<NormalizedBox>(() => resolveThumbTestBox(null));
+  const [videoMediaRect, setVideoMediaRect] = useState<ContainedMediaRect>(FULL_MEDIA_RECT);
   const thumbDragRef = useRef<{ x: number; y: number; box: NormalizedBox; w: number; h: number } | null>(null);
 
   // A run started elsewhere (before a reload, from Autopilot, another tab) that this screen
@@ -207,9 +212,38 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
     return resolveClipFps(activeVid?.actual_fps, manifest?.fps);
   }, [selectedShot, manifest?.fps]);
 
+  const selectedMouthBoxKey = mouthBoxKey(selectedInspection?.mouth_box);
+  const selectedHeadHandle = Math.max(0, Number(selectedShot?.audio_slice?.head_handle ?? 0) || 0);
+
   useEffect(() => {
     setThumbBox(resolveThumbTestBox(selectedInspection?.mouth_box));
-  }, [selectedShot?.id, selectedInspection?.mouth_box]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedShot?.id, selectedMouthBoxKey]);
+
+  useEffect(() => {
+    if (!cinemaVideoEl) {
+      setVideoMediaRect(FULL_MEDIA_RECT);
+      return;
+    }
+    const updateRect = () => {
+      setVideoMediaRect(
+        computeContainedMediaRect(
+          cinemaVideoEl.clientWidth,
+          cinemaVideoEl.clientHeight,
+          cinemaVideoEl.videoWidth,
+          cinemaVideoEl.videoHeight
+        )
+      );
+    };
+    updateRect();
+    cinemaVideoEl.addEventListener("loadedmetadata", updateRect);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(updateRect) : null;
+    ro?.observe(cinemaVideoEl);
+    return () => {
+      cinemaVideoEl.removeEventListener("loadedmetadata", updateRect);
+      ro?.disconnect();
+    };
+  }, [cinemaVideoEl]);
 
   useEffect(() => {
     if (phase !== "videos" || layout !== "cinema" || !cinemaVideoEl) return;
@@ -1191,38 +1225,48 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                   />
                   {thumbTestOn && (
                     <div
-                      data-testid="cinema-thumb-test-mask"
-                      role="presentation"
-                      title="Drag to reposition Thumb Test mouth cover; double-click to reset"
-                      onDoubleClick={() => setThumbBox(resolveThumbTestBox(selectedInspection?.mouth_box))}
-                      onPointerDown={(e) => {
-                        const rect = e.currentTarget.parentElement?.getBoundingClientRect();
-                        if (!rect || rect.width <= 0 || rect.height <= 0) return;
-                        e.currentTarget.setPointerCapture(e.pointerId);
-                        thumbDragRef.current = { x: e.clientX, y: e.clientY, box: thumbBox, w: rect.width, h: rect.height };
-                      }}
-                      onPointerMove={(e) => {
-                        const drag = thumbDragRef.current;
-                        if (!drag) return;
-                        setThumbBox(clampDragBox(drag.box, (e.clientX - drag.x) / drag.w, (e.clientY - drag.y) / drag.h));
-                      }}
-                      onPointerUp={() => {
-                        thumbDragRef.current = null;
-                      }}
-                      onPointerCancel={() => {
-                        thumbDragRef.current = null;
-                      }}
+                      className="absolute pointer-events-none z-10"
                       style={{
-                        left: `${thumbBox.x * 100}%`,
-                        top: `${thumbBox.y * 100}%`,
-                        width: `${thumbBox.w * 100}%`,
-                        height: `${thumbBox.h * 100}%`,
+                        left: `${videoMediaRect.left * 100}%`,
+                        top: `${videoMediaRect.top * 100}%`,
+                        width: `${videoMediaRect.width * 100}%`,
+                        height: `${videoMediaRect.height * 100}%`,
                       }}
-                      className="absolute z-10 rounded-xl bg-[#12110F]/92 backdrop-blur-md border border-[#F26430]/75 shadow-lg cursor-grab active:cursor-grabbing flex items-center justify-center select-none"
                     >
-                      <span className="text-[10px] font-semibold uppercase tracking-wider text-[#F4EFE6]/80 pointer-events-none">
-                        Thumb Test
-                      </span>
+                      <div
+                        data-testid="cinema-thumb-test-mask"
+                        role="presentation"
+                        title="Drag to reposition Thumb Test mouth cover; double-click to reset"
+                        onDoubleClick={() => setThumbBox(resolveThumbTestBox(selectedInspection?.mouth_box))}
+                        onPointerDown={(e) => {
+                          const rect = e.currentTarget.parentElement?.getBoundingClientRect();
+                          if (!rect || rect.width <= 0 || rect.height <= 0) return;
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                          thumbDragRef.current = { x: e.clientX, y: e.clientY, box: thumbBox, w: rect.width, h: rect.height };
+                        }}
+                        onPointerMove={(e) => {
+                          const drag = thumbDragRef.current;
+                          if (!drag) return;
+                          setThumbBox(clampDragBox(drag.box, (e.clientX - drag.x) / drag.w, (e.clientY - drag.y) / drag.h));
+                        }}
+                        onPointerUp={() => {
+                          thumbDragRef.current = null;
+                        }}
+                        onPointerCancel={() => {
+                          thumbDragRef.current = null;
+                        }}
+                        style={{
+                          left: `${thumbBox.x * 100}%`,
+                          top: `${thumbBox.y * 100}%`,
+                          width: `${thumbBox.w * 100}%`,
+                          height: `${thumbBox.h * 100}%`,
+                        }}
+                        className="pointer-events-auto absolute rounded-xl bg-[#12110F]/92 backdrop-blur-md border border-[#F26430]/75 shadow-lg cursor-grab active:cursor-grabbing flex items-center justify-center select-none"
+                      >
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-[#F4EFE6]/80 pointer-events-none">
+                          Thumb Test
+                        </span>
+                      </div>
                     </div>
                   )}
                 </>
@@ -1413,7 +1457,8 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                       onClick={() =>
                         seekVideoToRelativeTime(
                           cinemaVideoEl,
-                          selectedInspection.tail_cutaway_recommended_at_seconds!
+                          selectedInspection.tail_cutaway_recommended_at_seconds!,
+                          selectedHeadHandle
                         )
                       }
                       className="px-2 py-1 rounded-lg bg-[#F0A500]/15 border border-[#F0A500]/45 text-[#F8C85C] text-[11px] font-semibold cursor-pointer"
@@ -1431,7 +1476,13 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                       <button
                         key={`${anchor.time}-${anchor.phoneme}-${idx}`}
                         type="button"
-                        onClick={() => seekVideoToRelativeTime(cinemaVideoEl, anchor.relative_time)}
+                        onClick={() =>
+                          seekVideoToRelativeTime(
+                            cinemaVideoEl,
+                            anchor.relative_time,
+                            selectedHeadHandle
+                          )
+                        }
                         title={`${anchor.phoneme} ("${anchor.word}") @ ${anchor.relative_time.toFixed(2)}s`}
                         className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold border cursor-pointer ${
                           anchor.phoneme === "W"

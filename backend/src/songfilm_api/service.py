@@ -12847,6 +12847,17 @@ def update_prompts(
                         detail=f"{target.id}: tail_cutaway_source_shot_id cannot reference itself.",
                     )
                 if (
+                    item.tail_cutaway_source_shot_id is not None
+                    and item.tail_cutaway_source_shot_id not in shot_map
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"{target.id}: tail_cutaway_source_shot_id "
+                            f"'{item.tail_cutaway_source_shot_id}' not found in manifest."
+                        ),
+                    )
+                if (
                     hasattr(target, "tail_cutaway_source_shot_id")
                     and item.tail_cutaway_source_shot_id != target.tail_cutaway_source_shot_id
                 ):

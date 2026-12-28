@@ -249,7 +249,7 @@ def test_api_project_detail_and_tail_cutaway_update_roundtrip(client: Any) -> No
         assert s001["tail_cutaway_at_seconds"] == pytest.approx(2.35)
         assert s001["tail_cutaway_source_shot_id"] == "s002"
 
-    # Reject out-of-range tail_cutaway_at_seconds >= shot duration (4.0s) and self-reference cover
+    # Reject tail_cutaway_at_seconds >= shot duration (4.0s), self-ref, and unknown cover shot
     put_bad = client.put(
         f"/api/projects/{proj_id}/prompts",
         json={"shots": [{"id": "s001", "tail_cutaway_at_seconds": 4.0}]},
@@ -260,6 +260,11 @@ def test_api_project_detail_and_tail_cutaway_update_roundtrip(client: Any) -> No
         json={"shots": [{"id": "s001", "tail_cutaway_source_shot_id": "s001"}]},
     )
     assert put_self.status_code == 400
+    put_unknown = client.put(
+        f"/api/projects/{proj_id}/prompts",
+        json={"shots": [{"id": "s001", "tail_cutaway_source_shot_id": "s999"}]},
+    )
+    assert put_unknown.status_code == 400
 
     # Clear tail_cutaway_at_seconds back to None
     put_clear = client.put(
@@ -268,3 +273,21 @@ def test_api_project_detail_and_tail_cutaway_update_roundtrip(client: Any) -> No
     )
     assert put_clear.status_code == 200, put_clear.text
     assert put_clear.json()["manifest"]["shots"][0].get("tail_cutaway_at_seconds") is None
+
+
+def test_load_word_timestamps_dict_wrapper_and_recursion_error_guard(tmp_path: Path) -> None:
+    proj = tmp_path / "proj_dict"
+    (proj / "inputs").mkdir(parents=True)
+    wrapped = {"words": [{"word": "midnight", "start": 0.2, "end": 0.6}]}
+    (proj / "inputs" / "word_timestamps.json").write_text(json.dumps(wrapped), encoding="utf-8")
+    loaded = lipsync_inspection.load_word_timestamps_file(proj)
+    assert len(loaded) == 1 and loaded[0]["word"] == "midnight"
+
+    # Deeply nested JSON (and explicit RecursionError) must fail closed cleanly.
+    nested = "[" * 5000 + "]" * 5000
+    (proj / "inputs" / "word_timestamps.json").write_text(nested, encoding="utf-8")
+    assert lipsync_inspection.load_word_timestamps_file(proj) == []
+    from unittest.mock import patch
+
+    with patch("songfilm_api.lipsync_inspection.json.loads", side_effect=RecursionError("depth")):
+        assert lipsync_inspection.load_word_timestamps_file(proj) == []

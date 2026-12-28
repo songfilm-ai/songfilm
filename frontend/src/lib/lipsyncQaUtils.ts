@@ -85,19 +85,67 @@ export function stepVideoByFrames(
 
 export function seekVideoToRelativeTime(
   video: { currentTime: number; duration: number; paused?: boolean; pause?: () => void } | null | undefined,
-  relativeSeconds: number
+  relativeSeconds: number,
+  headHandleSeconds = 0
 ): number | null {
   if (!video || !Number.isFinite(relativeSeconds)) return null;
   if (typeof video.pause === "function" && !video.paused) {
     video.pause();
   }
-  let target = Math.max(0, relativeSeconds);
+  const safeHead =
+    typeof headHandleSeconds === "number" && Number.isFinite(headHandleSeconds) && headHandleSeconds > 0
+      ? headHandleSeconds
+      : 0;
+  let target = Math.max(0, relativeSeconds + safeHead);
   if (Number.isFinite(video.duration) && video.duration > 0) {
     target = Math.min(video.duration, target);
   }
   const rounded = Math.round(target * 10_000) / 10_000;
   video.currentTime = rounded;
   return rounded;
+}
+
+export function mouthBoxKey(mouthBox?: readonly number[] | null): string {
+  if (!mouthBox || mouthBox.length !== 4) return "";
+  return mouthBox.every((v) => typeof v === "number" && Number.isFinite(v)) ? mouthBox.join(",") : "";
+}
+
+export interface ContainedMediaRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export const FULL_MEDIA_RECT: ContainedMediaRect = { left: 0, top: 0, width: 1, height: 1 };
+
+export function computeContainedMediaRect(
+  containerW: number,
+  containerH: number,
+  mediaW: number,
+  mediaH: number
+): ContainedMediaRect {
+  if (
+    !Number.isFinite(containerW) ||
+    !Number.isFinite(containerH) ||
+    !Number.isFinite(mediaW) ||
+    !Number.isFinite(mediaH) ||
+    containerW <= 0 ||
+    containerH <= 0 ||
+    mediaW <= 0 ||
+    mediaH <= 0
+  ) {
+    return { ...FULL_MEDIA_RECT };
+  }
+  const scale = Math.min(containerW / mediaW, containerH / mediaH);
+  const rw = (mediaW * scale) / containerW;
+  const rh = (mediaH * scale) / containerH;
+  return {
+    left: Math.round(((1 - rw) / 2) * 10_000) / 10_000,
+    top: Math.round(((1 - rh) / 2) * 10_000) / 10_000,
+    width: Math.round(rw * 10_000) / 10_000,
+    height: Math.round(rh * 10_000) / 10_000,
+  };
 }
 
 export function isEditableShortcutTarget(target: EventTarget | null): boolean {
@@ -187,7 +235,18 @@ export function extractBilabialPhonemeAnchors(
         ) {
           continue;
         }
-        if (ch === "b" && i === n - 1 && i > 0 && token[i - 1] === "m") continue;
+        if (
+          ch === "b" &&
+          ((i === n - 1 && i > 0 && token[i - 1] === "m") ||
+            (i + 1 < n &&
+              token[i + 1] === "t" &&
+              (i + 2 === n ||
+                token.includes("debt") ||
+                token.includes("doubt") ||
+                token.includes("subtl"))))
+        ) {
+          continue;
+        }
         sym = BILABIAL_MAP[ch];
       } else if (ch === "w") {
         if ((i === 0 && n >= 2 && token[1] === "r") || (i === 0 && SILENT_W_WORDS.has(token))) {

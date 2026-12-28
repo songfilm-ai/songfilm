@@ -118,7 +118,14 @@ def _fallback_phoneme_anchors(
                     or (idx == 0 and token.startswith(_SILENT_P_PREFIXES))
                 ):
                     continue
-                if ch == "b" and idx == n - 1 and idx > 0 and token[idx - 1] == "m":
+                if ch == "b" and (
+                    (idx == n - 1 and idx > 0 and token[idx - 1] == "m")
+                    or (
+                        idx + 1 < n
+                        and token[idx + 1] == "t"
+                        and (idx + 2 == n or any(s in token for s in ("debt", "doubt", "subtl")))
+                    )
+                ):
                     continue
                 sym = _BILABIAL_MAP[ch]
             elif ch == "w":
@@ -188,9 +195,14 @@ def load_word_timestamps_file(project_root: Path, configured_rel: str | None = N
         if resolved.stat().st_size > _MAX_WORD_TIMESTAMPS_BYTES:
             return []
         parsed = json.loads(resolved.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return []
-    return parsed[:_MAX_LYRIC_WORDS] if isinstance(parsed, list) else []
+    raw_list = (
+        parsed["words"]
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("words"), list)
+        else (parsed if isinstance(parsed, list) else [])
+    )
+    return [item for item in raw_list[:_MAX_LYRIC_WORDS] if isinstance(item, Mapping)]
 
 
 def _slice_words_for_window(

@@ -8,12 +8,16 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_REVIEW_FPS,
   DEFAULT_THUMB_TEST_BOX,
+  FULL_MEDIA_RECT,
   clampDragBox,
+  computeContainedMediaRect,
   computeFrameStepTime,
   extractBilabialPhonemeAnchors,
   isEditableShortcutTarget,
+  mouthBoxKey,
   resolveClipFps,
   resolveThumbTestBox,
+  seekVideoToRelativeTime,
   stepVideoByFrames,
 } from "../.test-dist/lipsyncQaUtils.js";
 
@@ -86,4 +90,46 @@ test("extractBilabialPhonemeAnchors extracts M/B/P closures and W lip-rounding a
     ]
   );
   assert.ok(anchors.every((a) => a.relative_time >= 0 && a.relative_time <= 3.0));
+});
+
+test("head_handle seeking, object-contain rect, stable mouthBoxKey, and silent bt rules", () => {
+  // head_handle shifts shot-relative seek into the raw clip timeline and clamps at duration
+  const vid = { currentTime: 0, duration: 4.5, paused: false, pause() { this.paused = true; } };
+  assert.equal(seekVideoToRelativeTime(vid, 1.25, 0.25), 1.5);
+  assert.equal(vid.paused, true);
+  assert.equal(seekVideoToRelativeTime(vid, 4.4, 0.25), 4.5);
+
+  // object-contain media rect handles 9:16 pillarbox, 1:1 square, 2.39:1 letterbox, and 16:9 fill
+  const vertical = computeContainedMediaRect(1600, 900, 1080, 1920);
+  assert.equal(vertical.top, 0);
+  assert.equal(vertical.height, 1);
+  assert.ok(vertical.width < 0.35 && Math.abs(vertical.left * 2 + vertical.width - 1) < 0.002);
+
+  const square = computeContainedMediaRect(1600, 900, 1000, 1000);
+  assert.equal(square.height, 1);
+  assert.equal(square.width, 0.5625);
+
+  const scope = computeContainedMediaRect(1600, 900, 2390, 1000);
+  assert.equal(scope.left, 0);
+  assert.equal(scope.width, 1);
+  assert.ok(scope.height < 0.8 && Math.abs(scope.top * 2 + scope.height - 1) < 0.002);
+
+  assert.deepEqual(computeContainedMediaRect(1600, 900, 0, 0), FULL_MEDIA_RECT);
+
+  // Primitive mouthBoxKey stays identical across fresh array references from polling
+  assert.equal(mouthBoxKey([0.35, 0.6, 0.25, 0.16]), mouthBoxKey([0.35, 0.6, 0.25, 0.16]));
+  assert.equal(mouthBoxKey(null), "");
+
+  // Silent bt words (debt/doubt/subtle) are skipped while pronounced bt (obtain) stays
+  const btAnchors = extractBilabialPhonemeAnchors(
+    [
+      { word: "debt", start: 0.0, end: 0.4 },
+      { word: "doubt", start: 0.5, end: 0.9 },
+      { word: "subtle", start: 1.0, end: 1.4 },
+      { word: "obtain", start: 1.5, end: 1.9 },
+    ],
+    0,
+    2.5
+  );
+  assert.deepEqual(btAnchors.map((a) => [a.phoneme, a.word]), [["B", "obtain"]]);
 });
