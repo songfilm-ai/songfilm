@@ -31,6 +31,8 @@ import {
 } from "../lib/lipsyncShare";
 import { stageLabel } from "../lib/stepGuide";
 import { MAX_MUSIC_STYLE_CHARS, MAX_VIBE_CHARS, splitStyleFields } from "../lib/styleFields";
+import { isTurnaroundGenerationAvailable } from "../lib/turnaroundQc";
+import { useStudioConfig } from "../studio";
 import type { ProjectDetail, ProjectMode, ProjectSummary, VideoStyle } from "../types";
 import { AudioPolishPanel } from "./AudioPolishPanel";
 import { BandLineupBuilder } from "./BandLineupBuilder";
@@ -89,6 +91,7 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   onOpenSettings,
   settingsVersion = 0,
 }) => {
+  const { features } = useStudioConfig();
   const [mode, setMode] = useState<ProjectMode>(project?.mode ?? "standard");
   const [videoStyle, setVideoStyle] = useState<VideoStyle>(project?.video_style ?? "lipsync");
   const [musicStyle, setMusicStyle] = useState(() => hydrateStyleFields(project).musicStyle);
@@ -919,6 +922,10 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
   // An existing project says for itself; before one exists, show what a new one would be.
   const previewMode = project ? project.demo_mode : generatorConnected === false;
   const busy = Boolean(busyLabel);
+  const canGenerateLineupTurnaround = isTurnaroundGenerationAvailable(project, {
+    allowDemoMode: features.allowDemoMode,
+    studioMediaConfigured: generatorConnected,
+  });
 
   const stepBadge = (n: number, done: boolean) => (
     <span
@@ -1247,6 +1254,11 @@ export const DropStartView: React.FC<DropStartViewProps> = ({
                 void handleAutoSaveTextInputs(undefined, next);
               }}
               disabled={busy}
+              projectId={project?.id}
+              canEdit={Boolean(project && !busy)}
+              canGenerate={canGenerateLineupTurnaround}
+              preplanTurnarounds={project?.preplan_turnarounds}
+              onProjectUpdated={(updated) => onUpdated(updated)}
             />
           )}
 

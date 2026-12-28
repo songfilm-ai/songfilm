@@ -26,9 +26,17 @@ import {
   classifyPlateCandidate,
   isInternalSeedArtifact,
   orderedPlatePanels,
+  orderedReferencePanels,
   validateSketchFile,
 } from "../lib/continuityAssets";
+import { referenceKeyFor } from "../lib/referenceTargets";
 import { extractStoryElements, type ShotBindingState } from "../lib/storyMentions";
+import {
+  isTurnaroundGenerationAvailable,
+  resolveLockedTurnaroundQc,
+  resolveSinglePortraitUploadMode,
+  shouldFallbackToDirectUpload,
+} from "../lib/turnaroundQc";
 import {
   formatRetryOverrideChips,
   getActiveAttempt,
@@ -37,6 +45,7 @@ import {
   type DetectBandMembersResponse,
   type Manifest,
   type ProjectDetail,
+  type ReferenceSeedMode,
   type Shot,
   type ShotType,
 } from "../types";
@@ -45,6 +54,7 @@ import { useStudioConfig } from "../studio";
 import { CoverageLintCard } from "./CoverageLintCard";
 import { MentionTextarea } from "./MentionTextarea";
 import { QCBadges, RunEventsDrawer } from "./QCBadges";
+import { TurnaroundQcBadge } from "./TurnaroundQcBadge";
 import { isOpeningShot } from "../lib/reviewQueue";
 
 interface StageStillsProps {
@@ -92,7 +102,14 @@ export const StageStills: React.FC<StageStillsProps> = ({
   onUpdated,
   onAskCoDirector,
 }) => {
-  const { slots } = useStudioConfig();
+  const { slots, features } = useStudioConfig();
+  const [studioMediaConfigured, setStudioMediaConfigured] = useState<boolean | null>(
+    features.allowDemoMode ? null : true
+  );
+  const canGenerateTurnaround = isTurnaroundGenerationAvailable(project, {
+    allowDemoMode: features.allowDemoMode,
+    studioMediaConfigured,
+  });
   const manifest = project.manifest;
   const [showRefsDrawer, setShowRefsDrawer] = useState(false);
   const [skipPreflight, setSkipPreflight] = useState(true);
@@ -103,10 +120,54 @@ export const StageStills: React.FC<StageStillsProps> = ({
   const [selectedPlateStyleRef, setSelectedPlateStyleRef] = useState<string>("auto");
   const [generatingStills, setGeneratingStills] = useState(false);
   const [uploadingRef, setUploadingRef] = useState(false);
+  const [seedMode, setSeedMode] = useState<ReferenceSeedMode>(() =>
+    canGenerateTurnaround ? "generate" : "direct"
+  );
   const [detectingBand, setDetectingBand] = useState(false);
   const [bandDetection, setBandDetection] = useState<DetectBandMembersResponse | null>(null);
   const refPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const bandPhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const userTouchedSeedModeRef = useRef(false);
+  const mountedRef = useRef(true);
+  const activeProjectIdRef = useRef(project.id);
+  const refUploadReqIdRef = useRef(0);
+  activeProjectIdRef.current = project.id;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!features.allowDemoMode) {
+      setStudioMediaConfigured(true);
+      return;
+    }
+    if (project.demo_mode) {
+      setStudioMediaConfigured(false);
+      return;
+    }
+    let canceled = false;
+    const targetProjectId = project.id;
+    api
+      .getStudioSettings()
+      .then((studio) => {
+        if (canceled || activeProjectIdRef.current !== targetProjectId) return;
+        const mediaUrl = String(
+          studio.provider_configs?.[studio.media_engine_id]?.base_url ?? ""
+        ).trim();
+        setStudioMediaConfigured(Boolean(mediaUrl));
+      })
+      .catch(() => {
+        if (canceled || activeProjectIdRef.current !== targetProjectId) return;
+        setStudioMediaConfigured(false);
+      });
+    return () => {
+      canceled = true;
+    };
+  }, [features.allowDemoMode, project.id, project.demo_mode]);
   const [generatingRefs, setGeneratingRefs] = useState(false);
   const [generatingPlates, setGeneratingPlates] = useState(false);
   const [turningSet, setTurningSet] = useState<string | null>(null);
@@ -149,16 +210,28 @@ export const StageStills: React.FC<StageStillsProps> = ({
 
   // Reset per-shot local draft state when switching projects so shot IDs (e.g. "s001") cannot leak.
   useEffect(() => {
+    refUploadReqIdRef.current += 1;
     setRejectNotes({});
     setRepairInstructions({});
     setPromptOverrides({});
     setBindingOverrides({});
     setTypeOverrides({});
     setShotEditMode({});
+    setUploadingRef(false);
+    setError(null);
+    userTouchedSeedModeRef.current = false;
+    setSeedMode(canGenerateTurnaround ? "generate" : "direct");
   }, [project.id]);
+
+  useEffect(() => {
+    if (!userTouchedSeedModeRef.current) {
+      setSeedMode(canGenerateTurnaround ? "generate" : "direct");
+    }
+  }, [canGenerateTurnaround]);
 
   if (!manifest) return null;
 
+  const effectiveSeedMode: ReferenceSeedMode = canGenerateTurnaround ? seedMode : "direct";
   const isMixMode = (manifest.mode || project.mode) === "mix";
   const usesStillsOnly = Boolean(isMixMode && project.mix_config?.visual_source === "stills");
   const chapters = manifest.chapters || [];
@@ -168,6 +241,13 @@ export const StageStills: React.FC<StageStillsProps> = ({
   const activeCharacter =
     (selectedCharacter && manifest.characters?.[selectedCharacter]) || primaryCharacter;
   const wardrobeStates = activeCharacter?.wardrobe || [];
+  const activeRefKey = referenceKeyFor(
+    wardrobeStates.map((w) => w.id),
+    selectedWardrobe || null
+  );
+  const activeLockedRef = activeCharacter?.references?.[activeRefKey] ?? null;
+  const activeRefPanels = orderedReferencePanels(activeLockedRef?.panels);
+  const activeLockedQc = resolveLockedTurnaroundQc(activeLockedRef, project.turnaround_qc);
   const lockedRefCount =
     characterEntries.length > 0
       ? characterEntries.reduce(
@@ -238,19 +318,56 @@ export const StageStills: React.FC<StageStillsProps> = ({
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    const targetProjectId = project.id;
+    const reqId = ++refUploadReqIdRef.current;
+    const isStale = () =>
+      !mountedRef.current ||
+      activeProjectIdRef.current !== targetProjectId ||
+      refUploadReqIdRef.current !== reqId;
+    const charArg = selectedCharacter || undefined;
+    const stateArg = selectedWardrobe || undefined;
     setError(null);
     setUploadingRef(true);
     try {
-      const updated = await api.uploadReference(project.id, file, {
-        character: selectedCharacter || undefined,
-        state: selectedWardrobe || undefined,
-        single: true,
-      });
+      const uploadMode = resolveSinglePortraitUploadMode(canGenerateTurnaround, effectiveSeedMode);
+      let updated: ProjectDetail;
+      if (uploadMode === "generate") {
+        try {
+          updated = await api.synthesizeCharacterTurnaround(targetProjectId, [file], {
+            character: charArg,
+            state: stateArg,
+            mode: "generate",
+            preserve_uploaded_angles: true,
+            lock: true,
+          });
+        } catch (synthErr) {
+          if (isStale()) return;
+          if (!shouldFallbackToDirectUpload(synthErr)) {
+            throw synthErr;
+          }
+          updated = await api.uploadReference(targetProjectId, file, {
+            character: charArg,
+            state: stateArg,
+            single: true,
+          });
+        }
+      } else {
+        updated = await api.uploadReference(targetProjectId, file, {
+          character: charArg,
+          state: stateArg,
+          single: true,
+        });
+      }
+      if (isStale()) return;
       onUpdated(updated, false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to upload reference photo");
+      if (!isStale()) {
+        setError(err instanceof Error ? err.message : "Failed to upload reference photo");
+      }
     } finally {
-      setUploadingRef(false);
+      if (!isStale()) {
+        setUploadingRef(false);
+      }
     }
   };
 
@@ -839,11 +956,38 @@ export const StageStills: React.FC<StageStillsProps> = ({
                     type="button"
                     disabled={generatingRefs || uploadingRef || detectingBand}
                     onClick={() => refPhotoInputRef.current?.click()}
+                    title={
+                      effectiveSeedMode === "generate"
+                        ? "Upload a portrait to synthesize and lock a 4-panel turnaround sheet"
+                        : "Upload a portrait and lock it directly as the character reference"
+                    }
                     className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
                     <Upload className="w-3.5 h-3.5 text-teal-400" />
-                    {uploadingRef ? "Uploading..." : "Upload Photo"}
+                    {uploadingRef
+                      ? effectiveSeedMode === "generate"
+                        ? "Synthesizing..."
+                        : "Uploading..."
+                      : effectiveSeedMode === "generate"
+                        ? "Upload Photo (4-Panel)"
+                        : "Upload Photo (Direct)"}
                   </button>
+                  {canGenerateTurnaround && (
+                    <select
+                      aria-label="Portrait upload mode"
+                      title="Choose whether uploaded portraits synthesize a 4-panel turnaround sheet or lock directly"
+                      value={effectiveSeedMode}
+                      disabled={generatingRefs || uploadingRef || detectingBand}
+                      onChange={(e) => {
+                        userTouchedSeedModeRef.current = true;
+                        setSeedMode(e.target.value as ReferenceSeedMode);
+                      }}
+                      className="px-2 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-[11px] text-slate-200"
+                    >
+                      <option value="generate">Auto 4-Panel</option>
+                      <option value="direct">Direct Lock</option>
+                    </select>
+                  )}
                   <button
                     type="button"
                     disabled={generatingRefs || uploadingRef || detectingBand}
@@ -855,6 +999,67 @@ export const StageStills: React.FC<StageStillsProps> = ({
                 </div>
               </div>
 
+              {activeLockedRef && (activeLockedRef.sheet || activeRefPanels.length > 0) && (
+                <div
+                  data-testid="stage-stills-locked-turnaround"
+                  className="p-3 rounded-xl bg-slate-900 border border-teal-500/35 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-teal-300 inline-flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Locked Turnaround ({activeCharacter?.name || "Primary"} ·{" "}
+                        {activeRefKey || "base"})
+                      </span>
+                      {activeLockedQc && (
+                        <TurnaroundQcBadge
+                          qc={activeLockedQc}
+                          testId="stage-stills-turnaround-qc-badge"
+                        />
+                      )}
+                    </div>
+                    {activeLockedRef.sheet && (
+                      <span className="text-[10px] font-mono text-slate-400 truncate">
+                        {activeLockedRef.sheet}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                    {activeLockedRef.sheet && (
+                      <div className="col-span-2 rounded-lg overflow-hidden border border-slate-800 bg-slate-950 flex flex-col">
+                        <img
+                          src={projectFileUrl(
+                            project.id,
+                            activeLockedRef.sheet,
+                            project.updated_at
+                          )}
+                          alt="Locked turnaround sheet"
+                          className="w-full flex-1 min-h-[96px] aspect-video object-contain"
+                        />
+                        <div className="px-1.5 py-0.5 text-[9px] text-slate-400 font-medium">
+                          Composite Sheet
+                        </div>
+                      </div>
+                    )}
+                    {activeRefPanels.map((panel) => (
+                      <div
+                        key={panel.angle}
+                        className="rounded-lg overflow-hidden border border-slate-800 bg-slate-950 flex flex-col"
+                      >
+                        <img
+                          src={projectFileUrl(project.id, panel.path, project.updated_at)}
+                          alt={`${panel.label} panel`}
+                          className="w-full aspect-[3/4] object-contain"
+                        />
+                        <div className="px-1.5 py-0.5 text-[9px] text-slate-200 font-medium truncate">
+                          {panel.label}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {project.reference_candidates.length > 0 && (
                 <div className="grid grid-cols-2 gap-3">
                   {project.reference_candidates
@@ -865,16 +1070,24 @@ export const StageStills: React.FC<StageStillsProps> = ({
                     .map((cand) => {
                       const parsed = parseReferenceCandidate(cand, manifest);
                       const tagParts = [parsed.character, parsed.state].filter(Boolean);
+                      const candQc = project.turnaround_qc?.[cand];
                       return (
                         <div
                           key={cand}
                           className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden"
                         >
-                          <img
-                            src={projectFileUrl(project.id, cand, project.updated_at)}
-                            alt={cand}
-                            className="w-full h-28 object-contain bg-slate-950"
-                          />
+                          <div className="relative bg-slate-950">
+                            <img
+                              src={projectFileUrl(project.id, cand, project.updated_at)}
+                              alt={cand}
+                              className="w-full h-28 object-contain"
+                            />
+                            {candQc && (
+                              <div className="absolute top-1.5 right-1.5">
+                                <TurnaroundQcBadge qc={candQc} />
+                              </div>
+                            )}
+                          </div>
                           <div className="p-2 flex items-center justify-between gap-1">
                             <span className="text-[10px] text-slate-400 truncate">
                               {cand.split("/").pop()}

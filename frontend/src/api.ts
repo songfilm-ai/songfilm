@@ -864,6 +864,7 @@ export const api = {
       include_back?: boolean;
       count?: number;
       lock?: boolean;
+      preserve_uploaded_angles?: boolean;
     } = {}
   ): Promise<ProjectDetail> {
     const form = new FormData();
@@ -885,8 +886,63 @@ export const api = {
     if (opts.include_back !== undefined) form.append("include_back", String(opts.include_back));
     if (opts.count !== undefined) form.append("count", String(opts.count));
     if (opts.lock !== undefined) form.append("lock", String(opts.lock));
+    if (opts.preserve_uploaded_angles !== undefined) {
+      form.append("preserve_uploaded_angles", String(opts.preserve_uploaded_angles));
+    }
     return request<ProjectDetail>(
       `/api/projects/${encodeURIComponent(projectId)}/references/upload-multi`,
+      {
+        method: "POST",
+        body: form,
+      }
+    );
+  },
+
+  synthesizeCharacterTurnaround(
+    projectId: string,
+    files: File[],
+    opts: {
+      angles?: string[];
+      character?: string;
+      character_name?: string;
+      appearance?: string;
+      wardrobe?: string;
+      state?: string;
+      mode?: ReferenceSeedMode;
+      preserve_uploaded_angles?: boolean;
+      layout?: ReferenceSheetLayout;
+      include_back?: boolean;
+      count?: number;
+      lock?: boolean;
+    } = {}
+  ): Promise<ProjectDetail> {
+    const form = new FormData();
+    for (const file of files) {
+      form.append("files", file);
+    }
+    if (opts.angles && opts.angles.length > 0) {
+      const hasAnyAngle = opts.angles.some((a) => a.trim().length > 0);
+      if (hasAnyAngle) {
+        for (const angle of opts.angles) {
+          form.append("angles", angle.trim());
+        }
+      }
+    }
+    if (opts.character) form.append("character", opts.character);
+    if (opts.character_name) form.append("character_name", opts.character_name);
+    if (opts.appearance) form.append("appearance", opts.appearance);
+    if (opts.wardrobe) form.append("wardrobe", opts.wardrobe);
+    if (opts.state) form.append("state", opts.state);
+    if (opts.mode) form.append("mode", opts.mode);
+    if (opts.preserve_uploaded_angles !== undefined) {
+      form.append("preserve_uploaded_angles", String(opts.preserve_uploaded_angles));
+    }
+    if (opts.layout) form.append("layout", opts.layout);
+    if (opts.include_back !== undefined) form.append("include_back", String(opts.include_back));
+    if (opts.count !== undefined) form.append("count", String(opts.count));
+    if (opts.lock !== undefined) form.append("lock", String(opts.lock));
+    return request<ProjectDetail>(
+      `/api/projects/${encodeURIComponent(projectId)}/references/synthesize-turnaround`,
       {
         method: "POST",
         body: form,
