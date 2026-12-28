@@ -150,10 +150,10 @@ docker run --rm -p 127.0.0.1:8000:8000 -v songfilm-data:/data songfilm
 
 Open **`http://localhost:8000`**. The `127.0.0.1:` prefix keeps the unauthenticated app off your local network.
 
-- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.9.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
+- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.10.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
   ```bash
   docker build \
-    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.9.0" \
+    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.10.0" \
     --build-arg WEAVESHIFT_SPEC="git+https://github.com/songfilm-ai/weaveshift.git@main" \
     -t songfilm .
   ```
@@ -361,6 +361,7 @@ flowchart TD
 3. **Characters & Places (`CastAndWorldView`)** *(Standard Song `lipsync`/`narrative` modes)*:
    - Lock 4-panel character reference sheets (`mvd reference`), upload a real lead portrait, or use the **Band Photo Splitter** (MediaPipe face detection + role tagging). Uploaded angle photos can be used **directly** as the reference sheet (`POST /api/projects/{id}/references/synthesize-turnaround` with `mode=direct`: no GPU, EXIF/GPS stripped, a `face` close-up derived from the front photo) or sent through GPU turnaround synthesis (`mode=generate`), which keeps uploaded angles verbatim by default (`preserve_uploaded_angles`) and judges the synthesized sheet against the uploaded photos as identity ground truth (`turnaround_qc.source_photo_audit`). `reference_panel_sources` reports which panels are `original` and which are `ai_generated`.
    - Generated reference sheets are checked by Vision QC (one automatic retry on drift); each candidate shows its QC verdict before you lock it.
+   - After planning, uploading a portrait queues a 4-panel turnaround built around your photo when a generator is configured (otherwise the photo is locked directly), and locked sheets show their QC badge. The band lineup builder accepts several angle photos per member. Uploads can pass `clean_background: true` to also save a neutral-grey cutout for generation when the host provides a background-removal model.
    - API: build a 4-angle turnaround from uploaded photos, even before planning (`POST /api/projects/{id}/references/synthesize-turnaround`), or swap one angle for a real photo (`POST /api/projects/{id}/references/replace-panel`). Pre-plan turnarounds are kept when the plan is regenerated.
    - Generate and lock empty **Places** (set plates, `mvd plates`) and recurring **Key objects** (hero props, `mvd props`).
    - To change one detail of a locked place (move a lamp, add a chair) without regenerating it, click **Edit Plate (In-Place)** on the set card, type the change, and click **Apply In-Place Edit** (`POST /api/projects/{id}/plates/{set_name}/edit`, `mvd plates edit`). Set cards also show the set's **Set dressing** items, the static objects that are baked into every plate of that place.
@@ -371,6 +372,7 @@ flowchart TD
    - Opening-hook shots (`is_opening`) surface first with an **Opening** badge. Compare multiple takes (`OtherTakes`), inspect `mvdirector` QC badges, approve, redo, or ask the AI (**Ask the AI**) for a one-click prompt fix.
 5. **Video Clips (`CinemaReviewDesk`, Videos phase)**:
    - Review/edit motion prompts, click **Make all clips**, attach optional per-shot diegetic **SFX/foley** with song ducking, inspect lip-sync & temporal QC, and approve all clips.
+   - On lip-sync clips, the **Lip-Sync QA** bar steps one frame at a time (`,` / `.`), overlays a draggable mouth mask, and marks M/B/P/W lip closures and the recommended tail-cutaway point. Click a mark to jump to it.
 6. **Finish (`StageAssemble`)**:
    - Click **Make the preview** (or **Preview now**, where pictures fill in clips still rendering), then **Make the final video** for the offline 1080p render. Finishing options (beat-locked intercut, color grade, film grain, transitions, sound check, hardware H.264 encoder & parallel workers) are folded under **Color, sound check & advanced options**.
    - Use **Make short clips** (`ShortsGeneratorPanel`) to plan and render phrase-aligned 9:16 / 16:9 YouTube Shorts / Reels with a staggered rollout schedule.

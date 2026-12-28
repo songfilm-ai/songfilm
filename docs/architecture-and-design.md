@@ -43,7 +43,7 @@ flowchart TB
     end
 
     subgraph Engines["Python Engines + External Providers"]
-        MVD["mvdirector (>=2.9.0,<3.0)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
+        MVD["mvdirector (>=2.10.0,<3.0)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
         WS["weaveshift (>=1.0.0)\n(track analysis, transition scoring, render, cue sheets)"]
         Providers["Execution Backends\nDemoComfyProvider | Local Ollama + ComfyUI (or local GGUF)\n| Cloud LLMs + Remote GPU ComfyUI"]
     end
@@ -265,10 +265,12 @@ How SongFilm wires `mvdirector` to the active backend depending on `demo_mode`, 
 - **Reference sheets & turnarounds ([`service.py`](../backend/src/songfilm_api/service.py))**:
   - Generated reference sheets pass a Vision QC audit (`audit_reference_sheet`) with one automatic retry on drift; the better attempt is kept and its verdict is stored in a `.qc.json` sidecar and shown as `turnaround_qc`. The Studio prompt preview uses mvdirector's 4-tier reference order (bodies, set plate, props, faces).
   - `POST /api/projects/{id}/references/synthesize-turnaround` builds a 4-angle character turnaround from uploaded photos, before or after planning. Pre-plan results are staged under `assets/reference/preplan/`, survive plan regeneration and are applied to the manifest when the plan is created.
+  - **Opt-in neutral-grey cutouts ([`cutouts.py`](../backend/src/songfilm_api/cutouts.py))**: with `clean_background: true` and a registered `background_removal_resolver`, uploads also save a neutral-grey cutout beside the original (`<asset>/cutouts/<stem>_cutout.png`, via mvdirector's `save_derived_cutout`). mvdirector conditions generation on it only while it matches the source's current bytes. Originals and `.panel_sources.json` provenance are never overwritten, and re-uploading without the flag removes the old cutout.
   - `POST /api/projects/{id}/references/replace-panel` swaps one angle panel (`front`, `three_quarter`, `profile`, `face`, `back`) for a real photo and keeps the other angles; while a plan is running the swap is staged and applied when it finishes.
   - Locking a 2x2 turnaround sheet (seeded or pre-plan synthesized) rebinds the four crops to `front` / `profile` / `back` / `face` by content through mvdirector's `assign_grid_panels_by_content`, so back-of-head and multi-figure crops never land in face identity slots (positional split on mvdirector < 2.6.0).
   - Assembling a cut writes `<cut>.selection.json` with a fingerprint of each shot's selected clip, timing and transition; `ProjectDetail.assembled_video_stale` / `assembled_stale_shot_ids` flag a cut whose takes changed afterwards, and `assembled_video_version` keys the player URL to the cut itself.
   - Shot-only prompt edits and text-only bible edits save the manifest without re-uploading project media (`_edit_manifest_metadata`).
+- **Lip-sync QA inspection ([`lipsync_inspection.py`](../backend/src/songfilm_api/lipsync_inspection.py))**: `ProjectDetail.shot_lipsync_inspection` reports, per lip-sync shot, the mouth box, M/B/P/W phoneme anchors from the aligned words (10 MiB / 10,000-word caps, path-contained), the recommended tail-cutaway time, vocal-core correlation and tail mouth drift. Setting `tail_cutaway_at_seconds` (and optionally `tail_cutaway_source_shot_id`) through `PUT /api/projects/{id}/prompts` makes assembly cut to B-roll cover at that point.
 - **Non-Destructive Audio Polish ([`audio_polish.py`](../backend/src/songfilm_api/audio_polish.py))**:
   - Runs two-pass FFmpeg EBU R128 mastering (`streaming` -14 LUFS, `punchy` -11 LUFS, `warm` -14 LUFS) into `inputs/mix.wav` while backing up the untouched original to `inputs/.mix_original.wav` (served via `GET /api/projects/{id}/inputs/polish/original` for loudness-matched A/B listening and one-click revert).
 - **Band / Group Photo Splitter ([`band_photo.py`](../backend/src/songfilm_api/band_photo.py))**:

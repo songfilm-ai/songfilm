@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.10.0] - 2026-12-28
+
+Minor release: opt-in neutral-grey reference cutouts, lip-sync QA inspection data with review-desk controls, and turnaround synthesis by default for post-plan portrait uploads. Requires `mvdirector>=2.10.0`.
+
+### Added
+
+- **Opt-in neutral-grey reference cutouts** (#116, SF-74): a model-agnostic `SongFilmExtensions.background_removal_resolver` (`BackgroundRemovalResolver`) and `clean_background: bool = False` on portrait, multi-photo, turnaround, pre-plan panel, replace-panel, Band Photo Splitter and prop-lock uploads. Cutouts are saved as derived siblings (`<asset>/cutouts/<stem>_cutout.png`) through mvdirector's `save_derived_cutout`, so generation conditions on them while the verbatim originals and `.panel_sources.json` provenance stay untouched. Derived face crops reuse the primary face crop box. Uploading without `clean_background` removes the stale cutout, including on stateless workers. With no resolver registered, the original is used. New response fields: `DetectBandMembersResponse.recommend_clean_background`, `PreplanTurnaroundOut.cutouts`, `ProjectDetail.reference_cutouts`.
+- **Lip-sync QA inspection** (#117, SF-75): `ProjectDetail.shot_lipsync_inspection` exposes each lip-sync shot's mouth box, M/B/P/W phoneme anchors, recommended tail-cutaway time, vocal-core correlation and tail mouth drift. The word file is size-capped and path-contained. `ShotPromptUpdate` accepts `tail_cutaway_at_seconds` / `tail_cutaway_source_shot_id`, validated against the shot duration and existing shot IDs. The Studio's video review adds a Lip-Sync QA bar: one-frame steps (`,` / `.`), a draggable mouth mask, and clickable phoneme and tail-cutaway ticks that account for the clip's head handle.
+
+### Changed
+
+- **Post-plan portrait uploads synthesize a turnaround by default** (#119, SF-21): when a media generator is available, uploading a portrait in the Storyboard or Characters & Places view queues a 4-panel turnaround (`mode: "generate"`, keeping the uploaded angles) instead of locking a single photo. It falls back to the direct lock when no generator is configured or the request fails with 502/503/504. Locked turnaround sheets show their `turnaround_qc` badge, and the band lineup builder can stage multiple angle photos per member.
+- **mvdirector floor:** `backend/pyproject.toml` now requires `mvdirector>=2.10.0,<3.0`. That version also caps numpy below 2.6, because numpy 2.6.0 otherwise resolves with a numba pre-release that breaks `import librosa`.
+
 ## [2.9.0] - 2026-12-28
 
 Minor release: an editable `singers` field kept in sync with section vocalists, and faster interactive hot paths. Requires `mvdirector>=2.9.0`.
