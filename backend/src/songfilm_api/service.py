@@ -3648,50 +3648,15 @@ def _has_preview_plate(
     return any(project.path(rel).is_file() for rel in dict.fromkeys(candidates))
 
 
-_LEGACY_UNISON_CUES = frozenset(
-    {
-        "unison",
-        "in unison",
-        "full band",
-        "full cast",
-        "all members",
-        "both voices",
-        "both singers",
-        "both vocals",
-        "trio",
-        "quartet",
-    }
-)
-
-
-_LEGACY_UNISON_SPLIT_RE = re.compile(r"\s*(?:&|\+|/|(?:\band\b)|(?:\bwith\b))\s*", re.IGNORECASE)
-
-
 def _resolve_section_vocalists_for_shot(manifest: Manifest, shot: Shot) -> list[str]:
-    """Resolve section-header vocalists via ``mvdirector`` with backward-compatible fallback."""
+    """Resolve section-header vocalists via mvdirector's ``resolve_section_vocalists``."""
     if not shot.section or not manifest.characters:
         return []
     from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
     from mvdirector.planning import planner as mvd_planner
 
-    resolver = getattr(mvd_planner, "resolve_section_vocalists", None)
-    if callable(resolver):
-        resolved = list(resolver(shot, manifest.characters))
-        if resolved:
-            return resolved[:MAX_SIMULTANEOUS_MEMBERS]
-        return []
-
-    # Fallback when running against an older released mvdirector before resolve_section_vocalists.
-    legacy = list(mvd_planner._section_singers_for_shot(shot, manifest.characters))
-    if legacy:
-        return legacy[:MAX_SIMULTANEOUS_MEMBERS]
-    cue, _ = mvd_audio_lyrics.section_cue(shot.section)
-    head = cue.split(",", 1)[0].strip()
-    for part in _LEGACY_UNISON_SPLIT_RE.split(head):
-        part_norm = " ".join("".join(ch if ch.isalnum() else " " for ch in part.casefold()).split())
-        if part_norm in _LEGACY_UNISON_CUES:
-            return list(manifest.characters.keys())[:MAX_SIMULTANEOUS_MEMBERS]
-    return []
+    resolved = list(mvd_planner.resolve_section_vocalists(shot, manifest.characters))
+    return resolved[:MAX_SIMULTANEOUS_MEMBERS]
 
 
 def _sync_shot_singers_from_section(

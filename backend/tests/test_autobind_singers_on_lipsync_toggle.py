@@ -531,9 +531,7 @@ def test_approve_all_stills_persists_reviewer_approved_on_passed_stills(tmp_path
         assert service.get_project_row(pid)["still_approvals"]["s01"] == "approved"
 
 
-def test_shot_prompt_update_singers_validation_and_section_vocalist_sync(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_shot_prompt_update_singers_validation_and_section_vocalist_sync(tmp_path: Path) -> None:
     """SF-18 cross-repo tests: ShotPromptUpdate.singers, solo-verse toggles, unison chorus/finale
     expansion, explicit overrides, stale singer cleanup, and unlabeled sections."""
     import pytest
@@ -603,8 +601,8 @@ def test_shot_prompt_update_singers_validation_and_section_vocalist_sync(
     assert s_at.characters == ["lead_a", "lead_b"]
     assert s_at.singers == ["lead_a"]
 
-    # 3. Unison chorus/finale expansion on BROLL/PERFORMANCE -> LIPSYNC toggle (both modern
-    #    mvdirector resolve_section_vocalists and legacy fallback).
+    # 3. Unison chorus/finale expansion on BROLL/PERFORMANCE -> LIPSYNC toggle via mvdirector
+    #    resolve_section_vocalists.
     for unison_header in ("Final Chorus: Unison", "Chorus: All", "Final Chorus: Both"):
         m_uni, s_uni = _make_manifest(
             still_prompt="Warm spotlight over the stage.",
@@ -619,36 +617,31 @@ def test_shot_prompt_update_singers_validation_and_section_vocalist_sync(
         assert s_uni.characters == ["lead_a", "lead_b", "lead_c"]
         assert s_uni.singers == ["lead_a", "lead_b", "lead_c"]
 
-    # Verify legacy mvdirector fallback path (when resolve_section_vocalists is absent).
-    from mvdirector.planning import planner as mvd_planner
-
-    with monkeypatch.context() as mp:
-        mp.delattr(mvd_planner, "resolve_section_vocalists", raising=False)
-        for header in ("Final Chorus: Unison", "Final Chorus: Full Band + Horns"):
-            m_leg, s_leg = _make_manifest(
-                still_prompt="Stage lights swell.",
-                shot_type=ShotType.BROLL,
-                roster=trio_roster,
-            )
-            s_leg.section = header
-            s_leg.type = ShotType.LIPSYNC
-            assert service._autobind_characters_on_singer_type_toggle(m_leg, s_leg) is True
-            assert s_leg.characters == ["lead_a", "lead_b", "lead_c"]
-            assert s_leg.singers == ["lead_a", "lead_b", "lead_c"]
-
-        # Instrumental/arrangement phrasing with "quartet"/"trio" must not false-match unison.
-        m_inst, s_inst = _make_manifest(
-            still_prompt="Aria steps toward the mic.",
-            shot_type=ShotType.PERFORMANCE,
-            characters=["lead_a"],
-            character="lead_a",
+    for header in ("Final Chorus: Full Band", "Outro: Everyone in Unison"):
+        m_full, s_full = _make_manifest(
+            still_prompt="Stage lights swell.",
+            shot_type=ShotType.BROLL,
             roster=trio_roster,
         )
-        s_inst.section = "Bridge: String Quartet Swell"
-        s_inst.type = ShotType.LIPSYNC
-        assert service._autobind_characters_on_singer_type_toggle(m_inst, s_inst) is True
-        assert s_inst.characters == ["lead_a"]
-        assert s_inst.singers == ["lead_a"]
+        s_full.section = header
+        s_full.type = ShotType.LIPSYNC
+        assert service._autobind_characters_on_singer_type_toggle(m_full, s_full) is True
+        assert s_full.characters == ["lead_a", "lead_b", "lead_c"]
+        assert s_full.singers == ["lead_a", "lead_b", "lead_c"]
+
+    # Instrumental/arrangement phrasing with "quartet"/"trio" must not false-match unison.
+    m_inst, s_inst = _make_manifest(
+        still_prompt="Aria steps toward the mic.",
+        shot_type=ShotType.PERFORMANCE,
+        characters=["lead_a"],
+        character="lead_a",
+        roster=trio_roster,
+    )
+    s_inst.section = "Bridge: String Quartet Swell"
+    s_inst.type = ShotType.LIPSYNC
+    assert service._autobind_characters_on_singer_type_toggle(m_inst, s_inst) is True
+    assert s_inst.characters == ["lead_a"]
+    assert s_inst.singers == ["lead_a"]
 
     # 4. Composed HTTP PUT /api/projects/{id}/prompts scenarios:
     app = create_app(settings=Settings(data_dir=tmp_path / "data"))
