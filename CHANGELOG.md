@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-28
+
+Minor release: source-photo ground-truth turnaround QC and verbatim uploaded photos with a zero-GPU direct reference mode. Requires `mvdirector>=2.8.0`.
+
+### Added
+
+- **Source-photo turnaround QC** (#110, SF-53): uploaded character photos (EXIF-transposed, metadata-stripped PNGs) are passed to mvdirector's `audit_reference_sheet(..., source_photos=...)` as identity ground truth, kept across retries, and recorded in the QC sidecar. `TurnaroundQCOut` gains `reason`, `attempts`, `source_photo_audit` and `source_photo_count`.
+- **Direct reference mode and verbatim photos** (#111, SF-54): `synthesize_character_turnaround(mode="direct")` builds the reference sheet from the uploaded angle photos with no GPU job, metadata stripped and a `face` panel derived from the front photo. In `mode="generate"`, uploaded angles replace their synthesized panels (`preserve_uploaded_angles`, on by default except for stylized looks or wardrobe overrides). `PreplanTurnaroundOut` adds `mode`, `panel_sources` and `warnings`, and `ProjectDetail.reference_panel_sources` badges each panel `original` or `ai_generated`.
+
+### Changed
+
+- **mvdirector floor:** `backend/pyproject.toml` now requires `mvdirector>=2.8.0,<3.0`. With an older mvdirector, the `source_photos` argument is rejected and turnaround QC is skipped.
+
 ## [2.7.0] - 2026-12-27
 
 Minor release: the 35% hybrid singing-share default, and support for mvdirector 2.7.0 transitions. Requires `mvdirector>=2.7.0`.
