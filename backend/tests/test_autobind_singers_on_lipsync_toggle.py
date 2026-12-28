@@ -551,10 +551,17 @@ def test_shot_prompt_update_singers_validation_and_section_vocalist_sync(
         [""],
         ["../escape"],
         ["bad\x00id"],
+        ["lead_a\n"],
+        ["\tlead_a"],
+        ["lead_a\r"],
+        ["\x1flead_a"],
+        ["lead\x7fa"],
         [f"m{i}" for i in range(MAX_SIMULTANEOUS_MEMBERS + 1)],
     ):
         with pytest.raises(ValidationError):
             ShotPromptUpdate(id="s01", singers=bad)
+    with pytest.raises(ValidationError):
+        ShotPromptUpdate(id="s01", characters=["lead_a\n"])
 
     trio_roster = {
         "lead_a": Character(name="Aria", appearance="Silver blazer"),
@@ -617,16 +624,31 @@ def test_shot_prompt_update_singers_validation_and_section_vocalist_sync(
 
     with monkeypatch.context() as mp:
         mp.delattr(mvd_planner, "resolve_section_vocalists", raising=False)
-        m_leg, s_leg = _make_manifest(
-            still_prompt="Stage lights swell.",
-            shot_type=ShotType.BROLL,
+        for header in ("Final Chorus: Unison", "Final Chorus: Full Band + Horns"):
+            m_leg, s_leg = _make_manifest(
+                still_prompt="Stage lights swell.",
+                shot_type=ShotType.BROLL,
+                roster=trio_roster,
+            )
+            s_leg.section = header
+            s_leg.type = ShotType.LIPSYNC
+            assert service._autobind_characters_on_singer_type_toggle(m_leg, s_leg) is True
+            assert s_leg.characters == ["lead_a", "lead_b", "lead_c"]
+            assert s_leg.singers == ["lead_a", "lead_b", "lead_c"]
+
+        # Instrumental/arrangement phrasing with "quartet"/"trio" must not false-match unison.
+        m_inst, s_inst = _make_manifest(
+            still_prompt="Aria steps toward the mic.",
+            shot_type=ShotType.PERFORMANCE,
+            characters=["lead_a"],
+            character="lead_a",
             roster=trio_roster,
         )
-        s_leg.section = "Final Chorus: Unison"
-        s_leg.type = ShotType.LIPSYNC
-        assert service._autobind_characters_on_singer_type_toggle(m_leg, s_leg) is True
-        assert s_leg.characters == ["lead_a", "lead_b", "lead_c"]
-        assert s_leg.singers == ["lead_a", "lead_b", "lead_c"]
+        s_inst.section = "Bridge: String Quartet Swell"
+        s_inst.type = ShotType.LIPSYNC
+        assert service._autobind_characters_on_singer_type_toggle(m_inst, s_inst) is True
+        assert s_inst.characters == ["lead_a"]
+        assert s_inst.singers == ["lead_a"]
 
     # 4. Composed HTTP PUT /api/projects/{id}/prompts scenarios:
     app = create_app(settings=Settings(data_dir=tmp_path / "data"))
@@ -720,24 +742,141 @@ def test_shot_prompt_update_singers_validation_and_section_vocalist_sync(
         assert res_unknown.status_code == 400
 
         # Exceeding MAX_SIMULTANEOUS_MEMBERS when adding an unframed singer rejects with 400.
-        nine_roster = {
+        extra_idx = MAX_SIMULTANEOUS_MEMBERS + 1
+        oversized_roster = {
             f"m{i}": Character(name=f"Member {i}", appearance=f"Performer {i}")
-            for i in range(1, 10)
+            for i in range(1, extra_idx + 1)
         }
         m_cap, s_cap = _make_manifest(
             still_prompt="Ensemble on stage.",
             shot_type=ShotType.LIPSYNC,
-            characters=[f"m{i}" for i in range(1, 9)],
+            characters=[f"m{i}" for i in range(1, extra_idx)],
             character="m1",
-            roster=nine_roster,
+            roster=oversized_roster,
         )
         s_cap.singers = ["m1"]
         Project.open(proj_root).save_manifest(m_cap)
         res_cap = tc.put(
             f"/api/projects/{pid}/prompts",
-            json={"shots": [{"id": "s01", "singers": ["m9"]}]},
+            json={"shots": [{"id": "s01", "singers": [f"m{extra_idx}"]}]},
         )
         assert res_cap.status_code == 400
+
+        # BROLL -> LIPSYNC with explicit singers override must bind ONLY the requested singer
+        # (never dragging section/unison cast in or tripping the frame cap).
+        m_broll_ov, s_broll_ov = _make_manifest(
+            still_prompt="Warm spotlight over the empty stage.",
+            shot_type=ShotType.BROLL,
+            roster=oversized_roster,
+        )
+        s_broll_ov.section = "Final Chorus: Unison"
+        Project.open(proj_root).save_manifest(m_broll_ov)
+        res_broll_ov = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "type": "lipsync", "singers": [f"m{extra_idx}"]}]},
+        )
+        assert res_broll_ov.status_code == 200, res_broll_ov.text
+        s_broll_ov_after = Project.open(proj_root).load_manifest().shots[0]
+        assert s_broll_ov_after.characters == [f"m{extra_idx}"]
+        assert s_broll_ov_after.character == f"m{extra_idx}"
+        assert s_broll_ov_after.singers == [f"m{extra_idx}"]
+
+        # Explicit unchanged characters=["lead_a"] on a unison toggle must NOT expand cast.
+        m_keep, s_keep = _make_manifest(
+            still_prompt="Aria steps forward into the beam.",
+            shot_type=ShotType.PERFORMANCE,
+            characters=["lead_a"],
+            character="lead_a",
+            roster=trio_roster,
+        )
+        s_keep.section = "Final Chorus: Unison"
+        Project.open(proj_root).save_manifest(m_keep)
+        res_keep = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "type": "lipsync", "characters": ["lead_a"]}]},
+        )
+        assert res_keep.status_code == 200, res_keep.text
+        s_keep_after = Project.open(proj_root).load_manifest().shots[0]
+        assert s_keep_after.characters == ["lead_a"]
+        assert s_keep_after.singers == ["lead_a"]
+
+        # Legacy empty-roster manifest must still reject unknown singer IDs with 400, and
+        # an existing LIPSYNC shot with explicit characters=[] + singers=["lead_a"] rejects 400.
+        m_empty_roster, s_empty_roster = _make_manifest(
+            still_prompt="Solo silhouette under stage haze.",
+            shot_type=ShotType.LIPSYNC,
+            roster={},
+        )
+        Project.open(proj_root).save_manifest(m_empty_roster)
+        res_empty_roster = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "singers": ["ghost_member"]}]},
+        )
+        assert res_empty_roster.status_code == 400
+
+        m_empty_cast, _ = _make_manifest(
+            still_prompt="Stage lights glow.",
+            shot_type=ShotType.LIPSYNC,
+            characters=[],
+            character=None,
+            roster=trio_roster,
+        )
+        Project.open(proj_root).save_manifest(m_empty_cast)
+        res_empty_cast = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "characters": [], "singers": ["lead_a"]}]},
+        )
+        assert res_empty_cast.status_code == 400
+
+        # 4g. Full-manifest edit path (use_fast_shot_patch=False via base_plan_id + roster edit)
+        #     persists explicit singers and re-syncs singers when a roster member is removed.
+        m_full, s_full = _make_manifest(
+            still_prompt="Aria and Bram share the mic.",
+            shot_type=ShotType.LIPSYNC,
+            characters=["lead_a", "lead_b"],
+            character="lead_a",
+            roster=trio_roster,
+        )
+        s_full.section = "Verse 1: Aria"
+        s_full.singers = ["lead_a"]
+        Project.open(proj_root).save_manifest(m_full)
+        detail = tc.get(f"/api/projects/{pid}").json()
+        res_full_ov = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={
+                "base_plan_id": detail["plan_id"],
+                "shots": [{"id": "s01", "singers": ["lead_b"]}],
+            },
+        )
+        assert res_full_ov.status_code == 200, res_full_ov.text
+        assert Project.open(proj_root).load_manifest().shots[0].singers == ["lead_b"]
+
+        res_full_rm = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={
+                "visual_bible": {
+                    "characters": [
+                        {
+                            "id": "lead_a",
+                            "name": "Aria",
+                            "appearance": "Silver blazer",
+                            "is_primary": True,
+                        },
+                        {
+                            "id": "lead_c",
+                            "name": "Claire",
+                            "appearance": "Emerald trench",
+                            "is_primary": False,
+                        },
+                    ]
+                },
+                "shots": [{"id": "s01", "singers": ["lead_b"]}],
+            },
+        )
+        assert res_full_rm.status_code == 200, res_full_rm.text
+        s_full_rm = Project.open(proj_root).load_manifest().shots[0]
+        assert s_full_rm.characters == ["lead_a"]
+        assert s_full_rm.singers == ["lead_a"]
 
         # 4e. Non-LIPSYNC toggle clears singers even if echoed in payload; toggling back to LIPSYNC
         #     with UI-echoed singers=[] still binds the section vocalist cleanly.

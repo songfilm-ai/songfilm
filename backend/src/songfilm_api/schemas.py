@@ -576,6 +576,8 @@ class ShotPromptUpdate(StrictSchema):
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in value:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+                raise ValueError(f"Invalid {kind} id: must not contain control characters.")
             item = raw.strip()
             if not item:
                 raise ValueError(f"{kind.capitalize()} IDs must not be blank.")

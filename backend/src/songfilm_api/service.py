@@ -3663,6 +3663,9 @@ _LEGACY_UNISON_CUES = frozenset(
 )
 
 
+_LEGACY_UNISON_SPLIT_RE = re.compile(r"\s*(?:&|\+|/|(?:\band\b)|(?:\bwith\b))\s*", re.IGNORECASE)
+
+
 def _resolve_section_vocalists_for_shot(manifest: Manifest, shot: Shot) -> list[str]:
     """Resolve section-header vocalists via ``mvdirector`` with backward-compatible fallback."""
     if not shot.section or not manifest.characters:
@@ -3683,9 +3686,10 @@ def _resolve_section_vocalists_for_shot(manifest: Manifest, shot: Shot) -> list[
         return legacy[:MAX_SIMULTANEOUS_MEMBERS]
     cue, _ = mvd_audio_lyrics.section_cue(shot.section)
     head = cue.split(",", 1)[0].strip()
-    norm = " ".join("".join(ch if ch.isalnum() else " " for ch in head.casefold()).split())
-    if norm in _LEGACY_UNISON_CUES or any(tok in _LEGACY_UNISON_CUES for tok in norm.split()):
-        return list(manifest.characters.keys())[:MAX_SIMULTANEOUS_MEMBERS]
+    for part in _LEGACY_UNISON_SPLIT_RE.split(head):
+        part_norm = " ".join("".join(ch if ch.isalnum() else " " for ch in part.casefold()).split())
+        if part_norm in _LEGACY_UNISON_CUES:
+            return list(manifest.characters.keys())[:MAX_SIMULTANEOUS_MEMBERS]
     return []
 
 
@@ -12783,13 +12787,90 @@ def update_prompts(
                     if set(spec_updates) - {"motion_action", "camera_move"}:
                         still_dirty_shots.add(target.id)
                     video_dirty_shots.add(target.id)
+            explicit_cast_constrained = (
+                chars_explicitly_changed
+                or bool(item.characters)
+                or (item.characters is not None and not toggled_to_singer)
+            )
+            if explicit_singers_supplied and item.singers is not None:
+                if target.type is not ShotType.LIPSYNC:
+                    if target.singers:
+                        target.singers = []
+                        video_dirty_shots.add(target.id)
+                else:
+                    from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
+
+                    next_singers: list[str] = []
+                    had_removed_singer = False
+                    for raw_sid in item.singers:
+                        if raw_sid in removed_roster_ids:
+                            had_removed_singer = True
+                            continue
+                        resolved_sid = (
+                            manifest.resolve_character_id(raw_sid) if manifest.characters else None
+                        )
+                        if resolved_sid is None:
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=(
+                                    f"Unknown singer character id '{raw_sid}' for shot "
+                                    f"'{target.id}'."
+                                ),
+                            )
+                        if resolved_sid not in next_singers:
+                            next_singers.append(resolved_sid)
+                    next_singers = next_singers[:MAX_SIMULTANEOUS_MEMBERS]
+                    if had_removed_singer and not next_singers:
+                        if _sync_shot_singers_from_section(
+                            manifest, target, allow_unison_expand=False
+                        ):
+                            video_dirty_shots.add(target.id)
+                    else:
+                        if explicit_cast_constrained and next_singers:
+                            missing_explicit = [
+                                cid for cid in next_singers if cid not in set(target.characters)
+                            ]
+                            if missing_explicit:
+                                raise HTTPException(
+                                    status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail=(
+                                        f"Explicit singers {missing_explicit} must appear in "
+                                        f"shot '{target.id}' characters {target.characters}."
+                                    ),
+                                )
+                        elif next_singers:
+                            missing_cast = [
+                                cid for cid in next_singers if cid not in set(target.characters)
+                            ]
+                            if missing_cast:
+                                if (
+                                    len(target.characters) + len(missing_cast)
+                                    > MAX_SIMULTANEOUS_MEMBERS
+                                ):
+                                    raise HTTPException(
+                                        status_code=status.HTTP_400_BAD_REQUEST,
+                                        detail=(
+                                            f"Adding singers {missing_cast} would exceed the "
+                                            f"{MAX_SIMULTANEOUS_MEMBERS}-member frame cap for shot "
+                                            f"'{target.id}'; remove another character first."
+                                        ),
+                                    )
+                                merged_cast = [*target.characters, *missing_cast]
+                                if merged_cast != target.characters:
+                                    target.characters = merged_cast
+                                    if not target.character and target.characters:
+                                        target.character = target.characters[0]
+                                    still_dirty_shots.add(target.id)
+                        if next_singers != target.singers:
+                            target.singers = next_singers
+                            video_dirty_shots.add(target.id)
             if toggled_to_singer and target.type.shows_singer:
                 prev_cast = (list(target.characters), target.character)
                 prev_singers = list(target.singers)
                 _autobind_characters_on_singer_type_toggle(
                     manifest,
                     target,
-                    explicit_characters=chars_explicitly_changed,
+                    explicit_characters=explicit_cast_constrained,
                     explicit_singers=explicit_singers_supplied,
                 )
                 explicit_fv = bool(item.spec is not None and item.spec.face_visibility is not None)
@@ -12804,72 +12885,6 @@ def update_prompts(
                     video_dirty_shots.add(target.id)
                 elif list(target.singers) != prev_singers:
                     video_dirty_shots.add(target.id)
-            if explicit_singers_supplied and item.singers is not None:
-                if target.type is not ShotType.LIPSYNC:
-                    if target.singers:
-                        target.singers = []
-                        video_dirty_shots.add(target.id)
-                else:
-                    from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
-
-                    next_singers: list[str] = []
-                    for raw_sid in item.singers:
-                        if raw_sid in removed_roster_ids:
-                            continue
-                        if manifest.characters:
-                            resolved_sid = manifest.resolve_character_id(raw_sid)
-                            if resolved_sid is None:
-                                raise HTTPException(
-                                    status_code=status.HTTP_400_BAD_REQUEST,
-                                    detail=(
-                                        f"Unknown singer character id '{raw_sid}' for shot "
-                                        f"'{target.id}'."
-                                    ),
-                                )
-                            if resolved_sid not in next_singers:
-                                next_singers.append(resolved_sid)
-                        elif raw_sid not in next_singers:
-                            next_singers.append(raw_sid)
-                    next_singers = next_singers[:MAX_SIMULTANEOUS_MEMBERS]
-                    explicit_cast_constrained = bool(item.characters) or chars_explicitly_changed
-                    if explicit_cast_constrained and next_singers:
-                        missing_explicit = [
-                            cid for cid in next_singers if cid not in set(target.characters)
-                        ]
-                        if missing_explicit:
-                            raise HTTPException(
-                                status_code=status.HTTP_400_BAD_REQUEST,
-                                detail=(
-                                    f"Explicit singers {missing_explicit} must appear in "
-                                    f"shot '{target.id}' characters {target.characters}."
-                                ),
-                            )
-                    elif next_singers:
-                        missing_cast = [
-                            cid for cid in next_singers if cid not in set(target.characters)
-                        ]
-                        if missing_cast:
-                            if (
-                                len(target.characters) + len(missing_cast)
-                                > MAX_SIMULTANEOUS_MEMBERS
-                            ):
-                                raise HTTPException(
-                                    status_code=status.HTTP_400_BAD_REQUEST,
-                                    detail=(
-                                        f"Adding singers {missing_cast} would exceed the "
-                                        f"{MAX_SIMULTANEOUS_MEMBERS}-member frame cap for shot "
-                                        f"'{target.id}'; remove another character first."
-                                    ),
-                                )
-                            merged_cast = [*target.characters, *missing_cast]
-                            if merged_cast != target.characters:
-                                target.characters = merged_cast
-                                if not target.character and target.characters:
-                                    target.character = target.characters[0]
-                                still_dirty_shots.add(target.id)
-                    if next_singers != target.singers:
-                        target.singers = next_singers
-                        video_dirty_shots.add(target.id)
             if item.raw_override is not None:
                 from mvdirector.models import RawPromptOverride
 
