@@ -9,6 +9,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 from mvdirector.comfy.workflow import Binding, WorkflowBindings, WorkflowTemplate
 from mvdirector.models import (
+    CameraAnglePreset,
     Character,
     FaceVisibilityMode,
     Framing,
@@ -58,11 +59,21 @@ def test_preview_bound_references_supports_secondary_face_and_priority_order(
         }
         shot = manifest.shots[0]
         shot.type = ShotType.PERFORMANCE
-        # Wide shots skip secondary face slots at render time; keep the preview on that path too.
-        update_shot_spec(shot, framing=Framing.MEDIUM)
+        # Wide, overhead, tight-insert, and non-frontal (e.g. intro silhouette) shots skip
+        # secondary face slots at render time; pin explicit frontal medium staging so the test
+        # stays deterministic under both mocked and --real-audio planning.
+        frontal_prompt = "Medium shot of Lead and Partner facing the camera under neon lights"
+        update_shot_spec(
+            shot,
+            framing=Framing.MEDIUM,
+            camera_angle=CameraAnglePreset.EYE_LEVEL,
+            face_visibility=FaceVisibilityMode.FRONTAL,
+            still_scene=frontal_prompt,
+            is_tight_insert=False,
+        )
         shot.character = "lead"
         shot.characters = ["lead", "partner"]
-        shot.still_prompt = "Medium shot of Lead and Partner facing the camera under neon lights"
+        shot.still_prompt = frontal_prompt
 
     tpl = WorkflowTemplate(
         name="multi_ref_still",
@@ -89,14 +100,18 @@ def test_preview_bound_references_supports_secondary_face_and_priority_order(
         "reference_image_2_face",
     ]
 
-    # Rear-view & side-profile staging (both typed ShotSpec and legacy spec-less shots) must skip
-    # secondary frontal face panels.
+    # Rear-view, side-profile, and silhouette staging (both typed ShotSpec and legacy spec-less
+    # shots) must skip secondary frontal face panels.
     orig_spec = manifest.shots[0].spec
     for face_vis, prompt_text in (
         (FaceVisibilityMode.REAR, "Shot from behind, backs turned to the camera walking away"),
         (
             FaceVisibilityMode.PROFILE,
             "Side profile of Lead and Partner looking left across the stage",
+        ),
+        (
+            FaceVisibilityMode.SILHOUETTE,
+            "Dramatic backlit silhouette of Lead and Partner framed against stage fog",
         ),
     ):
         manifest.shots[0].still_prompt = prompt_text
