@@ -3647,11 +3647,131 @@ def _has_preview_plate(
     return any(project.path(rel).is_file() for rel in dict.fromkeys(candidates))
 
 
+_LEGACY_UNISON_CUES = frozenset(
+    {
+        "unison",
+        "in unison",
+        "full band",
+        "full cast",
+        "all members",
+        "both voices",
+        "both singers",
+        "both vocals",
+        "trio",
+        "quartet",
+    }
+)
+
+
+def _resolve_section_vocalists_for_shot(manifest: Manifest, shot: Shot) -> list[str]:
+    """Resolve section-header vocalists via ``mvdirector`` with backward-compatible fallback."""
+    if not shot.section or not manifest.characters:
+        return []
+    from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
+    from mvdirector.planning import planner as mvd_planner
+
+    resolver = getattr(mvd_planner, "resolve_section_vocalists", None)
+    if callable(resolver):
+        resolved = list(resolver(shot, manifest.characters))
+        if resolved:
+            return resolved[:MAX_SIMULTANEOUS_MEMBERS]
+        return []
+
+    # Fallback when running against an older released mvdirector before resolve_section_vocalists.
+    legacy = list(mvd_planner._section_singers_for_shot(shot, manifest.characters))
+    if legacy:
+        return legacy[:MAX_SIMULTANEOUS_MEMBERS]
+    cue, _ = mvd_audio_lyrics.section_cue(shot.section)
+    head = cue.split(",", 1)[0].strip()
+    norm = " ".join("".join(ch if ch.isalnum() else " " for ch in head.casefold()).split())
+    if norm in _LEGACY_UNISON_CUES or any(tok in _LEGACY_UNISON_CUES for tok in norm.split()):
+        return list(manifest.characters.keys())[:MAX_SIMULTANEOUS_MEMBERS]
+    return []
+
+
+def _sync_shot_singers_from_section(
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    allow_unison_expand: bool = False,
+) -> bool:
+    """Align ``shot.singers`` (and optional unison cast expansion) with section vocalist headers.
+
+    - Non-``LIPSYNC`` shots always carry ``singers=[]``.
+    - Labeled solo/unison sections bind ``shot.singers`` to the declared section vocalists that are
+      in frame instead of blindly copying all ``shot.characters`` or retaining stale singers.
+    - When ``allow_unison_expand=True`` on a unison/ensemble section (2+ declared vocalists),
+      expands ``shot.characters`` to include every declared vocalist (capped at cast limit).
+    - Unlabeled sections preserve valid existing singers and only fall back to ``shot.characters``
+      (or primary ``shot.character`` when removing the last singer) when ``shot.singers`` is empty.
+    """
+    from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
+
+    changed = False
+    if shot.type is not ShotType.LIPSYNC:
+        if shot.singers:
+            shot.singers = []
+            return True
+        return False
+    if not manifest.characters:
+        return False
+
+    sec_vocalists = _resolve_section_vocalists_for_shot(manifest, shot)
+    if allow_unison_expand and len(sec_vocalists) >= 2:
+        lead = shot.character if shot.character in sec_vocalists else sec_vocalists[0]
+        expanded = [
+            lead,
+            *(cid for cid in sec_vocalists if cid != lead),
+            *(cid for cid in shot.characters if cid not in sec_vocalists),
+        ][:MAX_SIMULTANEOUS_MEMBERS]
+        if expanded != shot.characters:
+            shot.characters = expanded
+            changed = True
+        if expanded and shot.character != expanded[0]:
+            shot.character = expanded[0]
+            changed = True
+
+    if not shot.characters:
+        if shot.singers:
+            shot.singers = []
+            changed = True
+        return changed
+
+    allowed = set(shot.characters)
+    had_singers = bool(shot.singers)
+    valid_existing = [cid for cid in shot.singers if cid in allowed]
+
+    if sec_vocalists:
+        in_frame = [cid for cid in sec_vocalists if cid in allowed]
+        if in_frame:
+            next_singers = in_frame[:MAX_SIMULTANEOUS_MEMBERS]
+        elif valid_existing:
+            next_singers = valid_existing[:MAX_SIMULTANEOUS_MEMBERS]
+        else:
+            lead = shot.character if shot.character in allowed else shot.characters[0]
+            next_singers = [lead]
+    else:
+        if valid_existing:
+            next_singers = valid_existing[:MAX_SIMULTANEOUS_MEMBERS]
+        elif had_singers:
+            lead = shot.character if shot.character in allowed else shot.characters[0]
+            next_singers = [lead]
+        else:
+            next_singers = list(shot.characters[:MAX_SIMULTANEOUS_MEMBERS])
+
+    if next_singers != shot.singers:
+        shot.singers = next_singers
+        changed = True
+    return changed
+
+
 def _autobind_characters_on_singer_type_toggle(
     manifest: Manifest,
     shot: Shot,
     *,
     still_text_override: str | None = None,
+    explicit_characters: bool = False,
+    explicit_singers: bool = False,
 ) -> bool:
     """Ensure a shot toggled to a singer-showing type never stays stuck with ``characters=[]``.
 
@@ -3765,15 +3885,26 @@ def _autobind_characters_on_singer_type_toggle(
             matched = sorted((pos, cid) for cid, pos in matched_by_cid.items())
             inferred = [cid for _, cid in matched[:MAX_SIMULTANEOUS_MEMBERS]]
         else:
-            primary_id = manifest.primary_character_id()
-            inferred = [primary_id] if primary_id else []
+            sec_vocalists = (
+                _resolve_section_vocalists_for_shot(manifest, shot)
+                if shot.type is ShotType.LIPSYNC
+                else []
+            )
+            if sec_vocalists:
+                inferred = list(sec_vocalists[:MAX_SIMULTANEOUS_MEMBERS])
+            else:
+                primary_id = manifest.primary_character_id()
+                inferred = [primary_id] if primary_id else []
         if inferred:
             shot.characters = inferred
             shot.character = inferred[0]
             changed = True
 
-    if shot.type is ShotType.LIPSYNC and shot.characters and not shot.singers:
-        shot.singers = list(shot.characters)
+    if not explicit_singers and _sync_shot_singers_from_section(
+        manifest,
+        shot,
+        allow_unison_expand=(shot.type is ShotType.LIPSYNC and not explicit_characters),
+    ):
         changed = True
     return changed
 
@@ -4293,6 +4424,7 @@ def _resolve_character_mentions_for_shot(
     text: str,
     *,
     explicit_characters: Sequence[str] | None = None,
+    explicit_singers: bool = False,
     video_style: VideoStyle | None = None,
     mode: ProjectMode | None = None,
     explicit_type: ShotType | None = None,
@@ -4470,19 +4602,10 @@ def _resolve_character_mentions_for_shot(
         changed = True
     if mentioned_ids:
         allowed = set(shot.characters)
-        if shot.type is not ShotType.LIPSYNC:
-            if shot.singers:
-                shot.singers = []
-                changed = True
-        else:
-            if shot.singers:
-                filtered_singers = [cid for cid in shot.singers if cid in allowed]
-                if filtered_singers != shot.singers:
-                    shot.singers = filtered_singers
-                    changed = True
-            if shot.characters and not shot.singers:
-                shot.singers = list(shot.characters)
-                changed = True
+        if not explicit_singers and _sync_shot_singers_from_section(
+            manifest, shot, allow_unison_expand=False
+        ):
+            changed = True
         if shot.character_wardrobes:
             filtered_w = {cid: w for cid, w in shot.character_wardrobes.items() if cid in allowed}
             if filtered_w != shot.character_wardrobes:
@@ -12504,6 +12627,7 @@ def update_prompts(
                 still_dirty_shots.add(target.id)
                 video_dirty_shots.add(target.id)
             chars_explicitly_changed = False
+            explicit_singers_supplied = item.singers is not None
             if item.characters is not None and (
                 target.type is not ShotType.BROLL or not item.characters
             ):
@@ -12520,15 +12644,8 @@ def update_prompts(
                     elif not target.characters and target.character is not None:
                         target.character = None
                     allowed_chars = set(target.characters)
-                    had_singers = bool(target.singers)
-                    if target.singers:
-                        target.singers = [cid for cid in target.singers if cid in allowed_chars]
-                    if had_singers and not target.singers and target.character:
-                        target.singers = [target.character]
-                    elif (
-                        target.type is ShotType.LIPSYNC and target.characters and not target.singers
-                    ):
-                        target.singers = list(target.characters)
+                    if not explicit_singers_supplied:
+                        _sync_shot_singers_from_section(manifest, target, allow_unison_expand=False)
                     if target.character_wardrobes:
                         target.character_wardrobes = {
                             cid: w
@@ -12556,6 +12673,7 @@ def update_prompts(
                     target,
                     item.still_prompt,
                     explicit_characters=item.characters if chars_explicitly_changed else None,
+                    explicit_singers=explicit_singers_supplied,
                     video_style=project.config.planning.video_style,
                     mode=project.config.mode,
                     explicit_type=item.type,
@@ -12627,6 +12745,7 @@ def update_prompts(
                             explicit_characters=(
                                 item.characters if chars_explicitly_changed else None
                             ),
+                            explicit_singers=explicit_singers_supplied,
                             video_style=project.config.planning.video_style,
                             mode=project.config.mode,
                             explicit_type=item.type,
@@ -12664,7 +12783,13 @@ def update_prompts(
                     video_dirty_shots.add(target.id)
             if toggled_to_singer and target.type.shows_singer:
                 prev_cast = (list(target.characters), target.character)
-                _autobind_characters_on_singer_type_toggle(manifest, target)
+                prev_singers = list(target.singers)
+                _autobind_characters_on_singer_type_toggle(
+                    manifest,
+                    target,
+                    explicit_characters=chars_explicitly_changed,
+                    explicit_singers=explicit_singers_supplied,
+                )
                 explicit_fv = bool(item.spec is not None and item.spec.face_visibility is not None)
                 singability_changed = _normalize_lipsync_singability_on_toggle(
                     target,
@@ -12675,6 +12800,64 @@ def update_prompts(
                 if (list(target.characters), target.character) != prev_cast or singability_changed:
                     still_dirty_shots.add(target.id)
                     video_dirty_shots.add(target.id)
+                elif list(target.singers) != prev_singers:
+                    video_dirty_shots.add(target.id)
+            if item.singers is not None:
+                if target.type is not ShotType.LIPSYNC:
+                    if target.singers:
+                        target.singers = []
+                        video_dirty_shots.add(target.id)
+                else:
+                    from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
+
+                    next_singers: list[str] = []
+                    for raw_sid in item.singers:
+                        if raw_sid in removed_roster_ids:
+                            continue
+                        if manifest.characters:
+                            resolved_sid = manifest.resolve_character_id(raw_sid)
+                            if resolved_sid is None:
+                                raise HTTPException(
+                                    status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail=(
+                                        f"Unknown singer character id '{raw_sid}' for shot "
+                                        f"'{target.id}'."
+                                    ),
+                                )
+                            if resolved_sid not in next_singers:
+                                next_singers.append(resolved_sid)
+                        elif raw_sid not in next_singers:
+                            next_singers.append(raw_sid)
+                    next_singers = next_singers[:MAX_SIMULTANEOUS_MEMBERS]
+                    if chars_explicitly_changed and next_singers:
+                        missing_explicit = [
+                            cid for cid in next_singers if cid not in set(target.characters)
+                        ]
+                        if missing_explicit:
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=(
+                                    f"Explicit singers {missing_explicit} must appear in "
+                                    f"shot '{target.id}' characters {target.characters}."
+                                ),
+                            )
+                    elif next_singers:
+                        missing_cast = [
+                            cid for cid in next_singers if cid not in set(target.characters)
+                        ]
+                        if missing_cast:
+                            merged_cast = [
+                                *target.characters,
+                                *missing_cast,
+                            ][:MAX_SIMULTANEOUS_MEMBERS]
+                            if merged_cast != target.characters:
+                                target.characters = merged_cast
+                                if not target.character and target.characters:
+                                    target.character = target.characters[0]
+                                still_dirty_shots.add(target.id)
+                    if next_singers != target.singers:
+                        target.singers = next_singers
+                        video_dirty_shots.add(target.id)
             if item.raw_override is not None:
                 from mvdirector.models import RawPromptOverride
 

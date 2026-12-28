@@ -529,3 +529,211 @@ def test_approve_all_stills_persists_reviewer_approved_on_passed_stills(tmp_path
         if "reviewer_approved" in AssetState.model_fields:
             assert getattr(reloaded.still, "reviewer_approved", False) is True
         assert service.get_project_row(pid)["still_approvals"]["s01"] == "approved"
+
+
+def test_shot_prompt_update_singers_validation_and_section_vocalist_sync(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """SF-18 cross-repo tests: ShotPromptUpdate.singers, solo-verse toggles, unison chorus/finale
+    expansion, explicit overrides, stale singer cleanup, and unlabeled sections."""
+    import pytest
+    from mvdirector.models import MAX_SIMULTANEOUS_MEMBERS
+    from mvdirector.project import Project
+    from pydantic import ValidationError
+
+    from songfilm_api.schemas import ShotPromptUpdate
+
+    # 1. Schema validation on ShotPromptUpdate.singers mirrors characters validation.
+    valid = ShotPromptUpdate(id="s01", singers=[" lead_a ", "lead_b", "lead_a"])
+    assert valid.singers == ["lead_a", "lead_b"]
+    assert ShotPromptUpdate(id="s01", singers=[]).singers == []
+    for bad in (
+        [""],
+        ["../escape"],
+        ["bad\x00id"],
+        [f"m{i}" for i in range(MAX_SIMULTANEOUS_MEMBERS + 1)],
+    ):
+        with pytest.raises(ValidationError):
+            ShotPromptUpdate(id="s01", singers=bad)
+
+    trio_roster = {
+        "lead_a": Character(name="Aria", appearance="Silver blazer"),
+        "lead_b": Character(name="Bram", appearance="Charcoal coat"),
+        "lead_c": Character(name="Claire", appearance="Emerald trench"),
+    }
+
+    # 2. Solo-verse toggles & @mention edits bind ONLY the declared section vocalist, not all cast.
+    m_solo, s_solo = _make_manifest(
+        still_prompt="Aria stands beside Bram under tungsten spotlights.",
+        shot_type=ShotType.PERFORMANCE,
+        characters=["lead_a", "lead_b"],
+        character="lead_a",
+        roster=trio_roster,
+    )
+    s_solo.section = "Verse 1: Aria"
+    s_solo.type = ShotType.LIPSYNC
+    assert service._autobind_characters_on_singer_type_toggle(m_solo, s_solo) is True
+    assert s_solo.characters == ["lead_a", "lead_b"]
+    assert s_solo.singers == ["lead_a"]
+
+    # @mention on a solo verse binds both cast members visually but keeps singers aligned to Aria.
+    m_at, s_at = _make_manifest(
+        still_prompt="Aria stands under warm lamps.",
+        shot_type=ShotType.LIPSYNC,
+        characters=["lead_a"],
+        character="lead_a",
+        roster=trio_roster,
+    )
+    s_at.section = "Verse 1: Aria"
+    s_at.singers = ["lead_a"]
+    cleaned, changed = service._resolve_character_mentions_for_shot(
+        m_at,
+        s_at,
+        "@lead_a sings softly while @lead_b listens in side profile.",
+    )
+    assert changed is True
+    assert "@" not in cleaned
+    assert s_at.characters == ["lead_a", "lead_b"]
+    assert s_at.singers == ["lead_a"]
+
+    # 3. Unison chorus/finale expansion on BROLL/PERFORMANCE -> LIPSYNC toggle (both modern
+    #    mvdirector resolve_section_vocalists and legacy fallback).
+    for unison_header in ("Final Chorus: Unison", "Chorus: All", "Final Chorus: Both"):
+        m_uni, s_uni = _make_manifest(
+            still_prompt="Warm spotlight over the stage.",
+            shot_type=ShotType.PERFORMANCE,
+            characters=["lead_a"],
+            character="lead_a",
+            roster=trio_roster,
+        )
+        s_uni.section = unison_header
+        s_uni.type = ShotType.LIPSYNC
+        assert service._autobind_characters_on_singer_type_toggle(m_uni, s_uni) is True
+        assert s_uni.characters == ["lead_a", "lead_b", "lead_c"]
+        assert s_uni.singers == ["lead_a", "lead_b", "lead_c"]
+
+    # Verify legacy mvdirector fallback path (when resolve_section_vocalists is absent).
+    from mvdirector.planning import planner as mvd_planner
+
+    with monkeypatch.context() as mp:
+        mp.delattr(mvd_planner, "resolve_section_vocalists", raising=False)
+        m_leg, s_leg = _make_manifest(
+            still_prompt="Stage lights swell.",
+            shot_type=ShotType.BROLL,
+            roster=trio_roster,
+        )
+        s_leg.section = "Final Chorus: Unison"
+        s_leg.type = ShotType.LIPSYNC
+        assert service._autobind_characters_on_singer_type_toggle(m_leg, s_leg) is True
+        assert s_leg.characters == ["lead_a", "lead_b", "lead_c"]
+        assert s_leg.singers == ["lead_a", "lead_b", "lead_c"]
+
+    # 4. Composed HTTP PUT /api/projects/{id}/prompts scenarios:
+    app = create_app(settings=Settings(data_dir=tmp_path / "data"))
+    with TestClient(app) as tc:
+        created = tc.post("/api/projects", json={"title": "Trio Session", "demo_mode": True})
+        assert created.status_code == 201, created.text
+        pid = created.json()["id"]
+        proj_root = tmp_path / "data" / "projects" / pid
+
+        # 4a. Solo-verse stale singer cleanup on character edit: stale singers=["lead_b"] on
+        #     "Verse 1: Aria" updates to ["lead_a"] when lead_a is added to characters.
+        m_stale, s_stale = _make_manifest(
+            still_prompt="Bram stands near the mic.",
+            shot_type=ShotType.LIPSYNC,
+            characters=["lead_b"],
+            character="lead_b",
+            roster=trio_roster,
+        )
+        s_stale.section = "Verse 1: Aria"
+        s_stale.singers = ["lead_b"]
+        Project.open(proj_root).save_manifest(m_stale)
+        res_stale = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "characters": ["lead_a", "lead_b"]}]},
+        )
+        assert res_stale.status_code == 200, res_stale.text
+        s_stale_after = Project.open(proj_root).load_manifest().shots[0]
+        assert s_stale_after.characters == ["lead_a", "lead_b"]
+        assert s_stale_after.singers == ["lead_a"]
+
+        # 4b. Unison finale character edit expands stale 1-singer singers to full unison cast.
+        m_fin, s_fin = _make_manifest(
+            still_prompt="Aria leads the finale.",
+            shot_type=ShotType.LIPSYNC,
+            characters=["lead_a"],
+            character="lead_a",
+            roster=trio_roster,
+        )
+        s_fin.section = "Final Chorus: Unison"
+        s_fin.singers = ["lead_a"]
+        Project.open(proj_root).save_manifest(m_fin)
+        res_fin = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "characters": ["lead_a", "lead_b", "lead_c"]}]},
+        )
+        assert res_fin.status_code == 200, res_fin.text
+        s_fin_after = Project.open(proj_root).load_manifest().shots[0]
+        assert s_fin_after.singers == ["lead_a", "lead_b", "lead_c"]
+
+        # 4c. Explicit singers override takes precedence over section header & syncs cast.
+        m_ov, s_ov = _make_manifest(
+            still_prompt="Aria and Bram share the frame.",
+            shot_type=ShotType.LIPSYNC,
+            characters=["lead_a"],
+            character="lead_a",
+            roster=trio_roster,
+        )
+        s_ov.section = "Verse 1: Aria"
+        s_ov.singers = ["lead_a"]
+        Project.open(proj_root).save_manifest(m_ov)
+        res_ov = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "singers": ["lead_b"]}]},
+        )
+        assert res_ov.status_code == 200, res_ov.text
+        s_ov_after = Project.open(proj_root).load_manifest().shots[0]
+        assert s_ov_after.singers == ["lead_b"]
+        assert "lead_b" in s_ov_after.characters
+
+        # 4d. Contradictory explicit characters + singers and unknown singer ID reject with 400.
+        res_conflict = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "characters": ["lead_a"], "singers": ["lead_b"]}]},
+        )
+        assert res_conflict.status_code == 400
+
+        res_unknown = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "singers": ["ghost_member"]}]},
+        )
+        assert res_unknown.status_code == 400
+
+        # 4e. Non-LIPSYNC toggle clears singers even if echoed in payload.
+        res_perf = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "type": "performance", "singers": ["lead_a"]}]},
+        )
+        assert res_perf.status_code == 200, res_perf.text
+        s_perf_after = Project.open(proj_root).load_manifest().shots[0]
+        assert s_perf_after.type is ShotType.PERFORMANCE
+        assert s_perf_after.singers == []
+
+        # 4f. Unlabeled section preserves multi-cast lipsync without fabricating a solo split.
+        m_unlab, s_unlab = _make_manifest(
+            still_prompt="Aria and Bram stand by the glowing amp.",
+            shot_type=ShotType.PERFORMANCE,
+            characters=["lead_a", "lead_b"],
+            character="lead_a",
+            roster=trio_roster,
+        )
+        s_unlab.section = "Verse 1"
+        Project.open(proj_root).save_manifest(m_unlab)
+        res_unlab = tc.put(
+            f"/api/projects/{pid}/prompts",
+            json={"shots": [{"id": "s01", "type": "lipsync"}]},
+        )
+        assert res_unlab.status_code == 200, res_unlab.text
+        s_unlab_after = Project.open(proj_root).load_manifest().shots[0]
+        assert s_unlab_after.characters == ["lead_a", "lead_b"]
+        assert s_unlab_after.singers == ["lead_a", "lead_b"]
