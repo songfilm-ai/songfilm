@@ -510,12 +510,12 @@ def test_turnaround_qc_sidecar_passthrough_and_symlink_safety(
     locked_rel = project.rel(locked_vid)
     sneaky_rel = project.rel(sneaky_vid)
 
-    assert detail["turnaround_qc"][cand_rel] == {
+    assert _legacy_qc(detail["turnaround_qc"][cand_rel]) == {
         "passed": False,
         "score": 0.42,
         "issues": ["Hair silhouette drifts in back view", "Jacket color shifts"],
     }
-    assert detail["turnaround_qc"][locked_rel] == {
+    assert _legacy_qc(detail["turnaround_qc"][locked_rel]) == {
         "passed": True,
         "score": 0.91,
         "issues": [],
@@ -525,11 +525,16 @@ def test_turnaround_qc_sidecar_passthrough_and_symlink_safety(
     # Also verify locked ReferenceSet in serialized manifest carries turnaround_qc.
     char_refs = detail["manifest"]["character"]["references"]
     ref_entry = next(iter(char_refs.values()))
-    assert ref_entry["turnaround_qc"] == {
+    assert _legacy_qc(ref_entry["turnaround_qc"]) == {
         "passed": True,
         "score": 0.91,
         "issues": [],
     }
+
+
+def _legacy_qc(entry: dict[str, Any]) -> dict[str, Any]:
+    """Legacy QC keys; SF-53 adds reason/attempts/source_photo_* alongside them."""
+    return {key: entry[key] for key in ("passed", "score", "issues")}
 
 
 def test_turnaround_qc_sidecar_score_derivation_and_fallbacks(client: TestClient) -> None:
@@ -590,20 +595,26 @@ def test_turnaround_qc_sidecar_score_derivation_and_fallbacks(client: TestClient
     assert res.status_code == 200, res.text
     qc_map = res.json()["turnaround_qc"]
 
-    assert qc_map[top_rel] == {"passed": True, "score": 0.87, "issues": []}
-    assert qc_map[clamped_rel] == {"passed": True, "score": 1.0, "issues": []}
-    assert qc_map[vision_full_rel] == {"passed": True, "score": 0.8, "issues": []}
-    assert qc_map[vision_partial_rel] == {
+    assert _legacy_qc(qc_map[top_rel]) == {"passed": True, "score": 0.87, "issues": []}
+    assert _legacy_qc(qc_map[clamped_rel]) == {"passed": True, "score": 1.0, "issues": []}
+    assert _legacy_qc(qc_map[vision_full_rel]) == {"passed": True, "score": 0.8, "issues": []}
+    assert _legacy_qc(qc_map[vision_partial_rel]) == {
         "passed": False,
         "score": 0.45,
         "issues": ["Wardrobe seam shifts"],
     }
-    assert qc_map[passed_only_true_rel] == {"passed": True, "score": 1.0, "issues": []}
-    assert qc_map[passed_only_false_rel] == {
+    assert _legacy_qc(qc_map[passed_only_true_rel]) == {"passed": True, "score": 1.0, "issues": []}
+    assert _legacy_qc(qc_map[passed_only_false_rel]) == {
         "passed": False,
         "score": 0.0,
         "issues": ["Camera drifted"],
     }
+    # SF-53 additive fields: legacy sidecars default safely and derive reason from issues.
+    assert qc_map[passed_only_false_rel]["reason"] == "Camera drifted"
+    assert qc_map[top_rel]["reason"] == ""
+    assert qc_map[top_rel]["attempts"] is None
+    assert qc_map[top_rel]["source_photo_audit"] is None
+    assert qc_map[top_rel]["source_photo_count"] == 0
 
 
 def test_canary_fallback_when_no_lipsync_closeup(client: TestClient) -> None:
