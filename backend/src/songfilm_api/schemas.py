@@ -2153,12 +2153,23 @@ class WorkflowCapabilitiesOut(BaseModel):
     available_workflows: list[str] = Field(default_factory=list)
 
 
+SourcePhotoAuditStatus = Literal[
+    "applied",
+    "skipped_identity_disabled",
+    "not_applicable",
+]
+
+
 class TurnaroundQCOut(BaseModel):
-    """Vision QC sidecar summary for a character turnaround reference video."""
+    """Vision QC sidecar summary for a character turnaround sheet or video."""
 
     passed: bool
     score: float = 0.0
     issues: list[str] = Field(default_factory=list)
+    reason: str = ""
+    attempts: int | None = None
+    source_photo_audit: SourcePhotoAuditStatus | None = None
+    source_photo_count: int = 0
 
 
 def strip_project_detail_manifest_decorations(value: Any) -> Any:
