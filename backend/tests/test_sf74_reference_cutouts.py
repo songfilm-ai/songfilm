@@ -13,7 +13,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from mvdirector.generation.cutout import NEUTRAL_GREY_RGB, derived_cutout_path
 from mvdirector.models import (
     Character,
     Manifest,
@@ -28,6 +27,13 @@ from songfilm_api.config import Settings, set_settings
 from songfilm_api.db import init_db
 from songfilm_api.extensions import RequestContext, SongFilmExtensions, set_extensions
 from songfilm_api.main import create_app
+
+_mvd_cutout = pytest.importorskip(
+    "mvdirector.generation.cutout",
+    reason="requires mvdirector#287 cutout module",
+)
+NEUTRAL_GREY_RGB: tuple[int, int, int] = _mvd_cutout.NEUTRAL_GREY_RGB
+derived_cutout_path = _mvd_cutout.derived_cutout_path
 
 
 class _StubCutoutHook:

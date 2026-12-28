@@ -15,12 +15,16 @@ from pathlib import Path
 from typing import Any
 
 from mvdirector.errors import ConfigError, MVDError
-from mvdirector.generation import cutout as mvd_cutout
 from mvdirector.models import Manifest
 from mvdirector.project import Project
 from PIL import Image
 
-from songfilm_api.extensions import RequestContext, get_extensions
+from songfilm_api.extensions import BackgroundRemovalHook, RequestContext, get_extensions
+
+try:
+    from mvdirector.generation import cutout as mvd_cutout
+except ImportError:  # pragma: no cover - compatibility with mvdirector without cutout module
+    mvd_cutout = None  # type: ignore[assignment]
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +35,8 @@ CUTOUT_UNAVAILABLE_WARNING = (
 
 def detect_cluttered_background(image: Image.Image) -> bool:
     """Return True when ``image`` has a cluttered scene background rather than a plain backdrop."""
+    if mvd_cutout is None:
+        return False
     try:
         return bool(mvd_cutout.is_cluttered_background(image))
     except Exception as exc:  # noqa: BLE001 - best-effort intake suggestion
@@ -44,8 +50,10 @@ def resolve_background_removal_hook(
     *,
     demo_mode: bool,
     ctx: RequestContext,
-) -> mvd_cutout.BackgroundRemovalHook | None:
+) -> BackgroundRemovalHook | None:
     """Resolve the registered optional :class:`BackgroundRemovalHook`, if any."""
+    if mvd_cutout is None:
+        return None
     resolver = getattr(get_extensions(), "background_removal_resolver", None)
     if resolver is None:
         return None
@@ -54,7 +62,7 @@ def resolve_background_removal_hook(
     except Exception as exc:  # noqa: BLE001 - never fail an upload on cutout backend errors
         log.warning("Background removal resolver unavailable for project %s: %s", project_id, exc)
         return None
-    return hook if isinstance(hook, mvd_cutout.BackgroundRemovalHook) else None
+    return hook if isinstance(hook, BackgroundRemovalHook) else None
 
 
 def run_image_cutout(
@@ -64,9 +72,11 @@ def run_image_cutout(
     project: Project,
     demo_mode: bool,
     ctx: RequestContext,
-    hook: mvd_cutout.BackgroundRemovalHook | None = None,
+    hook: BackgroundRemovalHook | None = None,
 ) -> tuple[Image.Image | None, str | None]:
     """Generate a neutral-grey cutout from ``image`` via the registered hook."""
+    if mvd_cutout is None:
+        return None, CUTOUT_UNAVAILABLE_WARNING
     active_hook = hook or resolve_background_removal_hook(
         project_id, project, demo_mode=demo_mode, ctx=ctx
     )
@@ -173,6 +183,8 @@ def sync_asset_cutout(
     cutout_image: Image.Image | None,
 ) -> Path | None:
     """Persist ``cutout_image`` as a derived cutout for ``asset_path``, or clear local + remote."""
+    if mvd_cutout is None:
+        return None
     if cutout_image is None:
         validated = mvd_cutout._validated_asset_and_cutout_paths(project.root, asset_path)
         mvd_cutout.remove_derived_cutout(project.root, asset_path)
@@ -191,6 +203,8 @@ def copy_or_clear_derived_cutout(
     dst_asset_path: Path,
 ) -> Path | None:
     """Copy a contained derived cutout alongside a promoted asset, or clear stale destination."""
+    if mvd_cutout is None:
+        return None
     validated_src = mvd_cutout._validated_asset_and_cutout_paths(project.root, src_asset_path)
     if validated_src is None:
         return sync_asset_cutout(project, dst_asset_path, None)
@@ -223,7 +237,7 @@ def copy_or_clear_derived_cutout(
 
 def lookup_derived_cutout_rel(project: Project, rel_asset_path: str | None) -> str | None:
     """Return the project-relative derived cutout path for ``rel_asset_path`` when present."""
-    if not isinstance(rel_asset_path, str) or not rel_asset_path.strip():
+    if mvd_cutout is None or not isinstance(rel_asset_path, str) or not rel_asset_path.strip():
         return None
     try:
         asset_path = project.path(rel_asset_path)
@@ -244,6 +258,8 @@ def collect_project_cutouts(
     preplan_turnarounds: Mapping[str, Any],
 ) -> dict[str, str]:
     """Collect a mapping of ``original_rel_path -> derived_cutout_rel_path`` for a project."""
+    if mvd_cutout is None:
+        return {}
     results: dict[str, str] = {}
 
     def _record(rel_path: str | None) -> None:

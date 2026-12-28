@@ -40,11 +40,11 @@ from mvdirector.comfy.provider import ComfyEndpointProvider
 from mvdirector.comfy.router import ProfileFilterHook
 from mvdirector.config import CONFIG_FILENAME, ProjectConfig
 from mvdirector.errors import ConfigError, MVDError, ProjectLocked
-from mvdirector.generation.cutout import BackgroundRemovalHook
 from mvdirector.llm import LLMClient
 from mvdirector.models import Analysis, Manifest, validate_safe_id
 from mvdirector.project import Project
 from mvdirector.store import LocalStateStore
+from PIL import Image
 from starlette.types import Receive, Scope, Send
 
 from songfilm_api import audio_polish
@@ -56,6 +56,22 @@ from songfilm_api.schemas import ChatMessageOut, FinalRenderJob, SuggestedShotFi
 ALLOWED_SERVE_PREFIXES: tuple[str, ...] = ("inputs/", "assets/", "output/")
 _ENV_VAR_PLACEHOLDER_RE = re.compile(r"\$\{[^}]+\}")
 logger = logging.getLogger(__name__)
+
+try:
+    from mvdirector.generation.cutout import BackgroundRemovalHook
+except ImportError:  # pragma: no cover - compatibility with mvdirector without cutout module
+
+    @runtime_checkable
+    class BackgroundRemovalHook(Protocol):  # type: ignore[no-redef]
+        """Model-agnostic hook isolating a foreground subject onto a neutral cutout."""
+
+        def remove_background(
+            self,
+            image: Image.Image,
+            *,
+            background_rgb: tuple[int, int, int] = (235, 235, 235),
+        ) -> Image.Image: ...
+
 
 _mvd_safe_load_yaml: Callable[[str], Any] | None = getattr(
     _mvdirector_config, "safe_load_yaml", None
