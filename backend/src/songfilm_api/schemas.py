@@ -492,6 +492,7 @@ class ShotPromptUpdate(StrictSchema):
     setting: str | None = Field(default=None, max_length=200)
     wardrobe: str | None = Field(default=None, max_length=64)
     characters: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    singers: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     props: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     still_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
     motion_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
@@ -568,20 +569,21 @@ class ShotPromptUpdate(StrictSchema):
     def _clean_post_recolor_hex(cls, value: str | None) -> str | None:
         return validate_recolor_hex(value)
 
-    @field_validator("characters")
-    @classmethod
-    def _clean_characters(cls, value: list[str] | None) -> list[str] | None:
+    @staticmethod
+    def _clean_cast_id_list(value: list[str] | None, *, kind: str) -> list[str] | None:
         if value is None:
             return None
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in value:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+                raise ValueError(f"Invalid {kind} id: must not contain control characters.")
             item = raw.strip()
             if not item:
-                raise ValueError("Character IDs must not be blank.")
+                raise ValueError(f"{kind.capitalize()} IDs must not be blank.")
             if len(item) > 64:
-                raise ValueError("Character ID must be at most 64 characters.")
-            validate_safe_id(item, "character id")
+                raise ValueError(f"{kind.capitalize()} ID must be at most 64 characters.")
+            validate_safe_id(item, f"{kind} id")
             if item not in seen:
                 seen.add(item)
                 cleaned.append(item)
@@ -593,6 +595,16 @@ class ShotPromptUpdate(StrictSchema):
                 "cut between solos, duets, and 3–5 person subgroups."
             )
         return cleaned
+
+    @field_validator("characters")
+    @classmethod
+    def _clean_characters(cls, value: list[str] | None) -> list[str] | None:
+        return cls._clean_cast_id_list(value, kind="character")
+
+    @field_validator("singers")
+    @classmethod
+    def _clean_singers(cls, value: list[str] | None) -> list[str] | None:
+        return cls._clean_cast_id_list(value, kind="singer")
 
     @field_validator("props")
     @classmethod
