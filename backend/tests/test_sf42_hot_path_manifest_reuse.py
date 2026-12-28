@@ -567,3 +567,183 @@ def test_http_hot_path_end_to_end_flows_avoid_redundant_manifest_loads(
     assert resp_settings.json()["pipeline_settings"]["prefer_vocal_onset"] is True
     assert counts["open_project"] == 1
     assert counts["load_manifest"] == 1
+
+
+def test_update_prompts_fast_shot_patch_skips_has_manifest_and_preserves_error_semantics(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fast shot patch skips has_manifest() on normal edits while keeping error handling exact."""
+    from mvdirector.errors import ConfigError
+    from mvdirector.store import LocalStateStore
+
+    patched_calls: list[dict[str, Any]] = []
+    has_manifest_calls = 0
+    orig_has_manifest = LocalStateStore.has_manifest
+
+    def _counted_has_manifest(self: LocalStateStore) -> bool:
+        nonlocal has_manifest_calls
+        has_manifest_calls += 1
+        return orig_has_manifest(self)
+
+    def _fake_patch_shots(
+        self: LocalStateStore, shot_updates: dict[str, dict[str, Any]], **_kw: Any
+    ) -> tuple[bool, None]:
+        patched_calls.append(dict(shot_updates))
+        return True, None
+
+    monkeypatch.setattr(LocalStateStore, "has_manifest", _counted_has_manifest)
+    monkeypatch.setattr(LocalStateStore, "patch_shots", _fake_patch_shots, raising=False)
+
+    pid, _ = _seed_studio_project(client)
+    counts = _install_open_and_load_counters(monkeypatch)
+    has_manifest_calls = 0
+
+    detail = service.update_prompts(
+        pid,
+        UpdatePromptsRequest(
+            shots=[ShotPromptUpdate(id="s001", still_prompt="close view on studio mic")]
+        ),
+    )
+    assert detail.manifest is not None
+    assert "studio mic" in detail.manifest.shot("s001").still_prompt
+    assert has_manifest_calls == 0
+    assert counts == {"open_project": 1, "load_manifest": 1}
+    assert len(patched_calls) == 1 and "s001" in patched_calls[0]
+
+    pid_empty, _ = _seed_studio_project(client, with_manifest=False)
+    with pytest.raises(service.HTTPException) as missing_exc:
+        service.update_prompts(
+            pid_empty,
+            UpdatePromptsRequest(shots=[ShotPromptUpdate(id="s001", still_prompt="edited")]),
+        )
+    assert missing_exc.value.status_code == 400
+
+    pid_bad, root_bad = _seed_studio_project(client)
+    (root_bad / "manifest.json").write_text("{corrupt-json", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        service.update_prompts(
+            pid_bad,
+            UpdatePromptsRequest(shots=[ShotPromptUpdate(id="s001", still_prompt="edited")]),
+        )
+
+    pid_sym, root_sym = _seed_studio_project(client)
+    outside = tmp_path / "fast_patch_outside_manifest.json"
+    outside.write_text((root_sym / "manifest.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (root_sym / "manifest.json").unlink()
+    (root_sym / "manifest.json").symlink_to(outside)
+    with pytest.raises(service.HTTPException) as sym_exc:
+        service.update_prompts(
+            pid_sym,
+            UpdatePromptsRequest(shots=[ShotPromptUpdate(id="s001", still_prompt="edited")]),
+        )
+    assert sym_exc.value.status_code == 400
+
+
+def test_choose_take_and_approve_still_prompts_reuse_open_state(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """approve_still_prompts and choose_project_take (no-op and change) reuse open project state."""
+    pid, _ = _seed_studio_project(client)
+    project = service.open_project(pid)
+    alt_rel = "assets/stills/s001_002.png"
+    alt_path = project.path(alt_rel)
+    alt_path.parent.mkdir(parents=True, exist_ok=True)
+    alt_path.write_bytes(b"fixture-media-alt")
+    manifest = project.load_manifest()
+    manifest.shot("s001").still.attempts.append(_make_attempt(2, alt_rel, passed=True))
+    project.save_manifest(manifest)
+
+    counts = _install_open_and_load_counters(monkeypatch)
+    approved_detail = service.approve_still_prompts(pid)
+    assert approved_detail.prompts_approved is True
+    assert counts == {"open_project": 1, "load_manifest": 1}
+
+    counts["open_project"] = 0
+    counts["load_manifest"] = 0
+    noop_detail = service.choose_project_take(pid, "s001", kind="still", attempt=1)
+    assert noop_detail.manifest is not None
+    assert noop_detail.manifest.shot("s001").still.selected_attempt == 1
+    assert counts == {"open_project": 1, "load_manifest": 1}
+
+    counts["open_project"] = 0
+    counts["load_manifest"] = 0
+    changed_detail = service.choose_project_take(pid, "s001", kind="still", attempt=2)
+    assert changed_detail.manifest is not None
+    assert changed_detail.manifest.shot("s001").still.selected_attempt == 2
+    assert counts == {"open_project": 1, "load_manifest": 1}
+
+
+def test_approve_all_stills_promotes_exhausted_shots_and_reflects_fresh_state(
+    client: TestClient,
+) -> None:
+    """approve_all_stills reloads manifest after promoting exhausted shots via mvd_api.approve."""
+    pid, _ = _seed_studio_project(client, still_status=AssetStatus.EXHAUSTED)
+    detail = service.approve_all_stills(pid)
+    assert detail.manifest is not None
+    s1 = detail.manifest.shot("s001")
+    assert s1.still.status is AssetStatus.PASSED
+    assert s1.still.accepted_by_reviewer is True
+    for sid in ("s001", "s002", "s003"):
+        assert detail.still_approvals[sid] == "approved"
+        assert getattr(detail.manifest.shot(sid).still, "reviewer_approved", False) is True
+
+
+def test_update_pipeline_settings_falls_back_to_full_push_when_push_paths_unsupported(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When storage lacks push_paths, update_pipeline_settings falls back to storage.push()."""
+    pid, _ = _seed_studio_project(client)
+    full_pushes: list[str] = []
+    open_calls = 0
+    orig_open = service.open_project
+
+    def _spied_open(*args: Any, **kwargs: Any) -> Project:
+        nonlocal open_calls
+        open_calls += 1
+        proj = orig_open(*args, **kwargs)
+        assert not hasattr(proj.storage, "push_paths")
+        orig_push = proj.storage.push
+
+        def _spy_push() -> None:
+            full_pushes.append("push")
+            orig_push()
+
+        monkeypatch.setattr(proj.storage, "push", _spy_push)
+        return proj
+
+    monkeypatch.setattr(service, "open_project", _spied_open)
+
+    detail = service.update_pipeline_settings(
+        pid,
+        UpdatePipelineSettingsRequest(prefer_vocal_onset=True),
+    )
+    assert detail.pipeline_settings.prefer_vocal_onset is True
+    assert open_calls == 1
+    assert full_pushes == ["push"]
+
+
+def test_single_arg_build_project_detail_wrapper_remains_compatible(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-argument build_project_detail wrappers stay compatible with preloaded detail reuse."""
+    pid, _ = _seed_studio_project(client)
+    wrapper_calls: list[str] = []
+    orig_detail = service.build_project_detail
+
+    def _single_arg_wrapper(project_id: str) -> Any:
+        wrapper_calls.append(project_id)
+        return orig_detail(project_id)
+
+    monkeypatch.setattr(service, "build_project_detail", _single_arg_wrapper)
+    counts = _install_open_and_load_counters(monkeypatch)
+
+    detail = service.update_prompts(
+        pid,
+        UpdatePromptsRequest(
+            shots=[ShotPromptUpdate(id="s001", still_prompt="low angle stage light")]
+        ),
+    )
+    assert detail.manifest is not None
+    assert "low angle stage light" in detail.manifest.shot("s001").still_prompt
+    assert wrapper_calls == [pid]
+    assert counts == {"open_project": 1, "load_manifest": 1}
