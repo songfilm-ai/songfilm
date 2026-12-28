@@ -40,6 +40,7 @@ from mvdirector.comfy.provider import ComfyEndpointProvider
 from mvdirector.comfy.router import ProfileFilterHook
 from mvdirector.config import CONFIG_FILENAME, ProjectConfig
 from mvdirector.errors import ConfigError, MVDError, ProjectLocked
+from mvdirector.generation.cutout import BackgroundRemovalHook
 from mvdirector.llm import LLMClient
 from mvdirector.models import Analysis, Manifest, validate_safe_id
 from mvdirector.project import Project
@@ -399,6 +400,20 @@ class ProfileFilterResolver(Protocol):
         project: Project,
         ctx: RequestContext,
     ) -> ProfileFilterHook | None: ...
+
+
+@runtime_checkable
+class BackgroundRemovalResolver(Protocol):
+    """Optional hook supplying a model-agnostic :class:`BackgroundRemovalHook` per request."""
+
+    def resolve(
+        self,
+        project_id: str,
+        project: Project,
+        *,
+        demo_mode: bool,
+        ctx: RequestContext,
+    ) -> BackgroundRemovalHook | None: ...
 
 
 # --- Default Open-Source Implementations --------------------------------------
@@ -1161,6 +1176,7 @@ class SongFilmExtensions:
     # ``pipeline_stage_hook`` / ``resolve_stage_kwargs``.
     prompt_event_sink_factory: Callable[..., Any] | None = None
     profile_filter_resolver: ProfileFilterResolver | None = None
+    background_removal_resolver: BackgroundRemovalResolver | None = None
     # Optional extra UI control bullet lines appended to the Co-Director's
     # ``REAL STUDIO CONTROLS`` prompt section by hosted/enterprise frontends that
     # expose controls beyond the open-source Studio UI.
