@@ -125,7 +125,15 @@ from mvdirector.store import LocalStateStore, atomic_write
 from PIL import Image, ImageDraw, ImageOps
 from pydantic import ValidationError
 
-from songfilm_api import audio_polish, band_photo, ffmpeg_check, shorts, studio_settings, style_refs
+from songfilm_api import (
+    audio_polish,
+    band_photo,
+    cutouts,
+    ffmpeg_check,
+    shorts,
+    studio_settings,
+    style_refs,
+)
 from songfilm_api import compat_legacy as _compat_legacy
 from songfilm_api.audio_intel import AudioIntelResult, analyze_audio_with_llm
 from songfilm_api.config import get_settings, redact_data_paths, validate_live_workflows
@@ -5996,6 +6004,12 @@ def _collect_preplan_turnarounds(project: Project) -> dict[str, PreplanTurnaroun
             if isinstance(raw_staged_at, int) and not isinstance(raw_staged_at, bool)
             else None
         )
+        preplan_cutouts: dict[str, str] = {}
+        if valid_sheet and (sheet_cut := cutouts.lookup_derived_cutout_rel(project, valid_sheet)):
+            preplan_cutouts[valid_sheet] = sheet_cut
+        for prel in valid_panels.values():
+            if panel_cut := cutouts.lookup_derived_cutout_rel(project, prel):
+                preplan_cutouts[prel] = panel_cut
         out[key] = PreplanTurnaroundOut(
             character=char_id,
             state=state_id,
@@ -6004,6 +6018,7 @@ def _collect_preplan_turnarounds(project: Project) -> dict[str, PreplanTurnaroun
             sheet=valid_sheet,
             panels=valid_panels,
             panel_sources=panel_sources,
+            cutouts=preplan_cutouts,
             warnings=warnings_list,
             qc=qc,
             staged_at=staged_at,
@@ -6495,6 +6510,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     reference_panel_sources = _collect_reference_panel_sources(
         project, manifest, preplan_turnarounds
     )
+    reference_cutouts = cutouts.collect_project_cutouts(project, manifest, preplan_turnarounds)
 
     section_marker_items = [
         SectionMarkerItem(label=m.label, start=m.start, end=m.end)
@@ -6577,6 +6593,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         reference_candidates=reference_candidates,
         turnaround_qc=turnaround_qc,
         reference_panel_sources=reference_panel_sources,
+        reference_cutouts=reference_cutouts,
         preplan_turnarounds=preplan_turnarounds,
         plate_candidates=_list_candidate_files(project, project.plates_dir),
         prop_candidates=_list_candidate_files(project, project.props_dir),
@@ -14205,6 +14222,102 @@ def _apply_verbatim_originals_to_panels(
     return merged, sources, owned_derived
 
 
+def _map_cutouts_to_angles(
+    cutout_images: Sequence[Image.Image | None],
+    parsed_angles: Sequence[str] | None,
+    *,
+    layout: str,
+) -> dict[str, Image.Image]:
+    """Map optional per-upload cutout images onto angle slots without index shifting."""
+    if not cutout_images:
+        return {}
+    sentinel_imgs = [Image.new("RGB", (1, 1)) for _ in cutout_images]
+    try:
+        angle_map = _map_uploaded_images_to_angles(sentinel_imgs, parsed_angles, layout=layout)
+        by_obj_id = {id(s): idx for idx, s in enumerate(sentinel_imgs)}
+        mapped: dict[str, Image.Image] = {}
+        for ang, s_img in angle_map.items():
+            idx = by_obj_id.get(id(s_img))
+            if idx is not None and idx < len(cutout_images):
+                c_img = cutout_images[idx]
+                if c_img is not None:
+                    mapped[ang] = c_img
+        return mapped
+    finally:
+        for s in sentinel_imgs:
+            s.close()
+
+
+def _sync_panel_cutouts_for_map(
+    project: Project,
+    *,
+    panel_paths: Mapping[str, Path],
+    uploaded_by_angle: Mapping[str, Image.Image],
+    panel_sources: Mapping[str, str],
+    cutouts_by_angle: Mapping[str, Image.Image] | None,
+    sheet_path: Path | None = None,
+    layout: str = "grid",
+    include_back: bool = False,
+    compose_sheet_cutout: bool = False,
+) -> list[Path]:
+    """Persist derived neutral-grey cutouts for uploaded panels (or clear stale ones)."""
+    written: list[Path] = []
+    cutout_map = cutouts_by_angle or {}
+    derived_face_cutout: Image.Image | None = None
+    try:
+        if (
+            "face" in panel_paths
+            and "face" not in cutout_map
+            and panel_sources.get("face") == "original"
+            and "front" in cutout_map
+            and "front" in uploaded_by_angle
+        ):
+            orig_front = uploaded_by_angle["front"]
+            face_crop, face_box = band_photo.derive_face_closeup_panel_with_box(orig_front)
+            face_crop.close()
+            derived_face_cutout = cutouts.crop_cutout_to_match_box(
+                cutout_map["front"], orig_front.size, face_box
+            )
+
+        effective_panel_cutouts: dict[str, Image.Image] = {}
+        for ang, p_path in panel_paths.items():
+            c_img = cutout_map.get(ang)
+            if c_img is None and ang == "face":
+                c_img = derived_face_cutout
+            saved = cutouts.sync_asset_cutout(project, p_path, c_img)
+            if saved is not None:
+                written.append(saved)
+                if c_img is not None:
+                    effective_panel_cutouts[ang] = c_img
+
+        if sheet_path is not None:
+            if compose_sheet_cutout and effective_panel_cutouts:
+                sheet_panels: dict[str, Image.Image] = {}
+                for ang, orig_img in uploaded_by_angle.items():
+                    sheet_panels[ang] = effective_panel_cutouts.get(ang, orig_img)
+                if "face" in effective_panel_cutouts:
+                    sheet_panels["face"] = effective_panel_cutouts["face"]
+                sheet_cutout_img = _compose_turnaround_sheet_from_panels(
+                    sheet_panels,
+                    layout=layout,
+                    config=project.config.reference,
+                    include_back=include_back,
+                )
+                try:
+                    saved_sheet = cutouts.sync_asset_cutout(project, sheet_path, sheet_cutout_img)
+                    if saved_sheet is not None:
+                        written.append(saved_sheet)
+                finally:
+                    sheet_cutout_img.close()
+            else:
+                cutouts.sync_asset_cutout(project, sheet_path, None)
+    finally:
+        if derived_face_cutout is not None:
+            with suppress(Exception):
+                derived_face_cutout.close()
+    return written
+
+
 def _apply_postplan_panel_preservation_and_sources(
     project: Project,
     *,
@@ -14216,17 +14329,19 @@ def _apply_postplan_panel_preservation_and_sources(
     preserve_originals: bool,
     mode: Literal["direct", "generate"],
     preserve_existing_sheet: bool = False,
-) -> None:
+    cutouts_by_angle: Mapping[str, Image.Image] | None = None,
+) -> list[Path]:
     """Apply verbatim angle preservation, face-crop derivation, grid re-compose, and provenance."""
     from mvdirector.models import ReferenceSet
 
     owned_images: list[Image.Image] = []
+    written_cutouts: list[Path] = []
     try:
         with project.edit_manifest() as manifest:
             char_id, char_obj, key, prefix = mvd_reference.target_state(manifest, state, character)
             existing = char_obj.references.get(key)
             if existing is None:
-                return
+                return []
             panel_dir = _require_contained_ref_dir(project, prefix, create=True)
             ref_base = _require_contained_ref_dir(project, create=True)
             sheet_path = (
@@ -14243,7 +14358,11 @@ def _apply_postplan_panel_preservation_and_sources(
                     ang: "ai_generated" for ang in existing.panels if ang in _PANEL_SOURCE_ANGLES
                 }
                 _write_panel_sources_sidecar(project, sheet_path, all_ai)
-                return
+                cutouts.sync_asset_cutout(project, sheet_path, None)
+                for prel in existing.panels.values():
+                    with suppress(MVDError, OSError):
+                        cutouts.sync_asset_cutout(project, project.path(prel), None)
+                return []
 
             base_panels: dict[str, Image.Image] = {}
             if mode == "generate":
@@ -14262,6 +14381,7 @@ def _apply_postplan_panel_preservation_and_sources(
             )
             owned_images.extend(derived_imgs)
             panel_rel_map = {} if mode == "direct" else dict(existing.panels)
+            panel_path_map: dict[str, Path] = {}
             for ang, pil_img in merged_panels.items():
                 if (
                     mode == "direct"
@@ -14271,6 +14391,10 @@ def _apply_postplan_panel_preservation_and_sources(
                     dst = panel_dir / f"{prefix}_{ang}.png"
                     _atomic_save_pil(pil_img, dst)
                     panel_rel_map[ang] = project.rel(dst)
+                    panel_path_map[ang] = dst
+                elif ang in existing.panels:
+                    with suppress(MVDError, OSError):
+                        panel_path_map[ang] = project.path(existing.panels[ang])
 
             if not (preserve_existing_sheet and sheet_path.is_file()):
                 sheet_img = _compose_turnaround_sheet_from_panels(
@@ -14289,10 +14413,22 @@ def _apply_postplan_panel_preservation_and_sources(
             char_obj.references[key] = updated_ref
             mvd_reference._mirror_primary_reference(manifest, char_id, char_obj, key, updated_ref)
             _write_panel_sources_sidecar(project, sheet_path, panel_sources)
+            written_cutouts = _sync_panel_cutouts_for_map(
+                project,
+                panel_paths=panel_path_map,
+                uploaded_by_angle=uploaded_by_angle,
+                panel_sources=panel_sources,
+                cutouts_by_angle=cutouts_by_angle,
+                sheet_path=sheet_path,
+                layout=layout,
+                include_back=include_back,
+                compose_sheet_cutout=(mode == "direct"),
+            )
     finally:
         for img in owned_images:
             with suppress(Exception):
                 img.close()
+    return written_cutouts
 
 
 def _record_single_original_panel_sources(
@@ -14329,7 +14465,8 @@ def _apply_staged_paths_preservation(
     include_back: bool,
     preserve_originals: bool,
     mode: Literal["direct", "generate"],
-) -> None:
+    cutouts_by_angle: Mapping[str, Image.Image] | None = None,
+) -> list[Path]:
     """Load staged portrait PNGs and apply verbatim preservation + provenance post-plan."""
     opened_staged: list[Image.Image] = []
     try:
@@ -14339,7 +14476,7 @@ def _apply_staged_paths_preservation(
                 rgb.info.clear()
                 opened_staged.append(rgb)
         mapped = _map_uploaded_images_to_angles(opened_staged, parsed_angles, layout=layout)
-        _apply_postplan_panel_preservation_and_sources(
+        return _apply_postplan_panel_preservation_and_sources(
             project,
             state=state,
             character=character,
@@ -14349,6 +14486,7 @@ def _apply_staged_paths_preservation(
             preserve_originals=preserve_originals,
             mode=mode,
             preserve_existing_sheet=(mode == "direct" and len(opened_staged) > len(mapped)),
+            cutouts_by_angle=cutouts_by_angle,
         )
     finally:
         for im in opened_staged:
@@ -14527,6 +14665,11 @@ def lock_reference_sheet(
             locked_ref = char_obj.references.get(key)
             if locked_ref and locked_ref.sheet:
                 sheet_dst = project.path(locked_ref.sheet)
+                cutouts.sync_asset_cutout(project, sheet_dst, None)
+                for panel_rel in locked_ref.panels.values():
+                    if panel_rel:
+                        with suppress(MVDError, OSError):
+                            cutouts.sync_asset_cutout(project, project.path(panel_rel), None)
                 push_sidecars = [
                     p
                     for p in (_copy_reference_qc_sidecar(project, resolved_img, sheet_dst),)
@@ -14552,16 +14695,21 @@ def _attach_auto_face_panel(
     *,
     state: str | None = None,
     character: str | None = None,
-) -> bool:
+    cutout_image: Image.Image | None = None,
+) -> Path | None:
     """Auto-crop and register a ``face`` panel on single-photo reference uploads.
 
     Populating ``ReferenceSet.panels["face"]`` lets solo shots on workflows exposing
     ``reference_image_2`` benefit from ``mvdirector``'s dual-panel face+body binding and
-    ``reference.closeup_face_panel`` routing.
+    ``reference.closeup_face_panel`` routing. When ``cutout_image`` is provided, also writes a
+    matching derived neutral-grey cutout for the face panel without a second inference pass.
+    Returns the written face cutout ``Path`` when created, else ``None``.
     """
-    face_crop = band_photo.crop_primary_face_panel(pil)
-    if face_crop is None:
-        return False
+    cropped_pair = band_photo.crop_primary_face_panel_with_box(pil)
+    if cropped_pair is None:
+        return None
+    face_crop, face_box = cropped_pair
+    face_cutout_img: Image.Image | None = None
     try:
         with project.edit_manifest() as manifest:
             char_id = character or manifest.primary_character_id()
@@ -14571,15 +14719,15 @@ def _attach_auto_face_panel(
                 else manifest.character
             )
             if target_char is None:
-                return False
+                return None
             key = target_char.reference_key(state)
             ref_set = target_char.references.get(key)
             if ref_set is None or not ref_set.sheet:
-                return False
+                return None
             sheet_stem = Path(ref_set.sheet).stem
             prefix = sheet_stem[:-6] if sheet_stem.endswith("_sheet") else sheet_stem
             if not re.match(r"^[A-Za-z0-9._-]{1,120}$", prefix) or ".." in prefix:
-                return False
+                return None
             panel_dir = project.path(Path("assets") / "reference" / prefix)
             panel_dir.mkdir(parents=True, exist_ok=True)
             face_path = panel_dir / f"{prefix}_face.png"
@@ -14594,12 +14742,57 @@ def _attach_auto_face_panel(
                 manifest.character is not target_char
             ):
                 manifest.character.references[key] = ref_set
-        return True
+            if cutout_image is not None:
+                face_cutout_img = cutouts.crop_cutout_to_match_box(cutout_image, pil.size, face_box)
+                return cutouts.sync_asset_cutout(project, face_path, face_cutout_img)
+            cutouts.sync_asset_cutout(project, face_path, None)
+            return None
     except Exception as exc:  # noqa: BLE001 - auto face crop is best-effort enhancement
         logger.debug("Skipping auto face-panel crop: %s", exc)
-        return False
+        return None
     finally:
         face_crop.close()
+        if face_cutout_img is not None:
+            with suppress(Exception):
+                face_cutout_img.close()
+
+
+def _clear_locked_reference_cutouts(
+    project: Project,
+    *,
+    state: str | None,
+    character: str | None,
+) -> None:
+    """Clear local and remote derived cutouts for a locked reference sheet and its panels."""
+    with suppress(MVDError, OSError):
+        live_manifest = project.load_manifest()
+        _, locked_char, locked_key, _ = mvd_reference.target_state(live_manifest, state, character)
+        locked_ref = locked_char.references.get(locked_key)
+        if locked_ref is None:
+            return
+        if locked_ref.sheet:
+            cutouts.sync_asset_cutout(project, project.path(locked_ref.sheet), None)
+        for panel_rel in locked_ref.panels.values():
+            if panel_rel:
+                cutouts.sync_asset_cutout(project, project.path(panel_rel), None)
+
+
+def _sync_single_reference_sheet_cutout(
+    project: Project,
+    *,
+    state: str | None,
+    character: str | None,
+    cutout_image: Image.Image | None,
+) -> Path | None:
+    """Persist or clear the derived cutout for a single locked character reference sheet."""
+    with suppress(MVDError, OSError):
+        live_manifest = project.load_manifest()
+        _, locked_char, locked_key, _ = mvd_reference.target_state(live_manifest, state, character)
+        locked_ref = locked_char.references.get(locked_key)
+        if locked_ref is None or not locked_ref.sheet:
+            return None
+        return cutouts.sync_asset_cutout(project, project.path(locked_ref.sheet), cutout_image)
+    return None
 
 
 @serialized
@@ -14610,8 +14803,10 @@ def upload_reference_sheet(
     state: str | None = None,
     character: str | None = None,
     single: bool = True,
+    clean_background: bool = False,
 ) -> ProjectDetail:
-    _ = get_project_row(project_id)
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
     project = open_project(project_id)
     if project.config.planning.video_style is VideoStyle.VISUAL:
         raise HTTPException(
@@ -14637,6 +14832,7 @@ def upload_reference_sheet(
     )
     project.reference_dir.mkdir(parents=True, exist_ok=True)
     tmp_path = project.reference_dir / f".upload_{uuid.uuid4().hex[:8]}.png"
+    cutout_img: Image.Image | None = None
     try:
         pil.save(tmp_path, format="PNG")
         mvd_api.lock_reference(
@@ -14646,17 +14842,42 @@ def upload_reference_sheet(
             character=clean_character,
             single=single,
         )
+        if clean_background and single:
+            cutout_img, _ = cutouts.run_image_cutout(
+                pil,
+                project_id=project_id,
+                project=project,
+                demo_mode=bool(meta["demo_mode"]),
+                ctx=ctx,
+            )
+        written_cutouts: list[Path] = []
         if single:
-            _attach_auto_face_panel(
+            if saved_sheet_cut := _sync_single_reference_sheet_cutout(
+                project,
+                state=clean_state,
+                character=clean_character,
+                cutout_image=cutout_img,
+            ):
+                written_cutouts.append(saved_sheet_cut)
+            if saved_face_cut := _attach_auto_face_panel(
                 project,
                 pil,
                 state=clean_state,
                 character=clean_character,
-            )
+                cutout_image=cutout_img,
+            ):
+                written_cutouts.append(saved_face_cut)
+        else:
+            _clear_locked_reference_cutouts(project, state=clean_state, character=clean_character)
         _record_single_original_panel_sources(
             project, state=clean_state, character=clean_character, push=True
         )
+        if written_cutouts:
+            _push_storage_paths(project, written_cutouts)
     finally:
+        if cutout_img is not None:
+            with suppress(Exception):
+                cutout_img.close()
         pil.close()
         tmp_path.unlink(missing_ok=True)
 
@@ -14743,6 +14964,7 @@ def stage_early_character_portrait(
     lock: bool = True,
     is_multi: bool | None = None,
     preserve_uploaded_angles: bool | None = None,
+    clean_background: bool = False,
 ) -> ProjectDetail:
     """Stage early character portrait upload(s) without acquiring the project run lock."""
     ctx = current_request_context()
@@ -14913,6 +15135,7 @@ def stage_early_character_portrait(
                     "count": int(count),
                     "lock": bool(lock),
                     "preserve_uploaded_angles": preserve_uploaded_angles,
+                    "clean_background": bool(clean_background),
                     "files": saved_rels,
                     "staged_at": _utc_now_ms(),
                 }
@@ -15085,6 +15308,7 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                     continue
                                 dst_p = panel_dir / f"{prefix}_{ang}.png"
                                 _atomic_copy_file(src_p, dst_p)
+                                cutouts.copy_or_clear_derived_cutout(project, src_p, dst_p)
                                 copied_panels[str(ang)] = project.rel(dst_p)
                         sheet_dst_rel: str | None = None
                         if isinstance(preplan_sheet_rel, str) and preplan_sheet_rel.strip():
@@ -15101,6 +15325,7 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                 dst_sheet = ref_base / f"{prefix}_sheet.png"
                                 _atomic_copy_file(src_sheet, dst_sheet)
                                 _copy_reference_qc_sidecar(project, src_sheet, dst_sheet)
+                                cutouts.copy_or_clear_derived_cutout(project, src_sheet, dst_sheet)
                                 sheet_dst_rel = project.rel(dst_sheet)
                         if sheet_dst_rel or copied_panels:
                             fallback_sheet = (
@@ -15247,7 +15472,9 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                 entry_preserve: bool | None = (
                     bool(raw_preserve) if isinstance(raw_preserve, bool) else None
                 )
+                entry_clean_bg = bool(entry.get("clean_background", False))
 
+                staged_cutouts: list[Image.Image | None] = []
                 try:
                     if not is_multi_entry:
                         mvd_api.lock_reference(
@@ -15261,15 +15488,38 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                             with Image.open(local_paths[0]) as opened_pil:
                                 rgb_pil = opened_pil.convert("RGB")
                                 rgb_pil.info.clear()
+                                single_cut: Image.Image | None = None
                                 try:
+                                    if entry_clean_bg:
+                                        single_cut, _ = cutouts.run_image_cutout(
+                                            rgb_pil,
+                                            project_id=project_id,
+                                            project=project,
+                                            demo_mode=bool(meta["demo_mode"]),
+                                            ctx=current_request_context(),
+                                        )
+                                    _sync_single_reference_sheet_cutout(
+                                        project,
+                                        state=clean_state,
+                                        character=target_char,
+                                        cutout_image=single_cut,
+                                    )
                                     _attach_auto_face_panel(
                                         project,
                                         rgb_pil,
                                         state=clean_state,
                                         character=target_char,
+                                        cutout_image=single_cut,
                                     )
                                 finally:
+                                    if single_cut is not None:
+                                        with suppress(Exception):
+                                            single_cut.close()
                                     rgb_pil.close()
+                        else:
+                            _clear_locked_reference_cutouts(
+                                project, state=clean_state, character=target_char
+                            )
                         _record_single_original_panel_sources(
                             project, state=clean_state, character=target_char
                         )
@@ -15280,21 +15530,59 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                             demo_mode=bool(meta["demo_mode"]),
                             workload="reference",
                         )
-                        with _demo_qc_context(bool(meta["demo_mode"])):
-                            seed_res = mvd_api.seed_reference_from_photos(
-                                project,
-                                local_paths,
-                                angles=parsed_angles,
-                                state=clean_state,
-                                character=target_char,
-                                mode="generate",
-                                layout=entry_layout,
-                                include_back=entry_include_back,
-                                count=entry_count,
-                                lock=entry_lock,
-                                comfy_provider=provider,
-                            )
+                        seed_input_paths = list(local_paths)
+                        cutout_tmp_dir: Path | None = None
+                        cutouts_by_angle_map: dict[str, Image.Image] = {}
+                        if entry_clean_bg:
+                            opened_for_cut: list[Image.Image] = []
+                            try:
+                                for lp in local_paths:
+                                    with Image.open(lp) as o_im:
+                                        rgb_im = o_im.convert("RGB")
+                                        rgb_im.info.clear()
+                                        opened_for_cut.append(rgb_im)
+                                staged_cutouts, _ = cutouts.build_cutouts_for_images(
+                                    opened_for_cut,
+                                    project_id=project_id,
+                                    project=project,
+                                    demo_mode=bool(meta["demo_mode"]),
+                                    ctx=current_request_context(),
+                                )
+                                if any(c is not None for c in staged_cutouts):
+                                    cutout_tmp_dir = (
+                                        staged_root / f".staged_cut_{uuid.uuid4().hex[:8]}"
+                                    )
+                                    seed_input_paths = cutouts.stage_cutout_seed_inputs(
+                                        local_paths, staged_cutouts, cutout_tmp_dir
+                                    )
+                            finally:
+                                for im in opened_for_cut:
+                                    im.close()
+                        try:
+                            with _demo_qc_context(bool(meta["demo_mode"])):
+                                seed_res = mvd_api.seed_reference_from_photos(
+                                    project,
+                                    seed_input_paths,
+                                    angles=parsed_angles,
+                                    state=clean_state,
+                                    character=target_char,
+                                    mode="generate",
+                                    layout=entry_layout,
+                                    include_back=entry_include_back,
+                                    count=entry_count,
+                                    lock=entry_lock,
+                                    comfy_provider=provider,
+                                )
+                        finally:
+                            if cutout_tmp_dir is not None:
+                                shutil.rmtree(cutout_tmp_dir, ignore_errors=True)
                         if entry_lock:
+                            eff_layout_gen = (
+                                getattr(seed_res, "layout", None) or entry_layout or "grid"
+                            )
+                            cutouts_by_angle_map = _map_cutouts_to_angles(
+                                staged_cutouts, parsed_angles, layout=eff_layout_gen
+                            )
                             eff_pres, _ = _resolve_preserve_uploaded_angles(
                                 requested=entry_preserve,
                                 clean_state=clean_state,
@@ -15308,12 +15596,11 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                 parsed_angles=parsed_angles,
                                 state=clean_state,
                                 character=target_char,
-                                layout=(
-                                    getattr(seed_res, "layout", None) or entry_layout or "grid"
-                                ),
+                                layout=eff_layout_gen,
                                 include_back=entry_include_back,
                                 preserve_originals=eff_pres,
                                 mode="generate",
+                                cutouts_by_angle=cutouts_by_angle_map,
                             )
                     else:
                         seed_res = mvd_api.seed_reference_from_photos(
@@ -15329,18 +15616,42 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                             lock=entry_lock,
                         )
                         if entry_lock:
+                            eff_layout_dir = (
+                                getattr(seed_res, "layout", None) or entry_layout or "grid"
+                            )
+                            cutouts_by_angle_dir: dict[str, Image.Image] = {}
+                            if entry_clean_bg:
+                                opened_dir: list[Image.Image] = []
+                                try:
+                                    for lp in local_paths:
+                                        with Image.open(lp) as o_im:
+                                            rgb_im = o_im.convert("RGB")
+                                            rgb_im.info.clear()
+                                            opened_dir.append(rgb_im)
+                                    staged_cutouts, _ = cutouts.build_cutouts_for_images(
+                                        opened_dir,
+                                        project_id=project_id,
+                                        project=project,
+                                        demo_mode=bool(meta["demo_mode"]),
+                                        ctx=current_request_context(),
+                                    )
+                                    cutouts_by_angle_dir = _map_cutouts_to_angles(
+                                        staged_cutouts, parsed_angles, layout=eff_layout_dir
+                                    )
+                                finally:
+                                    for im in opened_dir:
+                                        im.close()
                             _apply_staged_paths_preservation(
                                 project,
                                 local_paths,
                                 parsed_angles=parsed_angles,
                                 state=clean_state,
                                 character=target_char,
-                                layout=(
-                                    getattr(seed_res, "layout", None) or entry_layout or "grid"
-                                ),
+                                layout=eff_layout_dir,
                                 include_back=entry_include_back,
                                 preserve_originals=True,
                                 mode="direct",
+                                cutouts_by_angle=cutouts_by_angle_dir,
                             )
                     # Overlay any pre-plan panel replacements stored on the same staged entry.
                     if isinstance(preplan_panels_raw, dict) and preplan_panels_raw:
@@ -15372,6 +15683,7 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                     continue
                                 dst_p = ov_panel_dir / f"{ov_prefix}_{ang}.png"
                                 _atomic_copy_file(src_p, dst_p)
+                                cutouts.copy_or_clear_derived_cutout(project, src_p, dst_p)
                                 merged_panels[str(ang)] = project.rel(dst_p)
                                 changed_any = True
                             if changed_any:
@@ -15407,6 +15719,11 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                         _sanitize_log_value(project_id),
                         _sanitize_log_value(exc),
                     )
+                finally:
+                    for c_im in staged_cutouts:
+                        if c_im is not None:
+                            with suppress(Exception):
+                                c_im.close()
 
         shutil.rmtree(staged_root, ignore_errors=True)
         preplan_root = project.reference_dir / "preplan"
@@ -15532,6 +15849,7 @@ def upload_multi_reference_photos(
     count: int = 1,
     lock: bool = True,
     preserve_uploaded_angles: bool | None = None,
+    clean_background: bool = False,
 ) -> ProjectDetail:
     ctx = current_request_context()
     meta = get_project_row(project_id)
@@ -15592,6 +15910,7 @@ def upload_multi_reference_photos(
 
     max_bytes = get_settings().max_upload_bytes
     validated_images: list[Image.Image] = []
+    cutout_images: list[Image.Image | None] = []
     ref_base = _require_contained_ref_dir(project, create=True)
     staging_dir = ref_base / f".seed_upload_{uuid.uuid4().hex[:8]}"
     try:
@@ -15609,6 +15928,19 @@ def upload_multi_reference_photos(
             staged_path = staging_dir / f"photo_{idx:02d}.png"
             _atomic_save_pil(pil, staged_path)
             staged_paths.append(staged_path)
+
+        seed_input_paths: list[Path] = list(staged_paths)
+        if clean_background:
+            cutout_images, _ = cutouts.build_cutouts_for_images(
+                validated_images,
+                project_id=project_id,
+                project=project,
+                demo_mode=bool(meta["demo_mode"]),
+                ctx=ctx,
+            )
+            seed_input_paths = cutouts.stage_cutout_seed_inputs(
+                staged_paths, cutout_images, staging_dir
+            )
 
         if mode == "direct":
             seed_res = mvd_api.seed_reference_from_photos(
@@ -15628,6 +15960,9 @@ def upload_multi_reference_photos(
                 uploaded_by_angle = _map_uploaded_images_to_angles(
                     validated_images, parsed_angles, layout=eff_layout
                 )
+                cutouts_by_angle = _map_cutouts_to_angles(
+                    cutout_images, parsed_angles, layout=eff_layout
+                )
                 _apply_postplan_panel_preservation_and_sources(
                     project,
                     state=clean_state,
@@ -15638,6 +15973,7 @@ def upload_multi_reference_photos(
                     preserve_originals=True,
                     mode="direct",
                     preserve_existing_sheet=(len(validated_images) > len(uploaded_by_angle)),
+                    cutouts_by_angle=cutouts_by_angle,
                 )
             project.storage.push()
         else:
@@ -15687,7 +16023,7 @@ def upload_multi_reference_photos(
                 ):
                     seed_res = mvd_api.seed_reference_from_photos(
                         scoped,
-                        staged_paths,
+                        seed_input_paths,
                         angles=parsed_angles,
                         state=clean_state,
                         character=clean_character,
@@ -15712,6 +16048,9 @@ def upload_multi_reference_photos(
                     uploaded_by_angle = _map_uploaded_images_to_angles(
                         validated_images, parsed_angles, layout=seed_layout
                     )
+                    cutouts_by_angle = _map_cutouts_to_angles(
+                        cutout_images, parsed_angles, layout=seed_layout
+                    )
                     if audit_judge is not None and seed_candidates:
                         manifest = scoped.load_manifest()
                         written_sidecars: list[Path] = []
@@ -15732,7 +16071,7 @@ def upload_multi_reference_photos(
                             retry_fn=lambda: (
                                 mvd_api.seed_reference_from_photos(
                                     scoped,
-                                    staged_paths,
+                                    seed_input_paths,
                                     angles=parsed_angles,
                                     state=clean_state,
                                     character=clean_character,
@@ -15768,6 +16107,7 @@ def upload_multi_reference_photos(
                                 uploaded_by_angle=uploaded_by_angle,
                                 preserve_originals=effective_preserve,
                                 mode="generate",
+                                cutouts_by_angle=cutouts_by_angle,
                             )
                             scoped.storage.push()
                         else:
@@ -15785,11 +16125,16 @@ def upload_multi_reference_photos(
                             uploaded_by_angle=uploaded_by_angle,
                             preserve_originals=effective_preserve,
                             mode="generate",
+                            cutouts_by_angle=cutouts_by_angle,
                         )
                         scoped.storage.push()
                     else:
                         scoped.storage.push()
     finally:
+        for c_im in cutout_images:
+            if c_im is not None:
+                with suppress(Exception):
+                    c_im.close()
         for pil in validated_images:
             pil.close()
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -15891,6 +16236,7 @@ def synthesize_character_turnaround(
     include_back: bool = False,
     count: int = 1,
     lock: bool = True,
+    clean_background: bool = False,
 ) -> ProjectDetail:
     """Build or synthesize a 4-angle character turnaround sheet before OR after Stage 2 Plan."""
     ctx = current_request_context()
@@ -15919,6 +16265,7 @@ def synthesize_character_turnaround(
             count=count,
             lock=lock,
             preserve_uploaded_angles=preserve_uploaded_angles,
+            clean_background=clean_background,
         )
 
     clean_state = state.strip() if state and state.strip() else None
@@ -15991,6 +16338,8 @@ def synthesize_character_turnaround(
     max_bytes = get_settings().max_upload_bytes
     validated_images: list[Image.Image] = []
     derived_images: list[Image.Image] = []
+    cutout_images: list[Image.Image | None] = []
+    cutout_warnings: list[str] = []
     ref_base = _require_contained_ref_dir(project, create=True)
     staging_dir = ref_base / f".preplan_seed_{uuid.uuid4().hex[:8]}"
     try:
@@ -16005,6 +16354,14 @@ def synthesize_character_turnaround(
         uploaded_by_angle = _map_uploaded_images_to_angles(
             validated_images, parsed_angles, layout=eff_layout
         )
+        if clean_background:
+            cutout_images, cutout_warnings = cutouts.build_cutouts_for_images(
+                validated_images,
+                project_id=project_id,
+                project=project,
+                demo_mode=bool(meta["demo_mode"]),
+                ctx=ctx,
+            )
 
         # Direct multi-angle bypass: synchronous, <2s, zero GPU job or AI drift.
         if mode == "direct":
@@ -16032,11 +16389,28 @@ def synthesize_character_turnaround(
                 _unlink_qc_sidecar_if_present(project, sheet_dst)
                 written_paths.append(sheet_dst)
                 panel_rels: dict[str, str] = {}
+                panel_path_map: dict[str, Path] = {}
                 for pname, pimg in direct_panels.items():
                     p_dst = preplan_dir / f"{state_tag}_{pname}.png"
                     _atomic_save_pil(pimg, p_dst)
                     panel_rels[pname] = project.rel(p_dst)
+                    panel_path_map[pname] = p_dst
                     written_paths.append(p_dst)
+                written_paths.extend(
+                    _sync_panel_cutouts_for_map(
+                        project,
+                        panel_paths=panel_path_map,
+                        uploaded_by_angle=uploaded_by_angle,
+                        panel_sources=panel_sources,
+                        cutouts_by_angle=_map_cutouts_to_angles(
+                            cutout_images, parsed_angles, layout=eff_layout
+                        ),
+                        sheet_path=sheet_dst,
+                        layout=eff_layout,
+                        include_back=include_back,
+                        compose_sheet_cutout=True,
+                    )
+                )
                 if sidecar_path := _write_panel_sources_sidecar(project, sheet_dst, panel_sources):
                     written_paths.append(sidecar_path)
                 meta_path = _upsert_staged_portrait_entry(
@@ -16052,7 +16426,7 @@ def synthesize_character_turnaround(
                         "preplan_sheet": project.rel(sheet_dst),
                         "preplan_panels": panel_rels,
                         "panel_sources": panel_sources,
-                        "warnings": [],
+                        "warnings": list(cutout_warnings),
                         "staged_at": _utc_now_ms(),
                     },
                 )
@@ -16067,6 +16441,7 @@ def synthesize_character_turnaround(
             clean_wardrobe=clean_wardrobe,
             style_texts=_project_preplan_style_texts(project, meta),
         )
+        all_preplan_warnings = [*preserve_warnings, *cutout_warnings]
 
         staging_dir.mkdir(parents=True, exist_ok=True)
         staged_paths: list[Path] = []
@@ -16074,6 +16449,11 @@ def synthesize_character_turnaround(
             p = staging_dir / f"photo_{idx:02d}.png"
             _atomic_save_pil(pil, p)
             staged_paths.append(p)
+        seed_input_paths: list[Path] = (
+            cutouts.stage_cutout_seed_inputs(staged_paths, cutout_images, staging_dir)
+            if clean_background
+            else list(staged_paths)
+        )
 
         op = OperationContext(
             operation="reference",
@@ -16124,7 +16504,7 @@ def synthesize_character_turnaround(
                 seed_res = mvd_reference.seed_from_photos(
                     scoped,
                     temp_manifest,
-                    staged_paths,
+                    seed_input_paths,
                     angles=parsed_angles,
                     state_id=clean_state,
                     character_id=char_key,
@@ -16163,7 +16543,7 @@ def synthesize_character_turnaround(
                         mvd_reference.seed_from_photos(
                             scoped,
                             temp_manifest,
-                            staged_paths,
+                            seed_input_paths,
                             angles=parsed_angles,
                             state_id=clean_state,
                             character_id=char_key,
@@ -16218,6 +16598,7 @@ def synthesize_character_turnaround(
                             layout=seed_res.layout,
                         )
                         panel_rels = {}
+                        panel_path_map_gen: dict[str, Path] = {}
                         if effective_preserve:
                             gen_uploaded_map = _map_uploaded_images_to_angles(
                                 validated_images, parsed_angles, layout=seed_res.layout
@@ -16236,6 +16617,7 @@ def synthesize_character_turnaround(
                                 p_dst = preplan_dir / f"{state_tag}_{pname}.png"
                                 _atomic_save_pil(crop, p_dst)
                                 panel_rels[pname] = scoped.rel(p_dst)
+                                panel_path_map_gen[pname] = p_dst
                             recomposed_sheet = _compose_turnaround_sheet_from_panels(
                                 final_panels,
                                 layout=seed_res.layout,
@@ -16244,11 +16626,26 @@ def synthesize_character_turnaround(
                             )
                             derived_images.append(recomposed_sheet)
                             _atomic_save_pil(recomposed_sheet, sheet_dst)
+                            _sync_panel_cutouts_for_map(
+                                scoped,
+                                panel_paths=panel_path_map_gen,
+                                uploaded_by_angle=gen_uploaded_map,
+                                panel_sources=panel_sources_out,
+                                cutouts_by_angle=_map_cutouts_to_angles(
+                                    cutout_images, parsed_angles, layout=seed_res.layout
+                                ),
+                                sheet_path=sheet_dst,
+                                layout=seed_res.layout,
+                                include_back=include_back,
+                                compose_sheet_cutout=False,
+                            )
                         else:
                             _atomic_save_pil(chosen, sheet_dst)
+                            cutouts.sync_asset_cutout(scoped, sheet_dst, None)
                             for pname, crop in split_panels.items():
                                 p_dst = preplan_dir / f"{state_tag}_{pname}.png"
                                 _atomic_save_pil(crop, p_dst)
+                                cutouts.sync_asset_cutout(scoped, p_dst, None)
                                 panel_rels[pname] = scoped.rel(p_dst)
                                 if pname in _PANEL_SOURCE_ANGLES:
                                     panel_sources_out[pname] = "ai_generated"
@@ -16274,7 +16671,7 @@ def synthesize_character_turnaround(
                             "preplan_sheet": scoped.rel(sheet_dst),
                             "preplan_panels": panel_rels,
                             "panel_sources": panel_sources_out,
-                            "warnings": preserve_warnings,
+                            "warnings": all_preplan_warnings,
                             "staged_at": _utc_now_ms(),
                         },
                     )
@@ -16284,6 +16681,10 @@ def synthesize_character_turnaround(
                 sync_paths.append(best_cand)
                 _push_storage_paths(scoped, sync_paths)
     finally:
+        for c_im in cutout_images:
+            if c_im is not None:
+                with suppress(Exception):
+                    c_im.close()
         for pil in derived_images:
             with suppress(Exception):
                 pil.close()
@@ -16303,6 +16704,7 @@ def _stage_preplan_panel_file(
     angle: str,
     character: str | None,
     state: str | None,
+    cutout_image: Image.Image | None = None,
 ) -> list[Path]:
     """Save one pre-plan angle panel safely under ``assets/reference/preplan/``."""
     norm_char = None if character in (None, "default") else character
@@ -16319,6 +16721,7 @@ def _stage_preplan_panel_file(
                 detail="Invalid preplan turnaround file path.",
             )
         _atomic_save_pil(pil, dst)
+        saved_cutout = cutouts.sync_asset_cutout(project, dst, cutout_image)
         panel_rel = project.rel(dst)
 
         def _merge_panel(existing: dict[str, Any] | None) -> dict[str, Any]:
@@ -16367,6 +16770,8 @@ def _stage_preplan_panel_file(
             updater=_merge_panel,
         )
         paths = [dst, meta_path]
+        if saved_cutout is not None:
+            paths.append(saved_cutout)
         if written_sidecar is not None:
             paths.append(written_sidecar)
         return paths
@@ -16379,11 +16784,12 @@ def stage_early_reference_panel(
     angle: str,
     character: str | None = None,
     state: str | None = None,
+    clean_background: bool = False,
 ) -> ProjectDetail:
     """Unlocked pre-plan panel replacement safe while Stage 2 Plan holds the project lock."""
     ctx = current_request_context()
     plan_active_at_entry = is_plan_active(project_id)
-    _ = get_project_row(project_id)
+    meta = get_project_row(project_id)
     project = open_project(project_id)
     if project.config.planning.video_style is VideoStyle.VISUAL:
         raise HTTPException(
@@ -16418,16 +16824,29 @@ def stage_early_reference_panel(
         max_upload_bytes=get_settings().max_upload_bytes,
         label=f"Character reference {clean_angle} photo",
     )
+    cutout_img: Image.Image | None = None
     try:
+        if clean_background:
+            cutout_img, _ = cutouts.run_image_cutout(
+                pil,
+                project_id=project_id,
+                project=project,
+                demo_mode=bool(meta["demo_mode"]),
+                ctx=ctx,
+            )
         synced_paths = _stage_preplan_panel_file(
             project,
             pil,
             angle=clean_angle,
             character=clean_character,
             state=clean_state,
+            cutout_image=cutout_img,
         )
         _push_storage_paths(project, synced_paths)
     finally:
+        if cutout_img is not None:
+            with suppress(Exception):
+                cutout_img.close()
         pil.close()
 
     if plan_active_at_entry and not is_plan_active(project_id) and project.state.has_manifest():
@@ -16448,10 +16867,11 @@ def replace_reference_panel(
     angle: str,
     character: str | None = None,
     state: str | None = None,
+    clean_background: bool = False,
 ) -> ProjectDetail:
     """Replace one angle panel (front/three_quarter/profile/face/back) while preserving others."""
     ctx = current_request_context()
-    _ = get_project_row(project_id)
+    meta = get_project_row(project_id)
     project = open_project(project_id)
     if project.config.planning.video_style is VideoStyle.VISUAL:
         raise HTTPException(
@@ -16487,7 +16907,16 @@ def replace_reference_panel(
         max_upload_bytes=get_settings().max_upload_bytes,
         label=f"Character reference {clean_angle} photo",
     )
+    cutout_img: Image.Image | None = None
     try:
+        if clean_background:
+            cutout_img, _ = cutouts.run_image_cutout(
+                pil,
+                project_id=project_id,
+                project=project,
+                demo_mode=bool(meta["demo_mode"]),
+                ctx=ctx,
+            )
         if project.state.has_manifest():
             with project.edit_manifest() as manifest:
                 char_id, target_char, key, prefix = mvd_reference.target_state(
@@ -16501,6 +16930,7 @@ def replace_reference_panel(
                         detail="Invalid character reference panel file path.",
                     )
                 _atomic_save_pil(pil, dst)
+                cutouts.sync_asset_cutout(project, dst, cutout_img)
                 from mvdirector.models import ReferenceSet
 
                 existing = target_char.references.get(key)
@@ -16537,9 +16967,13 @@ def replace_reference_panel(
                 angle=clean_angle,
                 character=clean_character,
                 state=clean_state,
+                cutout_image=cutout_img,
             )
             _push_storage_paths(project, synced_paths)
     finally:
+        if cutout_img is not None:
+            with suppress(Exception):
+                cutout_img.close()
         pil.close()
 
     _save_project_meta(project_id)
@@ -16575,6 +17009,7 @@ def detect_band_members(
         upload_id, saved_path = band_photo.save_group_upload(project, pil)
         project.storage.push()
         face_boxes, warning = band_photo.detect_faces_in_image(pil)
+        recommend_clean_bg = cutouts.detect_cluttered_background(pil)
     finally:
         pil.close()
 
@@ -16612,6 +17047,7 @@ def detect_band_members(
         image_height=height,
         members=members_out,
         warning=warning,
+        recommend_clean_background=recommend_clean_bg,
     )
 
 
@@ -16621,9 +17057,11 @@ def commit_band_members(
     *,
     upload_id: str,
     members: list[BandMemberCommit],
+    clean_background: bool = False,
 ) -> ProjectDetail:
     """Crop each tagged band member from a previously uploaded group photo and lock references."""
-    _ = get_project_row(project_id)
+    ctx = current_request_context()
+    meta = get_project_row(project_id)
     project = open_project(project_id)
     if project.config.planning.video_style is VideoStyle.VISUAL:
         raise HTTPException(
@@ -16734,9 +17172,20 @@ def commit_band_members(
             manifest.character = updated_chars[next_primary_id]
 
         project.reference_dir.mkdir(parents=True, exist_ok=True)
+        bg_hook = (
+            cutouts.resolve_background_removal_hook(
+                project_id,
+                project,
+                demo_mode=bool(meta["demo_mode"]),
+                ctx=ctx,
+            )
+            if clean_background
+            else None
+        )
         for member, box in zip(ordered, validated_boxes, strict=True):
             crop = group_img.crop(box)
             tmp_path = project.reference_dir / f".band_crop_{uuid.uuid4().hex[:8]}.png"
+            member_cutout: Image.Image | None = None
             try:
                 crop.save(tmp_path, format="PNG")
                 mvd_api.lock_reference(
@@ -16745,9 +17194,32 @@ def commit_band_members(
                     character=member.id,
                     single=True,
                 )
-                _attach_auto_face_panel(project, crop, character=member.id)
+                if clean_background and bg_hook is not None:
+                    member_cutout, _ = cutouts.run_image_cutout(
+                        crop,
+                        project_id=project_id,
+                        project=project,
+                        demo_mode=bool(meta["demo_mode"]),
+                        ctx=ctx,
+                        hook=bg_hook,
+                    )
+                _sync_single_reference_sheet_cutout(
+                    project,
+                    state=None,
+                    character=member.id,
+                    cutout_image=member_cutout,
+                )
+                _attach_auto_face_panel(
+                    project,
+                    crop,
+                    character=member.id,
+                    cutout_image=member_cutout,
+                )
                 _record_single_original_panel_sources(project, state=None, character=member.id)
             finally:
+                if member_cutout is not None:
+                    with suppress(Exception):
+                        member_cutout.close()
                 crop.close()
                 tmp_path.unlink(missing_ok=True)
         group_path.unlink(missing_ok=True)
@@ -17691,9 +18163,11 @@ def lock_prop_sheet(
     *,
     image_path: str,
     prop: str,
+    clean_background: bool = False,
 ) -> ProjectDetail:
+    ctx = current_request_context()
     clean_prop = _require_safe_id(prop.strip(), "prop id")
-    _ = get_project_row(project_id)
+    meta = get_project_row(project_id)
     project = open_project(project_id)
     if not project.state.has_manifest():
         raise HTTPException(
@@ -17718,7 +18192,31 @@ def lock_prop_sheet(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Prop candidate not found: {image_path}",
         )
-    mvd_api.lock_prop(project, image=resolved_img, prop=clean_prop)
+    locked_path = mvd_api.lock_prop(project, image=resolved_img, prop=clean_prop)
+    if clean_background:
+        cutout_img: Image.Image | None = None
+        try:
+            with Image.open(locked_path) as opened:
+                prop_rgb = opened.convert("RGB")
+                prop_rgb.info.clear()
+            try:
+                cutout_img, _ = cutouts.run_image_cutout(
+                    prop_rgb,
+                    project_id=project_id,
+                    project=project,
+                    demo_mode=bool(meta["demo_mode"]),
+                    ctx=ctx,
+                )
+            finally:
+                prop_rgb.close()
+            if saved := cutouts.sync_asset_cutout(project, locked_path, cutout_img):
+                _push_storage_paths(project, [saved])
+        finally:
+            if cutout_img is not None:
+                with suppress(Exception):
+                    cutout_img.close()
+    else:
+        cutouts.sync_asset_cutout(project, locked_path, None)
     _save_project_meta(project_id)
     return build_project_detail(project_id)
 

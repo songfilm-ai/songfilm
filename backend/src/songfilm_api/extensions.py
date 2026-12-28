@@ -44,6 +44,7 @@ from mvdirector.llm import LLMClient
 from mvdirector.models import Analysis, Manifest, validate_safe_id
 from mvdirector.project import Project
 from mvdirector.store import LocalStateStore
+from PIL import Image
 from starlette.types import Receive, Scope, Send
 
 from songfilm_api import audio_polish
@@ -55,6 +56,22 @@ from songfilm_api.schemas import ChatMessageOut, FinalRenderJob, SuggestedShotFi
 ALLOWED_SERVE_PREFIXES: tuple[str, ...] = ("inputs/", "assets/", "output/")
 _ENV_VAR_PLACEHOLDER_RE = re.compile(r"\$\{[^}]+\}")
 logger = logging.getLogger(__name__)
+
+try:
+    from mvdirector.generation.cutout import BackgroundRemovalHook
+except ImportError:  # pragma: no cover - compatibility with mvdirector without cutout module
+
+    @runtime_checkable
+    class BackgroundRemovalHook(Protocol):  # type: ignore[no-redef]
+        """Model-agnostic hook isolating a foreground subject onto a neutral cutout."""
+
+        def remove_background(
+            self,
+            image: Image.Image,
+            *,
+            background_rgb: tuple[int, int, int] = (235, 235, 235),
+        ) -> Image.Image: ...
+
 
 _mvd_safe_load_yaml: Callable[[str], Any] | None = getattr(
     _mvdirector_config, "safe_load_yaml", None
@@ -399,6 +416,20 @@ class ProfileFilterResolver(Protocol):
         project: Project,
         ctx: RequestContext,
     ) -> ProfileFilterHook | None: ...
+
+
+@runtime_checkable
+class BackgroundRemovalResolver(Protocol):
+    """Optional hook supplying a model-agnostic :class:`BackgroundRemovalHook` per request."""
+
+    def resolve(
+        self,
+        project_id: str,
+        project: Project,
+        *,
+        demo_mode: bool,
+        ctx: RequestContext,
+    ) -> BackgroundRemovalHook | None: ...
 
 
 # --- Default Open-Source Implementations --------------------------------------
@@ -1161,6 +1192,7 @@ class SongFilmExtensions:
     # ``pipeline_stage_hook`` / ``resolve_stage_kwargs``.
     prompt_event_sink_factory: Callable[..., Any] | None = None
     profile_filter_resolver: ProfileFilterResolver | None = None
+    background_removal_resolver: BackgroundRemovalResolver | None = None
     # Optional extra UI control bullet lines appended to the Co-Director's
     # ``REAL STUDIO CONTROLS`` prompt section by hosted/enterprise frontends that
     # expose controls beyond the open-source Studio UI.

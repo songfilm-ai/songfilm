@@ -839,6 +839,7 @@ class DetectBandMembersResponse(BaseModel):
     image_height: int
     members: list[DetectedBandMemberOut] = Field(default_factory=list)
     warning: str | None = None
+    recommend_clean_background: bool = False
 
 
 class BandMemberCommit(StrictSchema):
@@ -853,6 +854,7 @@ class BandMemberCommit(StrictSchema):
 class CommitBandMembersRequest(StrictSchema):
     upload_id: str = Field(min_length=16, max_length=16)
     members: list[BandMemberCommit] = Field(min_length=1, max_length=MAX_ROSTER_MEMBERS)
+    clean_background: bool = False
 
 
 class LockPlateRequest(StrictSchema):
@@ -878,6 +880,7 @@ class GeneratePropsRequest(StrictSchema):
 class LockPropRequest(StrictSchema):
     image_path: str = Field(min_length=1, max_length=300)
     prop: str = Field(min_length=1, max_length=64)
+    clean_background: bool = False
 
     @field_validator("prop")
     @classmethod
@@ -2273,6 +2276,7 @@ class PreplanTurnaroundOut(BaseModel):
     sheet: str | None = None
     panels: dict[str, str] = Field(default_factory=dict)
     panel_sources: dict[str, TurnaroundPanelSource] = Field(default_factory=dict)
+    cutouts: dict[str, str] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     qc: TurnaroundQCOut | None = None
     staged_at: int | None = None
@@ -2353,6 +2357,7 @@ class ProjectDetail(BaseModel):
     reference_panel_sources: dict[str, dict[str, TurnaroundPanelSource]] = Field(
         default_factory=dict
     )
+    reference_cutouts: dict[str, str] = Field(default_factory=dict)
     preplan_turnarounds: dict[str, PreplanTurnaroundOut] = Field(default_factory=dict)
     plate_candidates: list[str] = Field(default_factory=list)
     prop_candidates: list[str] = Field(default_factory=list)
