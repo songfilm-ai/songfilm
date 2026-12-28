@@ -118,6 +118,7 @@ from mvdirector.planning.resolver import (
 )
 from mvdirector.project import Project
 from mvdirector.qc import factory as qc_factory
+from mvdirector.review import policy as mvd_review_policy
 from mvdirector.review.policy import is_ready as mvd_shot_is_ready
 from mvdirector.review.policy import uses_stills_only
 from mvdirector.store import LocalStateStore, atomic_write
@@ -3874,16 +3875,17 @@ def _mark_assets_reviewer_approved(
     shot_ids: Sequence[str],
     *,
     kind: AssetKind = AssetKind.STILL,
-) -> None:
+    manifest: Manifest | None = None,
+) -> Manifest | None:
     """Persist reviewer approval + (attempt, shot_type) on selected assets without pushing media."""
     if not shot_ids or "reviewer_approved" not in AssetState.model_fields:
-        return
+        return manifest
     from mvdirector.project import compute_shot_field_diff
 
     target_set = set(shot_ids)
-    manifest = project.load_manifest()
+    loaded = manifest if manifest is not None else project.load_manifest()
     patches: dict[str, dict[str, Any]] = {}
-    for shot in manifest.shots:
+    for shot in loaded.shots:
         if shot.id not in target_set:
             continue
         state = shot.still if kind is AssetKind.STILL else shot.video
@@ -3904,11 +3906,19 @@ def _mark_assets_reviewer_approved(
                 patches[shot.id] = diff
     if patches:
         _apply_fast_shot_patch(project, patches)
+    return loaded
 
 
-def _mark_stills_reviewer_approved(project: Project, shot_ids: Sequence[str]) -> None:
+def _mark_stills_reviewer_approved(
+    project: Project,
+    shot_ids: Sequence[str],
+    *,
+    manifest: Manifest | None = None,
+) -> Manifest | None:
     """Persist ``shot.still`` reviewer approval metadata on QC-passed stills approved in Studio."""
-    _mark_assets_reviewer_approved(project, shot_ids, kind=AssetKind.STILL)
+    return _mark_assets_reviewer_approved(
+        project, shot_ids, kind=AssetKind.STILL, manifest=manifest
+    )
 
 
 def _parse_utc_timestamp(value: Any) -> datetime | None:
@@ -6121,6 +6131,76 @@ def _assembled_cut_staleness(
     return version, bool(stale_ids), stale_ids
 
 
+_ORIG_MVD_LOAD_STATUS = mvd_api.load_status
+_ORIG_MVD_QC_REPORT = mvd_api.qc_report
+
+
+@dataclass
+class _PreloadedDetailState:
+    project_id: str
+    project: Project | None = None
+    manifest: Manifest | None = None
+    consumed: bool = False
+
+
+_PRELOADED_DETAIL_STATE: contextvars.ContextVar[_PreloadedDetailState | None] = (
+    contextvars.ContextVar("songfilm_preloaded_detail_state", default=None)
+)
+
+
+@contextmanager
+def _preloaded_project_detail(
+    project_id: str,
+    *,
+    project: Project | None = None,
+    manifest: Manifest | None = None,
+) -> Iterator[None]:
+    """Allow an immediate ``build_project_detail(project_id)`` call to reuse open state once.
+
+    Preserves ``build_project_detail(project_id)``'s single-argument signature so downstream
+    wrappers remain compatible while eliminating redundant ``open_project`` and
+    ``load_manifest`` round trips on interactive hot paths.
+    """
+    token = _PRELOADED_DETAIL_STATE.set(
+        _PreloadedDetailState(project_id=project_id, project=project, manifest=manifest)
+    )
+    try:
+        yield
+    finally:
+        _PRELOADED_DETAIL_STATE.reset(token)
+
+
+def _render_qc_report_for_manifest(
+    project: Project,
+    manifest: Manifest,
+    *,
+    markdown: bool = True,
+    by_profile: bool = True,
+) -> str:
+    """Render QC summary directly from an already-loaded manifest when unpatched."""
+    if (
+        mvd_api.qc_report is not _ORIG_MVD_QC_REPORT
+        or not callable(getattr(mvd_report, "summarize", None))
+        or not callable(getattr(mvd_report, "render", None))
+        or not callable(getattr(mvd_report, "attempt_stats", None))
+        or not callable(getattr(mvd_report, "render_attempt_stats", None))
+    ):
+        return mvd_api.qc_report(project, markdown=markdown, by_profile=by_profile)
+    by_profile_tallies = (
+        mvd_report.summarize_by_profile(manifest)
+        if by_profile and callable(getattr(mvd_report, "summarize_by_profile", None))
+        else None
+    )
+    render_kwargs: dict[str, Any] = {"markdown": markdown}
+    if by_profile_tallies is not None and _mvd_target_accepts(mvd_report.render, "by_profile"):
+        render_kwargs["by_profile"] = by_profile_tallies
+    summary_text = mvd_report.render(mvd_report.summarize(manifest), **render_kwargs).rstrip()
+    stats_text = mvd_report.render_attempt_stats(
+        mvd_report.attempt_stats(manifest), markdown=markdown
+    )
+    return f"{summary_text}\n\n{stats_text}"
+
+
 def build_project_detail(project_id: str) -> ProjectDetail:
     try:
         return _build_project_detail_unlocked(project_id)
@@ -6133,7 +6213,18 @@ def build_project_detail(project_id: str) -> ProjectDetail:
 
 def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     meta = get_project_row(project_id)
-    project = open_project(project_id, read_only=True)
+    preloaded = _PRELOADED_DETAIL_STATE.get()
+    preloaded_project: Project | None = None
+    preloaded_manifest: Manifest | None = None
+    if preloaded is not None and not preloaded.consumed and preloaded.project_id == project_id:
+        preloaded.consumed = True
+        preloaded_project = preloaded.project
+        preloaded_manifest = preloaded.manifest
+    project = (
+        preloaded_project
+        if preloaded_project is not None
+        else open_project(project_id, read_only=True)
+    )
     inp = project.config.inputs
 
     inputs_dir = project.root / "inputs"
@@ -6251,14 +6342,23 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     youtube_chapters_text: str | None = None
     youtube_chapters_warnings: list[str] = []
 
-    if _has_safe_manifest(project):
+    if not _is_unsafe_local_state_file(project, "manifest.json"):
         try:
-            _, manifest = mvd_api.load_status(project)
-            composed_prompts = _compose_prompts_for_manifest(
-                project, manifest, project_id=project_id
-            )
-            qc_markdown = mvd_api.qc_report(project, markdown=True, by_profile=True)
-            if manifest.mode is ProjectMode.MIX and manifest.chapters:
+            if preloaded_manifest is not None and mvd_api.load_status is _ORIG_MVD_LOAD_STATUS:
+                manifest = preloaded_manifest
+                refresh_fn = getattr(mvd_review_policy, "refresh_reviews", None)
+                if callable(refresh_fn):
+                    refresh_fn(manifest, project.config)
+            else:
+                _, manifest = mvd_api.load_status(project)
+            if manifest is not None:
+                composed_prompts = _compose_prompts_for_manifest(
+                    project, manifest, project_id=project_id
+                )
+                qc_markdown = _render_qc_report_for_manifest(
+                    project, manifest, markdown=True, by_profile=True
+                )
+            if manifest is not None and manifest.mode is ProjectMode.MIX and manifest.chapters:
                 assembled_rel = meta.get("assembled_video_path") or ""
                 is_draft_cut = not assembled_rel or "_draft." in assembled_rel
                 cached_segments_count = mix_assemble.cached_segment_count(
@@ -9160,11 +9260,17 @@ def update_pipeline_settings(
             cfg,
             explicit_llm_base_url=bool({"qc_llm", "audio_llm"} & provided),
         )
-        project.storage.push()
+        push_paths_fn = getattr(project.storage, "push_paths", None)
+        if callable(push_paths_fn):
+            if push_paths_fn([CONFIG_FILENAME]) is False:
+                project.storage.push()
+        else:
+            project.storage.push()
         _save_project_meta(project_id)
         if cfg.mix.visual_source != visual_source_before:
             _sync_approvals_for_visual_source(project_id, project)
-    return build_project_detail(project_id)
+    with _preloaded_project_detail(project_id, project=project):
+        return build_project_detail(project_id)
 
 
 @serialized
@@ -11993,12 +12099,6 @@ def update_prompts(
 ) -> ProjectDetail:
     meta = get_project_row(project_id)
     project = open_project(project_id)
-    if not project.state.has_manifest():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Plan the project before editing prompts or the Visual Bible.",
-        )
-
     profile_overrides = [
         {
             "shot_id": item.id,
@@ -12016,6 +12116,21 @@ def update_prompts(
         for item in req.shots
         if item.image_profile_override is not None or item.video_profile_override is not None
     ]
+    use_fast_shot_patch = (
+        req.visual_bible is None
+        and not req.chapters
+        and req.base_plan_id is None
+        and callable(getattr(getattr(project, "state", None), "patch_shots", None))
+    )
+    if (
+        not use_fast_shot_patch
+        or profile_overrides
+        or _is_unsafe_local_state_file(project, "manifest.json")
+    ) and not _has_safe_manifest(project):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plan the project before editing prompts or the Visual Bible.",
+        )
     if profile_overrides:
         get_extensions().execution_hook.check_policy(
             "update_shot_profiles",
@@ -12033,12 +12148,6 @@ def update_prompts(
     reset_affected_approvals = bool(
         req.reset_affected_approvals
         or (req.visual_bible is not None and req.visual_bible.reset_affected_approvals)
-    )
-    use_fast_shot_patch = (
-        req.visual_bible is None
-        and not req.chapters
-        and req.base_plan_id is None
-        and callable(getattr(getattr(project, "state", None), "patch_shots", None))
     )
 
     all_shot_ids: list[str] = []
@@ -12843,7 +12952,15 @@ def update_prompts(
     if use_fast_shot_patch:
         from mvdirector.project import compute_shot_field_diff
 
-        manifest = project.load_manifest()
+        try:
+            manifest = project.load_manifest()
+        except ConfigError as exc:
+            if not project.state.has_manifest():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Plan the project before editing prompts or the Visual Bible.",
+                ) from exc
+            raise
         requested_ids = {item.id for item in req.shots}
         before_dumps = {
             s.id: s.model_dump(mode="json") for s in manifest.shots if s.id in requested_ids
@@ -12937,7 +13054,8 @@ def update_prompts(
     )
     if pending_user_edits:
         _emit_user_edit_prompt_events(project_id, pending_user_edits)
-    return build_project_detail(project_id)
+    with _preloaded_project_detail(project_id, project=project, manifest=manifest):
+        return build_project_detail(project_id)
 
 
 _USER_EDIT_AXIS_MODALITY: dict[str, Literal["still", "motion", "both"]] = {
@@ -13102,7 +13220,8 @@ def approve_still_prompts(project_id: str) -> ProjectDetail:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Generate prompts first before approving them.",
         )
-    if not project.load_manifest().shots:
+    manifest = project.load_manifest()
+    if not manifest.shots:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Generate the shot list from your story treatment before approving prompts.",
@@ -13113,7 +13232,8 @@ def approve_still_prompts(project_id: str) -> ProjectDetail:
         stage=next_stage,
         prompts_approved=True,
     )
-    return build_project_detail(project_id)
+    with _preloaded_project_detail(project_id, project=project, manifest=manifest):
+        return build_project_detail(project_id)
 
 
 def _build_reference_audit_judge(project: Project) -> Any | None:
@@ -18496,13 +18616,15 @@ def review_project_still(
                 mvd_api.approve(project, [shot_id])
                 still_approvals[shot_id] = "approved"
                 video_approvals[shot_id] = "approved"
-            else:
-                if shot.still.status is AssetStatus.EXHAUSTED:
-                    mvd_api.approve(project, [shot_id], still=True)
-                else:
-                    _mark_stills_reviewer_approved(project, [shot_id])
+                updated_manifest = project.load_manifest()
+            elif shot.still.status is AssetStatus.EXHAUSTED:
+                mvd_api.approve(project, [shot_id], still=True)
                 still_approvals[shot_id] = "approved"
-            updated_manifest = project.load_manifest()
+                updated_manifest = project.load_manifest()
+            else:
+                _mark_stills_reviewer_approved(project, [shot_id], manifest=manifest)
+                still_approvals[shot_id] = "approved"
+                updated_manifest = manifest
             stills_only = uses_stills_only(updated_manifest, project.config)
             eff_stills, _ = resolve_effective_approvals(
                 updated_manifest, project.config, still_approvals, video_approvals
@@ -18533,7 +18655,8 @@ def review_project_still(
                 video_approvals_full=video_approvals,
                 last_events=events,
             )
-            return build_project_detail(project_id)
+            with _preloaded_project_detail(project_id, project=project, manifest=updated_manifest):
+                return build_project_detail(project_id)
 
         interactive_attempts = _resolve_interactive_redo_attempts(
             project, regenerate_now=regenerate_now
@@ -18963,7 +19086,8 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
             with project.edit_manifest() as manifest:
                 _apply_take_selection(manifest)
         if not changed:
-            return build_project_detail(project_id)
+            with _preloaded_project_detail(project_id, project=project, manifest=manifest):
+                return build_project_detail(project_id)
         if kind == "still":
             _record_still_choice(project, shot_id)
             push_paths_fn = getattr(project.storage, "push_paths", None)
@@ -18995,7 +19119,8 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
             still_approvals_full=still_approvals,
             video_approvals_full=video_approvals,
         )
-        return build_project_detail(project_id)
+        with _preloaded_project_detail(project_id, project=project, manifest=manifest):
+            return build_project_detail(project_id)
 
 
 def _select_new_still_attempt_if_needed(
@@ -19586,8 +19711,8 @@ def approve_all_stills(
     ]
     if exhausted_ids:
         mvd_api.approve(project, exhausted_ids, still=True)
+        manifest = project.load_manifest()
 
-    manifest = project.load_manifest()
     approved_ids: list[str] = []
     for shot in manifest.shots:
         if (
@@ -19602,10 +19727,13 @@ def approve_all_stills(
 
     if stills_only and approved_ids:
         mvd_api.approve(project, approved_ids)
+        updated_manifest = project.load_manifest()
     elif approved_ids:
-        _mark_stills_reviewer_approved(project, approved_ids)
+        _mark_stills_reviewer_approved(project, approved_ids, manifest=manifest)
+        updated_manifest = manifest
+    else:
+        updated_manifest = manifest
 
-    updated_manifest = project.load_manifest()
     eff_stills, _ = resolve_effective_approvals(
         updated_manifest, project.config, still_approvals, video_approvals
     )
@@ -19635,7 +19763,8 @@ def approve_all_stills(
         still_approvals=still_approvals,
         video_approvals=video_approvals,
     )
-    return build_project_detail(project_id)
+    with _preloaded_project_detail(project_id, project=project, manifest=updated_manifest):
+        return build_project_detail(project_id)
 
 
 @serialized
@@ -20002,8 +20131,12 @@ def review_project_video(
                 shot = manifest.shot(shot_id)
             if shot.video.status is AssetStatus.EXHAUSTED:
                 mvd_api.approve(project, [shot_id])
+                detail_manifest: Manifest | None = None
             else:
-                _mark_assets_reviewer_approved(project, [shot_id], kind=AssetKind.VIDEO)
+                _mark_assets_reviewer_approved(
+                    project, [shot_id], kind=AssetKind.VIDEO, manifest=manifest
+                )
+                detail_manifest = manifest
             video_approvals[shot_id] = "approved"
             _merge_project_approvals_or_save(
                 project_id,
@@ -20014,7 +20147,8 @@ def review_project_video(
                 video_approvals_full=video_approvals,
                 last_events=events,
             )
-            return build_project_detail(project_id)
+            with _preloaded_project_detail(project_id, project=project, manifest=detail_manifest):
+                return build_project_detail(project_id)
 
         interactive_attempts = _resolve_interactive_redo_attempts(
             project, regenerate_now=regenerate_now
