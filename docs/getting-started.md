@@ -150,10 +150,10 @@ docker run --rm -p 127.0.0.1:8000:8000 -v songfilm-data:/data songfilm
 
 Open **`http://localhost:8000`**. The `127.0.0.1:` prefix keeps the unauthenticated app off your local network.
 
-- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.7.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
+- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.8.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
   ```bash
   docker build \
-    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.7.0" \
+    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.8.0" \
     --build-arg WEAVESHIFT_SPEC="git+https://github.com/songfilm-ai/weaveshift.git@main" \
     -t songfilm .
   ```
@@ -359,7 +359,7 @@ flowchart TD
    - Review the **Coverage Lint** card and **Cost Comparison** card (first-pass vs. rejection-adjusted expected cost) before spending GPU time.
    - Click **Approve Shot Plan** (or **Let the AI finish** to hand the rest to Autopilot).
 3. **Characters & Places (`CastAndWorldView`)** *(Standard Song `lipsync`/`narrative` modes)*:
-   - Lock 4-panel character reference sheets (`mvd reference`), upload a real lead portrait, or use the **Band Photo Splitter** (MediaPipe face detection + role tagging).
+   - Lock 4-panel character reference sheets (`mvd reference`), upload a real lead portrait, or use the **Band Photo Splitter** (MediaPipe face detection + role tagging). Uploaded angle photos can be used **directly** as the reference sheet (`POST /api/projects/{id}/references/synthesize-turnaround` with `mode=direct`: no GPU, EXIF/GPS stripped, a `face` close-up derived from the front photo) or sent through GPU turnaround synthesis (`mode=generate`), which keeps uploaded angles verbatim by default (`preserve_uploaded_angles`) and judges the synthesized sheet against the uploaded photos as identity ground truth (`turnaround_qc.source_photo_audit`). `reference_panel_sources` reports which panels are `original` and which are `ai_generated`.
    - Generated reference sheets are checked by Vision QC (one automatic retry on drift); each candidate shows its QC verdict before you lock it.
    - API: build a 4-angle turnaround from uploaded photos, even before planning (`POST /api/projects/{id}/references/synthesize-turnaround`), or swap one angle for a real photo (`POST /api/projects/{id}/references/replace-panel`). Pre-plan turnarounds are kept when the plan is regenerated.
    - Generate and lock empty **Places** (set plates, `mvd plates`) and recurring **Key objects** (hero props, `mvd props`).
