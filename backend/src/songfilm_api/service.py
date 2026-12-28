@@ -130,6 +130,7 @@ from songfilm_api import (
     band_photo,
     cutouts,
     ffmpeg_check,
+    lipsync_inspection,
     shorts,
     studio_settings,
     style_refs,
@@ -228,6 +229,7 @@ from songfilm_api.schemas import (
     ShortsPlanOut,
     ShortsProfileInfoOut,
     ShortsStateOut,
+    ShotLipsyncInspectionOut,
     StemPackItem,
     StudioSettingsOut,
     TestLlmRequest,
@@ -6606,6 +6608,12 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
             if manifest is not None
             else []
         ),
+        shot_lipsync_inspection={
+            sid: ShotLipsyncInspectionOut.model_validate(payload)
+            for sid, payload in lipsync_inspection.collect_project_lipsync_inspection(
+                project, manifest
+            ).items()
+        },
         qc_report_markdown=qc_markdown,
     )
 
@@ -13107,6 +13115,48 @@ def update_prompts(
             ):
                 target.post_recolor_hex = item.post_recolor_hex
                 assembly_dirty = True
+            if "tail_cutaway_at_seconds" in item.model_fields_set:
+                if (
+                    item.tail_cutaway_at_seconds is not None
+                    and item.tail_cutaway_at_seconds >= target.duration
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"{target.id}: tail_cutaway_at_seconds "
+                            f"({item.tail_cutaway_at_seconds:.2f}s) must be less than shot "
+                            f"duration ({target.duration:.2f}s)."
+                        ),
+                    )
+                if (
+                    hasattr(target, "tail_cutaway_at_seconds")
+                    and item.tail_cutaway_at_seconds != target.tail_cutaway_at_seconds
+                ):
+                    target.tail_cutaway_at_seconds = item.tail_cutaway_at_seconds
+                    assembly_dirty = True
+            if "tail_cutaway_source_shot_id" in item.model_fields_set:
+                if item.tail_cutaway_source_shot_id == target.id:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"{target.id}: tail_cutaway_source_shot_id cannot reference itself.",
+                    )
+                if (
+                    item.tail_cutaway_source_shot_id is not None
+                    and item.tail_cutaway_source_shot_id not in shot_map
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"{target.id}: tail_cutaway_source_shot_id "
+                            f"'{item.tail_cutaway_source_shot_id}' not found in manifest."
+                        ),
+                    )
+                if (
+                    hasattr(target, "tail_cutaway_source_shot_id")
+                    and item.tail_cutaway_source_shot_id != target.tail_cutaway_source_shot_id
+                ):
+                    target.tail_cutaway_source_shot_id = item.tail_cutaway_source_shot_id
+                    assembly_dirty = True
             after_axes = _snapshot_shot_typed_axes(target)
             for axis, before_val in before_axes.items():
                 after_val = after_axes[axis]

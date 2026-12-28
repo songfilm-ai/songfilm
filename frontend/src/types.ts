@@ -265,9 +265,26 @@ export interface Attempt {
   path?: string | null;
   qc?: QCReport | null;
   sync_delay_seconds?: number;
+  actual_fps?: number | null;
   regressed?: boolean;
   error?: string | null;
   created_at: string;
+}
+
+export interface PhonemeAnchor {
+  time: number;
+  relative_time: number;
+  phoneme: "M" | "B" | "P" | "W";
+  kind: "bilabial_closure" | "lip_rounding";
+  word: string;
+}
+
+export interface ShotLipsyncInspection {
+  mouth_box?: [number, number, number, number] | number[] | null;
+  phoneme_anchors: PhonemeAnchor[];
+  tail_cutaway_recommended_at_seconds?: number | null;
+  vocal_core_correlation?: number | null;
+  tail_mouth_drift?: number | null;
 }
 
 export interface RetryOverride {
@@ -1094,6 +1111,7 @@ export interface ProjectDetail {
   plate_candidates: string[];
   prop_candidates?: string[];
   opening_shot_ids?: string[];
+  shot_lipsync_inspection?: Record<string, ShotLipsyncInspection>;
   qc_report_markdown?: string | null;
 }
 
