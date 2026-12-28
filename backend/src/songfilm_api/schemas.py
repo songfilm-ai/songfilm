@@ -492,6 +492,7 @@ class ShotPromptUpdate(StrictSchema):
     setting: str | None = Field(default=None, max_length=200)
     wardrobe: str | None = Field(default=None, max_length=64)
     characters: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    singers: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     props: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     still_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
     motion_prompt: str | None = Field(default=None, max_length=MAX_PROMPT_CHARS)
@@ -585,20 +586,21 @@ class ShotPromptUpdate(StrictSchema):
     def _clean_post_recolor_hex(cls, value: str | None) -> str | None:
         return validate_recolor_hex(value)
 
-    @field_validator("characters")
-    @classmethod
-    def _clean_characters(cls, value: list[str] | None) -> list[str] | None:
+    @staticmethod
+    def _clean_cast_id_list(value: list[str] | None, *, kind: str) -> list[str] | None:
         if value is None:
             return None
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in value:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+                raise ValueError(f"Invalid {kind} id: must not contain control characters.")
             item = raw.strip()
             if not item:
-                raise ValueError("Character IDs must not be blank.")
+                raise ValueError(f"{kind.capitalize()} IDs must not be blank.")
             if len(item) > 64:
-                raise ValueError("Character ID must be at most 64 characters.")
-            validate_safe_id(item, "character id")
+                raise ValueError(f"{kind.capitalize()} ID must be at most 64 characters.")
+            validate_safe_id(item, f"{kind} id")
             if item not in seen:
                 seen.add(item)
                 cleaned.append(item)
@@ -610,6 +612,16 @@ class ShotPromptUpdate(StrictSchema):
                 "cut between solos, duets, and 3–5 person subgroups."
             )
         return cleaned
+
+    @field_validator("characters")
+    @classmethod
+    def _clean_characters(cls, value: list[str] | None) -> list[str] | None:
+        return cls._clean_cast_id_list(value, kind="character")
+
+    @field_validator("singers")
+    @classmethod
+    def _clean_singers(cls, value: list[str] | None) -> list[str] | None:
+        return cls._clean_cast_id_list(value, kind="singer")
 
     @field_validator("props")
     @classmethod
@@ -844,6 +856,7 @@ class DetectBandMembersResponse(BaseModel):
     image_height: int
     members: list[DetectedBandMemberOut] = Field(default_factory=list)
     warning: str | None = None
+    recommend_clean_background: bool = False
 
 
 class BandMemberCommit(StrictSchema):
@@ -858,6 +871,7 @@ class BandMemberCommit(StrictSchema):
 class CommitBandMembersRequest(StrictSchema):
     upload_id: str = Field(min_length=16, max_length=16)
     members: list[BandMemberCommit] = Field(min_length=1, max_length=MAX_ROSTER_MEMBERS)
+    clean_background: bool = False
 
 
 class LockPlateRequest(StrictSchema):
@@ -883,6 +897,7 @@ class GeneratePropsRequest(StrictSchema):
 class LockPropRequest(StrictSchema):
     image_path: str = Field(min_length=1, max_length=300)
     prop: str = Field(min_length=1, max_length=64)
+    clean_background: bool = False
 
     @field_validator("prop")
     @classmethod
@@ -2294,6 +2309,7 @@ class PreplanTurnaroundOut(BaseModel):
     sheet: str | None = None
     panels: dict[str, str] = Field(default_factory=dict)
     panel_sources: dict[str, TurnaroundPanelSource] = Field(default_factory=dict)
+    cutouts: dict[str, str] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     qc: TurnaroundQCOut | None = None
     staged_at: int | None = None
@@ -2374,6 +2390,7 @@ class ProjectDetail(BaseModel):
     reference_panel_sources: dict[str, dict[str, TurnaroundPanelSource]] = Field(
         default_factory=dict
     )
+    reference_cutouts: dict[str, str] = Field(default_factory=dict)
     preplan_turnarounds: dict[str, PreplanTurnaroundOut] = Field(default_factory=dict)
     plate_candidates: list[str] = Field(default_factory=list)
     prop_candidates: list[str] = Field(default_factory=list)

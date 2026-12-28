@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-28
+
+Minor release: an editable `singers` field kept in sync with section vocalists, and faster interactive hot paths. Requires `mvdirector>=2.9.0`.
+
+### Added
+
+- **`ShotPromptUpdate.singers`** (#114, SF-18): an optional, validated list of character IDs that persists through fast shot patches and full manifest edits. Unknown IDs, and `characters` + `singers` combinations that contradict each other, are rejected with HTTP 400.
+
+### Changed
+
+- **Singers follow section vocalists** (#114, SF-18): shot-type toggles, `@mention` edits and character edits now align `shot.singers` with the section's declared vocalists through mvdirector's `resolve_section_vocalists()`, instead of copying `shot.characters` or keeping stale singers. Toggling to `lipsync` in a unison or full-cast section expands the lineup, non-`lipsync` shots carry no singers, and unlabeled sections keep valid existing singers.
+- **Hot-path latency** (#115, SF-42): project detail, prompt edits, still/video review, approve-all and pipeline-settings requests reuse the already-loaded project and manifest instead of reloading them. QC markdown is rendered from the loaded manifest. A pipeline-settings update pushes only the project config file when targeted storage sync is available.
+- **mvdirector floor:** `backend/pyproject.toml` now requires `mvdirector>=2.9.0,<3.0`. The pre-2.9 section-vocalist fallback (and its phrase list) has been removed.
+
 ## [2.8.0] - 2026-12-28
 
 Minor release: source-photo ground-truth turnaround QC and verbatim uploaded photos with a zero-GPU direct reference mode. Requires `mvdirector>=2.8.0`.

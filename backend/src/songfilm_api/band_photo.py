@@ -147,8 +147,10 @@ def detect_faces_in_image(pil: Image.Image) -> tuple[list[tuple[int, int, int, i
     return boxes, None
 
 
-def crop_primary_face_panel(pil: Image.Image) -> Image.Image | None:
-    """Detect the primary face in a single-portrait upload and return a tight face-detail crop.
+def crop_primary_face_panel_with_box(
+    pil: Image.Image,
+) -> tuple[Image.Image, tuple[int, int, int, int]] | None:
+    """Detect the primary face in a single-portrait upload and return ``(crop, pixel_box)``.
 
     Returns ``None`` when face detection is unavailable, no face is found, or the detected face
     already fills most of the frame (>= 65% of height), in which case a redundant crop adds no
@@ -175,13 +177,22 @@ def crop_primary_face_panel(pil: Image.Image) -> Image.Image | None:
     cy2 = min(height, fy2 + pad_bottom)
     if cx2 - cx1 < 32 or cy2 - cy1 < 32:
         return None
-    cropped = pil.convert("RGB").crop((cx1, cy1, cx2, cy2))
+    box = (cx1, cy1, cx2, cy2)
+    cropped = pil.convert("RGB").crop(box)
     cropped.info.clear()
-    return cropped
+    return cropped, box
 
 
-def derive_face_closeup_panel(pil: Image.Image) -> Image.Image:
-    """Derive a sharp face close-up crop from a front portrait with center-upper fallback.
+def crop_primary_face_panel(pil: Image.Image) -> Image.Image | None:
+    """Detect the primary face in a single-portrait upload and return a tight face-detail crop."""
+    result = crop_primary_face_panel_with_box(pil)
+    return result[0] if result is not None else None
+
+
+def derive_face_closeup_panel_with_box(
+    pil: Image.Image,
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """Derive a sharp face close-up crop + box from a front portrait with center-upper fallback.
 
     Uses the face bounding-box detector when available and a face is found; otherwise falls back
     deterministically to an aspect-safe center-upper headshot crop so direct and verbatim
@@ -192,7 +203,7 @@ def derive_face_closeup_panel(pil: Image.Image) -> Image.Image:
     if width < 16 or height < 16:
         out = rgb.copy()
         out.info.clear()
-        return out
+        return out, (0, 0, width, height)
 
     boxes, _ = detect_faces_in_image(rgb)
     if boxes:
@@ -224,9 +235,10 @@ def derive_face_closeup_panel(pil: Image.Image) -> Image.Image:
             cy2 = min(height, fy2 + pad_bottom)
             min_side = min(32, width, height)
             if cx2 - cx1 >= min_side and cy2 - cy1 >= min_side:
-                cropped = rgb.crop((cx1, cy1, cx2, cy2))
+                box = (cx1, cy1, cx2, cy2)
+                cropped = rgb.crop(box)
                 cropped.info.clear()
-                return cropped
+                return cropped, box
 
     # Deterministic center-upper fallback when face detection is unavailable or finds no face.
     side = max(8, min(int(round(width * 0.60)), int(round(height * 0.60)), width, height))
@@ -234,9 +246,15 @@ def derive_face_closeup_panel(pil: Image.Image) -> Image.Image:
     cx2 = min(width, cx1 + side)
     cy1 = max(0, min(height - side, int(round(height * 0.06))))
     cy2 = min(height, cy1 + side)
-    fallback = rgb.crop((cx1, cy1, cx2, cy2))
+    box = (cx1, cy1, cx2, cy2)
+    fallback = rgb.crop(box)
     fallback.info.clear()
-    return fallback
+    return fallback, box
+
+
+def derive_face_closeup_panel(pil: Image.Image) -> Image.Image:
+    """Derive a sharp face close-up crop from a front portrait with center-upper fallback."""
+    return derive_face_closeup_panel_with_box(pil)[0]
 
 
 def validate_crop_box(

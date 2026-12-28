@@ -781,6 +781,7 @@ def upload_reference(
     state: str | None = Form(default=None, max_length=128),
     character: str | None = Form(default=None, max_length=128),
     single: bool = Form(default=True),
+    clean_background: bool = Form(default=False),
 ) -> ProjectDetail:
     if service.is_plan_active(project_id):
         return service.stage_early_character_portrait(
@@ -790,6 +791,7 @@ def upload_reference(
             state=state,
             single=single,
             is_multi=False,
+            clean_background=clean_background,
         )
     return service.upload_reference_sheet(
         project_id=project_id,
@@ -797,6 +799,7 @@ def upload_reference(
         state=state,
         character=character,
         single=single,
+        clean_background=clean_background,
     )
 
 
@@ -813,6 +816,7 @@ def upload_multi_references(
     count: int = Form(default=1, ge=1, le=8),
     lock: bool = Form(default=True),
     preserve_uploaded_angles: bool | None = Form(default=None),
+    clean_background: bool = Form(default=False),
 ) -> ProjectDetail:
     if service.is_plan_active(project_id):
         return service.stage_early_character_portrait(
@@ -829,6 +833,7 @@ def upload_multi_references(
             lock=lock,
             is_multi=True,
             preserve_uploaded_angles=preserve_uploaded_angles,
+            clean_background=clean_background,
         )
     return service.upload_multi_reference_photos(
         project_id=project_id,
@@ -842,6 +847,7 @@ def upload_multi_references(
         count=count,
         lock=lock,
         preserve_uploaded_angles=preserve_uploaded_angles,
+        clean_background=clean_background,
     )
 
 
@@ -861,6 +867,7 @@ def synthesize_character_turnaround(
     include_back: bool = Form(default=False),
     count: int = Form(default=1, ge=1, le=4),
     lock: bool = Form(default=True),
+    clean_background: bool = Form(default=False),
 ) -> ProjectDetail:
     return service.synthesize_character_turnaround(
         project_id=project_id,
@@ -877,6 +884,7 @@ def synthesize_character_turnaround(
         include_back=include_back,
         count=count,
         lock=lock,
+        clean_background=clean_background,
     )
 
 
@@ -887,6 +895,7 @@ def replace_reference_panel(
     angle: Literal["front", "three_quarter", "profile", "face", "back"] = Form(...),
     character: str | None = Form(default=None, max_length=64),
     state: str | None = Form(default=None, max_length=64),
+    clean_background: bool = Form(default=False),
 ) -> ProjectDetail:
     if service.is_plan_active(project_id):
         return service.stage_early_reference_panel(
@@ -895,6 +904,7 @@ def replace_reference_panel(
             angle=angle,
             character=character,
             state=state,
+            clean_background=clean_background,
         )
     return service.replace_reference_panel(
         project_id=project_id,
@@ -902,6 +912,7 @@ def replace_reference_panel(
         angle=angle,
         character=character,
         state=state,
+        clean_background=clean_background,
     )
 
 
@@ -922,6 +933,7 @@ def commit_band_members(
         project_id=project_id,
         upload_id=req.upload_id,
         members=req.members,
+        clean_background=req.clean_background,
     )
 
 
@@ -1062,6 +1074,7 @@ def lock_prop(project_id: str, req: LockPropRequest) -> ProjectDetail:
         project_id=project_id,
         image_path=req.image_path,
         prop=req.prop,
+        clean_background=req.clean_background,
     )
 
 
