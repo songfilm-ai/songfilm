@@ -42,6 +42,15 @@ import {
 } from "../lib/renderSelection";
 import { extractStoryElements, type ShotBindingState } from "../lib/storyMentions";
 import { isOpeningShot, orderShotsForReview } from "../lib/reviewQueue";
+import {
+  clampDragBox,
+  isEditableShortcutTarget,
+  resolveClipFps,
+  resolveThumbTestBox,
+  seekVideoToRelativeTime,
+  stepVideoByFrames,
+  type NormalizedBox,
+} from "../lib/lipsyncQaUtils";
 import { resolveShotLyrics } from "../lib/shotLyrics";
 import {
   formatRetryOverrideChips,
@@ -125,6 +134,10 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
   const [busyShotId, setBusyShotId] = useState<string | null>(null);
   const [savingShot, setSavingShot] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [cinemaVideoEl, setCinemaVideoEl] = useState<HTMLVideoElement | null>(null);
+  const [thumbTestOn, setThumbTestOn] = useState(false);
+  const [thumbBox, setThumbBox] = useState<NormalizedBox>(() => resolveThumbTestBox(null));
+  const thumbDragRef = useRef<{ x: number; y: number; box: NormalizedBox; w: number; h: number } | null>(null);
 
   // A run started elsewhere (before a reload, from Autopilot, another tab) that this screen
   // didn't start: found by asking the server, so the bar and live refresh still appear.
@@ -186,6 +199,33 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
     () => shots.find((s) => s.id === selectedId) ?? shots[0] ?? null,
     [shots, selectedId]
   );
+  const selectedInspection = selectedShot
+    ? project.shot_lipsync_inspection?.[selectedShot.id] ?? null
+    : null;
+  const selectedClipFps = useMemo(() => {
+    const activeVid = selectedShot ? getActiveAttempt(selectedShot.video) : null;
+    return resolveClipFps(activeVid?.actual_fps, manifest?.fps);
+  }, [selectedShot, manifest?.fps]);
+
+  useEffect(() => {
+    setThumbBox(resolveThumbTestBox(selectedInspection?.mouth_box));
+  }, [selectedShot?.id, selectedInspection?.mouth_box]);
+
+  useEffect(() => {
+    if (phase !== "videos" || layout !== "cinema" || !cinemaVideoEl) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEditableShortcutTarget(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "," || e.key === "<") {
+        e.preventDefault();
+        stepVideoByFrames(cinemaVideoEl, -1, selectedClipFps);
+      } else if (e.key === "." || e.key === ">") {
+        e.preventDefault();
+        stepVideoByFrames(cinemaVideoEl, 1, selectedClipFps);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [phase, layout, cinemaVideoEl, selectedClipFps]);
 
   const storyElements = useMemo(() => extractStoryElements(manifest), [manifest]);
 
@@ -1126,27 +1166,66 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
           <div className="lg:col-span-8 bg-[#1D1B18] border border-[#2E2B26] rounded-2xl overflow-hidden flex flex-col">
             <div className="relative aspect-video bg-[#0D0C0A] flex items-center justify-center">
               {phase === "videos" && videoAttempt?.path ? (
-                <video
-                  key={`${selectedShot.id}_${videoAttempt.number}_${project.updated_at}`}
-                  playsInline
-                  src={projectFileUrl(
-                    project.id,
-                    videoAttempt.path,
-                    `${videoAttempt.number}_${project.updated_at}`
+                <>
+                  <video
+                    ref={setCinemaVideoEl}
+                    key={`${selectedShot.id}_${videoAttempt.number}_${project.updated_at}`}
+                    playsInline
+                    src={projectFileUrl(
+                      project.id,
+                      videoAttempt.path,
+                      `${videoAttempt.number}_${project.updated_at}`
+                    )}
+                    poster={
+                      stillAttempt?.path
+                        ? projectFileUrl(
+                            project.id,
+                            stillAttempt.path,
+                            `${stillAttempt.number}_${project.updated_at}`
+                          )
+                        : undefined
+                    }
+                    controls
+                    preload="metadata"
+                    className="w-full h-full object-contain"
+                  />
+                  {thumbTestOn && (
+                    <div
+                      data-testid="cinema-thumb-test-mask"
+                      role="presentation"
+                      title="Drag to reposition Thumb Test mouth cover; double-click to reset"
+                      onDoubleClick={() => setThumbBox(resolveThumbTestBox(selectedInspection?.mouth_box))}
+                      onPointerDown={(e) => {
+                        const rect = e.currentTarget.parentElement?.getBoundingClientRect();
+                        if (!rect || rect.width <= 0 || rect.height <= 0) return;
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        thumbDragRef.current = { x: e.clientX, y: e.clientY, box: thumbBox, w: rect.width, h: rect.height };
+                      }}
+                      onPointerMove={(e) => {
+                        const drag = thumbDragRef.current;
+                        if (!drag) return;
+                        setThumbBox(clampDragBox(drag.box, (e.clientX - drag.x) / drag.w, (e.clientY - drag.y) / drag.h));
+                      }}
+                      onPointerUp={() => {
+                        thumbDragRef.current = null;
+                      }}
+                      onPointerCancel={() => {
+                        thumbDragRef.current = null;
+                      }}
+                      style={{
+                        left: `${thumbBox.x * 100}%`,
+                        top: `${thumbBox.y * 100}%`,
+                        width: `${thumbBox.w * 100}%`,
+                        height: `${thumbBox.h * 100}%`,
+                      }}
+                      className="absolute z-10 rounded-xl bg-[#12110F]/92 backdrop-blur-md border border-[#F26430]/75 shadow-lg cursor-grab active:cursor-grabbing flex items-center justify-center select-none"
+                    >
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-[#F4EFE6]/80 pointer-events-none">
+                        Thumb Test
+                      </span>
+                    </div>
                   )}
-                  poster={
-                    stillAttempt?.path
-                      ? projectFileUrl(
-                          project.id,
-                          stillAttempt.path,
-                          `${stillAttempt.number}_${project.updated_at}`
-                        )
-                      : undefined
-                  }
-                  controls
-                  preload="metadata"
-                  className="w-full h-full object-contain"
-                />
+                </>
               ) : stillAttempt?.path ? (
                 <>
                   <img
@@ -1291,6 +1370,82 @@ export const CinemaReviewDesk: React.FC<CinemaReviewDeskProps> = ({
                 )}
               </div>
             </div>
+
+            {/* Lip-Sync QA Inspection Bar (Frame-Step, Thumb Test, M/B/P/W Ticks) */}
+            {phase === "videos" && videoAttempt?.path && (
+              <div
+                data-testid="cinema-lipsync-qa-bar"
+                className="px-4 py-2 border-t border-[#2E2B26] bg-[#161411] flex flex-wrap items-center justify-between gap-2 text-xs"
+              >
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => stepVideoByFrames(cinemaVideoEl, -1, selectedClipFps)}
+                    className="px-2 py-1 rounded-lg bg-[#26231F] hover:bg-[#332F29] text-[#E6DFD3] font-mono text-[11px] cursor-pointer"
+                    title={`Step back 1 frame (,)`}
+                  >
+                    −1f
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => stepVideoByFrames(cinemaVideoEl, 1, selectedClipFps)}
+                    className="px-2 py-1 rounded-lg bg-[#26231F] hover:bg-[#332F29] text-[#E6DFD3] font-mono text-[11px] cursor-pointer"
+                    title={`Step forward 1 frame (.)`}
+                  >
+                    +1f
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={thumbTestOn}
+                    onClick={() => setThumbTestOn((prev) => !prev)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition ${
+                      thumbTestOn
+                        ? "bg-[#F26430] border-[#F26430] text-[#141311]"
+                        : "bg-[#26231F] border-[#3A3630] text-[#E6DFD3] hover:text-[#F4EFE6]"
+                    }`}
+                    title="Cover the mouth to inspect eyes, brows, and head phrasing"
+                  >
+                    Thumb Test
+                  </button>
+                  {selectedInspection?.tail_cutaway_recommended_at_seconds != null && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        seekVideoToRelativeTime(
+                          cinemaVideoEl,
+                          selectedInspection.tail_cutaway_recommended_at_seconds!
+                        )
+                      }
+                      className="px-2 py-1 rounded-lg bg-[#F0A500]/15 border border-[#F0A500]/45 text-[#F8C85C] text-[11px] font-semibold cursor-pointer"
+                    >
+                      Tail cutaway @ {selectedInspection.tail_cutaway_recommended_at_seconds.toFixed(2)}s
+                    </button>
+                  )}
+                </div>
+                {(selectedInspection?.phoneme_anchors?.length ?? 0) > 0 && (
+                  <div className="flex items-center gap-1 flex-wrap">
+                    <span className="text-[10px] uppercase tracking-wider text-[#948C82] mr-0.5">
+                      Phonemes:
+                    </span>
+                    {selectedInspection!.phoneme_anchors.slice(0, 12).map((anchor, idx) => (
+                      <button
+                        key={`${anchor.time}-${anchor.phoneme}-${idx}`}
+                        type="button"
+                        onClick={() => seekVideoToRelativeTime(cinemaVideoEl, anchor.relative_time)}
+                        title={`${anchor.phoneme} ("${anchor.word}") @ ${anchor.relative_time.toFixed(2)}s`}
+                        className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold border cursor-pointer ${
+                          anchor.phoneme === "W"
+                            ? "bg-[#1FB6A6]/15 border-[#1FB6A6]/45 text-[#8EECE1]"
+                            : "bg-[#F26430]/15 border-[#F26430]/45 text-[#FFB394]"
+                        }`}
+                      >
+                        {anchor.phoneme}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Lyrics Strip */}
             {(() => {

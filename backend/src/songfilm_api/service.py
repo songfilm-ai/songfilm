@@ -124,7 +124,15 @@ from mvdirector.store import LocalStateStore, atomic_write
 from PIL import Image, ImageDraw, ImageOps
 from pydantic import ValidationError
 
-from songfilm_api import audio_polish, band_photo, ffmpeg_check, shorts, studio_settings, style_refs
+from songfilm_api import (
+    audio_polish,
+    band_photo,
+    ffmpeg_check,
+    lipsync_inspection,
+    shorts,
+    studio_settings,
+    style_refs,
+)
 from songfilm_api import compat_legacy as _compat_legacy
 from songfilm_api.audio_intel import AudioIntelResult, analyze_audio_with_llm
 from songfilm_api.config import get_settings, redact_data_paths, validate_live_workflows
@@ -219,6 +227,7 @@ from songfilm_api.schemas import (
     ShortsPlanOut,
     ShortsProfileInfoOut,
     ShortsStateOut,
+    ShotLipsyncInspectionOut,
     StemPackItem,
     StudioSettingsOut,
     TestLlmRequest,
@@ -6397,6 +6406,12 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
             if manifest is not None
             else []
         ),
+        shot_lipsync_inspection={
+            sid: ShotLipsyncInspectionOut.model_validate(payload)
+            for sid, payload in lipsync_inspection.collect_project_lipsync_inspection(
+                project, manifest
+            ).items()
+        },
         qc_report_markdown=qc_markdown,
     )
 
@@ -12806,6 +12821,37 @@ def update_prompts(
             ):
                 target.post_recolor_hex = item.post_recolor_hex
                 assembly_dirty = True
+            if "tail_cutaway_at_seconds" in item.model_fields_set:
+                if (
+                    item.tail_cutaway_at_seconds is not None
+                    and item.tail_cutaway_at_seconds >= target.duration
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"{target.id}: tail_cutaway_at_seconds "
+                            f"({item.tail_cutaway_at_seconds:.2f}s) must be less than shot "
+                            f"duration ({target.duration:.2f}s)."
+                        ),
+                    )
+                if (
+                    hasattr(target, "tail_cutaway_at_seconds")
+                    and item.tail_cutaway_at_seconds != target.tail_cutaway_at_seconds
+                ):
+                    target.tail_cutaway_at_seconds = item.tail_cutaway_at_seconds
+                    assembly_dirty = True
+            if "tail_cutaway_source_shot_id" in item.model_fields_set:
+                if item.tail_cutaway_source_shot_id == target.id:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"{target.id}: tail_cutaway_source_shot_id cannot reference itself.",
+                    )
+                if (
+                    hasattr(target, "tail_cutaway_source_shot_id")
+                    and item.tail_cutaway_source_shot_id != target.tail_cutaway_source_shot_id
+                ):
+                    target.tail_cutaway_source_shot_id = item.tail_cutaway_source_shot_id
+                    assembly_dirty = True
             after_axes = _snapshot_shot_typed_axes(target)
             for axis, before_val in before_axes.items():
                 after_val = after_axes[axis]

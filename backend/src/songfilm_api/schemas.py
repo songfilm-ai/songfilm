@@ -517,6 +517,23 @@ class ShotPromptUpdate(StrictSchema):
     image_profile_override: str | None = Field(default=None, max_length=64)
     video_profile_override: str | None = Field(default=None, max_length=64)
     post_recolor_hex: str | None = Field(default=None, max_length=16)
+    tail_cutaway_at_seconds: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    tail_cutaway_source_shot_id: str | None = Field(default=None, max_length=64)
+
+    @field_validator("tail_cutaway_at_seconds", mode="before")
+    @classmethod
+    def _no_bool_tail_cutaway(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_for_number(value, info)
+
+    @field_validator("tail_cutaway_source_shot_id")
+    @classmethod
+    def _clean_tail_cutaway_source_shot_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("Invalid tail_cutaway_source_shot_id: control characters disallowed.")
+        cleaned = value.strip()
+        return validate_safe_id(cleaned, "tail_cutaway_source_shot_id") if cleaned else None
 
     @field_validator("camera_move")
     @classmethod
@@ -2240,6 +2257,22 @@ def strip_project_detail_manifest_decorations(value: Any) -> Any:
     return out if out is not None else value
 
 
+class PhonemeAnchorOut(BaseModel):
+    time: float
+    relative_time: float
+    phoneme: Literal["M", "B", "P", "W"]
+    kind: Literal["bilabial_closure", "lip_rounding"]
+    word: str
+
+
+class ShotLipsyncInspectionOut(BaseModel):
+    mouth_box: list[float] | None = None
+    phoneme_anchors: list[PhonemeAnchorOut] = Field(default_factory=list)
+    tail_cutaway_recommended_at_seconds: float | None = None
+    vocal_core_correlation: float | None = None
+    tail_mouth_drift: float | None = None
+
+
 class VideoEngineMismatchOut(BaseModel):
     """Read-time mismatch between a shot's current type and its selected clip's engine."""
 
@@ -2345,6 +2378,7 @@ class ProjectDetail(BaseModel):
     plate_candidates: list[str] = Field(default_factory=list)
     prop_candidates: list[str] = Field(default_factory=list)
     opening_shot_ids: list[str] = Field(default_factory=list)
+    shot_lipsync_inspection: dict[str, ShotLipsyncInspectionOut] = Field(default_factory=dict)
     qc_report_markdown: str | None = None
 
     @field_validator("manifest", mode="before")
