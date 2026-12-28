@@ -410,6 +410,59 @@ def test_stateless_remote_cutout_deletion_and_symlink_cutout_dir_blocked(
     sf_cutouts.sync_asset_cutout(project, sheet, None)
     assert deleted_rels == ["assets/reference/cutouts/lead_base_sheet_cutout.png"]
 
+    # Stateless worker case: locking or uploading a multi-panel sheet clears remote cutouts
+    # for both the sheet and every split panel even when no local cutout files exist.
+    deleted_rels.clear()
+    row_sheet = proj_root / "assets" / "reference" / "lead_cand_row.png"
+    row_sheet.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (1024, 256), (235, 235, 235)).save(row_sheet)
+    orig_open_project = service.open_project
+
+    class _PushableRecordingStorage(_RecordingStorage):
+        def push(self) -> None:
+            return None
+
+        def push_file(self, rel: str) -> None:
+            del rel
+
+        def pull(self, *, skip_manifest: bool = False) -> None:
+            del skip_manifest
+
+    def _open_with_pushable_storage(project_id: str, *, read_only: bool = False) -> Project:
+        proj = orig_open_project(project_id, read_only=read_only)
+        proj.storage = _PushableRecordingStorage()  # type: ignore[assignment]
+        return proj
+
+    service.open_project = _open_with_pushable_storage  # type: ignore[assignment]
+    try:
+        lock_res = client.post(
+            f"/api/projects/{pid}/references/lock",
+            json={
+                "image_path": "assets/reference/lead_cand_row.png",
+                "character": "lead",
+                "single": False,
+            },
+        )
+        assert lock_res.status_code == 200, lock_res.text
+        assert "assets/reference/cutouts/lead_base_sheet_cutout.png" in deleted_rels
+        assert "assets/reference/lead_base/cutouts/lead_base_front_cutout.png" in deleted_rels
+        assert "assets/reference/lead_base/cutouts/lead_base_face_cutout.png" in deleted_rels
+
+        deleted_rels.clear()
+        buf_row = io.BytesIO()
+        Image.new("RGB", (1024, 256), (235, 235, 235)).save(buf_row, format="PNG")
+        up_row = client.post(
+            f"/api/projects/{pid}/references/upload",
+            files={"file": ("sheet.png", buf_row.getvalue(), "image/png")},
+            data={"character": "lead", "single": "false", "clean_background": "false"},
+        )
+        assert up_row.status_code == 200, up_row.text
+        assert "assets/reference/cutouts/lead_base_sheet_cutout.png" in deleted_rels
+        assert "assets/reference/lead_base/cutouts/lead_base_front_cutout.png" in deleted_rels
+        assert "assets/reference/lead_base/cutouts/lead_base_face_cutout.png" in deleted_rels
+    finally:
+        service.open_project = orig_open_project  # type: ignore[assignment]
+
     # Symlinked cutouts/ directory must be blocked when promoting preplan cutouts.
     outside = tmp_path / "escape_dir"
     outside.mkdir()

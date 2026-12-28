@@ -14370,6 +14370,11 @@ def lock_reference_sheet(
             locked_ref = char_obj.references.get(key)
             if locked_ref and locked_ref.sheet:
                 sheet_dst = project.path(locked_ref.sheet)
+                cutouts.sync_asset_cutout(project, sheet_dst, None)
+                for panel_rel in locked_ref.panels.values():
+                    if panel_rel:
+                        with suppress(MVDError, OSError):
+                            cutouts.sync_asset_cutout(project, project.path(panel_rel), None)
                 push_sidecars = [
                     p
                     for p in (_copy_reference_qc_sidecar(project, resolved_img, sheet_dst),)
@@ -14455,6 +14460,26 @@ def _attach_auto_face_panel(
         if face_cutout_img is not None:
             with suppress(Exception):
                 face_cutout_img.close()
+
+
+def _clear_locked_reference_cutouts(
+    project: Project,
+    *,
+    state: str | None,
+    character: str | None,
+) -> None:
+    """Clear local and remote derived cutouts for a locked reference sheet and its panels."""
+    with suppress(MVDError, OSError):
+        live_manifest = project.load_manifest()
+        _, locked_char, locked_key, _ = mvd_reference.target_state(live_manifest, state, character)
+        locked_ref = locked_char.references.get(locked_key)
+        if locked_ref is None:
+            return
+        if locked_ref.sheet:
+            cutouts.sync_asset_cutout(project, project.path(locked_ref.sheet), None)
+        for panel_rel in locked_ref.panels.values():
+            if panel_rel:
+                cutouts.sync_asset_cutout(project, project.path(panel_rel), None)
 
 
 def _sync_single_reference_sheet_cutout(
@@ -14547,6 +14572,8 @@ def upload_reference_sheet(
                 cutout_image=cutout_img,
             ):
                 written_cutouts.append(saved_face_cut)
+        else:
+            _clear_locked_reference_cutouts(project, state=clean_state, character=clean_character)
         _record_single_original_panel_sources(
             project, state=clean_state, character=clean_character, push=True
         )
@@ -15194,6 +15221,10 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                         with suppress(Exception):
                                             single_cut.close()
                                     rgb_pil.close()
+                        else:
+                            _clear_locked_reference_cutouts(
+                                project, state=clean_state, character=target_char
+                            )
                         _record_single_original_panel_sources(
                             project, state=clean_state, character=target_char
                         )
