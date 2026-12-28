@@ -96,7 +96,14 @@ def test_upload_multi_references_direct_and_validation_errors(client: TestClient
     ref = char["references"][ref_key]
     assert ref["sheet"].startswith("assets/reference/")
     assert not ref["sheet"].startswith("/")
-    assert set(ref["panels"].keys()) == {"front", "profile", "back"}
+    # SF-54: direct mode auto-derives the face close-up from the uploaded front photo.
+    assert set(ref["panels"].keys()) == {"front", "profile", "back", "face"}
+    assert body["reference_panel_sources"][ref["sheet"]] == {
+        "front": "original",
+        "profile": "original",
+        "back": "original",
+        "face": "original",
+    }
     for panel_path in ref["panels"].values():
         assert panel_path.startswith("assets/reference/")
         assert not panel_path.startswith("/")
