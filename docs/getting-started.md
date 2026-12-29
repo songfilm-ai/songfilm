@@ -150,10 +150,10 @@ docker run --rm -p 127.0.0.1:8000:8000 -v songfilm-data:/data songfilm
 
 Open **`http://localhost:8000`**. The `127.0.0.1:` prefix keeps the unauthenticated app off your local network.
 
-- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.10.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
+- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.12.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
   ```bash
   docker build \
-    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.10.0" \
+    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.12.0" \
     --build-arg WEAVESHIFT_SPEC="git+https://github.com/songfilm-ai/weaveshift.git@main" \
     -t songfilm .
   ```
@@ -355,7 +355,7 @@ flowchart TD
    - Click **Go step by step** (analyze & plan) or **Make my video** (Autopilot).
 2. **Shot Plan (`BlueprintView`)**:
    - Inspect acoustic `MusicalFeatures`, `SongInterpretation`, structural cues, and broadcast audio QA.
-   - Edit the Visual Bible, characters, wardrobe states, sets, world facts, and per-shot **Scene Description** (still scene) / motion text / `continuity` (`cut`, `reframe`, `continue`). Edits are written to the shot's typed `ShotSpec` (`still_scene` / `motion_action`); the fully compiled still and motion prompts are shown read-only, and any active retry override (for example a dropped set plate, unbound prop, or locked camera) appears as a chip. Saving without changing a shot's text keeps its overrides and approvals. Use `@` mentions to reference cast, sets, and props consistently.
+   - Edit the Visual Bible, characters, wardrobe states, sets, world facts, and per-shot **Scene Description** (still scene) / motion text / `continuity` (`cut`, `reframe`, `continue`). Edits are written to the shot's typed `ShotSpec` (`still_scene` / `motion_action`); the fully compiled still and motion prompts are shown read-only, and any active retry override (for example a dropped set plate, unbound prop, or locked camera) appears as a chip. Saving without changing a shot's text keeps its overrides and approvals. Changing a shot's motion text also re-reads its camera move from the new wording: a named move ("slow push in", "orbit") replaces the planned one, and text with no camera move clears it so the clip composes as a static shot. Use `@` mentions to reference cast, sets, and props consistently.
    - Review the **Coverage Lint** card and **Cost Comparison** card (first-pass vs. rejection-adjusted expected cost) before spending GPU time.
    - Click **Approve Shot Plan** (or **Let the AI finish** to hand the rest to Autopilot).
 3. **Characters & Places (`CastAndWorldView`)** *(Standard Song `lipsync`/`narrative` modes)*:

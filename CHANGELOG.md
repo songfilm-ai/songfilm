@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.11.0] - 2026-12-29
+
+Minor release: motion edits now re-sync or clear a stale planned camera move, and the polyphonic lip-sync toggle is exposed in pipeline settings. Requires `mvdirector>=2.12.0`.
+
+### Added
+
+- **Polyphonic lip-sync toggle** (#121, SF-30): `PipelineSettings.suppress_polyphonic_lipsync` (default `true`) and `UpdatePipelineSettingsRequest.suppress_polyphonic_lipsync` (strict bool) map to mvdirector's `planning.suppress_polyphonic_lipsync`.
+
+### Changed
+
+- **Motion edits re-sync `camera_move`** (#121, SF-30): editing a shot's `motion_prompt` or `spec.motion_action`, a chapter `motion_style`, a video review rejection with a new prompt, a batch regeneration override, or an assistant shot fix now parses the camera move from the new text and sets or clears `shot.spec.camera_move`, including relit driving-video shots. Unchanged echoes keep the existing move, an explicit `spec.camera_move` in the same request wins, spec motion edits are no longer overwritten by a chapter edit in the same request, and chapter edits never overwrite a custom relit prompt. An edit that names no camera move now composes as static instead of keeping the planned move.
+- **mvdirector floor:** `backend/pyproject.toml` now requires `mvdirector>=2.12.0,<3.0`.
+
 ## [2.10.0] - 2026-12-28
 
 Minor release: opt-in neutral-grey reference cutouts, lip-sync QA inspection data with review-desk controls, and turnaround synthesis by default for post-plan portrait uploads. Requires `mvdirector>=2.10.0`.
