@@ -1693,7 +1693,7 @@ def apply_shot_fix(
 
         def _apply_shot_edits(
             manifest: Manifest,
-        ) -> tuple[bool, bool, bool, bool, bool, str | None]:
+        ) -> tuple[bool, bool, bool, bool, bool, str | None, bool]:
             try:
                 shot = manifest.shot(req.shot_id)
             except KeyError as exc:
@@ -1770,16 +1770,12 @@ def apply_shot_fix(
                         spec_updates["still_scene"] = cleaned_still
                     s_changed = True
                     v_changed = True
+            motion_text_changed = False
             if req.motion_prompt is not None and req.motion_prompt.strip():
                 cleaned_motion = req.motion_prompt.strip()
                 motion_text_changed = cleaned_motion != cur_eff_motion
                 if motion_text_changed:
-                    if shot.driving_video and (shot.driving_video_prompt or "").strip():
-                        service._apply_user_motion_edit(shot, cleaned_motion)
-                    else:
-                        shot.video.prompt_override = None
-                        shot.video.retry_override = None
-                        spec_updates["motion_action"] = cleaned_motion
+                    service._apply_user_motion_edit(shot, cleaned_motion)
                     v_changed = True
             if req.framing is not None and (
                 req.framing != cur_eff_framing or req.framing != shot.framing
@@ -1864,6 +1860,7 @@ def apply_shot_fix(
                 stills_only_flag,
                 still_text_changed,
                 cleaned_still,
+                motion_text_changed,
             )
 
         if use_fast_patch:
@@ -1884,6 +1881,7 @@ def apply_shot_fix(
                 stills_only,
                 still_text_changed,
                 cleaned_still,
+                motion_text_changed,
             ) = _apply_shot_edits(manifest)
             diff = compute_shot_field_diff(
                 before_dump, manifest.shot(req.shot_id).model_dump(mode="json")
@@ -1900,6 +1898,7 @@ def apply_shot_fix(
                     stills_only,
                     still_text_changed,
                     cleaned_still,
+                    motion_text_changed,
                 ) = _apply_shot_edits(manifest)
                 project.save_manifest(manifest)
 
@@ -1956,7 +1955,7 @@ def apply_shot_fix(
             shot_id=req.shot_id,
             decision="reject",
             note=note,
-            prompt_override=req.motion_prompt,
+            prompt_override=req.motion_prompt if motion_text_changed else None,
             regenerate_now=True,
             clear_director_note=True,
         )
