@@ -18455,10 +18455,7 @@ def generate_set_plate_turnaround(
                     cancel_event=cancel_event,
                 ),
             }
-            turnaround_params = inspect.signature(mvd_api.generate_plate_turnaround).parameters
-            if "preserve_uploaded_angles" in turnaround_params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in turnaround_params.values()
-            ):
+            if _mvd_target_accepts(mvd_api.generate_plate_turnaround, "preserve_uploaded_angles"):
                 base_turnaround_kwargs["preserve_uploaded_angles"] = preserve_uploaded_angles
             turnaround_kwargs = resolve_stage_kwargs(
                 "turnaround",
