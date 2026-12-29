@@ -733,7 +733,7 @@ def _build_content_blocks(
                 f"DIEGETIC SFX: {shot.sfx_path} "
                 f"(gain={shot.sfx_gain_db:+.1f} dB, duck={shot.sfx_duck_db:+.1f} dB)"
             )
-        if shot.fallback_from is not None:
+        if shot.fallback_from is not None and shot.fallback_from is not shot.type:
             context_lines.append(
                 f"FALLBACK: converted from {shot.fallback_from.value} to {shot.type.value} "
                 "after exhausting video retries."
@@ -1045,7 +1045,7 @@ def _synthesize_local_co_director_reply(
         )
     if target.lyrics:
         visual_desc_parts.append(f'- **Sung Lyrics**: *"{target.lyrics}"*')
-    if target.fallback_from is not None:
+    if target.fallback_from is not None and target.fallback_from is not target.type:
         visual_desc_parts.append(
             f"- **Fallback Applied**: Converted from `{target.fallback_from.value}` to "
             f"`{target.type.value}` after lip-sync video attempts were exhausted."
@@ -1831,6 +1831,12 @@ def apply_shot_fix(
                     s_changed = True
                 elif cast_changed:
                     s_changed = True
+            elif (
+                req.shot_type is not None
+                and shot.fallback_from is not None
+                and shot.fallback_from is shot.type
+            ):
+                service._clear_shot_fallback_state(shot)
             if req.setting is not None and req.setting.strip():
                 cleaned_setting = req.setting.strip()
                 if cleaned_setting != shot.setting:
