@@ -355,6 +355,11 @@ def test_echoed_same_type_preserves_genuine_fallback_but_heals_self_referential_
     assert s4.fallback_from is None
     assert ReviewReason.FALLBACK not in s4.review.reasons
 
+    persisted_s4 = service.open_project(pid).load_manifest().shot("s004")
+    assert persisted_s4.fallback_from is None
+    assert ReviewReason.FALLBACK not in persisted_s4.review.reasons
+    assert persisted_s4.review.required is False
+
 
 def test_at_mention_promotion_on_fallback_broll_clears_fallback_from(
     client: TestClient,
@@ -497,3 +502,71 @@ def test_choose_still_take_supersedes_video_without_reverting_to_rejected_take(
     if "reviewer_approved" in AssetState.model_fields:
         assert getattr(s1.video, "reviewer_approved", False) is False
         assert getattr(s1.video, "reviewer_approved_attempt", None) is None
+        assert getattr(s1.video, "reviewer_approved_shot_type", None) is None
+
+    persisted_s1 = service.open_project(pid).load_manifest().shot("s001")
+    assert persisted_s1.video.status is AssetStatus.PENDING
+    assert persisted_s1.video.selected_attempt is None
+    assert persisted_s1.video.superseded_through >= 2
+    if "reviewer_approved" in AssetState.model_fields:
+        assert getattr(persisted_s1.video, "reviewer_approved", False) is False
+        assert getattr(persisted_s1.video, "reviewer_approved_attempt", None) is None
+        assert getattr(persisted_s1.video, "reviewer_approved_shot_type", None) is None
+
+
+def test_build_project_detail_sanitizes_legacy_self_referential_fallback_on_read(
+    client: TestClient,
+) -> None:
+    """GET detail strips self-referential fallback_from == type without touching genuine ones."""
+    pid, _ = _seed_fallback_project(client, approval_schema_version=1)
+
+    detail = service.build_project_detail(pid)
+    assert detail.manifest is not None
+
+    # Pre-fix corrupt s004 (LIPSYNC -> LIPSYNC) is sanitized on read
+    s4 = detail.manifest.shot("s004")
+    assert s4.type is ShotType.LIPSYNC
+    assert s4.fallback_from is None
+    assert ReviewReason.FALLBACK not in s4.review.reasons
+
+    # Genuine fallback s003 (LIPSYNC -> PERFORMANCE) stays intact
+    s3 = detail.manifest.shot("s003")
+    assert s3.type is ShotType.PERFORMANCE
+    assert s3.fallback_from is ShotType.LIPSYNC
+    assert ReviewReason.FALLBACK in s3.review.reasons
+
+    # Read path must remain side-effect-free on disk
+    on_disk_s4 = service.open_project(pid).load_manifest().shot("s004")
+    assert on_disk_s4.fallback_from is ShotType.LIPSYNC
+
+
+def test_non_type_edits_self_heal_corrupt_fallback_from_on_prompts_and_assistant_fix(
+    client: TestClient,
+) -> None:
+    """Editing motion without passing type/shot_type still heals self-referential fallback_from."""
+    pid1, _ = _seed_fallback_project(client, approval_schema_version=1)
+    service.update_prompts(
+        pid1,
+        UpdatePromptsRequest(
+            shots=[
+                ShotPromptUpdate(id="s003", motion_prompt="slow orbit right"),
+                ShotPromptUpdate(id="s004", motion_prompt="gentle handheld sway"),
+            ]
+        ),
+    )
+    persisted_1 = service.open_project(pid1).load_manifest()
+    assert persisted_1.shot("s003").fallback_from is ShotType.LIPSYNC
+    assert persisted_1.shot("s004").fallback_from is None
+    assert ReviewReason.FALLBACK not in persisted_1.shot("s004").review.reasons
+
+    pid2, _ = _seed_fallback_project(client, approval_schema_version=1)
+    assistant.apply_shot_fix(
+        pid2,
+        ApplySuggestedFixRequest(
+            shot_id="s004", motion_prompt="subtle push toward microphone", regenerate_now=False
+        ),
+    )
+    persisted_2 = service.open_project(pid2).load_manifest()
+    assert persisted_2.shot("s004").fallback_from is None
+    assert ReviewReason.FALLBACK not in persisted_2.shot("s004").review.reasons
+    assert persisted_2.shot("s003").fallback_from is ShotType.LIPSYNC

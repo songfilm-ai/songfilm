@@ -6490,6 +6490,9 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
             else:
                 _, manifest = mvd_api.load_status(project)
             if manifest is not None:
+                for sh in manifest.shots:
+                    if sh.fallback_from is not None and sh.fallback_from is sh.type:
+                        _clear_shot_fallback_state(sh)
                 composed_prompts = _compose_prompts_for_manifest(
                     project, manifest, project_id=project_id
                 )
@@ -12750,11 +12753,7 @@ def update_prompts(
                         target.still, clear_framing=True, clear_face_visibility=True
                     )
                     still_dirty_shots.add(target.id)
-            elif (
-                item.type is not None
-                and target.fallback_from is not None
-                and target.fallback_from is target.type
-            ):
+            elif target.fallback_from is not None and target.fallback_from is target.type:
                 _clear_shot_fallback_state(target)
             if item.framing is not None and (
                 item.framing != target.framing or item.framing != eff_framing

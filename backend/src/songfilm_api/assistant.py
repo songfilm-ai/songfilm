@@ -1831,11 +1831,7 @@ def apply_shot_fix(
                     s_changed = True
                 elif cast_changed:
                     s_changed = True
-            elif (
-                req.shot_type is not None
-                and shot.fallback_from is not None
-                and shot.fallback_from is shot.type
-            ):
+            elif shot.fallback_from is not None and shot.fallback_from is shot.type:
                 service._clear_shot_fallback_state(shot)
             if req.setting is not None and req.setting.strip():
                 cleaned_setting = req.setting.strip()
