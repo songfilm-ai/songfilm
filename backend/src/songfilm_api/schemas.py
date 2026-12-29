@@ -2635,3 +2635,9 @@ class ShortsStateOut(BaseModel):
     reframe_mode: ShortsReframeModeName | None = None
     generated_at: str | None = None
     clips: list[ShortClipOut] = Field(default_factory=list)
+
+
+class MergeOrDeleteShotRequest(StrictSchema):
+    """Delete a shot and fold its duration into its preceding or following neighbor."""
+
+    merge_into: Literal["prev", "next"] | None = None
