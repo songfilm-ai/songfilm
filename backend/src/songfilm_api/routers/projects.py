@@ -1028,6 +1028,7 @@ def generate_plate_turnaround(
         count=body.count,
         lock=body.lock,
         inset=body.inset,
+        preserve_uploaded_angles=body.preserve_uploaded_angles,
     )
 
 
