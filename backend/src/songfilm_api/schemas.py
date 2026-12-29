@@ -924,6 +924,7 @@ class GeneratePlateTurnaroundRequest(StrictSchema):
     count: int = Field(default=1, ge=1, le=6)
     lock: bool = True
     inset: float = Field(default=0.012, ge=0.0, lt=0.2, allow_inf_nan=False)
+    preserve_uploaded_angles: bool = True
 
 
 class EditPlateRequest(StrictSchema):

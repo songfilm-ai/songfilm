@@ -18385,6 +18385,7 @@ def generate_set_plate_turnaround(
     count: int = 1,
     lock: bool = True,
     inset: float = 0.012,
+    preserve_uploaded_angles: bool = True,
 ) -> ProjectDetail:
     clean_set_name = _validate_set_name(set_name)
     ctx = current_request_context()
@@ -18402,7 +18403,8 @@ def generate_set_plate_turnaround(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Set '{clean_set_name}' not found in visual bible.",
         )
-    if not scene.plate or not project.path(scene.plate).is_file():
+    seed_rel = scene.plate or scene.panel()
+    if not seed_rel or not project.path(seed_rel).is_file():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -18416,7 +18418,13 @@ def generate_set_plate_turnaround(
         project_id=project_id,
         ctx=ctx,
         demo_mode=meta["demo_mode"],
-        metadata={"set_name": scene.name, "turnaround": True, "count": count, "lock": lock},
+        metadata={
+            "set_name": scene.name,
+            "turnaround": True,
+            "count": count,
+            "lock": lock,
+            "preserve_uploaded_angles": preserve_uploaded_angles,
+        },
     )
     with (
         _track_live_progress(
@@ -18436,21 +18444,27 @@ def generate_set_plate_turnaround(
             workload="plates",
         )
         with _demo_qc_context(meta["demo_mode"]):
+            base_turnaround_kwargs: dict[str, Any] = {
+                "count": count,
+                "lock": lock,
+                "inset": inset,
+                "comfy_provider": provider,
+                **_mvd_run_guardrail_kwargs(
+                    mvd_api.generate_plate_turnaround,
+                    scoped,
+                    cancel_event=cancel_event,
+                ),
+            }
+            turnaround_params = inspect.signature(mvd_api.generate_plate_turnaround).parameters
+            if "preserve_uploaded_angles" in turnaround_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in turnaround_params.values()
+            ):
+                base_turnaround_kwargs["preserve_uploaded_angles"] = preserve_uploaded_angles
             turnaround_kwargs = resolve_stage_kwargs(
                 "turnaround",
                 scoped,
                 op,
-                {
-                    "count": count,
-                    "lock": lock,
-                    "inset": inset,
-                    "comfy_provider": provider,
-                    **_mvd_run_guardrail_kwargs(
-                        mvd_api.generate_plate_turnaround,
-                        scoped,
-                        cancel_event=cancel_event,
-                    ),
-                },
+                base_turnaround_kwargs,
                 target=mvd_api.generate_plate_turnaround,
                 positional_count=2,
             )
