@@ -7,13 +7,16 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from mvdirector.comfy.profiles import frames_for
 from mvdirector.config import ProjectConfig
 from mvdirector.models import (
+    AssetState,
     ContinuityMode,
     Manifest,
     ProjectMode,
@@ -29,6 +32,7 @@ MergeDirection = Literal["prev", "next"]
 
 DEFAULT_MIN_MERGED_SHOT_SECONDS = 0.5
 DEFAULT_MAX_MERGED_SHOT_SECONDS = 12.0
+DEFAULT_VIDEO_ATTEMPT_BUDGET = 2
 _BOUNDARY_EPSILON_SECONDS = 1e-3
 _DURATION_EPSILON_SECONDS = 1e-6
 
@@ -58,8 +62,10 @@ class ShotMergeCompatResult:
 def _load_mvd_shot_edit() -> Any | None:
     try:
         return importlib.import_module("mvdirector.shot_edit")
-    except ImportError:
-        return None
+    except ModuleNotFoundError as exc:
+        if exc.name in ("mvdirector.shot_edit", "mvdirector"):
+            return None
+        raise
 
 
 def resolve_max_merged_shot_seconds(
@@ -113,18 +119,55 @@ def resolve_max_merged_shot_seconds(
     return cap
 
 
+def _parse_nonneg_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ShotMergeCompatError(f"{label} must be a non-negative integer.", status=400)
+    return value
+
+
+def _parse_positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ShotMergeCompatError(f"{label} must be a positive integer.", status=400)
+    return value
+
+
+def _resolve_video_attempt_budget(
+    neighbor_video: AssetState,
+    start_seconds: float,
+    video_attempt_budget: int | Callable[[float], int] | None,
+) -> int:
+    """Resolve a positive video attempt budget so the invalidated neighbor can still render."""
+    if video_attempt_budget is None:
+        prior_cycle = neighbor_video.attempts_allowed - neighbor_video.strategy_reset_through
+        if prior_cycle >= 1:
+            return prior_cycle
+        if neighbor_video.attempts_allowed >= 1:
+            return neighbor_video.attempts_allowed
+        return DEFAULT_VIDEO_ATTEMPT_BUDGET
+    raw_budget = (
+        video_attempt_budget(start_seconds)
+        if callable(video_attempt_budget)
+        else video_attempt_budget
+    )
+    return _parse_positive_int(raw_budget, "video_attempt_budget")
+
+
 def _merge_mute_spans(
     first: Sequence[TimeSpan],
     second: Sequence[TimeSpan],
-    start: float,
-    end: float,
+    first_bounds: tuple[float, float],
+    second_bounds: tuple[float, float],
 ) -> list[TimeSpan]:
     clipped: list[tuple[float, float]] = []
-    for span in (*first, *second):
-        cs = max(start, float(span.start))
-        ce = min(end, float(span.end))
-        if math.isfinite(cs) and math.isfinite(ce) and ce > cs:
-            clipped.append((round(cs, 4), round(ce, 4)))
+    for spans, (lo, hi) in ((first, first_bounds), (second, second_bounds)):
+        for span in spans:
+            cs = max(lo, float(span.start))
+            ce = min(hi, float(span.end))
+            if math.isfinite(cs) and math.isfinite(ce) and ce > cs:
+                rs = round(cs, 4)
+                re = round(ce, 4)
+                if re > rs:
+                    clipped.append((rs, re))
     if not clipped:
         return []
     clipped.sort()
@@ -159,7 +202,10 @@ def merge_or_delete_shot_in_manifest_compat(
     merge_into: MergeDirection | None = None,
     min_shot_seconds: float = DEFAULT_MIN_MERGED_SHOT_SECONDS,
     max_shot_seconds: float = DEFAULT_MAX_MERGED_SHOT_SECONDS,
-    video_attempt_budget: int | Callable[[float], int] = 0,
+    video_attempt_budget: int | Callable[[float], int] | None = None,
+    handle_seconds: float = 0.0,
+    frame_multiple: int = 1,
+    frame_offset: int = 0,
 ) -> tuple[Manifest, ShotMergeCompatResult]:
     """Delete ``shot_id`` and fold its span into a neighbor via mvdirector or compat fallback."""
     mvd_mod = _load_mvd_shot_edit()
@@ -167,15 +213,30 @@ def merge_or_delete_shot_in_manifest_compat(
     mvd_err_cls = getattr(mvd_mod, "ShotMergeError", None)
 
     if callable(mvd_merge_shot):
+        call_kwargs: dict[str, Any] = {
+            "merge_into": merge_into,
+            "min_shot_seconds": min_shot_seconds,
+            "max_shot_seconds": max_shot_seconds,
+            "video_attempt_budget": video_attempt_budget,
+        }
         try:
-            updated, res = mvd_merge_shot(
-                manifest,
-                shot_id,
-                merge_into=merge_into,
-                min_shot_seconds=min_shot_seconds,
-                max_shot_seconds=max_shot_seconds,
-                video_attempt_budget=video_attempt_budget,
+            sig = inspect.signature(mvd_merge_shot)
+            param_names = frozenset(sig.parameters)
+            accepts_varkw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
+        except (TypeError, ValueError):
+            param_names = frozenset()
+            accepts_varkw = False
+        for key, value in (
+            ("handle_seconds", handle_seconds),
+            ("frame_multiple", frame_multiple),
+            ("frame_offset", frame_offset),
+        ):
+            if accepts_varkw or key in param_names:
+                call_kwargs[key] = value
+        try:
+            updated, res = mvd_merge_shot(manifest, shot_id, **call_kwargs)
         except Exception as exc:
             if isinstance(mvd_err_cls, type) and isinstance(exc, mvd_err_cls):
                 raise ShotMergeCompatError(
@@ -207,6 +268,7 @@ def merge_or_delete_shot_in_manifest_compat(
     for label, val in (
         ("min_shot_seconds", min_shot_seconds),
         ("max_shot_seconds", max_shot_seconds),
+        ("handle_seconds", handle_seconds),
     ):
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
             raise ShotMergeCompatError(f"{label} must be a finite number.", status=400)
@@ -214,6 +276,11 @@ def merge_or_delete_shot_in_manifest_compat(
     max_dur = float(max_shot_seconds)
     if min_dur <= 0.0 or max_dur < min_dur:
         raise ShotMergeCompatError("Invalid merged shot duration bounds.", status=400)
+    eff_handle = float(handle_seconds)
+    if eff_handle < 0.0:
+        raise ShotMergeCompatError("handle_seconds must be non-negative.", status=400)
+    eff_frame_multiple = _parse_positive_int(frame_multiple, "frame_multiple")
+    eff_frame_offset = _parse_nonneg_int(frame_offset, "frame_offset")
 
     if not manifest.shots:
         raise ShotMergeCompatError("Manifest contains no shots.", status=400)
@@ -248,13 +315,30 @@ def merge_or_delete_shot_in_manifest_compat(
     neighbor_idx = pos - 1 if direction == "prev" else pos + 1
     orig_target = manifest.shots[pos]
     orig_neighbor = manifest.shots[neighbor_idx]
-    new_start = float(orig_neighbor.start if direction == "prev" else orig_target.start)
-    new_end = float(orig_target.end if direction == "prev" else orig_neighbor.end)
+
+    first_shot = orig_neighbor if direction == "prev" else orig_target
+    second_shot = orig_target if direction == "prev" else orig_neighbor
+    first_start = float(first_shot.start)
+    first_end = float(first_shot.end)
+    second_start = float(second_shot.start)
+    second_end = float(second_shot.end)
+    if not all(math.isfinite(v) for v in (first_start, first_end, second_start, second_end)):
+        raise ShotMergeCompatError("Shot timestamps must be finite numbers.", status=400)
     if (
-        not (math.isfinite(new_start) and math.isfinite(new_end))
-        or new_start < 0.0
-        or new_end <= new_start
+        first_end > second_start + _BOUNDARY_EPSILON_SECONDS
+        or first_start > second_start + _BOUNDARY_EPSILON_SECONDS
+        or first_end > second_end + _BOUNDARY_EPSILON_SECONDS
     ):
+        raise ShotMergeCompatError(
+            f"Adjacent shots '{first_shot.id}' ([{first_start:.2f}s, {first_end:.2f}s]) and "
+            f"'{second_shot.id}' ([{second_start:.2f}s, {second_end:.2f}s]) overlap and cannot be "
+            "merged safely.",
+            status=400,
+        )
+
+    new_start = first_start
+    new_end = second_end
+    if new_start < 0.0 or new_end <= new_start:
         raise ShotMergeCompatError(
             f"Merged time span [{new_start:.4f}s, {new_end:.4f}s] is invalid.",
             status=400,
@@ -297,28 +381,45 @@ def merge_or_delete_shot_in_manifest_compat(
             status=400,
         )
 
-    raw_budget = (
-        video_attempt_budget(r_start) if callable(video_attempt_budget) else video_attempt_budget
+    resolved_budget = _resolve_video_attempt_budget(
+        orig_neighbor.video, r_start, video_attempt_budget
     )
-    if isinstance(raw_budget, bool) or not isinstance(raw_budget, int) or raw_budget < 0:
-        raise ShotMergeCompatError(
-            "video_attempt_budget must be a non-negative integer.", status=400
-        )
 
     updated = manifest.model_copy(deep=True)
     target = updated.shots[pos]
     neighbor = updated.shots[neighbor_idx]
     fps = max(1, int(updated.fps))
 
+    slice_start = round(max(0.0, r_start - eff_handle), 4)
+    max_song_end = updated.duration if updated.duration >= r_end else r_end
+    slice_end = round(min(max_song_end, r_end + eff_handle), 4)
+    head_handle = round(max(0.0, r_start - slice_start), 4)
+
     neighbor.start = r_start
     neighbor.end = r_end
-    neighbor.num_frames = max(1, round((r_end - r_start) * fps))
-    neighbor.audio_slice.start = r_start
-    neighbor.audio_slice.end = r_end
-    neighbor.audio_slice.head_handle = 0.0
-    neighbor.audio_slice.mute_spans = _merge_mute_spans(
-        neighbor.audio_slice.mute_spans, target.audio_slice.mute_spans, r_start, r_end
+    neighbor.num_frames = frames_for(
+        slice_end - slice_start, fps, eff_frame_multiple, eff_frame_offset
     )
+    neighbor.audio_slice.start = slice_start
+    neighbor.audio_slice.end = slice_end
+    neighbor.audio_slice.head_handle = head_handle
+    first_spans = (
+        neighbor.audio_slice.mute_spans if direction == "prev" else target.audio_slice.mute_spans
+    )
+    second_spans = (
+        target.audio_slice.mute_spans if direction == "prev" else neighbor.audio_slice.mute_spans
+    )
+    neighbor.audio_slice.mute_spans = _merge_mute_spans(
+        first_spans,
+        second_spans,
+        (slice_start, min(first_end, slice_end)),
+        (max(second_start, slice_start), slice_end),
+    )
+
+    if hasattr(neighbor, "tail_cutaway_at_seconds"):
+        neighbor.tail_cutaway_at_seconds = None
+    if hasattr(neighbor, "tail_cutaway_source_shot_id"):
+        neighbor.tail_cutaway_source_shot_id = None
 
     if direction == "prev":
         neighbor.lyrics = _fold_lyrics(neighbor.lyrics, target.lyrics)
@@ -326,24 +427,17 @@ def merge_or_delete_shot_in_manifest_compat(
         neighbor.requires_first_last_frame = False
         if hasattr(neighbor, "flf2v_static_pin"):
             neighbor.flf2v_static_pin = False
-        if (
-            getattr(neighbor, "tail_cutaway_at_seconds", None) is not None
-            and float(neighbor.tail_cutaway_at_seconds) >= new_duration  # type: ignore[arg-type]
-        ):
-            neighbor.tail_cutaway_at_seconds = None
-            neighbor.tail_cutaway_source_shot_id = None
     else:
         neighbor.lyrics = _fold_lyrics(target.lyrics, neighbor.lyrics)
-        if hasattr(neighbor, "tail_cutaway_at_seconds"):
-            neighbor.tail_cutaway_at_seconds = None
-        if hasattr(neighbor, "tail_cutaway_source_shot_id"):
-            neighbor.tail_cutaway_source_shot_id = None
+        if getattr(neighbor, "vocal_dynamics", None) is not None:
+            neighbor.vocal_dynamics.pre_onset_silence_seconds = None  # type: ignore[union-attr]
         if neighbor.continuity in (ContinuityMode.CONTINUE, ContinuityMode.REFRAME):
             neighbor.continuity = ContinuityMode.CUT
 
+    neighbor.coverage_group = None
     neighbor.coverage_cut_times = []
     neighbor.internal_cuts = []
-    neighbor.video.reset(raw_budget, supersede=True, reviewer_reset=True)
+    neighbor.video.reset(resolved_budget, supersede=True, reviewer_reset=True)
     if neighbor.review.decision is ReviewDecision.APPROVED:
         neighbor.review = Review(
             required=neighbor.review.required,
