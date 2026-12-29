@@ -6,12 +6,14 @@
 
 from __future__ import annotations
 
+import inspect
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from mvdirector import api as mvd_api
 from mvdirector.models import (
     PLATE_ANGLE_NAMES,
     AudioSlice,
@@ -30,6 +32,13 @@ from songfilm_api import db as songfilm_db
 from songfilm_api import service
 from songfilm_api.main import app
 from songfilm_api.schemas import GeneratePlateTurnaroundRequest
+
+_SUPPORTS_PANEL_SOURCES = "panel_sources" in SetDesign.model_fields
+_SUPPORTS_SET_TURNAROUND_PRESERVE = (
+    _SUPPORTS_PANEL_SOURCES
+    and "preserve_uploaded_angles"
+    in inspect.signature(mvd_api.generate_plate_turnaround).parameters
+)
 
 
 def _png_bytes(color: tuple[int, int, int]) -> bytes:
@@ -71,6 +80,16 @@ def test_plate_turnaround_endpoint_threads_preserve_uploaded_angles_and_panel_fa
         rev_abs.parent.mkdir(parents=True, exist_ok=True)
         rev_abs.write_bytes(_png_bytes((30, 180, 60)))
 
+        set_payload: dict[str, Any] = {
+            "name": "Rehearsal Room",
+            "description": "Compact studio room",
+            "plate": None,
+            "plate_is_user_photo": True,
+            "panels": {"reverse": rev_rel},
+        }
+        if _SUPPORTS_PANEL_SOURCES:
+            set_payload["panel_sources"] = {"reverse": "original"}
+
         manifest = Manifest(
             title="Multi-Angle Set OSS",
             duration=4.0,
@@ -82,14 +101,19 @@ def test_plate_turnaround_endpoint_threads_preserve_uploaded_angles_and_panel_fa
                 palette="warm tungsten",
                 lighting="practical lamps",
                 settings=[
+                    SetDesign.model_validate(set_payload),
                     SetDesign(
-                        name="Rehearsal Room",
-                        description="Compact studio room",
+                        name="Empty Stage",
+                        description="Unplated stage",
                         plate=None,
-                        plate_is_user_photo=True,
-                        panels={"reverse": rev_rel},
-                        panel_sources={"reverse": "original"},
-                    )
+                        panels={},
+                    ),
+                    SetDesign(
+                        name="Missing Panel Room",
+                        description="Room with dangling panel path",
+                        plate=None,
+                        panels={"reverse": "assets/plates/missing_room/missing_reverse.png"},
+                    ),
                 ],
             ),
             shots=[
@@ -142,7 +166,75 @@ def test_plate_turnaround_endpoint_threads_preserve_uploaded_angles_and_panel_fa
         assert resp_false.status_code == 200, resp_false.text
         assert captured["kwargs"]["preserve_uploaded_angles"] is False
 
+        # Empty body still defaults to preserve_uploaded_angles=True with explicit signature.
+        explicit_captured: dict[str, Any] = {}
 
+        def _fake_explicit_new_mvd(
+            scoped: Any,
+            set_name: str,
+            *,
+            count: int = 1,
+            lock: bool = True,
+            inset: float = 0.012,
+            preserve_uploaded_angles: bool = True,
+            comfy_provider: Any = None,
+            cancel_event: Any = None,
+            max_gpu_seconds: float | None = None,
+        ) -> Any:
+            explicit_captured["set_name"] = set_name
+            explicit_captured["preserve_uploaded_angles"] = preserve_uploaded_angles
+            return None
+
+        monkeypatch.setattr(service.mvd_api, "generate_plate_turnaround", _fake_explicit_new_mvd)
+        resp_empty = client.post(f"/api/projects/{pid}/plates/Rehearsal%20Room/turnaround")
+        assert resp_empty.status_code == 200, resp_empty.text
+        assert explicit_captured == {
+            "set_name": "Rehearsal Room",
+            "preserve_uploaded_angles": True,
+        }
+
+        # Older mvdirector signature (no preserve_uploaded_angles and no **kwargs) must not crash.
+        legacy_captured: dict[str, Any] = {}
+
+        def _fake_legacy_mvd(
+            scoped: Any,
+            set_name: str,
+            *,
+            count: int = 1,
+            lock: bool = True,
+            inset: float = 0.012,
+            comfy_provider: Any = None,
+            cancel_event: Any = None,
+            max_gpu_seconds: float | None = None,
+        ) -> Any:
+            legacy_captured["set_name"] = set_name
+            legacy_captured["count"] = count
+            legacy_captured["lock"] = lock
+            return None
+
+        monkeypatch.setattr(service.mvd_api, "generate_plate_turnaround", _fake_legacy_mvd)
+        resp_legacy = client.post(
+            f"/api/projects/{pid}/plates/Rehearsal%20Room/turnaround",
+            json={"count": 1, "lock": True, "preserve_uploaded_angles": False},
+        )
+        assert resp_legacy.status_code == 200, resp_legacy.text
+        assert legacy_captured == {"set_name": "Rehearsal Room", "count": 1, "lock": True}
+
+        # Boundary: sets with no seed plate/panel or missing panel file fail fast with 400.
+        legacy_before = dict(legacy_captured)
+        no_seed = client.post(f"/api/projects/{pid}/plates/Empty%20Stage/turnaround", json={})
+        assert no_seed.status_code == 400
+        missing_file = client.post(
+            f"/api/projects/{pid}/plates/Missing%20Panel%20Room/turnaround", json={}
+        )
+        assert missing_file.status_code == 400
+        assert legacy_captured == legacy_before
+
+
+@pytest.mark.skipif(
+    not _SUPPORTS_SET_TURNAROUND_PRESERVE,
+    reason="Requires mvdirector with SetDesign.panel_sources and preserve_uploaded_angles",
+)
 def test_plate_turnaround_endpoint_direct_bypass_when_all_four_angles_uploaded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -172,6 +264,14 @@ def test_plate_turnaround_endpoint_direct_bypass_when_all_four_angles_uploaded(
             dest.write_bytes(_png_bytes(colors[angle]))
             panels[angle] = rel
 
+        loft_payload: dict[str, Any] = {
+            "name": "Loft",
+            "description": "Bright loft",
+            "plate": panels["wide"],
+            "plate_is_user_photo": True,
+            "panels": panels,
+            "panel_sources": {angle: "original" for angle in PLATE_ANGLE_NAMES},
+        }
         manifest = Manifest(
             title="Direct 4-Angle Set",
             duration=4.0,
@@ -182,16 +282,7 @@ def test_plate_turnaround_endpoint_direct_bypass_when_all_four_angles_uploaded(
                 style="live-action",
                 palette="natural",
                 lighting="daylight",
-                settings=[
-                    SetDesign(
-                        name="Loft",
-                        description="Bright loft",
-                        plate=panels["wide"],
-                        plate_is_user_photo=True,
-                        panels=panels,
-                        panel_sources={angle: "original" for angle in PLATE_ANGLE_NAMES},
-                    )
-                ],
+                settings=[SetDesign.model_validate(loft_payload)],
             ),
             shots=[
                 Shot(
@@ -226,6 +317,20 @@ def test_plate_turnaround_endpoint_direct_bypass_when_all_four_angles_uploaded(
         body = resp.json()
         set_out = body["manifest"]["visual_bible"]["settings"][0]
         assert set_out["sheet"] is not None
-        assert proj.path(set_out["sheet"]).is_file()
+        sheet_path = proj.path(set_out["sheet"])
+        assert sheet_path.is_file()
         assert set_out["plate_is_user_photo"] is True
         assert set_out["panel_sources"] == {angle: "original" for angle in PLATE_ANGLE_NAMES}
+
+        # Verify each 2x2 quadrant preserves its corresponding uploaded original angle.
+        with Image.open(sheet_path) as sheet_img:
+            rgb = sheet_img.convert("RGB")
+            w, h = rgb.size
+            quadrant_centers = {
+                "wide": (w // 4, h // 4),
+                "reverse": (3 * w // 4, h // 4),
+                "side": (w // 4, 3 * h // 4),
+                "detail": (3 * w // 4, 3 * h // 4),
+            }
+            for angle, pos in quadrant_centers.items():
+                assert rgb.getpixel(pos) == colors[angle]
