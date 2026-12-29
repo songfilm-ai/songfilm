@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -390,11 +391,11 @@ def test_review_batch_and_assistant_motion_edits_resync_camera_move(
     review_calls: list[dict[str, object]] = []
     orig_review_video = service.review_project_video
 
-    def _spy_review_video(*args: object, **kwargs: object) -> object:
+    def _spy_review_video(*args: Any, **kwargs: Any) -> Any:
         review_calls.append(dict(kwargs))
         return orig_review_video(
             *args,
-            **{**kwargs, "regenerate_now": False},  # type: ignore[arg-type]
+            **{**kwargs, "regenerate_now": False},
         )
 
     monkeypatch.setattr(service, "review_project_video", _spy_review_video)
@@ -457,17 +458,18 @@ def test_suppress_polyphonic_lipsync_pipeline_setting_round_trip(
             f"/api/projects/{pid}/settings",
             json={"suppress_polyphonic_lipsync": False},
         )
-        if "suppress_polyphonic_lipsync" in PlanningConfig.model_fields:
+        polyphony_field = "suppress_polyphonic_lipsync"
+        if polyphony_field in PlanningConfig.model_fields:
             assert res.status_code == 200, res.text
-            assert res.json()["pipeline_settings"]["suppress_polyphonic_lipsync"] is False
-            assert service.open_project(pid).config.planning.suppress_polyphonic_lipsync is False
+            assert res.json()["pipeline_settings"][polyphony_field] is False
+            assert getattr(service.open_project(pid).config.planning, polyphony_field) is False
         else:
             assert res.status_code == 400
             assert "newer mvdirector" in res.json()["detail"]
 
-    if "suppress_polyphonic_lipsync" in PlanningConfig.model_fields:
+    if polyphony_field in PlanningConfig.model_fields:
         updated = service.update_pipeline_settings(
             pid, UpdatePipelineSettingsRequest(suppress_polyphonic_lipsync=True)
         )
         assert updated.pipeline_settings.suppress_polyphonic_lipsync is True
-        assert service.open_project(pid).config.planning.suppress_polyphonic_lipsync is True
+        assert getattr(service.open_project(pid).config.planning, polyphony_field) is True
