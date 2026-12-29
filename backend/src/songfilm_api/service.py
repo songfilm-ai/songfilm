@@ -3606,20 +3606,24 @@ def _prune_retry_override(
 
 
 def _apply_user_motion_edit(shot: Shot, cleaned_motion: str) -> None:
-    """Apply an explicit user motion edit, updating ``driving_video_prompt`` on relit shots."""
+    """Apply an explicit user motion edit and re-sync/clear stale ``camera_move`` metadata."""
     from mvdirector.models import sanitize_prompt_text
+    from mvdirector.planning.resolver import parse_camera_move
 
     shot.video.prompt_override = None
     shot.video.retry_override = None
     relight_edit = sanitize_prompt_text(cleaned_motion, max_chars=2000)
+    parsed_camera_move = parse_camera_move(cleaned_motion)
     if shot.driving_video and (shot.driving_video_prompt or "").strip() and relight_edit:
         # Relit driving-video shots render (and display) driving_video_prompt ahead of
         # spec.motion_action, so an edit written to the spec would never take effect.
         # A blank edit keeps the relight prompt: clearing it would let mvdirector's
         # load-time legacy backfill resurrect it from attempt params.
         shot.driving_video_prompt = relight_edit
+        if shot.spec is not None and shot.spec.camera_move != parsed_camera_move:
+            update_shot_spec(shot, camera_move=parsed_camera_move)
     else:
-        update_shot_spec(shot, motion_action=cleaned_motion)
+        update_shot_spec(shot, motion_action=cleaned_motion, camera_move=parsed_camera_move)
 
 
 def _has_preview_plate(
@@ -5535,6 +5539,7 @@ def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
         max_props=config.planning.max_props,
         opening_seconds=config.planning.opening_seconds,
         pin_character_details=config.planning.pin_character_details,
+        suppress_polyphonic_lipsync=getattr(config.planning, "suppress_polyphonic_lipsync", True),
         audio_vae_offset_seconds=config.video.audio_vae_offset_seconds,
         audio_mirror_pad=config.video.audio_mirror_pad,
         sync_delay_compensation=config.video.sync_delay_compensation,
@@ -9115,6 +9120,7 @@ _PIPELINE_SETTING_TARGETS: dict[str, tuple[str, str]] = {
     "max_props": ("planning", "max_props"),
     "opening_seconds": ("planning", "opening_seconds"),
     "pin_character_details": ("planning", "pin_character_details"),
+    "suppress_polyphonic_lipsync": ("planning", "suppress_polyphonic_lipsync"),
     "audio_vae_offset_seconds": ("video", "audio_vae_offset_seconds"),
     "audio_mirror_pad": ("video", "audio_mirror_pad"),
     "sync_delay_compensation": ("video", "sync_delay_compensation"),
@@ -12640,9 +12646,7 @@ def update_prompts(
                     if sid in shot_map and sid not in explicit_motion_shot_ids:
                         sh = shot_map[sid]
                         if not sh.motion_prompt or sh.motion_prompt == old_motion:
-                            sh.video.prompt_override = None
-                            sh.video.retry_override = None
-                            update_shot_spec(sh, motion_action=ch_item.motion_style)
+                            _apply_user_motion_edit(sh, ch_item.motion_style)
 
         for item in req.shots:
             if item.id not in shot_map:
@@ -12872,6 +12876,10 @@ def update_prompts(
                             relit_motion_updated = True
                         else:
                             spec_updates["motion_action"] = item.spec.motion_action
+                            if "camera_move" not in spec_updates:
+                                spec_updates["camera_move"] = parse_camera_move(
+                                    item.spec.motion_action
+                                )
                             target.video.prompt_override = None
                             target.video.retry_override = None
                     if item.spec.diegetic_text is not None:

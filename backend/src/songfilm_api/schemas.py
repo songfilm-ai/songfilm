@@ -1517,6 +1517,7 @@ class PipelineSettings(BaseModel):
     max_props: int = Field(default=3, ge=0, le=30)
     opening_seconds: float = Field(default=8.0, ge=0.0, le=3600.0, allow_inf_nan=False)
     pin_character_details: bool = True
+    suppress_polyphonic_lipsync: bool = True
     # Audio & lip-sync precision
     audio_vae_offset_seconds: float = Field(default=0.0, ge=-0.25, le=0.25, allow_inf_nan=False)
     audio_mirror_pad: bool = False
@@ -1612,6 +1613,7 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     max_props: int | None = Field(default=None, ge=0, le=30)
     opening_seconds: float | None = Field(default=None, ge=0.0, le=3600.0, allow_inf_nan=False)
     pin_character_details: bool | None = None
+    suppress_polyphonic_lipsync: bool | None = None
     audio_vae_offset_seconds: float | None = Field(
         default=None, ge=-0.25, le=0.25, allow_inf_nan=False
     )

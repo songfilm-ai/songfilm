@@ -1774,12 +1774,7 @@ def apply_shot_fix(
                 cleaned_motion = req.motion_prompt.strip()
                 motion_text_changed = cleaned_motion != cur_eff_motion
                 if motion_text_changed:
-                    if shot.driving_video and (shot.driving_video_prompt or "").strip():
-                        service._apply_user_motion_edit(shot, cleaned_motion)
-                    else:
-                        shot.video.prompt_override = None
-                        shot.video.retry_override = None
-                        spec_updates["motion_action"] = cleaned_motion
+                    service._apply_user_motion_edit(shot, cleaned_motion)
                     v_changed = True
             if req.framing is not None and (
                 req.framing != cur_eff_framing or req.framing != shot.framing
