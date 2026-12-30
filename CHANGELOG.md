@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.13.0] - 2026-12-30
+
+Minor release: set turnarounds keep uploaded angle photos, and the mvdirector floor moves to v2.14.0.
+
+### Added
+
+- **`preserve_uploaded_angles` on set turnarounds** (#124, SF-83): `GeneratePlateTurnaroundRequest.preserve_uploaded_angles` (default `true`) is forwarded to `mvdirector.api.generate_plate_turnaround`, so creator-uploaded `wide`/`reverse`/`side`/`detail` photos are kept verbatim and only missing angles are synthesized. No GPU job runs when all four are uploaded.
+
+### Changed
+
+- **Turnaround seed fallback** (#124): `POST /api/projects/{id}/plates/{set_name}/turnaround` seeds from an uploaded angle panel (`scene.panel()`) when the set has no main plate instead of failing.
+- **Requires `mvdirector>=2.14.0`**.
+
 ## [2.12.0] - 2026-12-29
 
 Minor release: fixes for restored shot types and still-take promotion, and the mvdirector floor moves to v2.13.0.
