@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.15.0] - 2026-12-30
+
+Minor release: the mvdirector floor moves to v2.16.0 (structured shot semantics, typed QC waivers and structured preflight coverage).
+
+### Changed
+
+- **mvdirector floor** (#130, SF-117): `backend/pyproject.toml` now requires `mvdirector>=2.16.0,<3.0`. In mvdirector 2.16.0, `mvd assets --lint` / `lint_assets` reports recurring hero objects from the shot writer's structured `ShotSpec.focal_objects` instead of nouns found in prompt prose. Projects planned before 2.16 get no undeclared-prop findings until re-planned, and may see more QC retries because legacy regex waivers were narrowed.
+
+### Tests
+
+- **F8 lint fixture** (#130): binds the recurring lantern via `ShotSpec.focal_objects`.
+
 ## [2.14.0] - 2026-12-30
 
 Minor release: delete or merge a shot into its neighbor, and the mvdirector floor moves to v2.15.0.
