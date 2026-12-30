@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-30
+
+Minor release: delete or merge a shot into its neighbor, and the mvdirector floor moves to v2.15.0.
+
+### Added
+
+- **Shot delete/merge** (#125, SF-88): `POST /api/projects/{id}/shots/{shot_id}/merge` with optional `merge_into` (`prev` | `next`) removes a shot and folds its duration into the neighbor via `mvdirector.shot_edit`. The neighbor keeps its still and still approval, only its video approval resets to `pending`; the deleted shot's approvals, the assembled video and the final render are cleared, and an `assembled` project steps back to `videos_review`. Returns `409` during an offline final render, its cleanup, or Autopilot.
+
+### Changed
+
+- **Requires `mvdirector>=2.15.0`** (captions/chapters, shot merge, stem-aware planning, planner-set composited surfaces, smoother still Ken Burns).
+
 ## [2.13.0] - 2026-12-30
 
 Minor release: set turnarounds keep uploaded angle photos, and the mvdirector floor moves to v2.14.0.
