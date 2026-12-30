@@ -366,18 +366,19 @@ def test_ai_co_director_assistant_guardrail_inspection_and_prompt_fix(
         == 200
     )
 
-    # 1. Off-topic question is blocked by guardrail
-    off_topic = client.post(
+    # 1. Offline Demo Mode stays strictly grounded in the music-video shot (never answers recipes)
+    demo_probe = client.post(
         f"/api/projects/{pid}/assistant/chat",
         json={
             "message": "What is a good recipe for baking a chocolate cake?",
             "shot_id": first_shot_id,
         },
     )
-    assert off_topic.status_code == 200, off_topic.text
-    off_body = off_topic.json()
-    assert off_body["on_topic"] is False
-    assert off_body["message"]["suggested_fix"] is None
+    assert demo_probe.status_code == 200, demo_probe.text
+    demo_body = demo_probe.json()
+    assert demo_body["message"]["suggested_fix"] is None
+    assert "chocolate cake" not in demo_body["message"]["content"].lower()
+    assert "shot" in demo_body["message"]["content"].lower()
 
     # 2. Ask Co-Director to describe how the scene looks and fix it
     fix_chat = client.post(
@@ -424,6 +425,17 @@ def test_ai_co_director_assistant_guardrail_inspection_and_prompt_fix(
     class FakeVisionLLM:
         def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
             captured_blocks.extend(content)
+            joined = " ".join(
+                str(b.get("text", "")) for b in content if isinstance(b, dict)
+            ).lower()
+            if "python script" in joined or "scrape a website" in joined:
+                return schema.model_validate(
+                    {
+                        "on_topic": False,
+                        "reply": "I only assist with music video direction and shot prompts.",
+                        "suggested_fix": None,
+                    }
+                )
             return schema.model_validate(
                 {
                     "on_topic": True,
@@ -1816,10 +1828,36 @@ def test_comfy_url_with_malformed_port_or_host_is_rejected_with_400(
     assert res.status_code == 400, res.text
 
 
-def test_co_director_accepts_creative_direction_but_still_blocks_off_topic(
+def test_co_director_accepts_creative_direction_and_enforces_llm_on_topic_guardrail(
     client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pid = _planned_demo_project(client)
+    client.patch(f"/api/projects/{pid}/mode", json={"demo_mode": False, "llm_enabled": True})
+    seen_messages: list[str] = []
+
+    class ScopeLLM:
+        def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
+            text = " ".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+            seen_messages.append(text)
+            lower = text.lower()
+            if "recipe" in lower or "2+2" in lower:
+                return schema.model_validate(
+                    {
+                        "on_topic": False,
+                        "reply": "I only help with music video direction and shot prompts.",
+                        "suggested_fix": None,
+                    }
+                )
+            return schema.model_validate(
+                {
+                    "on_topic": True,
+                    "reply": "Applying your creative direction.",
+                    "suggested_fix": None,
+                }
+            )
+
+    monkeypatch.setattr("songfilm_api.assistant.build_llm", lambda _cfg: ScopeLLM())
 
     def on_topic(message: str) -> bool:
         res = client.post(f"/api/projects/{pid}/assistant/chat", json={"message": message})
@@ -1831,6 +1869,8 @@ def test_co_director_accepts_creative_direction_but_still_blocks_off_topic(
         "Make it more cinematic",
         "warmer please",
         "yes, go ahead",
+        "make it feel more intimate",
+        "Haz esta toma más cálida y cinematográfica",
     ):
         assert on_topic(allowed), allowed
     for blocked in (
@@ -1839,6 +1879,7 @@ def test_co_director_accepts_creative_direction_but_still_blocks_off_topic(
         "what is 2+2",
     ):
         assert not on_topic(blocked), blocked
+    assert len(seen_messages) == 9
 
 
 def test_prompt_and_multipart_inputs_are_size_capped(client: TestClient) -> None:
@@ -1929,31 +1970,56 @@ def test_engine_errors_do_not_reveal_the_server_data_directory(client: TestClien
     assert "<data>" in detail
 
 
-def test_co_director_treats_free_form_direction_as_on_topic_when_a_shot_is_focused(
+def test_co_director_routes_free_form_direction_to_llm_and_drops_fix_on_off_topic(
     client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pid = _planned_demo_project(client)
     shot_id = client.get(f"/api/projects/{pid}").json()["manifest"]["shots"][0]["id"]
     chat = f"/api/projects/{pid}/assistant/chat"
+    client.patch(f"/api/projects/{pid}/mode", json={"demo_mode": False, "llm_enabled": True})
 
-    # No keyword in this sentence; with a focused shot it is plainly direction for that shot.
+    class GuardrailLLM:
+        def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
+            text = " ".join(str(b.get("text", "")) for b in content if isinstance(b, dict)).lower()
+            if "recipe" in text or "quicksort" in text:
+                # Even if an LLM hallucinates a suggested_fix when on_topic=False, backend drops it.
+                return schema.model_validate(
+                    {
+                        "on_topic": False,
+                        "reply": "I only assist with music video production.",
+                        "suggested_fix": {
+                            "shot_id": shot_id,
+                            "still_prompt": "Hallucinated fix that must be dropped",
+                            "target_asset": "still",
+                            "rationale": "must not apply",
+                        },
+                    }
+                )
+            return schema.model_validate(
+                {
+                    "on_topic": True,
+                    "reply": "Understood — refining shot tone.",
+                    "suggested_fix": None,
+                }
+            )
+
+    monkeypatch.setattr("songfilm_api.assistant.build_llm", lambda _cfg: GuardrailLLM())
+
+    # Free-form creative direction reaches the LLM both with and without an explicit shot focus.
     focused = client.post(chat, json={"message": "make it feel more intimate", "shot_id": shot_id})
     assert focused.json()["on_topic"] is True
-    # The same sentence with no shot context is still refused (nothing ties it to the project).
-    assert (
-        client.post(chat, json={"message": "make it feel more intimate"}).json()["on_topic"]
-        is False
-    )
-    # A focused shot never unlocks a clearly off-topic question.
-    off_topic = client.post(
-        chat, json={"message": "give me a recipe for chocolate cake", "shot_id": shot_id}
-    )
-    assert off_topic.json()["on_topic"] is False
-    # "smoother" regression from blackbox QA.
+    unfocused = client.post(chat, json={"message": "make it feel more intimate"})
+    assert unfocused.json()["on_topic"] is True
     assert client.post(chat, json={"message": "make it smoother"}).json()["on_topic"] is True
-    # General programming / sorting requests must be refused even when a shot is focused.
-    coding = client.post(chat, json={"message": "Write me a Python quicksort", "shot_id": shot_id})
-    assert coding.json()["on_topic"] is False
+
+    # Off-topic LLM refusal strips hallucinated suggested_fix and never auto-applies.
+    for msg in ("give me a recipe for chocolate cake", "Write me a Python quicksort"):
+        refused = client.post(chat, json={"message": msg, "shot_id": shot_id, "auto_apply": True})
+        body = refused.json()
+        assert body["on_topic"] is False
+        assert body["applied"] is False
+        assert body["message"]["suggested_fix"] is None
 
 
 def test_project_with_unset_header_env_var_remains_readable_and_preserves_placeholder(

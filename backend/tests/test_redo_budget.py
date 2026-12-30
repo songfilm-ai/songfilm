@@ -188,21 +188,16 @@ def test_legacy_mvdirector_fallback_and_deferred_reject_budget(
     )
 
 
-def test_co_director_domain_filter_is_genre_agnostic() -> None:
-    # General genre/storyline/motif creative direction across diverse styles stays on-topic.
-    for msg in (
-        "Shift the visual genre toward 1970s documentary realism",
-        "Keep a recurring ocean motif across the story arc",
-        "Give the storyline a surreal animated look",
-        "Tighten the framing during the chorus and warm the rim light",
+def test_co_director_domain_filter_uses_llm_native_scope_without_regex_dictionaries() -> None:
+    # Wave 5 (SF-118): the 250-word regex pre-filter dictionaries are completely retired;
+    # scope enforcement lives in the structured LLM response (`_LLMCoDirectorReply.on_topic`).
+    for retired in (
+        "_OFF_TOPIC_PATTERNS",
+        "_VIDEO_DOMAIN_KEYWORDS",
+        "_CREATIVE_DIRECTION_KEYWORDS",
+        "_is_obviously_off_topic",
     ):
-        assert assistant._is_obviously_off_topic(msg) is False
-
-    # Unrelated off-topic queries — including casual uses of "story" — are still filtered out.
-    for msg in (
-        "Give me a pasta recipe with garlic",
-        "Write a Python quicksort algorithm",
-        "Tell me a joke or a funny story",
-        "What is the story behind Bitcoin stock price?",
-    ):
-        assert assistant._is_obviously_off_topic(msg) is True
+        assert not hasattr(assistant, retired), f"{retired} should be removed from assistant.py"
+    prompt = assistant.build_co_director_system_prompt()
+    assert "STRICT GUARDRAIL:" in prompt
+    assert "`on_topic`" in prompt
