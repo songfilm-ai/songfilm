@@ -101,6 +101,7 @@ from mvdirector.models import (
     RetryStrategy,
     Review,
     ReviewDecision,
+    ReviewReason,
     SectionBeat,
     Shot,
     ShotType,
@@ -4118,6 +4119,8 @@ def backfill_manifest_approval_schema(
             return False
         for shot in live.shots:
             sid = shot.id
+            if shot.fallback_from is not None and shot.fallback_from is shot.type:
+                _clear_shot_fallback_state(shot)
             if next_stills.get(sid) == "approved":
                 still_ok = (
                     shot.fallback_from is None
@@ -4264,9 +4267,28 @@ def _supersede_video_on_engine_switch(
     if _mvd_target_accepts(shot.video.reset, "reviewer_reset"):
         reset_kwargs["reviewer_reset"] = True
     shot.video.reset(_video_attempt_budget(project.config, shot.start), **reset_kwargs)
+    _clear_asset_approval_metadata(shot.video)
     if shot.review.decision is ReviewDecision.APPROVED:
         shot.review = Review(required=shot.review.required, reasons=list(shot.review.reasons))
     return True
+
+
+def _clear_shot_fallback_state(shot: Shot) -> bool:
+    """Clear stale ``shot.fallback_from`` and remove ``ReviewReason.FALLBACK`` from review flags."""
+    changed = False
+    if shot.fallback_from is not None:
+        shot.fallback_from = None
+        changed = True
+    if ReviewReason.FALLBACK in shot.review.reasons:
+        remaining = [r for r in shot.review.reasons if r is not ReviewReason.FALLBACK]
+        shot.review = shot.review.model_copy(
+            update={
+                "reasons": remaining,
+                "required": shot.review.required and bool(remaining),
+            }
+        )
+        changed = True
+    return changed
 
 
 def _apply_explicit_shot_type_locks_and_supersede(
@@ -4276,10 +4298,11 @@ def _apply_explicit_shot_type_locks_and_supersede(
     old_type: ShotType,
     new_type: ShotType,
 ) -> None:
-    """Lock ``shot.user_locked_type``, supersede mismatched video, and sync still approval."""
+    """Lock ``user_locked_type``, clear ``fallback_from``, supersede video, sync still approval."""
     if "user_locked_type" in Shot.model_fields:
         cast(Any, shot).user_locked_type = True
     _supersede_video_on_engine_switch(project, shot, old_type=old_type, new_type=new_type)
+    _clear_shot_fallback_state(shot)
     if old_type.shows_singer != new_type.shows_singer:
         _clear_asset_approval_metadata(shot.still)
 
@@ -4592,6 +4615,7 @@ def _resolve_character_mentions_for_shot(
             shot.singers = []
         if shot.spec is not None and shot.spec.mouth_state is not None:
             shot.spec = shot.spec.model_copy(update={"mouth_state": None})
+        _clear_shot_fallback_state(shot)
         changed = True
     if mentioned_ids:
         allowed = set(shot.characters)
@@ -6466,6 +6490,9 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
             else:
                 _, manifest = mvd_api.load_status(project)
             if manifest is not None:
+                for sh in manifest.shots:
+                    if sh.fallback_from is not None and sh.fallback_from is sh.type:
+                        _clear_shot_fallback_state(sh)
                 composed_prompts = _compose_prompts_for_manifest(
                     project, manifest, project_id=project_id
                 )
@@ -12726,6 +12753,8 @@ def update_prompts(
                         target.still, clear_framing=True, clear_face_visibility=True
                     )
                     still_dirty_shots.add(target.id)
+            elif target.fallback_from is not None and target.fallback_from is target.type:
+                _clear_shot_fallback_state(target)
             if item.framing is not None and (
                 item.framing != target.framing or item.framing != eff_framing
             ):
@@ -19805,6 +19834,7 @@ def choose_project_take(project_id: str, shot_id: str, *, kind: str, attempt: in
                         shot.video.reset(
                             _video_attempt_budget(project.config, shot.start), **reset_kwargs
                         )
+                    _clear_asset_approval_metadata(shot.video)
                     video_approvals[shot_id] = "pending"
                     video_updates[shot_id] = "pending"
                 else:
