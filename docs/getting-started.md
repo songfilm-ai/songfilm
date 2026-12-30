@@ -150,10 +150,10 @@ docker run --rm -p 127.0.0.1:8000:8000 -v songfilm-data:/data songfilm
 
 Open **`http://localhost:8000`**. The `127.0.0.1:` prefix keeps the unauthenticated app off your local network.
 
-- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.13.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
+- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.14.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
   ```bash
   docker build \
-    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.13.0" \
+    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.14.0" \
     --build-arg WEAVESHIFT_SPEC="git+https://github.com/songfilm-ai/weaveshift.git@main" \
     -t songfilm .
   ```
@@ -364,6 +364,7 @@ flowchart TD
    - After planning, uploading a portrait queues a 4-panel turnaround built around your photo when a generator is configured (otherwise the photo is locked directly), and locked sheets show their QC badge. The band lineup builder accepts several angle photos per member. Uploads can pass `clean_background: true` to also save a neutral-grey cutout for generation when the host provides a background-removal model.
    - API: build a 4-angle turnaround from uploaded photos, even before planning (`POST /api/projects/{id}/references/synthesize-turnaround`), or swap one angle for a real photo (`POST /api/projects/{id}/references/replace-panel`). Pre-plan turnarounds are kept when the plan is regenerated.
    - Generate and lock empty **Places** (set plates, `mvd plates`) and recurring **Key objects** (hero props, `mvd props`).
+   - API: `POST /api/projects/{id}/plates/{set_name}/turnaround` builds a 4-angle set turnaround (`wide`, `reverse`, `side`, `detail`). Creator-uploaded angle photos are kept verbatim and only missing angles are synthesized (`preserve_uploaded_angles`, default `true`; no GPU job when all four angles are uploaded). A set with only an uploaded angle panel and no main plate can still seed a turnaround.
    - To change one detail of a locked place (move a lamp, add a chair) without regenerating it, click **Edit Plate (In-Place)** on the set card, type the change, and click **Apply In-Place Edit** (`POST /api/projects/{id}/plates/{set_name}/edit`, `mvd plates edit`). Set cards also show the set's **Set dressing** items, the static objects that are baked into every plate of that place.
    - Click **Continue to Storyboard**, or **Let the AI pick & continue** to skip locking.
 4. **Storyboard (`CinemaReviewDesk`, Stills phase)**:
