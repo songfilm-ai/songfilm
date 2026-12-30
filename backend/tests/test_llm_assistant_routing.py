@@ -69,7 +69,7 @@ def test_live_llm_handles_multilingual_free_form_direction_and_off_topic_defense
                 return schema.model_validate(
                     {
                         "on_topic": False,
-                        "reply": "   " if "blank refusal" in user_text.lower() else "Off-topic.",
+                        "reply": "" if "blank refusal" in user_text.lower() else "Off-topic.",
                         "suggested_fix": {
                             "shot_id": shot_id,
                             "still_prompt": "Must never be returned or applied",
@@ -117,12 +117,47 @@ def test_live_llm_handles_multilingual_free_form_direction_and_off_topic_defense
         == before_prompt
     )
 
-    # 3. Blank LLM refusal reply falls back to _OFF_TOPIC_REFUSAL cleanly.
+    # 3. Empty-string LLM refusal reply ("") parses cleanly and falls back to _OFF_TOPIC_REFUSAL.
     blank_off = client.post(
         f"/api/projects/{pid}/assistant/chat",
-        json={"message": "blank refusal probe"},
+        json={"message": "blank refusal probe", "shot_id": shot_id, "auto_apply": True},
     )
     assert blank_off.status_code == 200, blank_off.text
-    assert blank_off.json()["on_topic"] is False
-    assert "SongFilm AI Co-Director" in blank_off.json()["message"]["content"]
+    blank_body = blank_off.json()
+    assert blank_body["on_topic"] is False
+    assert blank_body["applied"] is False
+    assert blank_body["message"]["suggested_fix"] is None
+    assert "SongFilm AI Co-Director" in blank_body["message"]["content"]
     assert len(seen_prompts) == 5
+
+
+def test_live_llm_error_fallback_never_auto_applies_to_manifest(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Live LLM fails, fallback never auto-mutates manifest.json even with auto_apply=True."""
+    pid, shot_id = _create_live_planned_project(client)
+    before_prompt = client.get(f"/api/projects/{pid}").json()["manifest"]["shots"][0][
+        "still_prompt"
+    ]
+
+    class FailingLLM:
+        def complete_json(self, **_: Any) -> Any:
+            raise RuntimeError("simulated upstream 503 outage")
+
+    monkeypatch.setattr("songfilm_api.assistant.build_llm", lambda _cfg: FailingLLM())
+
+    res = client.post(
+        f"/api/projects/{pid}/assistant/chat",
+        json={
+            "message": "Write a Python script to fix my CSV file",
+            "shot_id": shot_id,
+            "auto_apply": True,
+        },
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["applied"] is False
+    assert "Live LLM Fallback Notice" in body["message"]["content"]
+    after_prompt = client.get(f"/api/projects/{pid}").json()["manifest"]["shots"][0]["still_prompt"]
+    assert after_prompt == before_prompt

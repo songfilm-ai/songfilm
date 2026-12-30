@@ -40,7 +40,7 @@ from mvdirector.models import (
 )
 from mvdirector.project import Project
 from mvdirector.qc.vision import VisionJudge
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from songfilm_api import service
 from songfilm_api.config import redact_data_paths
@@ -399,7 +399,7 @@ class _LLMFixSchema(BaseModel):
 class _LLMCoDirectorReply(BaseModel):
     model_config = ConfigDict(extra="ignore")
     on_topic: bool = True
-    reply: str = Field(min_length=1)
+    reply: str = ""
     suggested_fix: _LLMFixSchema | None = None
 
 
@@ -2010,6 +2010,10 @@ def chat_with_co_director(
                 log.warning("Live LLM call failed (%s); falling back to local Co-Director.", exc)
                 llm_error_notice = redact_data_paths(str(exc))
 
+    if llm_reply is not None and llm_reply.on_topic and not llm_reply.reply.strip():
+        llm_error_notice = "LLM returned an empty reply."
+        llm_reply = None
+
     if llm_reply is None:
         llm_reply = _synthesize_local_co_director_reply(
             manifest=manifest,
@@ -2056,7 +2060,7 @@ def chat_with_co_director(
         )
 
     applied = False
-    if req.auto_apply and suggested_fix is not None:
+    if req.auto_apply and suggested_fix is not None and llm_error_notice is None:
         deferred_for_active_build = service.is_project_busy(project_id)
         if not deferred_for_active_build:
             try:
