@@ -27,6 +27,7 @@ from mvdirector.models import (
     QCReport,
     ReferenceSet,
     RetryStrategy,
+    update_shot_spec,
 )
 from PIL import Image
 from pydantic import ValidationError
@@ -272,6 +273,8 @@ def test_f8_max_props_and_assets_lint_and_prop_prompt_binding(client: TestClient
             shot.section = sections[idx]
             shot.still_prompt = f"Singer holding a vintage lantern in shot {idx}"
             shot.props = ["vintage lantern"] if idx == 0 else []
+            # mvdirector >= 2.16 reads recurring objects from structured focal_objects, not prose.
+            update_shot_spec(shot, focal_objects=["vintage lantern"])
 
     lint_res = client.get(f"/api/projects/{pid}/assets/lint")
     assert lint_res.status_code == 200, lint_res.text
