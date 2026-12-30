@@ -2946,6 +2946,7 @@ def _save_project_meta(
     video_approvals: dict[str, str] | None = None,
     last_events: list[dict[str, Any]] | None = None,
     assembled_video_path: str | None = None,
+    clear_assembled_video: bool = False,
     clear_final_render: bool = False,
 ) -> dict[str, Any]:
     ctx = current_request_context()
@@ -2976,9 +2977,13 @@ def _save_project_meta(
         ),
         "last_events": last_events if last_events is not None else meta["last_events"],
         "assembled_video_path": (
-            assembled_video_path
-            if assembled_video_path is not None
-            else meta["assembled_video_path"]
+            None
+            if clear_assembled_video
+            else (
+                assembled_video_path
+                if assembled_video_path is not None
+                else meta["assembled_video_path"]
+            )
         ),
         "updated_at": now,
     }
@@ -26414,6 +26419,102 @@ def cleanup_project_assets(
         files=[project.rel(p) for p in plan.files],
         deleted=delete,
     )
+
+
+@serialized
+def merge_or_delete_project_shot(
+    project_id: str,
+    shot_id: str,
+    *,
+    merge_into: Literal["prev", "next"] | None = None,
+) -> ProjectDetail:
+    """Delete ``shot_id`` and fold its span into an adjacent shot, keeping timeline continuity."""
+    from songfilm_api.shot_merge import (
+        ShotMergeCompatError,
+        merge_or_delete_shot_in_manifest_compat,
+        resolve_max_merged_shot_seconds,
+    )
+
+    clean_shot_id = _require_safe_id(shot_id, "shot id")
+    ctx = current_request_context()
+    ext = get_extensions()
+    with _claim_render_targets(project_id, None, exclusive=True):
+        meta = get_project_row(project_id)
+        existing_fr = meta.get("final_render")
+        if isinstance(existing_fr, dict) and existing_fr.get("status") in ("queued", "running"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Wait for the offline final render to finish before merging or deleting shots."
+                ),
+            )
+        is_fr_active = getattr(ext.job_runner, "is_final_render_active", None)
+        if callable(is_fr_active) and is_fr_active(project_id, ctx):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "The previous final render is still finishing cancellation cleanup. "
+                    "Try again in a moment."
+                ),
+            )
+        existing_ap = meta.get("autopilot")
+        if (
+            isinstance(existing_ap, dict) and existing_ap.get("status") in ("queued", "running")
+        ) or _autopilot_worker_alive(project_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pause Autopilot before merging or deleting shots.",
+            )
+        ext.execution_hook.check_policy(
+            "merge_or_delete_shot",
+            {"project_id": project_id, "shot_id": clean_shot_id, "merge_into": merge_into},
+            ctx,
+        )
+        project = open_project(project_id)
+        if not _has_safe_manifest(project):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Plan the project before deleting or merging shots.",
+            )
+        with project.run_lock():
+            manifest = project.load_manifest()
+            max_shot_seconds = resolve_max_merged_shot_seconds(project.config)
+            video_cfg = project.config.video
+            try:
+                updated, result = merge_or_delete_shot_in_manifest_compat(
+                    manifest,
+                    clean_shot_id,
+                    merge_into=merge_into,
+                    max_shot_seconds=max_shot_seconds,
+                    video_attempt_budget=lambda start_s: _video_attempt_budget(
+                        project.config, start_s
+                    ),
+                    handle_seconds=video_cfg.handle_seconds,
+                    frame_multiple=video_cfg.frame_multiple,
+                    frame_offset=video_cfg.frame_offset,
+                )
+            except ShotMergeCompatError as exc:
+                raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+            project.state.save_manifest(updated)
+
+        still_approvals = dict(meta["still_approvals"])
+        video_approvals = dict(meta["video_approvals"])
+        still_approvals.pop(clean_shot_id, None)
+        video_approvals.pop(clean_shot_id, None)
+        video_approvals[result.merged_into_shot_id] = "pending"
+        next_stage = "videos_review" if meta["stage"] == "assembled" else meta["stage"]
+
+        _save_project_meta(
+            project_id,
+            stage=next_stage,
+            still_approvals=still_approvals,
+            video_approvals=video_approvals,
+            video_prompts_approved=False,
+            clear_assembled_video=True,
+            clear_final_render=True,
+        )
+        return build_project_detail(project_id)
 
 
 def resolve_project_file(project_id: str, relative_path: str) -> Path:

@@ -75,6 +75,7 @@ from songfilm_api.schemas import (
     LockPlateRequest,
     LockPropRequest,
     LockReferenceRequest,
+    MergeOrDeleteShotRequest,
     PatchInputsRequest,
     PlanProjectRequest,
     PlanShortsRequest,
@@ -1200,6 +1201,20 @@ def regenerate_shots_batch(
 def choose_take(project_id: str, shot_id: str, req: ChooseTakeRequest) -> ProjectDetail:
     return service.choose_project_take(
         project_id=project_id, shot_id=shot_id, kind=req.kind, attempt=req.attempt
+    )
+
+
+@router.post("/{project_id}/shots/{shot_id}/merge", response_model=ProjectDetail)
+def merge_or_delete_shot(
+    project_id: str,
+    shot_id: str,
+    req: MergeOrDeleteShotRequest | None = Body(default=None),
+) -> ProjectDetail:
+    body = req or MergeOrDeleteShotRequest()
+    return service.merge_or_delete_project_shot(
+        project_id=project_id,
+        shot_id=shot_id,
+        merge_into=body.merge_into,
     )
 
 
