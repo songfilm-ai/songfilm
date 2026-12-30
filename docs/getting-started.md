@@ -150,10 +150,10 @@ docker run --rm -p 127.0.0.1:8000:8000 -v songfilm-data:/data songfilm
 
 Open **`http://localhost:8000`**. The `127.0.0.1:` prefix keeps the unauthenticated app off your local network.
 
-- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.12.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
+- By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.13.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
   ```bash
   docker build \
-    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.12.0" \
+    --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.13.0" \
     --build-arg WEAVESHIFT_SPEC="git+https://github.com/songfilm-ai/weaveshift.git@main" \
     -t songfilm .
   ```
@@ -368,7 +368,7 @@ flowchart TD
    - Click **Continue to Storyboard**, or **Let the AI pick & continue** to skip locking.
 4. **Storyboard (`CinemaReviewDesk`, Stills phase)**:
    - Click **Make all pictures** (or **Make this picture only**) with live per-node progress (`LiveGenerationBar`).
-   - An approval stays tied to the exact take and shot type you approved: picking another take, editing the shot's prompts or switching its type sends it back to pending, and switching a shot between lip-sync and another type replaces its clip (earlier takes stay available). Editing a set or prop keeps approvals unless you choose to reset the affected shots.
+   - An approval stays tied to the exact take and shot type you approved: picking another take, editing the shot's prompts or switching its type sends it back to pending, and switching a shot between lip-sync and another type replaces its clip (earlier takes stay available). Switching an auto-converted shot back to its original type (for example a fallback cutaway restored to lip-sync) clears its "converted from" fallback flag, so the shot is approvable again and no longer shows as switched. Picking a different still take resets that shot's video so the next render uses the new still instead of reverting to an older clip. Editing a set or prop keeps approvals unless you choose to reset the affected shots.
    - Opening-hook shots (`is_opening`) surface first with an **Opening** badge. Compare multiple takes (`OtherTakes`), inspect `mvdirector` QC badges, approve, redo, or ask the AI (**Ask the AI**) for a one-click prompt fix.
 5. **Video Clips (`CinemaReviewDesk`, Videos phase)**:
    - Review/edit motion prompts, click **Make all clips**, attach optional per-shot diegetic **SFX/foley** with song ducking, inspect lip-sync & temporal QC, and approve all clips.
