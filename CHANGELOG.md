@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-12-29
+
+Minor release: fixes for restored shot types and still-take promotion, and the mvdirector floor moves to v2.13.0.
+
+### Fixed
+
+- **Restored shot types no longer look like fallbacks:** an explicit shot-type switch (single or bulk prompt update, assistant shot fix, or an `@`-mention that promotes a `broll` cutaway) clears `Shot.fallback_from` and the `fallback` review reason. Self-referential legacy records (`fallback_from == type`) are healed on read, on non-type edits and in the v0 -> v1 approval backfill, so restored shots stay approvable while genuine fallbacks still reset to pending. Assistant context and Co-Director summaries no longer say "converted from lipsync to lipsync" (#123).
+- **Still-take promotion clears stale video approval:** superseding the video on an engine switch or a still-take swap (`choose_project_take(kind="still")`) also clears its reviewer-approval metadata (#123).
+
+### Changed
+
+- Requires `mvdirector>=2.13.0` (Frame-1 mouth-posture inheritance, still open-mouth pre-flight, lip-sync target-face attribution).
+
 ## [2.11.0] - 2026-12-29
 
 Minor release: motion edits now re-sync or clear a stale planned camera move, and the polyphonic lip-sync toggle is exposed in pipeline settings. Requires `mvdirector>=2.12.0`.
