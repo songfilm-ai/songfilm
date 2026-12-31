@@ -43,7 +43,7 @@ flowchart TB
     end
 
     subgraph Engines["Python Engines + External Providers"]
-        MVD["mvdirector (>=2.16.0,<3.0)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
+        MVD["mvdirector (>=2.17.0,<3.0)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
         WS["weaveshift (>=1.0.0)\n(track analysis, transition scoring, render, cue sheets)"]
         Providers["Execution Backends\nDemoComfyProvider | Local Ollama + ComfyUI (or local GGUF)\n| Cloud LLMs + Remote GPU ComfyUI"]
     end
@@ -259,7 +259,7 @@ How SongFilm wires `mvdirector` to the active backend depending on `demo_mode`, 
 
 - **Multimodal AI Co-Director ([`assistant.py`](../backend/src/songfilm_api/assistant.py))**:
   - Resolves target shot from explicit dropdown, regex (`s002`, `shot 2`), or default.
-  - Applies `_is_obviously_off_topic()` domain guardrail before invoking the LLM.
+  - Scope is decided by the LLM itself (since v2.16.0; no keyword gate): the `STRICT GUARDRAIL` system-prompt tail and the structured `_LLMCoDirectorReply.on_topic` flag. An off-topic reply never carries a `SuggestedShotFix` and is never auto-applied; a blank refusal is replaced with a standard one. A live-LLM error falls back to the local heuristic reply, which is never auto-applied. With no LLM configured (demo / LLM disabled), the local heuristic answers every message.
   - In Live Mode, builds multimodal content blocks (`VisionJudge.specification`, still & video QC reports, `image_block(still)`, and sampled video frames via `media.extract_frames`), calls `llm.complete_json(..., schema=_LLMCoDirectorReply)`, validates any `SuggestedShotFix`, and persists messages to SQLite.
   - One-click **Apply & Redo** (`POST /api/projects/{id}/assistant/apply-fix`) atomically edits `manifest.json` via `project.edit_manifest()` and optionally triggers `review_project_still` / `review_project_video` with `regenerate_now=True`.
 - **Reference sheets & turnarounds ([`service.py`](../backend/src/songfilm_api/service.py))**:

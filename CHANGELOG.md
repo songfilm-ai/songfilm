@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.16.0] - 2026-12-31
+
+Minor release: the Co-Director decides what is on-topic itself, with no keyword gate in front of it, and the mvdirector floor moves to v2.17.0 (audio-measured vocal delivery and a structured Vision QC defect taxonomy).
+
+### Changed
+
+- **Co-Director scope comes from the LLM** (#129, SF-118): the ~250-word English regex gate (`_OFF_TOPIC_PATTERNS`, `_VIDEO_DOMAIN_KEYWORDS`, `_CREATIVE_DIRECTION_KEYWORDS`, `_is_obviously_off_topic`) is removed. Free-form, non-English and subtle mood or pacing direction now reaches the Co-Director instead of being refused for lacking an English keyword. Scope is enforced by the system prompt's `STRICT GUARDRAIL` and the structured `on_topic` flag.
+- **Off-topic and error safety** (#129): an off-topic reply always drops any `suggested_fix` and never auto-applies; a blank refusal is replaced with the standard refusal; an empty on-topic reply counts as an LLM error; and replies from the error fallback never auto-apply, even with `auto_apply=true`.
+- **mvdirector floor**: `backend/pyproject.toml` now requires `mvdirector>=2.17.0,<3.0`.
+
+### Known limitations
+
+- With no LLM configured (demo mode or LLM disabled), every message gets the local heuristic reply, including off-topic ones. A message containing a fix keyword can therefore produce a suggested prompt edit, which is applied to the focused shot if `auto_apply=true`.
+
 ## [2.15.0] - 2026-12-30
 
 Minor release: the mvdirector floor moves to v2.16.0 (structured shot semantics, typed QC waivers and structured preflight coverage).
