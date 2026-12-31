@@ -40,7 +40,7 @@ from mvdirector.models import (
 )
 from mvdirector.project import Project
 from mvdirector.qc.vision import VisionJudge
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from songfilm_api import service
 from songfilm_api.config import redact_data_paths
@@ -152,10 +152,13 @@ _CO_DIRECTOR_SYSTEM_TAIL = (
     "You must ONLY answer questions related to music video generation, filmmaking, visual "
     "direction, audio/lyric alignment, character/duet continuity, ComfyUI workflows, or fixing "
     "shots/prompts in this project.\n"
+    "Treat creative direction, mood/vibe notes, pacing feedback, or shot-fix requests in ANY "
+    "language or phrasing as `on_topic: true`.\n"
     "If the user asks about unrelated topics (such as cooking recipes, general trivia, politics, "
-    "finance, sports, math homework, or unrelated programming), set `on_topic` to false, leave "
-    "`suggested_fix` null, and politely explain that you only assist with music video direction "
-    "and shot prompt engineering.\n\n"
+    "finance, sports, medical/legal advice, math homework, or unrelated programming—even if the "
+    "message includes casual words like 'fix', 'skin', 'story', or 'cut'), set `on_topic` to "
+    "false, leave `suggested_fix` null, and politely explain that you only assist with music video "
+    "direction and shot prompt engineering.\n\n"
     "When the user asks to fix, improve, or change a shot/scene (or says they don't like how a "
     "scene/clip looks), provide:\n"
     "1. A helpful analysis in `reply` describing what is currently in the shot/frames and how "
@@ -248,56 +251,11 @@ _CO_DIRECTOR_SYSTEM = (
 )
 
 
-_OFF_TOPIC_PATTERNS = re.compile(
-    r"\b("
-    r"recipe|bake\s+a\s+cake|cook\s+pasta|ingredients\s+for|"
-    r"stock\s+price|bitcoin|crypto|tax\s+return|mortgage|forex|"
-    r"who\s+won\s+the\s+(?:world\s+series|super\s+bowl|election|game)|"
-    r"capital\s+of|weather\s+in|forecast\s+for|president\s+of|prime\s+minister|"
-    r"solve\s+this\s+(?:equation|integral|derivative)|quadratic\s+formula|calculus|"
-    r"fibonacci|leetcode|binary\s+search\s+tree|quicksort|mergesort|heapsort|bubblesort|"
-    r"sorting\s+algorithm|sql\s+query|payroll|"
-    r"python\s+(?:script|code|function|program|quicksort|mergesort|sort)|"
-    r"write\s+(?:me\s+)?a\s+(?:python|javascript|typescript|java|rust|go|c\+\+|bash|shell)\b|"
-    r"kubernetes|docker\s+container|terraform|react\s+component|scrape\s+a\s+website|"
-    r"medical\s+advice|legal\s+advice|tell\s+me\s+a\s+joke"
-    r")\b",
-    re.IGNORECASE,
-)
-
-_VIDEO_DOMAIN_KEYWORDS = re.compile(
-    r"\b("
-    r"shot|s\d{3}|ch\d{2,}(?:_c\d{2})?|chapter|tracklist|cue\s+sheet|mix|loop|hud|"
-    r"beat\s+pulse|track\s+profile|auto[- ]?tune|syncnet|demucs|whisper|stems?|"
-    r"multilingual|code[- ]?switch|scene|clip|video|still|image|frame|prompt|motion|camera|"
-    r"lighting|color|palette|singer|vocal|vocalist|lipsync|lip-sync|mouth|face|"
-    r"duet|character|performer|wardrobe|costume|outfit|setting|background|plate|"
-    r"prop|broll|b-roll|performance|close_up|close-up|medium_close|wide\s+shot|framing|"
-    r"montage|beat|bar|lyric|lyrics|song|music|vibe|qc|artifact|blurry|"
-    r"flicker|regenerate|anamorphic|bokeh|rim\s+light|push-in|dolly|mvdirector|comfyui|"
-    r"visual|direction|director|verse|chorus|bridge|intro|outro|treatment|concept|"
-    r"storyboard|moodboard|style|cinematography|pacing|cuts?|narrative|theme|"
-    r"genre|storyline|story\s+arc|motif"
-    r")\b",
-    re.IGNORECASE,
-)
-
-# Creative-direction vocabulary ("make it darker", "warmer please", "more cinematic") and
-# short conversational follow-ups. These only count when no off-topic pattern matched, so a
-# stray adjective ("a cool recipe") cannot smuggle an unrelated question past the guardrail.
-_CREATIVE_DIRECTION_KEYWORDS = re.compile(
-    r"\b("
-    r"dark|darker|bright|brighter|moody|moodier|warm|warmer|cool|cooler|cold|colder|"
-    r"cinematic|atmospheric|dramatic|soft|softer|sharp|sharper|vivid|muted|saturated|"
-    r"contrast|shadow|shadows|silhouette|glow|glowing|neon|rain|snow|fog|smoke|haze|"
-    r"candle|candlelight|sunset|sunrise|night|zoom|pan|tilt|crane|tracking|handheld|"
-    r"slower|faster|smooth|smoother|tighter|closer|wider|angle|lens|expression|smile|pose|gaze|"
-    r"hair|dress|jacket|coat|tone|mood|aesthetic|texture|grain|film|"
-    r"skin|waxy|oily|porcelain|plastic|teeth|eyeline|eyelines|blink|stare|hands|fingers|feet|"
-    r"crowd|chirality|blemish|tells|"
-    r"yes|yeah|yep|ok|okay|sure|thanks|thank\s+you|please|go\s+ahead|do\s+it"
-    r")\b",
-    re.IGNORECASE,
+_OFF_TOPIC_REFUSAL = (
+    "I am your **SongFilm AI Co-Director**, so I can only help with topics related to "
+    "your music video production—such as inspecting generated stills and video clips, "
+    "diagnosing lip-sync or camera motion issues, staging duets, or rewriting "
+    "`still_prompt` and `motion_prompt` in `mvdirector`."
 )
 
 _MAX_BIBLE_RULE_CHARS = 200
@@ -441,24 +399,8 @@ class _LLMFixSchema(BaseModel):
 class _LLMCoDirectorReply(BaseModel):
     model_config = ConfigDict(extra="ignore")
     on_topic: bool = True
-    reply: str = Field(min_length=1)
+    reply: str = ""
     suggested_fix: _LLMFixSchema | None = None
-
-
-def _is_obviously_off_topic(message: str, *, has_shot_focus: bool = False) -> bool:
-    """Cheap pre-filter; the LLM system prompt remains the real guardrail in Live Mode.
-
-    An off-topic pattern wins unless a strong domain noun is present. Past that, a message is
-    on-topic when the director is focused on a shot (free-form direction such as "make it
-    smoother" cannot be enumerated) or uses creative-direction vocabulary.
-    """
-    has_off_topic = bool(_OFF_TOPIC_PATTERNS.search(message))
-    has_domain = bool(_VIDEO_DOMAIN_KEYWORDS.search(message))
-    if has_off_topic and not has_domain:
-        return True
-    if has_domain or has_shot_focus:
-        return False
-    return not _CREATIVE_DIRECTION_KEYWORDS.search(message)
 
 
 def _latest_attempt(state: AssetState) -> Attempt | None:
@@ -2018,35 +1960,6 @@ def chat_with_co_director(
     history = list_chat_messages(project_id)
     user_created_at = _utc_now_micros()
 
-    if _is_obviously_off_topic(req.message, has_shot_focus=req.shot_id is not None):
-        _persist_chat_message(
-            project_id=project_id,
-            role="user",
-            content=req.message.strip(),
-            shot_id=resolved_shot_id,
-            created_at=user_created_at,
-        )
-        refusal = (
-            "I am your **SongFilm AI Co-Director**, so I can only help with topics related to "
-            "your music video production—such as inspecting generated stills and video clips, "
-            "diagnosing lip-sync or camera motion issues, staging duets, or rewriting "
-            "`still_prompt` and `motion_prompt` in `mvdirector`."
-        )
-        assistant_msg = _persist_chat_message(
-            project_id=project_id,
-            role="assistant",
-            content=refusal,
-            shot_id=resolved_shot_id,
-            suggested_fix=None,
-            created_at=_utc_now_micros(after=user_created_at),
-        )
-        return AssistantChatResponse(
-            message=assistant_msg,
-            on_topic=False,
-            applied=False,
-            project=service.build_project_detail(project_id),
-        )
-
     llm_reply: _LLMCoDirectorReply | None = None
     llm_error_notice: str | None = None
     ext = get_extensions()
@@ -2097,6 +2010,10 @@ def chat_with_co_director(
                 log.warning("Live LLM call failed (%s); falling back to local Co-Director.", exc)
                 llm_error_notice = redact_data_paths(str(exc))
 
+    if llm_reply is not None and llm_reply.on_topic and not llm_reply.reply.strip():
+        llm_error_notice = "LLM returned an empty reply."
+        llm_reply = None
+
     if llm_reply is None:
         llm_reply = _synthesize_local_co_director_reply(
             manifest=manifest,
@@ -2109,6 +2026,11 @@ def chat_with_co_director(
                 f"(`{llm_error_notice}`). Falling back to local Co-Director heuristic.\n\n"
                 f"{llm_reply.reply}"
             )
+
+    if not llm_reply.on_topic:
+        llm_reply.suggested_fix = None
+        if not llm_reply.reply.strip():
+            llm_reply.reply = _OFF_TOPIC_REFUSAL
 
     suggested_fix: SuggestedShotFix | None = None
     if (
@@ -2138,7 +2060,7 @@ def chat_with_co_director(
         )
 
     applied = False
-    if req.auto_apply and suggested_fix is not None:
+    if req.auto_apply and suggested_fix is not None and llm_error_notice is None:
         deferred_for_active_build = service.is_project_busy(project_id)
         if not deferred_for_active_build:
             try:

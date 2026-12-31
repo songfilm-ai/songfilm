@@ -163,7 +163,10 @@ def test_build_content_blocks_attaches_locked_char_ref_and_set_plate_safely(
     assert "LOCKED SET PLATE" not in safe_texts
 
 
-def test_local_fallback_clean_slate_rewrite_and_forensic_tells(client: TestClient) -> None:
+def test_local_fallback_clean_slate_rewrite_and_forensic_tells(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     pid, shot_id = _planned_project_with_stills(client)
     project = service.open_project(pid)
 
@@ -230,7 +233,20 @@ def test_local_fallback_clean_slate_rewrite_and_forensic_tells(client: TestClien
     assert audit_fix["suggested_bible_rule"] is not None
     assert "shadow" in audit_fix["suggested_bible_rule"].lower()
 
-    # 4. Strict domain guardrail still blocks medical/unrelated questions using skin/teeth words
+    # 4. Live LLM strict guardrail blocks medical/unrelated questions even with skin/teeth words
+    class _MedicalRefusalLLM:
+        def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
+            assert "STRICT GUARDRAIL:" in system
+            return schema.model_validate(
+                {
+                    "on_topic": False,
+                    "reply": "I only assist with music video direction and shot prompts.",
+                    "suggested_fix": None,
+                }
+            )
+
+    client.patch(f"/api/projects/{pid}/mode", json={"demo_mode": False, "llm_enabled": True})
+    monkeypatch.setattr("songfilm_api.assistant.build_llm", lambda _cfg: _MedicalRefusalLLM())
     blocked = client.post(
         f"/api/projects/{pid}/assistant/chat",
         json={"message": "Give me medical advice for dry skin and teeth"},
