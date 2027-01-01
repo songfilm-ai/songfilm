@@ -1,7 +1,7 @@
 # Upscale efficiency plans
 
-How to make the draft-to-1080p upscale cheaper and more predictable. Written after benchmarking the
-Stock FlashVSR graph on a sample ~70-shot project.
+How to make the draft-to-1080p upscale cheaper and more predictable. Written after benchmarking a
+sample video super-resolution (VSR) workflow graph on a ~70-shot project.
 
 ## What the measurements said
 
@@ -21,22 +21,22 @@ Stock FlashVSR graph on a sample ~70-shot project.
 |---|---|---|
 | 1 | Don't redo finished shots (resume) | **Merged.** mvdirector PR 64, SongFilm PR 43 |
 | 6 | Guard against off-size clips | **Merged.** mvdirector PR 64 |
-| 2 | [Trim to the frames the cut uses](trim-before-upscale.md) | Planned; modest payoff (8 to 12%) |
-| 3 | [Upscale while you review](upscale-while-reviewing.md) | Planned; biggest win, highest risk |
-| - | Concurrent upscale across workers | Merged. mvdirector PR 62 (helps on serverless only) |
+| 2 | [Trim to the frames the cut uses](trim-before-upscale.md) | **Shipped in `mvdirector`** (`upscale.trim_handles` / `trim_margin_frames`, including intercut/coverage/xfade/cross-FPS support and mandatory slice-before-VSR in v2.18.0); optional SongFilm Settings UI toggle not yet exposed |
+| 3 | [Upscale while you review](upscale-while-reviewing.md) | **Phase A shipped** (`mvdirector` `hold_project_lock=False` + SongFilm `lock_free=True`); SongFilm Phases B–E (background coordinator & UI) remain planned |
+| - | Concurrent upscale across workers | **Merged.** mvdirector PR 62 (helps on serverless only) |
 
 Ideas considered and parked: generating non-lip-sync clips at 12 fps (needs interpolation, and the
-FlashVSR graph hard-codes 24 fps in `CreateVideo`, so a 12 fps clip would play at double speed), using
-FlashVSR only on shots that need it, and exact 16:9 draft sizes (would need a 1024x576 draft, over three
-times the pixels, to fix a 1.25% squish).
+benchmarked 24 fps VSR graph hard-codes 24 fps in `CreateVideo`, so a 12 fps clip would play at
+double speed), using neural VSR only on shots that need it, and exact 16:9 draft sizes (would need
+a 1024x576 draft, over three times the pixels, to fix a 1.25% squish).
 
-## Suggested order when you pick this up
+## Remaining work when you pick this up
 
-1. Run a real project twice and confirm the second render skips every clip (the open item in PR 43).
-   mvdirector PRs 62 and 64 and SongFilm PRs 40 and 43 are merged.
-2. Do Phase A of the background-upscale plan (per-shot locking in mvdirector). It is the riskiest part
-   and every other phase depends on it.
-3. Decide whether trim-before-upscale is still worth doing after you see real render times with resume.
+1. Build SongFilm Phases B–E of the [background-upscale plan](upscale-while-reviewing.md)
+   (`UpscaleCoordinator`, dedicated background progress channel in `GET /progress`, and Settings /
+   Video Clips UI). Phase A (per-shot lock-free upscaling in `mvdirector`) is already shipped.
+2. Optionally expose `mvdirector`'s shipped `upscale.trim_handles` / `upscale.trim_margin_frames`
+   settings in SongFilm's `PipelineSettings` and **Settings → Advanced**.
 
 ## Reference numbers (for sanity checks)
 

@@ -20,19 +20,19 @@ flowchart TB
         Header["Header.tsx (Stage Stepper, Video/Mix Switch, Settings & Co-Director Triggers)"]
         VideoViews["Music Video Views\nDropStartView → BlueprintView → CastAndWorldView\n→ CinemaReviewDesk (Stills/Videos) → StageAssemble\n(+ AutopilotMonitor)"]
         MixUI["mix/AudioMixStudio.tsx\n(4-Step WeaveShift Wizard & History)"]
-        Modals["SettingsModal.tsx (Studio & Keys / Project / Advanced)\nCoDirectorPanel.tsx (Live Shot Monitor & Fix Cards)"]
+        Modals["SettingsModal.tsx (General / Advanced + DynamicProviderForm)\nCoDirectorPanel.tsx (Live Shot Monitor & Fix Cards)"]
         ApiClient["api.ts (Typed Fetch Wrapper & projectFileUrl)"]
     end
 
     subgraph FastAPI["FastAPI Backend (backend/ — Uvicorn :8000)"]
-        Main["main.py (create_app, CORS, RequestBodyLimitMiddleware,\nMVDError/ProjectLocked/ComfyResourceError/LLMQuotaError Handlers)"]
+        Main["main.py (create_app, CORS, RequestBodyLimitMiddleware,\nMVDError/ProjectLocked/ComfyResourceError/LLMQuotaError/422/424 Handlers)"]
         ProjRouter["routers/projects.py (/api/projects/*)"]
         SettingsRouter["routers/settings.py (/api/settings/*)"]
         MixRouter["routers/mix.py (/api/mix/*)"]
         Service["service.py (Stage Gates, Orchestration, Live Progress,\nAutopilot & Offline Final Render)"]
-        Support["Domain Modules\nassistant.py · audio_polish.py · audio_intel.py · band_photo.py\nshorts.py · style_refs.py · studio_settings.py · adapters/media_local_gguf.py · demo.py"]
+        Support["Domain Modules\ncore/ · adapters/ · assistant.py · audio_polish.py · audio_intel.py\nband_photo.py · cutouts.py · lipsync_inspection.py · shot_merge.py\nshorts.py · style_refs.py · studio_settings.py · ffmpeg_check.py · compat_legacy.py · demo.py"]
         MixSvc["mix_service.py + mix_profiles.py\n(Async WeaveShift Jobs & Mix-to-Video Bridge)"]
-        Ext["extensions.py (10 Pluggable OSS / Enterprise Protocols)"]
+        Ext["extensions.py (13 Pluggable OSS / Enterprise Protocols + 3 Hook/Control Fields)"]
     end
 
     subgraph Persistence["Local Persistence (SONGFILM_DATA_DIR, default backend/data/)"]
@@ -45,7 +45,7 @@ flowchart TB
     subgraph Engines["Python Engines + External Providers"]
         MVD["mvdirector (>=2.17.0,<3.0)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
         WS["weaveshift (>=1.0.0)\n(track analysis, transition scoring, render, cue sheets)"]
-        Providers["Execution Backends\nDemoComfyProvider | Local Ollama + ComfyUI (or local GGUF)\n| Cloud LLMs + Remote GPU ComfyUI"]
+        Providers["Execution Backends\nDemoComfyProvider | Registered Local/GGUF Media & LLM Adapters\n| Remote BYOK LLM & GPU Providers"]
     end
 
     App --> Header & VideoViews & MixUI & Modals
@@ -94,7 +94,7 @@ All persistent state lives under `SONGFILM_DATA_DIR` (defaults to `backend/data/
         ├── .run.lock              # mvdirector LocalStateStore PID writer lock
         ├── inputs/                # mix.wav, vocals.wav, drums.wav, lyrics.txt, style.md, stems/, style_refs/, .mix_original.wav
         ├── workflows/             # Project-local ComfyUI *.api.json & *.bindings.json
-        ├── assets/                # references/, plates/, props/, stills/, videos/, segments/, sfx/, sketches/
+        ├── assets/                # reference/, plates/, props/, stills/, videos/, segments/, sfx/, sketches/
         └── output/                # Assembled master MP4, YouTube .chapters.txt, output/shorts/*.mp4
 ```
 
@@ -116,6 +116,7 @@ erDiagram
     PROJECTS {
         string id PK "proj_<12hex>"
         string title "Song title"
+        string mode "standard | mix"
         string music_style "Genre / tempo / vibe"
         string director_guidance "Visual brief & camera style"
         string exclusions_json "JSON list of Do Not Show items"
@@ -127,10 +128,10 @@ erDiagram
         string video_approvals_json "JSON map: shot_id -> pending|approved|rejected"
         string last_events_json "JSON array of RunEvent dicts"
         string assembled_video_path "Relative path e.g. output/Title.mp4"
-        string assembled_video_version "Opaque cut cache-busting token (selection sidecar build time + file mtime/size)"
-        bool assembled_video_stale "True when a take was promoted/redone after the cut was assembled"
         string final_render_json "Optional offline FinalRenderJob state"
         string autopilot_json "Optional AutopilotJob state"
+        string created_at "ISO-8601 UTC"
+        string updated_at "ISO-8601 UTC"
     }
 
     CHAT_MESSAGES {
@@ -147,19 +148,23 @@ erDiagram
         string id PK "Uploaded/rendered audio file id"
         string filename "Original display name"
         string stored_name "Sanitized on-disk filename under mixes/"
-        string kind "track | preview | render"
+        string kind "upload | render | snippet | cue_csv"
         int size_bytes "File size"
         string info_json "Audio metadata (duration, sample_rate, channels)"
+        string created_at "ISO-8601 UTC"
     }
 
     MIX_JOBS {
         string id PK "WeaveShift job id"
-        string kind "plan | preview | execute | setlist_plan | setlist_preview | setlist_execute"
-        string status "queued | analyzing | scoring | rendering | completed | failed"
+        string kind "plan_two_track | execute_two_track | preview_two_track | plan_setlist | execute_setlist | preview_setlist"
+        string status "queued | analyzing | scoring | rendering | done | failed"
         string profile_name "Built-in or custom TOML profile"
         string plan_job_id "Links preview/execute jobs to their plan"
+        string plan_payload_json "Optional serialized plan request payload"
         string result_json "Scores, transition points, rendered outputs"
         string error "Optional failure message"
+        string created_at "ISO-8601 UTC"
+        string updated_at "ISO-8601 UTC"
     }
 ```
 
@@ -169,7 +174,7 @@ In `mvdirector`'s native review policy, `Shot.review` tracks final clip acceptan
 
 Planning progress is reported through four canonical milestones, in order: `stem_lyric_sync` (1. Vocal Separation & Lyric Sync), `audio_analysis` (2. Beat & Section Analysis), `treatment_cast` (3. Visual World & Cast Design) and `shot_planning` (4. Directing Shots). `stem_lyric_sync` is emitted as soon as vocals and lyrics are prepared and is then enriched in place, without a second SSE event, once full analysis finishes. When `apply_tuning` changes `project.yaml` during analysis, the file is pushed to storage alongside `analysis.json` so the UI and remote storage see the auto-tuned `planning.max_lipsync_share`.
 
-Re-planning a project that already has a manifest wipes the plan-derived assets that the new plan invalidates, both locally and in remote storage. *Regenerate Plan* and *Rethink Story* (`phase` `full` / `treatment`) remove cast, set and prop assets (`assets/reference/` except `staged_portraits/`, `assets/plates/`, `assets/props/`) as well as shot and render outputs (stills, videos, draft grids, `output/`, `shorts/`, `shorts.json`, still choices, `assets/sfx/`) and clear `final_render`. *Save & Apply Story to Shots* (`phase` `shots`) keeps cast, set and prop assets and wipes only shot and render outputs. `inputs/`, `project.yaml`, `analysis.json` and branding/cover art are never touched, and a project's first plan never wipes anything. Paths are resolved symlink-free inside the project root, and remote deletion uses one listing plus a batched delete.
+Re-planning a project that already has a manifest wipes the plan-derived assets that the new plan invalidates, both locally and in remote storage. *Regenerate Plan* and *Rethink Story* (`phase` `full` / `treatment`) remove cast, set and prop assets (`assets/reference/` except `staged_portraits/` and `preplan/`, `assets/plates/`, `assets/props/`) as well as shot and render outputs (stills, videos, draft grids, `output/`, `shorts/`, `shorts.json`, still choices, `assets/sfx/`) and clear `final_render`. *Save & Apply Story to Shots* (`phase` `shots`) keeps cast, set and prop assets and wipes only shot and render outputs. `inputs/`, `project.yaml`, `analysis.json` and branding/cover art are never touched, and a project's first plan never wipes anything. Paths are resolved symlink-free inside the project root, and remote deletion uses one listing plus a batched delete.
 
 ---
 
@@ -224,8 +229,8 @@ SongFilm combines synchronous stage endpoints with three asynchronous background
 
 | Execution Path | Trigger Endpoint | Blocking vs. Async | Persistence & UI Updates |
 | --- | --- | --- | --- |
-| **Single-stage generation** (stills, videos, references, plates, props, plan) | `POST /api/projects/{id}/{plan,stills/generate,videos/generate,...}` | Synchronous HTTP request (serialized per project via `@serialized`) | Live ComfyUI node/step progress and `RunEvent` updates are isolated per operation in `_LIVE_PROGRESS_STACKS` and routed via context-bound `_CURRENT_LIVE_PROGRESS_ENTRIES` and shot ownership (`_owner_shot_ids`, `_accepts_run_events`) so overlapping single-shot, disjoint-batch, and project-wide stages (`plates`, `references`, `props`, `draft_grid`) never corrupt each other's counters or resurrect closed entries; polled **without locking** via `GET /api/projects/{id}/progress` (`LiveGenerationBar.tsx`). |
-| **Autopilot** (hands-free end-to-end pipeline) | `POST /api/projects/{id}/autopilot/start` & `/pause` | Async daemon worker thread | Persisted in `projects.autopilot_json`; `App.tsx` polls `GET /api/projects/{id}` every 1.5s while active. Pause/restart races are prevented by checking `_autopilot_worker_alive(project_id)` (`409` while draining). |
+| **Single-stage generation** (plan, analyze, casting, stills, regenerate, videos, references, plates, props) | `POST /api/projects/{id}/{plan,analyze,casting/prepare-all,stills/generate,shots/regenerate,videos/generate,...}` | Sync HTTP by default, or `202 Accepted` (`AsyncJobAcceptedOut`) via `_launch_oss_background_job()` when `async_mode=true` on the 6 stage endpoints (`plan`, `analyze`, `casting/prepare-all`, `stills/generate`, `shots/regenerate`, `videos/generate`). Long stage runs use per-shot/project target fencing (`_claim_render_targets`) and short-lived manifest-merge locks (`hold_project_lock=False`) instead of holding `@serialized` across GPU work. | Live ComfyUI node/step progress and `RunEvent` updates are isolated per operation in `_LIVE_PROGRESS_STACKS` and routed via context-bound `_CURRENT_LIVE_PROGRESS_ENTRIES` and shot ownership (`_owner_shot_ids`, `_accepts_run_events`) so overlapping single-shot, disjoint-batch, and project-wide stages (`plates`, `references`, `props`, `draft_grid`) never corrupt each other's counters or resurrect closed entries; polled **without locking** via `GET /api/projects/{id}/progress` (`LiveGenerationBar.tsx`). |
+| **Autopilot** (hands-free end-to-end pipeline) | `POST /api/projects/{id}/autopilot`, `/autopilot/resume` & `/autopilot/pause` | Async daemon worker thread | Persisted in `projects.autopilot_json`; `App.tsx` polls `GET /api/projects/{id}` every 1.5s while active. Pause/restart races are prevented by checking `_autopilot_worker_alive(project_id)` (`409` while draining). |
 | **Offline Final Render** (full-res re-render + assembly) | `POST /api/projects/{id}/final-render` | Async via `JobRunner` (`ThreadJobRunner` by default, propagating `RequestContext`) | Persisted in `projects.final_render_json`; `App.tsx` polls every 3s and fires browser tab title + chime notification on completion. |
 | **Audio Mix Studio jobs** (WeaveShift plan / preview / render) | `POST /api/mix/jobs/*` | Async local worker threads (`mix_service.py`) | Persisted in SQLite `mix_jobs` table; polled by `useMixJob.ts`. |
 
@@ -240,18 +245,18 @@ How SongFilm wires `mvdirector` to the active backend depending on `demo_mode`, 
 1. **Provider Resolution (`_comfy_provider()` in `service.py`)**:
    - First asks `extensions.comfy_provider_resolver.resolve(...)`.
    - In **Demo Mode** (`demo_mode=True`), `DefaultComfyProviderResolver` returns `DemoComfyProvider` (from [`demo.py`](../backend/src/songfilm_api/demo.py)), which synthesizes geometric storyboard PNGs (with micro-checker + film grain so Laplacian sharpness exceeds `ImageQC`'s `150.0` threshold) and FFmpeg `testsrc2` MP4s.
-   - In **Live Mode** (`demo_mode=False`), if `SONGFILM_LOCAL_GGUF=true`, SongFilm selects `LocalGgufComfyProvider` ([`adapters/media_local_gguf.py`](../backend/src/songfilm_api/adapters/media_local_gguf.py)), which rewrites `UNETLoader`/`CLIPLoader` nodes matching the configured model names to `UnetLoaderGGUF`/`CLIPLoaderGGUF` at queue time, caps edge resolution to `SONGFILM_LOCAL_GGUF_MAX_EDGE`, tightens `VAEDecodeTiled`, and calls `/free` before each rewritten job.
+   - In **Live Mode** (`demo_mode=False`), if `SONGFILM_LOCAL_GGUF=true`, SongFilm selects `LocalGgufComfyProvider` ([`adapters/media_local_gguf.py`](../backend/src/songfilm_api/adapters/media_local_gguf.py)), which rewrites `UNETLoader`/`CLIPLoader` nodes matching the configured model names to `UnetLoaderGGUF`/`CLIPLoaderGGUF` at queue time, caps edge resolution to `SONGFILM_LOCAL_GGUF_MAX_EDGE`, tightens `VAEDecodeTiled`, and calls `/free` on model-loader signature transitions (skipping redundant `/free` calls when weights are already loaded).
    - Otherwise, `mvdirector`'s `StaticComfyProvider` connects over HTTP(S) to the project's `comfy.base_url` (local, LAN, or cloud GPU).
-   - Every provider is wrapped in `_ProgressTrackingComfyProvider`, which forwards ComfyUI step progress to `GET /api/projects/{id}/progress` and—when both Ollama and ComfyUI run on loopback—automatically unloads Ollama models before leasing ComfyUI and calls ComfyUI `/free` on release so local VRAM/unified memory is shared cleanly.
-2. **Studio Settings & Credential Injection ([`studio_settings.py`](../backend/src/songfilm_api/studio_settings.py))**:
-   - `studio_settings.json` stores studio-wide ComfyUI URL, ComfyUI auth (`none`/`basic`/`bearer`/`header`), `COMFY_ORG_API_KEY`, allowed private hosts, primary LLM, split `qc_llm`, `audio_listen`/`audio_llm`, and provider API keys.
-   - `sync_process_env()` overlays configured API keys into `os.environ` at startup and on every `PATCH /api/settings` (restoring original shell env vars if cleared), while `_apply_studio_runtime_credentials()` attaches ComfyUI auth headers dynamically via an `httpx` transport wrapper without ever persisting secrets into `project.yaml`.
+   - Every provider is wrapped in `_ProgressTrackingComfyProvider`, which forwards render-engine step progress to `GET /api/projects/{id}/progress` and—when local LLM and render servers share VRAM—delegates local LLM eviction to the registered adapter's `prepare_for_media_run()` on VRAM ownership transitions (with `evict_on_exit=False` by default, freeing render-server VRAM lazily when switching back to the local LLM).
+2. **Studio Settings & Credential Injection ([`studio_settings.py`](../backend/src/songfilm_api/studio_settings.py) & `core/registry.py`)**:
+   - `studio_settings.json` stores `media_engine_id`, generic `provider_configs` and write-only `provider_secrets` keyed by registered `provider_id` (plus role defaults `llm_*`, `qc_llm_*`, `audio_listen`, `audio_llm_*`; legacy flat keys are migrated/aliased). HTTP responses expose `has_secrets` and `env_secrets` maps, never plaintext secrets.
+   - `sync_process_env()` overlays configured adapter secrets into `os.environ` at startup and on every `PATCH /api/settings` (restoring original shell env vars if cleared), while `_apply_studio_runtime_credentials()` temporarily attaches auth headers and optional partner keys onto `project.config.comfy` in memory inside a `try...finally` block without ever persisting secrets into `project.yaml` (`_HeaderInjectingTransport` is used separately for direct render-server probes and wiring checks).
 3. **Shared Workflow Seeding (`_seed_studio_workflows()`)**:
    - Copies `*.api.json` and `*.bindings.json` from `<SONGFILM_DATA_DIR>/workflows/` into each project's `workflows/` folder when missing or when only `mvdirector`'s untouched placeholder template exists.
 4. **Demo Mode Safeguards in `service.py`**:
    - `_ensure_reference_if_needed()` auto-generates and locks a reference sheet per performer when `skip_preflight=True` and the still workflow binds `reference_image`.
    - `_demo_qc_context(demo_mode=True)` uses a thread-local `ContextVar` (`_DEMO_QC_ACTIVE`) so only Demo Mode requests skip MediaPipe face/mouth analyzers while concurrent Live Mode requests keep full QC active.
-   - `inputs/word_timestamps.json` is initialized to `[]` in Demo Mode (avoiding HuggingFace Whisper downloads) and cleared when switching to Live Mode.
+   - `inputs/word_timestamps.json` is initialized to `[]` in Demo Mode (avoiding local Whisper transcription downloads) and cleared when switching to Live Mode.
 
 ---
 
@@ -261,18 +266,20 @@ How SongFilm wires `mvdirector` to the active backend depending on `demo_mode`, 
   - Resolves target shot from explicit dropdown, regex (`s002`, `shot 2`), or default.
   - Scope is decided by the LLM itself (since v2.16.0; no keyword gate): the `STRICT GUARDRAIL` system-prompt tail and the structured `_LLMCoDirectorReply.on_topic` flag. An off-topic reply never carries a `SuggestedShotFix` and is never auto-applied; a blank refusal is replaced with a standard one. A live-LLM error falls back to the local heuristic reply, which is never auto-applied. With no LLM configured (demo / LLM disabled), the local heuristic answers every message.
   - In Live Mode, builds multimodal content blocks (`VisionJudge.specification`, still & video QC reports, `image_block(still)`, and sampled video frames via `media.extract_frames`), calls `llm.complete_json(..., schema=_LLMCoDirectorReply)`, validates any `SuggestedShotFix`, and persists messages to SQLite.
-  - One-click **Apply & Redo** (`POST /api/projects/{id}/assistant/apply-fix`) atomically edits `manifest.json` via `project.edit_manifest()` and optionally triggers `review_project_still` / `review_project_video` with `regenerate_now=True`.
+  - One-click **Apply & Redo** (`POST /api/projects/{id}/assistant/apply-fix`) atomically edits `manifest.json` via `project.edit_manifest()` (also supporting `repair_instruction` -> `service.repair_project_still(...)` and `suggested_bible_rule`) and optionally triggers `review_project_still` / `review_project_video` with `regenerate_now=True`.
 - **Reference sheets & turnarounds ([`service.py`](../backend/src/songfilm_api/service.py))**:
   - Generated reference sheets pass a Vision QC audit (`audit_reference_sheet`) with one automatic retry on drift; the better attempt is kept and its verdict is stored in a `.qc.json` sidecar and shown as `turnaround_qc`. The Studio prompt preview uses mvdirector's 4-tier reference order (bodies, set plate, props, faces).
   - `POST /api/projects/{id}/references/synthesize-turnaround` builds a 4-angle character turnaround from uploaded photos, before or after planning. Pre-plan results are staged under `assets/reference/preplan/`, survive plan regeneration and are applied to the manifest when the plan is created.
-  - **Opt-in neutral-grey cutouts ([`cutouts.py`](../backend/src/songfilm_api/cutouts.py))**: with `clean_background: true` and a registered `background_removal_resolver`, uploads also save a neutral-grey cutout beside the original (`<asset>/cutouts/<stem>_cutout.png`, via mvdirector's `save_derived_cutout`). mvdirector conditions generation on it only while it matches the source's current bytes. Originals and `.panel_sources.json` provenance are never overwritten, and re-uploading without the flag removes the old cutout.
+  - **Opt-in neutral-grey cutouts ([`cutouts.py`](../backend/src/songfilm_api/cutouts.py))**: with `clean_background: true` and a registered `background_removal_resolver`, uploads also save a neutral-grey cutout beside the original (`<asset_dir>/cutouts/<stem>_cutout.png`, via mvdirector's `save_derived_cutout`). mvdirector conditions generation on it only while it matches the source's current bytes. Originals and `.panel_sources.json` provenance are never overwritten, and re-uploading without the flag removes the old cutout.
   - `POST /api/projects/{id}/plates/{set_name}/turnaround` (`GeneratePlateTurnaroundRequest.preserve_uploaded_angles`, default `true`) forwards to mvdirector's `generate_plate_turnaround`, seeding from `scene.panel()` when the set has no main plate. The flag is only passed when the installed mvdirector accepts it, so older releases still work.
-  - `POST /api/projects/{id}/shots/{shot_id}/merge` (`MergeOrDeleteShotRequest.merge_into`: `prev` or `next`; omitted means `prev`, or `next` for the first shot) deletes a shot and folds its span into the neighbor through mvdirector's `shot_edit.merge_or_delete_shot_in_manifest`, the inverse of Shot Split. The timeline stays contiguous, the neighbor keeps its still and its still approval, only its video is invalidated (approval back to `pending`), and the deleted shot's approvals, the assembled cut and any final render are cleared (stage steps back from `assembled` to `videos_review`). It returns `409` while an offline final render, its cancellation cleanup, or Autopilot is active, and `400`/`404` for invalid or unknown shots, a single-shot project, or a merged span over the duration cap.
   - `POST /api/projects/{id}/references/replace-panel` swaps one angle panel (`front`, `three_quarter`, `profile`, `face`, `back`) for a real photo and keeps the other angles; while a plan is running the swap is staged and applied when it finishes.
   - Locking a 2x2 turnaround sheet (seeded or pre-plan synthesized) rebinds the four crops to `front` / `profile` / `back` / `face` by content through mvdirector's `assign_grid_panels_by_content`, so back-of-head and multi-figure crops never land in face identity slots (positional split on mvdirector < 2.6.0).
-  - Assembling a cut writes `<cut>.selection.json` with a fingerprint of each shot's selected clip, timing and transition; `ProjectDetail.assembled_video_stale` / `assembled_stale_shot_ids` flag a cut whose takes changed afterwards, and `assembled_video_version` keys the player URL to the cut itself.
+  - Assembling a cut writes `<cut>.selection.json` with a fingerprint of each shot's selected clip, timing and transition; `ProjectDetail.assembled_video_stale` / `assembled_stale_shot_ids` (computed at read time, not stored in SQLite) flag a cut whose takes changed afterwards, and `assembled_video_version` keys the player URL to the cut itself.
   - Shot-only prompt edits and text-only bible edits save the manifest without re-uploading project media (`_edit_manifest_metadata`).
-- **Lip-sync QA inspection ([`lipsync_inspection.py`](../backend/src/songfilm_api/lipsync_inspection.py))**: `ProjectDetail.shot_lipsync_inspection` reports, per lip-sync shot, the mouth box, M/B/P/W phoneme anchors from the aligned words (10 MiB / 10,000-word caps, path-contained), the recommended tail-cutaway time, vocal-core correlation and tail mouth drift. Setting `tail_cutaway_at_seconds` (and optionally `tail_cutaway_source_shot_id`) through `PUT /api/projects/{id}/prompts` makes assembly cut to B-roll cover at that point.
+- **Shot merge / delete & timeline controls ([`shot_merge.py`](../backend/src/songfilm_api/shot_merge.py), [`service.py`](../backend/src/songfilm_api/service.py))**:
+  - `POST /api/projects/{id}/shots/{shot_id}/merge` (`MergeOrDeleteShotRequest.merge_into`: `prev` or `next`; omitted means `prev`, or `next` for the first shot) deletes a shot and folds its span into the neighbor through mvdirector's `shot_edit.merge_or_delete_shot_in_manifest`, the inverse of Shot Split. The timeline stays contiguous, the neighbor keeps its still and its still approval, only its video is invalidated (approval back to `pending`), `video_prompts_approved` resets to `False`, and the deleted shot's approvals, assembled cut and any final render are cleared (stage steps back from `assembled` to `videos_review`). Returns `409` while `_claim_render_targets`, an offline final render, its cancellation cleanup, or Autopilot is active, and `400`/`404` for invalid/unknown shots, a single-shot project, or a merged span over the duration cap.
+  - Additional studio API endpoints cover section markers (`PATCH /section-markers`), workflow profiles & routing (`GET /profiles`, `PATCH /routing`), QC reports & calibration (`GET /qc-report`, `POST /qc/calibrate`), `suppress_polyphonic_lipsync` toggling in `PATCH /settings`, and automatic `camera_move` resync/clearing when motion prompts are edited.
+- **Lip-sync QA inspection ([`lipsync_inspection.py`](../backend/src/songfilm_api/lipsync_inspection.py))**: `ProjectDetail.shot_lipsync_inspection` iterates over all manifest shots and includes every shot with lipsync QC metrics or overlapping aligned words, reporting the mouth box, M/B/P/W phoneme anchors (10 MiB / 10,000-word caps, path-contained), the recommended tail-cutaway time, vocal-core correlation and tail mouth drift. Setting `tail_cutaway_at_seconds` (and optionally `tail_cutaway_source_shot_id`) through `PUT /api/projects/{id}/prompts` makes assembly cut to B-roll cover at that point.
 - **Non-Destructive Audio Polish ([`audio_polish.py`](../backend/src/songfilm_api/audio_polish.py))**:
   - Runs two-pass FFmpeg EBU R128 mastering (`streaming` -14 LUFS, `punchy` -11 LUFS, `warm` -14 LUFS) into `inputs/mix.wav` while backing up the untouched original to `inputs/.mix_original.wav` (served via `GET /api/projects/{id}/inputs/polish/original` for loudness-matched A/B listening and one-click revert).
 - **Band / Group Photo Splitter ([`band_photo.py`](../backend/src/songfilm_api/band_photo.py))**:
@@ -293,17 +300,17 @@ flowchart TD
     Main["main.tsx / index.ts"] --> App["App.tsx\nOwns: workspace, projects, activeProject, activeStep,\nshowAutopilotView, settingsOpen, coDirectorOpen, focusedShotId\nPolls: final_render (3s) & autopilot (1.5s)"]
 
     App --> Header["Header.tsx\nVideo/Mix Switcher, Dynamic Stepper,\nNew video, Ask the AI, Settings"]
-    App --> Settings["SettingsModal.tsx\nTabs: Studio & Keys | Project | Advanced"]
+    App --> Settings["SettingsModal.tsx\nTabs: General | Advanced (+ DynamicProviderForm)"]
     App --> CoDir["CoDirectorPanel.tsx\nLive Shot Monitor, Chat & Fix Cards"]
 
     App -- "workspace = mix" --> MixStudio["mix/AudioMixStudio.tsx\nMixStepUpload → MixStepProfile →\nMixStepGenerate → MixStepResult (+ History)"]
 
     App -- "workspace = video" --> StepRouter{"activeStep / showAutopilotView"}
-    StepRouter -- "inputs / no project" --> DropStart["DropStartView.tsx\nProject Picker, Audio/Stem Drop,\nAudioPolishPanel, MoodboardList, Exclusions"]
+    StepRouter -- "inputs / no project" --> DropStart["DropStartView.tsx\nProject Picker, Audio/Stem Drop, BandLineupBuilder,\nAudioPolishPanel, MoodboardList, Exclusions, PlanningProgress"]
     StepRouter -- "autopilot" --> AutoMon["AutopilotMonitor.tsx\nLive Phase Progress, Pause & Take Control"]
-    StepRouter -- "prompts" --> Blueprint["BlueprintView.tsx\nMusical Feel, Visual Bible, Cast/Sets,\nShot Prompts (MentionTextarea), CoverageLint, Cost"]
-    StepRouter -- "cast" --> CastWorld["CastAndWorldView.tsx\nCharacter Sheets, BandPhotoModal,\nSet Plates, Hero Props & CoverageLintCard"]
-    StepRouter -- "stills / videos" --> ReviewDesk["CinemaReviewDesk.tsx (phase: stills | videos)\nLiveGenerationBar, Opening-First Queue,\nQCBadges, OtherTakes, SFX Attach"]
+    StepRouter -- "prompts" --> Blueprint["BlueprintView.tsx\nMusical Feel, Visual Bible, Cast/Sets, ShotCastPicker,\nExclusionsInput, MentionTextarea, PlanningProgress, slots.stageSummary"]
+    StepRouter -- "cast" --> CastWorld["CastAndWorldView.tsx\nCharacter Turnarounds, BandPhotoModal, TurnaroundQcBadge,\nLiveGenerationBar, Set Plates & Edits, Hero Props"]
+    StepRouter -- "stills / videos" --> ReviewDesk["CinemaReviewDesk.tsx (phase: stills | videos)\nLiveGenerationBar, CoverageLintCard, Embedded CoDirectorPanel,\nLip-Sync QA Bar, Opening-First Queue, QCBadges, OtherTakes, SFX Attach"]
     StepRouter -- "assemble" --> Assemble["StageAssemble.tsx\nRough Cut, Master Cinema Player, Timeline,\nOffline Final Render, ShortsGeneratorPanel, Cleanup"]
 
     DropStart & Blueprint & CastWorld & ReviewDesk & Assemble & CoDir --> ApiClient["api.ts\nTyped REST Client & projectFileUrl()"]
@@ -312,7 +319,7 @@ flowchart TD
 ### Key Frontend Patterns
 - **Media Streaming (`projectFileUrl`)**: `<img src>`, `<video src>`, and `<audio src>` stream directly from `GET /api/projects/{id}/files/{path}` (supporting HTTP `Range` requests for video/audio seeking) with optional `?v=` cache-busting when a shot is redone. Large grids use `preload="none"` with the shot's still as `poster` to avoid firing dozens of simultaneous range requests.
 - **Preserving Unsaved Edits ([`lib/mergeDraft.ts`](../frontend/src/lib/mergeDraft.ts))**: Because every mutation and Co-Director reply returns a fresh `ProjectDetail`, prompt editors track the server value each field was seeded from and only overwrite untouched fields (`mergeField` / `mergeById`). Views are keyed by `activeProject.id` in `App.tsx` so drafts never leak across projects.
-- **Pure Unit-Tested Helpers (`frontend/src/lib/*.ts`)**: Business rules for Markdown parsing (XSS-safe AST, no `innerHTML`), draft merging, opening-first review queue ordering, take selection, cost formatting, `@` story mentions, continuity assets, exclusions, and WeaveShift helpers live in pure TypeScript modules tested via Node's built-in test runner (`npm test`).
+- **Pure Unit-Tested Helpers (`frontend/src/lib/*.ts`)**: Business rules for Markdown parsing (XSS-safe AST, no `innerHTML`), draft merging, opening-first review queue ordering, take selection, Lip-Sync QA helpers, turnaround QC, `@` story mentions, continuity assets, exclusions, and WeaveShift helpers live in pure TypeScript modules tested via Node's built-in test runner (`npm test`).
 
 ---
 
@@ -322,20 +329,20 @@ flowchart TD
 | --- | --- | --- |
 | **Path Traversal (`../`) & Symlink Escapes** | 1. All IDs (`project_id`, `shot_id`, `state`, `character`, `tenant_id`) match `SAFE_ID` (`^[A-Za-z0-9][A-Za-z0-9_-]*$`).<br/>2. File paths resolve via `Project.path()` and must stay under `inputs/`, `assets/`, or `output/` (blocking `project.yaml`, `.run.lock`, hidden dotfiles, and symlinks leaving allowed roots).<br/>3. `_open_local_file_response()` opens sensitive backups with `O_NOFOLLOW` and streams directly from the file descriptor. | [`service.py`](../backend/src/songfilm_api/service.py), [`extensions.py`](../backend/src/songfilm_api/extensions.py) |
 | **SSRF via `comfy_url` / `llm_base_url`** | Shared normalizing, DNS-aware validation restricts schemes to `http`/`https`, rejects embedded credentials and invalid ports (`400`), blocks cloud metadata endpoints in all encodings (FQDN, IPv4-mapped IPv6, decimal/hex, link-local), and blocks loopback/private IPs for `comfy_url` unless explicitly allowlisted in `SONGFILM_ALLOWED_COMFY_HOSTS` / Studio Settings. | [`service.py`](../backend/src/songfilm_api/service.py), [`studio_settings.py`](../backend/src/songfilm_api/studio_settings.py) |
-| **Secret Exposure** | Studio API keys and ComfyUI credentials are stored in `studio_settings.json` with `0o600` permissions (atomic write), never written to `project.yaml`, and never returned over HTTP (`has_*` booleans only). Engine error strings pass through `redact_data_paths()` so absolute server paths are never leaked. | [`studio_settings.py`](../backend/src/songfilm_api/studio_settings.py), [`config.py`](../backend/src/songfilm_api/config.py) |
+| **Secret Exposure** | Studio API keys and render-server credentials are stored in `studio_settings.json` with `0o600` permissions (atomic write), never written to `project.yaml`, and never returned over HTTP (`has_secrets` / `env_secrets` presence maps keyed by `provider_id`). Engine error strings pass through `redact_data_paths()` so absolute server paths are never leaked. | [`studio_settings.py`](../backend/src/songfilm_api/studio_settings.py), [`config.py`](../backend/src/songfilm_api/config.py) |
 | **Unauthenticated Access (OSS Local Default)** | No auth by design for local single-user use; bind to loopback or front with a VPN/authenticating proxy. All routers (`/api/projects/*`, `/api/settings/*`, `/api/mix/*`, `/api/environment`) bind the `AuthProvider` dependency so enterprise deployments can enforce auth uniformly. | [`SECURITY.md`](../SECURITY.md), [`extensions.py`](../backend/src/songfilm_api/extensions.py) |
 | **Upload DoS & Unbounded Payloads** | `RequestBodyLimitMiddleware` ([`body_limit.py`](../backend/src/songfilm_api/body_limit.py)) enforces streaming byte limits (multipart: `SONGFILM_MAX_REQUEST_MB`; JSON: 32 MiB) before Starlette spools to disk. `_save_upload_stream()` streams in 64 KB chunks with per-file `SONGFILM_MAX_UPLOAD_MB` caps; images are capped at 50 MiB in memory. Text fields have strict `max_length` caps. | [`body_limit.py`](../backend/src/songfilm_api/body_limit.py), [`service.py`](../backend/src/songfilm_api/service.py), [`schemas.py`](../backend/src/songfilm_api/schemas.py) |
-| **Lost Updates & Background Races** | `@serialized` per-project re-entrant locks prevent interleaved writes; audio replacements use temp-file + atomic `os.replace`; Autopilot restart/delete checks `_autopilot_worker_alive()` (`409` while stopping). | [`service.py`](../backend/src/songfilm_api/service.py) |
-| **Command Injection** | All `ffmpeg` / `ffprobe` calls pass explicit `list[str]` argv with `shell=False` and validated extensions. | [`service.py`](../backend/src/songfilm_api/service.py), [`audio_polish.py`](../backend/src/songfilm_api/audio_polish.py), [`shorts.py`](../backend/src/songfilm_api/shorts.py), [`demo.py`](../backend/src/songfilm_api/demo.py) |
-| **Mass Assignment** | All Pydantic request models inherit from `StrictSchema` (`ConfigDict(extra="forbid")`), rejecting unknown fields with `422`. | [`schemas.py`](../backend/src/songfilm_api/schemas.py), [`mix_schemas.py`](../backend/src/songfilm_api/mix_schemas.py) |
+| **Lost Updates & Background Races** | Short-lived `@serialized` / `lock_provider` locks plus per-shot target fencing (`_claim_render_targets`) prevent interleaved writes while allowing concurrent non-overlapping edits; audio replacements use temp-file + atomic `os.replace`; Autopilot restart/delete checks `_autopilot_worker_alive()` (`409` while stopping). | [`service.py`](../backend/src/songfilm_api/service.py) |
+| **Command Injection** | All `ffmpeg` / `ffprobe` calls pass explicit `list[str]` argv with `shell=False` and validated extensions; generation routes enforce `Depends(require_compatible_ffmpeg)` (`424 Failed Dependency` when `showfreqs:rate` or `xfade:expr` is missing). | [`service.py`](../backend/src/songfilm_api/service.py), [`ffmpeg_check.py`](../backend/src/songfilm_api/ffmpeg_check.py), [`audio_polish.py`](../backend/src/songfilm_api/audio_polish.py), [`shorts.py`](../backend/src/songfilm_api/shorts.py), [`demo.py`](../backend/src/songfilm_api/demo.py) |
+| **Mass Assignment** | Request models inherit from `StrictSchema` (`ConfigDict(extra="forbid")`), rejecting unknown fields with `422` (`UpdateStudioSettingsRequest` uses `extra="allow"` + `_reject_unknown_extra_fields` to accept adapter-declared legacy keys dynamically while still rejecting unknown fields with `422`; `RequestValidationError` sanitizes non-finite floats). | [`schemas.py`](../backend/src/songfilm_api/schemas.py), [`mix_schemas.py`](../backend/src/songfilm_api/mix_schemas.py), [`main.py`](../backend/src/songfilm_api/main.py) |
 
 ---
 
 ## 10. Developer Recipe: Adding a New Feature End-to-End
 
 1. **Define Schemas ([`schemas.py`](../backend/src/songfilm_api/schemas.py))**: Subclass `StrictSchema` (`extra="forbid"`) for request bodies and add any new fields to `ProjectDetail`.
-2. **Implement Orchestration ([`service.py`](../backend/src/songfilm_api/service.py) or a focused domain module)**: Decorate mutators with `@serialized`, validate path/shot IDs with `_require_safe_id()`, call `mvdirector.api.*`, and return `build_project_detail(project_id)`.
+2. **Implement Orchestration ([`service.py`](../backend/src/songfilm_api/service.py) or a focused domain module)**: Use `@serialized` (or `_claim_render_targets` + short-lived manifest merges for long-running stages), validate path/shot IDs with `_require_safe_id()`, call `mvdirector.api.*`, and return `build_project_detail(project_id)`.
 3. **Expose Route ([`routers/projects.py`](../backend/src/songfilm_api/routers/projects.py))**: Register the FastAPI endpoint with `response_model=ProjectDetail`.
-4. **Add Backend Tests (`backend/tests/`)**: Cover happy path and boundary/error cases (`400`, `404`, `422`), then run `.venv/bin/pytest`, `.venv/bin/ruff check .`, `.venv/bin/ruff format --check .`, and `.venv/bin/mypy`.
+4. **Add Backend Tests (`backend/tests/`)**: Cover happy path and boundary/error cases (`400`, `404`, `422`), then run `.venv/bin/pytest -n auto`, `.venv/bin/ruff check . ../scripts`, `.venv/bin/ruff format --check . ../scripts`, `.venv/bin/mypy && .venv/bin/mypy ../scripts`, `python3 scripts/check_oss_model_agnostic.py`, and `python3 scripts/check_prompt_writers.py`.
 5. **Mirror Types & API Client ([`types.ts`](../frontend/src/types.ts) & [`api.ts`](../frontend/src/api.ts))**: Update `ProjectDetail` and add the typed `api.*` method.
 6. **Wire into the UI View (`frontend/src/components/*.tsx`)**: Call `api.*`, pass the returned `ProjectDetail` to `onUpdated(updated)`, add unit tests in `frontend/tests/` for any pure logic in `frontend/src/lib/`, and run `npm run typecheck && npm test && npm run build`.

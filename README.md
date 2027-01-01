@@ -5,18 +5,18 @@ SongFilm is a web studio for turning a song into a music video with a human in t
 It is a UI and local API on top of [`mvdirector`](https://github.com/songfilm-ai/mvdirector) (audio analysis, planning, ComfyUI generation, quality checks, and assembly) and [`weaveshift`](https://github.com/songfilm-ai/weaveshift) (profile-driven continuous audio mixing, transition scoring/previews, and video cue sheets).
 
 > [!NOTE]
-> **Project status: v1.2.0 (stable).** SongFilm follows [Semantic Versioning](https://semver.org/): breaking changes to the REST API, SQLite schema, or on-disk project layout require a major version bump. SongFilm is built for local and small-team use. Read [`SECURITY.md`](SECURITY.md) and the [deployment notes](docs/configuration.md#deployment-notes) before exposing it to the internet.
+> **Project status: v2.16.0 (stable, requires `mvdirector>=2.17.0,<3.0`).** SongFilm follows [Semantic Versioning](https://semver.org/): breaking changes to the REST API, SQLite schema, or on-disk project layout require a major version bump. SongFilm is built for local and small-team use. Read [`SECURITY.md`](SECURITY.md) and the [deployment notes](docs/configuration.md#deployment-notes) before exposing it to the internet.
 
 ---
 
 ## Features
 
-- **Five-stage music video workflow.** Inputs → prompts → stills → videos → final cut, with an approval gate at every stage.
+- **Six-step music video workflow.** Your Song → Shot Plan → Characters & Places → Storyboard → Video Clips → Finish, with approval gates and an optional hands-free Autopilot mode.
 - **Lead singer photo upload & band/group photo splitter.** Upload a real portrait of your lead singer (with automatic EXIF orientation) or upload a band/group photo to detect faces via MediaPipe, crop individual members, and tag roles (`Lead Singer`, `Guitarist`, `Soprano`, `Alto`, `Baritone`, etc.) before locking character references.
-- **Standard Song & Long-Form Mix modes (`mvdirector 0.6+`).** Produce single-track narrative/lip-sync music videos (`mode: "standard"`) with acoustic musical-style analysis (`MusicalFeatures`) and director `SongInterpretation` / per-section arcs, or 30–90+ minute continuous DJ sets and album mixes (`mode: "mix"`) with per-chapter visual themes and optional per-chapter lyric excerpts, seamless loop units (`clips` or `stills` with camera drift & beat pulse), Now-Playing HUD overlays, incremental segment caching, and YouTube `.chapters.txt` sidecars.
+- **Standard Song & Long-Form Mix modes.** Produce single-track narrative/lip-sync music videos (`mode: "standard"`) with acoustic musical-style analysis (`MusicalFeatures`) and director `SongInterpretation` / per-section arcs, or 30–90+ minute continuous DJ sets and album mixes (`mode: "mix"`) with per-chapter visual themes and optional per-chapter lyric excerpts, seamless loop units (`clips` or `stills` with camera drift & beat pulse), Now-Playing HUD overlays, incremental segment caching, and YouTube `.chapters.txt` sidecars.
 - **Audio Mix Studio (`weaveshift`).** Switch to the **Audio Mix** workspace to upload and order WAV/MP3 tracks, validate format parity, pick from 8 built-in scoring profiles (`edm`, `smooth`, `vocal_trance`, `vocal_trance_strict`, `lounge`, `jazz`, `heart`, `cinematic`) or validate custom TOML profiles, audition transition previews with score breakdowns, render WAV/MP3 continuous mixes, generate CSV video cue sheets, and send any rendered mix straight into a SongFilm Music Video project.
 - **Single-file audio preparation (`mvd prepare`) & Track Auto-Tuning (`mvd tune`).** Upload just a master mix to automatically separate vocal/drum stems and transcribe word-timestamped lyrics, then profile the track (languages/multilingual code-switching, duet vs. solo, rap/fast vocals, drop/chop dynamics) to auto-tune `project.yaml` parameters.
-- **Suno & DAW multi-stem packs (`mvdirector 0.7+`).** Drop a stem `.zip` archive or loose `.wav`/`.mp3`/`.flac` stems in Stage 1 to classify instruments, route lead vocals and drums automatically, synthesize a master mix if none was uploaded, and feed stem arrangement context into planning.
+- **DAW & audio-generator multi-stem packs.** Drop a stem `.zip` archive or loose `.wav`/`.mp3`/`.flac` stems in Stage 1 to classify instruments, route lead vocals and drums automatically, synthesize a master mix if none was uploaded, and feed stem arrangement context into planning.
 - **Three standard-mode video styles.** Choose `lipsync` (default, with `max_lipsync_share` hybrid cutaway control), `narrative` (recurring characters without lip-sync), or `visual` (100% characterless b-roll); non-lipsync styles do not require vocals or lyrics.
 - **Demo Mode with no GPU or API keys.** A built-in synthetic ComfyUI provider and rule-based director run the full pipeline locally, so you can try everything in minutes.
 - **Live Mode.** Point a project at any ComfyUI server (local, AWS, Vast.ai, Lambda, CoreWeave, RunPod, etc.) and any LLM provider (Ollama `gemma3:12b` by default, or Anthropic, OpenAI, Gemini, or any OpenAI-compatible server), with selectable MediaPipe or neural StableSyncNet lip-sync QC.
@@ -78,7 +78,7 @@ Publishing on `127.0.0.1` keeps the unauthenticated app off your network. Open *
 
 ```bash
 git clone https://github.com/songfilm-ai/songfilm.git
-git clone --branch latest https://github.com/songfilm-ai/mvdirector.git
+git clone https://github.com/songfilm-ai/mvdirector.git          # checkout a stable v2.x tag >=2.17.0 (or --branch latest)
 git clone https://github.com/songfilm-ai/weaveshift.git
 ```
 
@@ -121,7 +121,7 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`, create a project, and click **Load Sample Track & Stems** to run the whole pipeline on a synthesized 120 BPM track.
+Open `http://localhost:5173`, create a project, and click **Try a sample song** to run the whole pipeline on a synthesized 120 BPM track.
 
 For a full walkthrough—including **Cloudless Full Local Mode** (local Ollama + local ComfyUI / Apple Silicon GGUF) and **Cloud / Live Mode** (cloud LLMs + RunPod/Vast.ai/LAN GPUs)—see the **[Getting Started Guide](docs/getting-started.md)**. To size a GPU or pick a cloud instance, see **[Hardware Requirements](docs/hardware.md)**.
 
@@ -133,7 +133,7 @@ Nothing machine-specific is hardcoded. Ports, the API proxy target, storage loca
 
 ## Documentation
 
-- **[Getting Started](docs/getting-started.md):** installation, the five-stage walkthrough, the AI Co-Director, and Live Mode.
+- **[Getting Started](docs/getting-started.md):** installation, the six-step walkthrough, the AI Co-Director, and Live Mode.
 - **[Configuration Reference](docs/configuration.md):** every environment variable, per-project defaults, and deployment notes.
 - **[Architecture & System Design](docs/architecture-and-design.md):** system boundaries, the dual-layer state model (SQLite + `mvdirector` workspace), the stage state machine, and the security model.
 - **[Enterprise & Multi-Tenant Extension Seams](docs/enterprise-extensions.md):** pluggable backend protocols (`SongFilmExtensions`) and frontend composition hooks (`configureApiClient`, `StudioConfig`) for wrapping SongFilm in a private hosted product without forking.
@@ -142,21 +142,24 @@ Nothing machine-specific is hardcoded. Ports, the API proxy target, storage loca
 ## Development
 
 ```bash
-# Backend: tests, lint, format, types (on Windows PowerShell, use .\.venv\Scripts\...)
+# Backend: tests, lint, format, types, and OSS boundary checks (on Windows PowerShell, use .\.venv\Scripts\...)
 cd backend
-.venv/bin/pytest
-.venv/bin/ruff check .
-.venv/bin/ruff format --check .
-.venv/bin/mypy
+.venv/bin/pytest -n auto
+.venv/bin/ruff check . ../scripts
+.venv/bin/ruff format --check . ../scripts
+.venv/bin/mypy && .venv/bin/mypy ../scripts
+cd ..
+python3 scripts/check_oss_model_agnostic.py
+python3 scripts/check_prompt_writers.py
 
-# Frontend: types and production build (same on macOS, Linux, and Windows)
+# Frontend: types, unit tests, and production build (same on macOS, Linux, and Windows)
 cd frontend
 npm run typecheck
 npm test
 npm run build
 ```
 
-CI runs the same checks on every pull request via CircleCI ([`.circleci/config.yml`](.circleci/config.yml)).
+CI runs the same checks on every pull request via GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), plus a nightly real-audio DSP suite ([`.github/workflows/nightly-real-audio.yml`](.github/workflows/nightly-real-audio.yml)).
 
 ## Contributing
 
@@ -178,5 +181,5 @@ The underlying [`mvdirector`](https://github.com/songfilm-ai/mvdirector) engine 
 
 - [`mvdirector`](https://github.com/songfilm-ai/mvdirector), the music video engine underneath SongFilm (MPL-2.0).
 - [`weaveshift`](https://github.com/songfilm-ai/weaveshift), the continuous audio mix and cue-sheet engine by Sherwin Lu (MIT).
-- [ComfyUI](https://github.com/comfyanonymous/ComfyUI) for image and video generation.
+- [ComfyUI](https://github.com/Comfy-Org/ComfyUI) for image and video generation.
 - [FastAPI](https://fastapi.tiangolo.com/), [React](https://react.dev/), [Vite](https://vite.dev/), [Tailwind CSS](https://tailwindcss.com/), and [Lucide](https://lucide.dev/).

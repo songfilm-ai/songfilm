@@ -84,7 +84,7 @@ Clone `songfilm`, [`mvdirector`](https://github.com/songfilm-ai/mvdirector), and
 
 ```bash
 git clone https://github.com/songfilm-ai/songfilm.git
-git clone --branch latest https://github.com/songfilm-ai/mvdirector.git
+git clone https://github.com/songfilm-ai/mvdirector.git          # checkout a stable v2.x tag >=2.17.0 (or --branch latest)
 git clone https://github.com/songfilm-ai/weaveshift.git
 ```
 
@@ -121,7 +121,7 @@ py -3.12 -m venv .venv
 ```
 
 Verify the backend is up:
-- Health check: `http://127.0.0.1:8000/api/health` → `{"status":"ok","engine":"mvdirector","mix_engine":"weaveshift"}`
+- Health check: `http://127.0.0.1:8000/api/health` → `{"status":"ok","version":"2.16.0","engine":"mvdirector","mix_engine":"weaveshift"}`
 - Environment diagnostics: `http://127.0.0.1:8000/api/environment`
 - Interactive Swagger / OpenAPI docs: `http://127.0.0.1:8000/docs`
 
@@ -136,7 +136,7 @@ npm run dev
 
 Vite automatically proxies `/api/*` to `http://127.0.0.1:8000` (override with `SONGFILM_API_PROXY_TARGET` / `SONGFILM_UI_PORT`; see [Configuration Reference](configuration.md)).
 
-Open **`http://localhost:5173`** in your browser (Chrome or Edge recommended for microphone voice dictation). New projects start in **Demo Mode** by default: drop any audio file—or click **Load Sample Track & Stems**—to run the entire pipeline offline in seconds.
+Open **`http://localhost:5173`** in your browser (Chrome or Edge recommended for microphone voice dictation). New projects start in **Demo Mode** by default: drop any audio file—or click **Try a sample song**—to run the entire pipeline offline in seconds.
 
 ### Option B: Single-Container Docker Setup
 
@@ -175,14 +175,14 @@ You can run real LLM planning, Vision QC, and real ComfyUI still/video generatio
 ### Step 4.1 — Start Local Ollama (Vision LLM)
 
 1. Install [Ollama](https://ollama.com) and start the server (`ollama serve`, listens on `http://127.0.0.1:11434`).
-2. Pull the default vision-capable model (or pull it directly from SongFilm's **Settings → Studio & Keys → Pull Model** button):
+2. Pull the default vision-capable model (or click **Test LLM** in SongFilm's **Settings → General**, which shows a **Pull Model** button whenever a local Ollama model is missing):
    ```bash
    ollama pull gemma3:12b
    ```
 
 ### Step 4.2 — Start Local ComfyUI & Place Shared Workflows
 
-1. Start [ComfyUI](https://github.com/comfyanonymous/ComfyUI) locally on `http://127.0.0.1:8188` with your image and video models installed (see the [`mvdirector` Local Quickstart](https://github.com/songfilm-ai/mvdirector/blob/main/docs/local-quickstart.md) and [Workflows Guide](https://github.com/songfilm-ai/mvdirector/blob/main/docs/workflows.md)).
+1. Start [ComfyUI](https://github.com/Comfy-Org/ComfyUI) locally on `http://127.0.0.1:8188` with your image and video models installed (see the [`mvdirector` Local Quickstart](https://github.com/songfilm-ai/mvdirector/blob/main/docs/local-quickstart.md) and [Workflows Guide](https://github.com/songfilm-ai/mvdirector/blob/main/docs/workflows.md)).
 2. Place your exported ComfyUI API workflows (`*.api.json`) and binding maps (`*.bindings.json`) in the **shared Studio workflows folder**:
    ```text
    <SONGFILM_DATA_DIR>/workflows/        # default: songfilm/backend/data/workflows/
@@ -230,21 +230,20 @@ What `SONGFILM_LOCAL_GGUF=true` does automatically:
   time. Graphs without a match, such as your image workflows, are left untouched.
 - Caps resize nodes in rewritten graphs to `SONGFILM_LOCAL_GGUF_MAX_EDGE` (default `768`) and
   tightens `VAEDecodeTiled` tile/temporal sizes.
-- Calls ComfyUI `/free` right before each rewritten job to unload previously loaded models.
+- Calls ComfyUI `/free` on model-loader transitions (whenever the loaded model signature changes) so previously loaded weights are unloaded without redundant reloads.
 
 > [!TIP]
-> **Automatic Local VRAM Handoff:** Whenever both Ollama and ComfyUI run on loopback (`127.0.0.1` / `localhost`), SongFilm automatically unloads active Ollama models right before leasing ComfyUI and frees ComfyUI VRAM afterward so the LLM and diffusion models do not fight for the same unified memory or GPU VRAM.
+> **Automatic Local VRAM Handoff:** Whenever both Ollama and ComfyUI run on loopback (`127.0.0.1` / `localhost`), SongFilm automatically evicts active Ollama models when transitioning from LLM work to rendering, and releases ComfyUI VRAM lazily when switching back to the local LLM so the two do not fight for the same unified memory or GPU VRAM.
 
 ### Step 4.4 — Switch the Project to Live Mode in the UI
 
 1. Click **Settings** in the top header.
-2. In **Studio & Keys**:
-   - Set **ComfyUI URL** to `http://127.0.0.1:8188`.
-   - Keep **Primary LLM Provider** as `Ollama (local / LAN)` with model `gemma3:12b` and click **Test Connection**.
-   - Click **Save Studio Settings**.
-3. In **Project**:
-   - Switch **Execution Engine** from **Demo Mode** to **Live ComfyUI + LLM**.
-   - Run **Check Environment** and **Check ComfyUI Wiring** to verify every workflow node, model file, and LLM endpoint is reachable.
+2. In the **General** tab:
+   - Under **Project Mode**, switch from **Local Demo Mode** to **Live GPU Mode**.
+   - Set **Default Render Server URL** to `http://127.0.0.1:8188`.
+   - Under **Default LLM & Provider API Keys**, keep **Default Provider** as `Ollama` with **Default Model** `gemma3:12b`, and click **Test LLM**.
+   - Run **Test Render Engine & Env** and **Check Workflows** to verify every workflow node, model file, and LLM endpoint is reachable.
+   - Click **Save Settings**.
 
 ---
 
@@ -252,19 +251,19 @@ What `SONGFILM_LOCAL_GGUF=true` does automatically:
 
 In Cloud / Live Mode, you run SongFilm's UI and FastAPI backend on your laptop while offloading LLM reasoning to cloud APIs (Anthropic, OpenAI, Gemini, or vLLM) and GPU rendering to a remote ComfyUI server (RunPod, Vast.ai, Lambda, CoreWeave, or a GPU box on your LAN/Tailscale).
 
-### Step 5.1 — Install Cloud LLM SDK Extras (and Optional Audio Prep Extras)
+### Step 5.1 — Install Optional Cloud LLM & Audio Prep Extras
 
-`mvdirector` uses optional extras for cloud LLM SDKs. Install the provider(s) you plan to use into `songfilm/backend/.venv`:
+`mvdirector` talks to OpenAI and Gemini directly over `httpx` (no extra required), and uses optional extras for Anthropic, local stem separation, and word-timestamp alignment. Install what you need into `songfilm/backend/.venv`:
 
 **macOS / Linux:**
 ```bash
 cd songfilm/backend
-# Pick one or more: anthropic, openai, gemini (or install all)
-.venv/bin/pip install -e "../../mvdirector[anthropic,openai,gemini]"
+# Only needed if you use llm.provider: anthropic (OpenAI and Gemini require no extra)
+.venv/bin/pip install -e "../../mvdirector[anthropic]"
 
 # Optional: local stem separation (Demucs) & word-timestamp transcription (faster-whisper)
 # for Live Mode `POST /api/projects/{id}/prepare`
-.venv/bin/pip install -e "../../mvdirector[audio]"
+.venv/bin/pip install -e "../../mvdirector[stems,align]"
 
 # Recommended: neural SyncNet lip-sync QC (PyTorch). New Live projects use it when installed;
 # without it they use MediaPipe lip-sync QC, which is advisory only.
@@ -274,7 +273,11 @@ cd songfilm/backend
 **Windows (PowerShell):**
 ```powershell
 cd songfilm\backend
-.\.venv\Scripts\pip install -e "..\..\mvdirector[anthropic,openai,gemini]"
+# Only needed if you use llm.provider: anthropic (OpenAI and Gemini require no extra)
+.\.venv\Scripts\pip install -e "..\..\mvdirector[anthropic]"
+
+# Optional: local stem separation (Demucs) & word-timestamp transcription (faster-whisper)
+.\.venv\Scripts\pip install -e "..\..\mvdirector[stems,align]"
 
 # Recommended: neural SyncNet lip-sync QC (PyTorch)
 .\.venv\Scripts\pip install -e ".[syncnet]"
@@ -285,17 +288,17 @@ cd songfilm\backend
 You have two equivalent ways to configure credentials and endpoints:
 
 #### Way 1: Via the **Settings** Modal in the UI (Recommended)
-Open **Settings → Studio & Keys** in SongFilm:
-1. **ComfyUI Server URL**: Enter your remote GPU endpoint (e.g., `https://<pod-id>-8188.proxy.runpod.net` or `http://192.168.1.50:8188`).
-   - **Private / LAN / Tailscale IPs**: Add the host or domain suffix (e.g. `192.168.1.50` or `.ts.net`) to **Allowed Private ComfyUI Hosts** (this protects against SSRF while letting you reach private GPUs).
-   - **ComfyUI Authentication**: If your remote ComfyUI sits behind a reverse proxy or auth gateway, choose `Basic Auth`, `Bearer Token`, or `Custom Header` (`X-API-Key`, etc.).
+Open **Settings → General** in SongFilm:
+1. **Render Engine**: Set **Default Render Server URL** to your remote GPU endpoint (e.g., `https://<pod-id>-8188.proxy.runpod.net` or `http://192.168.1.50:8188`).
+   - **Private / LAN / Tailscale IPs**: Add the host or domain suffix (e.g. `192.168.1.50` or `.ts.net`) to **Allowed LAN / Remote Hosts (comma-separated)** (this protects against SSRF while letting you reach private GPUs).
+   - **Render Server Authentication**: If your remote ComfyUI sits behind a reverse proxy or auth gateway, configure `Basic Auth`, `Bearer Token`, or `Custom Header` (`X-API-Key`, etc.).
    - **Comfy.org API Key** *(optional)*: Set this if your ComfyUI workflows invoke paid ComfyUI Cloud / Partner API nodes.
-2. **Primary LLM & API Keys**:
-   - Choose `Anthropic (Claude)`, `OpenAI`, `Google Gemini`, or `OpenAI-Compatible`, pick a model (e.g., `claude-sonnet-4-20250514`, `gpt-4o`, `gemini-2.5-flash`), and paste your API key.
-   - *(Optional)* Configure a **Split Vision QC LLM** (e.g., `gemini-2.5-flash` for Vision QC while Claude/GPT handles creative planning) and **Audio Listen** (`auto` reuses an audio-capable Gemini model to actually listen to your MP3 before planning).
-3. Click **Test Connection** and **Save Studio Settings**.
+2. **Default LLM & Provider API Keys**:
+   - Choose a **Default Provider** (`Anthropic`, `OpenAI`, `Gemini`, or `OpenAI-Compatible`), enter a **Default Model**, and paste your API key.
+   - *(Optional)* Configure a **Split Vision QC LLM** and **Audio Listen** (`auto` reuses an audio-capable model to listen to your MP3 before planning).
+3. Click **Test LLM** and **Save Settings**.
 
-Secrets saved in the UI are stored atomically in `<SONGFILM_DATA_DIR>/studio_settings.json` with `0600` (owner-only) permissions on POSIX systems, are never returned over HTTP (only `has_*` booleans), and are never written into `project.yaml`.
+Secrets saved in the UI are stored atomically in `<SONGFILM_DATA_DIR>/studio_settings.json` with `0600` (owner-only) permissions on POSIX systems, are never returned over HTTP (only `has_secrets` / `env_secrets` presence maps keyed by provider ID), and are never written into `project.yaml`.
 
 #### Way 2: Via `backend/.env` or Shell Environment Variables
 Copy [`backend/.env.example`](../backend/.env.example) to `backend/.env` and load it before starting `uvicorn`:
@@ -312,10 +315,10 @@ export SONGFILM_LOCAL_GGUF=false          # keep false for remote/cloud GPUs!
 ### Step 5.3 — Provision Workflows & Verify Remote Wiring
 
 1. Ensure your exported `.api.json` and `.bindings.json` workflows matching the models installed on your remote ComfyUI server are placed in `<SONGFILM_DATA_DIR>/workflows/` (or directly in `<SONGFILM_DATA_DIR>/projects/<project_id>/workflows/`).
-2. In the UI, open **Settings → Project**:
-   - Switch **Execution Engine** to **Live ComfyUI + LLM**.
+2. In the UI, open **Settings**:
+   - In **General**, switch **Project Mode** to **Live GPU Mode**.
    - In **Advanced**, turn **Deduplicate Reference Uploads (`dedup_uploads`)** ON so character sheets, set plates, and props are uploaded to your cloud GPU once instead of on every shot.
-   - Click **Check ComfyUI Wiring** (`GET /api/projects/{id}/comfy-wiring`) to confirm every required node class and checkpoint/LoRA filename exists on the remote GPU before spending credits.
+   - Click **Check Workflows** (`GET /api/projects/{id}/comfy-wiring`) to confirm every required node class and checkpoint/LoRA filename exists on the remote GPU before spending credits.
 
 ---
 
@@ -348,16 +351,15 @@ flowchart TD
 1. **Your Song (`DropStartView`)**:
    - Drop your master mix (`.wav`, `.mp3`, `.flac`, `.m4a`)—or click **Try a sample song** to try Demo Mode immediately.
    - Choose a look: **Singer performance** (`lipsync`), **Story** (`narrative`), or **Mood visuals** (characterless `visual`). Under **More options**, switch to **Video for a long mix** (continuous DJ sets / album mixes with chapters, loop units, and Now-Playing HUD).
-   - Optionally drop a **Suno / DAW multi-stem pack** (`.zip` or multiple stems), run **Audio Polish** (non-destructive two-pass FFmpeg EBU R128 mastering with loudness-matched A/B compare), run **Prepare Stems & Lyrics (`mvd prepare`)**, or **Profile & Match Pacing (`mvd tune`)**.
-   - Add lyrics, style notes (or dictate via microphone), style reference moodboard images, and global exclusions (`Do Not Show`); all of these live under **More options**. A compound exclusion such as `cash and jewelry` is dropped when its parts are already listed.
-   - Pick a **Singers** mode (`auto`, `solo`, `multi`) and an optional **Singing on Camera** share (`max_lipsync_share`, 0–1, or unlimited; the default is the 35% hybrid/narrative mix, and untouched projects keep genre auto-tuning). Both are saved with the project inputs (`PATCH /api/projects/{id}/inputs` or the multipart `/inputs` upload) and survive re-uploads.
+   - Optionally drop a **DAW / audio-generator multi-stem pack** (`.zip` or multiple stems), run **Audio Polish** (non-destructive two-pass FFmpeg EBU R128 mastering with loudness-matched A/B compare), run **Prepare Stems & Lyrics (`mvd prepare`)**, or **Profile & Match Pacing (`mvd tune`)**.
+   - Add lyrics, style notes (or dictate via microphone), style reference moodboard images, and global exclusions (**Keep out of the video**); all of these live under **More options**. A compound exclusion such as `cash and jewelry` is dropped when its parts are already listed.
+   - Adjust **How much singing on camera** (`max_lipsync_share`, 0–1, or unlimited; the default is the 35% hybrid/narrative mix, and untouched projects keep genre auto-tuning). You can also set the `vocals` mode (`auto`, `solo`, `multi`) via `PATCH /api/projects/{id}/inputs` or multipart `/inputs` upload; both survive re-uploads.
    - **Section boundaries:** if automatic lyric timing puts a `[Section]` in the wrong place, set its start/end seconds (`PATCH /api/projects/{id}/section-markers`, up to 64 markers; requires mvdirector `>=2.4.0`). Matching lines are re-timed immediately (`timing_source: manual`), and any marker that matches no `[Section]` header or contradicts lyric order comes back in `unmatched_section_markers`. Removing a saved marker invalidates the analysis so automatic timing is rebuilt on the next plan; saving an empty list when none were set changes nothing.
    - Click **Go step by step** (analyze & plan) or **Make my video** (Autopilot).
 2. **Shot Plan (`BlueprintView`)**:
    - Inspect acoustic `MusicalFeatures`, `SongInterpretation`, structural cues, and broadcast audio QA.
    - Edit the Visual Bible, characters, wardrobe states, sets, world facts, and per-shot **Scene Description** (still scene) / motion text / `continuity` (`cut`, `reframe`, `continue`). Edits are written to the shot's typed `ShotSpec` (`still_scene` / `motion_action`); the fully compiled still and motion prompts are shown read-only, and any active retry override (for example a dropped set plate, unbound prop, or locked camera) appears as a chip. Saving without changing a shot's text keeps its overrides and approvals. Changing a shot's motion text also re-reads its camera move from the new wording: a named move ("slow push in", "orbit") replaces the planned one, and text with no camera move clears it so the clip composes as a static shot. Use `@` mentions to reference cast, sets, and props consistently.
-   - Review the **Coverage Lint** card and **Cost Comparison** card (first-pass vs. rejection-adjusted expected cost) before spending GPU time.
-   - Click **Approve Shot Plan** (or **Let the AI finish** to hand the rest to Autopilot).
+   - Click **Approve Shot Plan** (or **Let the AI finish** to hand the rest to Autopilot). (The **Coverage Lint** card surfaces on the Storyboard / Review Desk before generation.)
 3. **Characters & Places (`CastAndWorldView`)** *(Standard Song `lipsync`/`narrative` modes)*:
    - Lock 4-panel character reference sheets (`mvd reference`), upload a real lead portrait, or use the **Band Photo Splitter** (MediaPipe face detection + role tagging). Uploaded angle photos can be used **directly** as the reference sheet (`POST /api/projects/{id}/references/synthesize-turnaround` with `mode=direct`: no GPU, EXIF/GPS stripped, a `face` close-up derived from the front photo) or sent through GPU turnaround synthesis (`mode=generate`), which keeps uploaded angles verbatim by default (`preserve_uploaded_angles`) and judges the synthesized sheet against the uploaded photos as identity ground truth (`turnaround_qc.source_photo_audit`). `reference_panel_sources` reports which panels are `original` and which are `ai_generated`.
    - Generated reference sheets are checked by Vision QC (one automatic retry on drift); each candidate shows its QC verdict before you lock it.
@@ -375,13 +377,13 @@ flowchart TD
    - Review/edit motion prompts, click **Make all clips**, attach optional per-shot diegetic **SFX/foley** with song ducking, inspect lip-sync & temporal QC, and approve all clips.
    - On lip-sync clips, the **Lip-Sync QA** bar steps one frame at a time (`,` / `.`), overlays a draggable mouth mask, and marks M/B/P/W lip closures and the recommended tail-cutaway point. Click a mark to jump to it.
 6. **Finish (`StageAssemble`)**:
-   - Click **Make the preview** (or **Preview now**, where pictures fill in clips still rendering), then **Make the final video** for the offline 1080p render. Finishing options (beat-locked intercut, color grade, film grain, transitions, sound check, hardware H.264 encoder & parallel workers) are folded under **Color, sound check & advanced options**.
+   - Click **Make free draft preview** (or **Free preview now (pictures fill in missing clips)**), then **Make the final video** for the offline 1080p render. Finishing options (beat-locked intercut, color grade, film grain, transitions, sound check, hardware H.264 encoder & parallel workers) are folded under **Color, sound check & advanced options**.
    - Use **Make short clips** (`ShortsGeneratorPanel`) to plan and render phrase-aligned 9:16 / 16:9 YouTube Shorts / Reels with a staggered rollout schedule.
    - Use **Storage Cleanup** (`mvd clean`) to reclaim disk space from superseded takes.
 
 ### Audio Mix Studio (`weaveshift`)
 
-Switch to **Audio Mix** in the top header to upload and order WAV/MP3 tracks, pick a scoring profile (`edm`, `smooth`, `vocal_trance`, `lounge`, `jazz`, `heart`, `cinematic`, or custom TOML), audition transition previews, render a continuous mix + CSV video cue sheet, and click **Send to Music Video** to launch a pre-populated Long-Form Mix project.
+Switch to **Audio Mix** in the top header to upload and order WAV/MP3 tracks, pick a scoring profile (`edm`, `smooth`, `vocal_trance`, `vocal_trance_strict`, `lounge`, `jazz`, `heart`, `cinematic`, or custom TOML), audition transition previews, render a continuous mix + CSV video cue sheet, and under **Turn This Mix Into a Music Video (SongFilm Bridge)** click **Create New Video Project** (and then **Open in Music Video Studio**) to launch a pre-populated Long-Form Mix project.
 
 ---
 
@@ -400,10 +402,13 @@ Click **Ask the AI** in the top header (or **Ask the AI** on any shot) at any ti
 ```bash
 # Backend verification (on Windows PowerShell, use .\.venv\Scripts\...)
 cd songfilm/backend
-.venv/bin/pytest
-.venv/bin/ruff check .
-.venv/bin/ruff format --check .
-.venv/bin/mypy
+.venv/bin/pytest -n auto
+.venv/bin/ruff check . ../scripts
+.venv/bin/ruff format --check . ../scripts
+.venv/bin/mypy && .venv/bin/mypy ../scripts
+cd ..
+python3 scripts/check_oss_model_agnostic.py
+python3 scripts/check_prompt_writers.py
 
 # Frontend verification (same on macOS, Linux, and Windows)
 cd songfilm/frontend

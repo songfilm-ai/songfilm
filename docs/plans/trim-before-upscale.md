@@ -1,8 +1,12 @@
 # Plan: upscale only the frames the cut uses (trim before upscale)
 
-Status: **planned, not started.** Depends on nothing that is not already merged or open (see
-[README](README.md)). Estimated effort 1.5 to 2 days. Expected payoff is **modest (8 to 12%)**; read
-"Is it worth it?" before starting.
+Status: **core shipped in `mvdirector`; SongFilm UI toggle not yet exposed.** Implemented in
+`mvdirector` under `upscale.trim_handles` (default `false`) and `upscale.trim_margin_frames`
+(default `3`) with `UpscaleWindow` / `played_window` / `plan_upscale_windows` / `media.with_window`,
+extended to support `assembly_intercut`, `multi_take_coverage`, `xfade`, and cross-FPS (`i2v_fps`)
+clips, plus mandatory slice-before-VSR on multi-take coverage and intercut shots (`mvdirector`
+`v2.18.0`). SongFilm has not yet surfaced `upscale.trim_handles` in `PipelineSettings` or
+**Settings → Advanced**. The historical design proposal below is retained for context.
 
 ## Goal
 
@@ -21,7 +25,7 @@ Measured on a 71-shot sample project (24 fps, `handle_seconds: 0.25`, `frame_mul
 | Never used (handles + rounding up to `8n+1`) | 1,077 (17%) |
 
 Upscale cost at a 1080p output is about **1.9 s per frame** (193 to 208 s for 103 to 105 frames on an
-RTX 6000 Ada, Stock FlashVSR graph). That assumes cost is linear in frames, which has **not** been
+RTX 6000 Ada in the benchmarked VSR workflow). That assumes cost is linear in frames, which has **not** been
 measured on short clips; every benchmark clip was 103 to 105 frames. Check this first (see Day 1).
 
 Realistic saving once a safety margin is kept (see "Edge artifacts"):
@@ -32,7 +36,7 @@ Realistic saving once a safety margin is kept (see "Edge artifacts"):
 | 2 frames | 5,526 | 12.6% | 3.3 h to 2.9 h |
 | 4 frames | 5,810 | 8.1% | 3.3 h to 3.0 h |
 
-FlashVSR also adds a fixed 4 frames per clip internally ("Extended sequence 105 -> 109", then removes
+The benchmarked causal VSR model also adds a fixed 4 frames per clip internally ("Extended sequence 105 -> 109", then removes
 2 at each end), so shorter clips pay a slightly larger relative overhead.
 
 ## Is it worth it?
@@ -106,21 +110,21 @@ the unchanged readers keep working:
 
 Apply the same rewrite in `mix_assemble.py`, or skip trimming for mix mode (simpler; do this first).
 
-### 5. Config and guards
-- `video.upscale_trim: bool = False` (default off) and `video.upscale_trim_margin_frames: int = 3`.
-- Never trim when any of these is true (fall back to the whole clip): `assembly_intercut` is on
-  (sub-clips of one source need the full clip), transitions other than hard cut are selected (use a
-  margin of the xfade length instead, or skip in the first version), `i2v_fps` is set (source and
-  timeline frame rates differ; add after the basic case works), the window would be under 21 frames
-  (FlashVSR minimum), or the window is more than about 85% of the clip (not worth it).
+### 5. Config and guards *(shipped in `mvdirector` under `upscale.trim_handles` / `upscale.trim_margin_frames`)*
+- Originally proposed as `video.upscale_trim` / `video.upscale_trim_margin_frames`; shipped in
+  `mvdirector` as `upscale.trim_handles: bool = False` and `upscale.trim_margin_frames: int = 3`,
+  with full support for `assembly_intercut`, `multi_take_coverage`, `xfade`, and `i2v_fps` (and
+  mandatory slicing for coverage/intercut shots in `v2.18.0`), while still enforcing the minimum
+  frame window required by causal VSR workflows.
 - Keep `draft=True` assembly untouched; it never reads upscaled clips.
 
 ### 6. SongFilm
-Nothing to change in code. `service._run_final_render_job` already calls `mvd_api.upscale`; add a project
-setting only if you want it surfaced in the UI (Settings -> Pipeline), as `video.upscale_trim`.
+Nothing required for `mvdirector`-configured projects (`service._run_final_render_job` already calls
+`mvd_api.upscale`); add a project setting in `PipelineSettings` / **Settings → Advanced** if you
+want `upscale.trim_handles` surfaced in the UI.
 
 ## Edge artifacts: why the margin matters
-FlashVSR streams with a causal cache and discards frames at both ends (the node logs "Removed the first
+Causal VSR workflows stream with a temporal cache and discard frames at both ends (the benchmarked node logs "Removed the first
 2 frames duplicated internally" and "Removed 2 padded frame(s) from the end"). Frames near a clip's
 ends can look worse than the middle. Today the handles absorb that, because the cut plays the middle of
 the clip. Trimming exactly to the played frames would put the weakest frames on screen. Check this with
@@ -156,6 +160,6 @@ only redoes the clips it changes.
 ## Risks
 - Off-by-one in the head rewrite shows up as a one-frame shift in lip-sync shots. The golden test is
   the guard; run it on a LIPSYNC shot with a non-zero `sync_delay`.
-- Re-encoding the trimmed input adds a generation of compression before FlashVSR. Use a high-quality
+- Re-encoding the trimmed input adds a generation of compression before VSR upscaling. Use a high-quality
   setting; it is a draft-quality clip anyway.
 - Any new reader of `head_handle` added to assembly later must go through the rewritten plan.

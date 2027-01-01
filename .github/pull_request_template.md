@@ -8,8 +8,8 @@
 
 ## Checklist
 
-- [ ] Backend: `pytest`, `ruff check .`, `ruff format --check .`, and `mypy` pass
-- [ ] Frontend: `npm run typecheck` and `npm run build` pass
+- [ ] Backend: `pytest -n auto`, `ruff check . ../scripts`, `ruff format --check . ../scripts`, `mypy && mypy ../scripts`, `python3 scripts/check_oss_model_agnostic.py`, and `python3 scripts/check_prompt_writers.py` pass
+- [ ] Frontend: `npm run typecheck`, `npm test`, and `npm run build` pass
 - [ ] `schemas.py` and `types.ts` stay in sync (if the API contract changed)
 - [ ] New settings are documented in `docs/configuration.md` and the matching `.env.example`
 - [ ] User-facing changes are noted under `Unreleased` in `CHANGELOG.md`
