@@ -1197,6 +1197,7 @@ class StartAutopilotRequest(StrictSchema):
     auto_continue_if_qc_pass_rate_gte: float = Field(
         default=0.85, ge=0.0, le=1.0, allow_inf_nan=False
     )
+    auto_prepare_cast_after_plan: bool | None = None
 
     @field_validator("hero_section_name", mode="before")
     @classmethod
@@ -1216,6 +1217,7 @@ class ResumeAutopilotRequest(StrictSchema):
         default=None, ge=0.0, le=1.0, allow_inf_nan=False
     )
     draft: bool | None = None
+    auto_prepare_cast_after_plan: bool | None = None
 
     @field_validator("hero_section_name", mode="before")
     @classmethod
