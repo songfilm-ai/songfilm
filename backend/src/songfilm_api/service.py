@@ -3015,6 +3015,13 @@ def _apply_mix_config_update(config: ProjectConfig, patch: MixConfigUpdate | Non
     if not patch_data:
         return False
     hud_patch = patch_data.pop("hud", None)
+    supported_fields = type(config.mix).model_fields
+    for key in patch_data:
+        if key not in supported_fields:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"mix.{key} needs a newer mvdirector than the one installed.",
+            )
     raw.update(patch_data)
     if isinstance(hud_patch, dict) and isinstance(raw.get("hud"), dict):
         raw["hud"].update(hud_patch)
@@ -5629,6 +5636,7 @@ def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
         min_free_vram_gb=config.comfy.min_free_vram_gb,
         max_prompt_chars=config.comfy.max_prompt_chars,
         mix_visual_source=config.mix.visual_source,
+        mix_visual_pacing=getattr(config.mix, "visual_pacing", "per_track"),
         mix_clips_per_segment=config.mix.clips_per_segment,
         mix_clip_seconds=config.mix.clip_seconds,
         mix_xfade_seconds=config.mix.xfade_seconds,
@@ -7356,6 +7364,7 @@ def import_local_mix_into_project(
     director_guidance: str | None = None,
     append_guidance: str | None = None,
     tracklist_entries: list[dict[str, Any]] | None = None,
+    mix_config: MixConfigUpdate | None = None,
 ) -> ProjectDetail:
     """Copy/convert an already-validated local mix audio file into a project's inputs/mix.wav."""
     meta = get_project_row(project_id)
@@ -7405,6 +7414,10 @@ def import_local_mix_into_project(
         _require_safe_input_path(
             project, project.config.inputs.style, label="style", disallow_paths=disallow_dirs
         )
+    # Validate and apply mix_config before mutating any on-disk audio/analysis artifacts so
+    # cross-field validation errors (HTTP 400) leave existing projects completely untouched.
+    visual_source_before = project.config.mix.visual_source
+    config_dirty = _apply_mix_config_update(project.config, mix_config)
     inputs_dir.mkdir(parents=True, exist_ok=True)
     vocals_matched_old_mix = vocals_marker.is_file() or _files_identical(mix_target, vocals_target)
 
@@ -7412,8 +7425,6 @@ def import_local_mix_into_project(
     _safe_unlink_file(inputs_dir / ".mix_from_stems")
     audio_polish.clear_polish_backup(project)
     _invalidate_analysis_artifacts(project)
-
-    config_dirty = False
     if (
         project.config.mode is ProjectMode.STANDARD
         and project.config.planning.video_style is VideoStyle.LIPSYNC
@@ -7461,6 +7472,8 @@ def import_local_mix_into_project(
         music_style=new_style,
         director_guidance=new_guidance,
     )
+    if project.config.mix.visual_source != visual_source_before:
+        _sync_approvals_for_visual_source(project_id, project)
     return build_project_detail(project_id)
 
 
@@ -9200,6 +9213,7 @@ _PIPELINE_SETTING_TARGETS: dict[str, tuple[str, str]] = {
     "min_free_vram_gb": ("comfy", "min_free_vram_gb"),
     "max_prompt_chars": ("comfy", "max_prompt_chars"),
     "mix_visual_source": ("mix", "visual_source"),
+    "mix_visual_pacing": ("mix", "visual_pacing"),
     "mix_clips_per_segment": ("mix", "clips_per_segment"),
     "mix_clip_seconds": ("mix", "clip_seconds"),
     "mix_xfade_seconds": ("mix", "xfade_seconds"),

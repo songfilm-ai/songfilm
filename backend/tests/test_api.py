@@ -2605,6 +2605,43 @@ def test_mvdirector_v05_long_form_mix_mode_end_to_end(client: TestClient) -> Non
     pid = created["id"]
     assert created["mode"] == "mix"
     assert created["mix_config"]["visual_source"] == "clips"
+    assert created["mix_config"]["visual_pacing"] == "visual_acts"
+    assert created["mix_config"]["clip_seconds"] == 8.0
+    assert created["pipeline_settings"]["mix_visual_pacing"] == "visual_acts"
+    assert created["pipeline_settings"]["mix_clip_seconds"] == 8.0
+
+    # Schema completeness & strict bool rejection on MixConfigUpdate
+    from songfilm_api.schemas import MixConfigUpdate, UpdateProjectModeRequest
+
+    assert MixConfigUpdate.__pydantic_complete__ is True
+    assert UpdateProjectModeRequest.__pydantic_complete__ is True
+    assert (
+        client.patch(
+            f"/api/projects/{pid}/mode",
+            json={"demo_mode": True, "mix_config": {"clips_per_segment": True}},
+        ).status_code
+        == 422
+    )
+
+    # Invalid visual_pacing is rejected with 422
+    bad_pacing = client.patch(
+        f"/api/projects/{pid}/mode",
+        json={"demo_mode": True, "mix_config": {"visual_pacing": "invalid_pacing"}},
+    )
+    assert bad_pacing.status_code == 422
+
+    # Valid visual_pacing and loop_blend updates persist through PATCH /mode
+    pacing_res = client.patch(
+        f"/api/projects/{pid}/mode",
+        json={
+            "demo_mode": True,
+            "mix_config": {"visual_pacing": "living_scene", "loop_blend": "smoothstep"},
+        },
+    )
+    assert pacing_res.status_code == 200, pacing_res.text
+    assert pacing_res.json()["mix_config"]["visual_pacing"] == "living_scene"
+    assert pacing_res.json()["mix_config"]["loop_blend"] == "smoothstep"
+    assert pacing_res.json()["pipeline_settings"]["mix_visual_pacing"] == "living_scene"
 
     # mvd prepare is rejected on mix-mode projects
     assert client.post(f"/api/projects/{pid}/prepare", json={}).status_code == 400

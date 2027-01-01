@@ -482,6 +482,7 @@ def test_weaveshift_tracklist_and_mix_settings(client: TestClient) -> None:
         f"/api/projects/{project_id}/settings",
         json={
             "mix_visual_source": "stills",
+            "mix_visual_pacing": "unified_pool",
             "mix_loop_blend": "smoothstep",
             "mix_beat_pulse": 0.5,
             "mix_hud_watermark": "STUDIO VOL 2",
@@ -491,10 +492,18 @@ def test_weaveshift_tracklist_and_mix_settings(client: TestClient) -> None:
     assert upd.status_code == 200, upd.text
     ps = upd.json()["pipeline_settings"]
     assert ps["mix_visual_source"] == "stills"
+    assert ps["mix_visual_pacing"] == "unified_pool"
+    assert upd.json()["mix_config"]["visual_pacing"] == "unified_pool"
     assert ps["mix_loop_blend"] == "smoothstep"
     assert ps["mix_beat_pulse"] == 0.5
     assert ps["mix_hud_watermark"] == "STUDIO VOL 2"
     assert ps["mix_hud_show_spectrum"] is False
+
+    bad_pacing_setting = client.patch(
+        f"/api/projects/{project_id}/settings",
+        json={"mix_visual_pacing": "bogus_mode"},
+    )
+    assert bad_pacing_setting.status_code == 422
 
     # Clear tracklist.
     cleared = client.delete(f"/api/projects/{project_id}/inputs/tracklist")

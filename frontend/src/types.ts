@@ -416,9 +416,11 @@ export interface MixHudConfig {
 
 export interface MixConfig {
   visual_source: "clips" | "stills";
+  visual_pacing?: MixVisualPacing;
   clips_per_segment: number;
   clip_seconds: number;
   xfade_seconds: number;
+  loop_blend?: MixLoopBlend;
   chapter_fade_seconds: number;
   beat_pulse: number;
   default_segment_seconds: number;
@@ -428,9 +430,11 @@ export interface MixConfig {
 
 export interface MixConfigUpdate {
   visual_source?: "clips" | "stills";
+  visual_pacing?: MixVisualPacing;
   clips_per_segment?: number;
   clip_seconds?: number;
   xfade_seconds?: number;
+  loop_blend?: MixLoopBlend;
   chapter_fade_seconds?: number;
   beat_pulse?: number;
   default_segment_seconds?: number;
@@ -651,6 +655,7 @@ export interface RunEventItem {
 }
 
 export type MixVisualSource = "clips" | "stills";
+export type MixVisualPacing = "visual_acts" | "living_scene" | "unified_pool" | "per_track";
 export type MixLoopBlend = "xfade" | "smoothstep";
 export type MixHudPosition = "bottom_left" | "bottom_right" | "top_left" | "top_right";
 export type FinalRenderResolution = "720p" | "1080p";
@@ -1007,6 +1012,7 @@ export interface PipelineSettings {
   min_free_vram_gb?: number | null;
   max_prompt_chars?: number | null;
   mix_visual_source?: MixVisualSource;
+  mix_visual_pacing?: MixVisualPacing;
   mix_clips_per_segment?: number;
   mix_clip_seconds?: number;
   mix_xfade_seconds?: number;
@@ -1655,4 +1661,5 @@ export interface SendMixToVideoRequest {
   demo_mode?: boolean;
   video_style?: VideoStyle;
   include_timeline_in_guidance?: boolean;
+  mix_config?: MixConfigUpdate;
 }
