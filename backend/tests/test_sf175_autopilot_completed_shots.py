@@ -376,3 +376,82 @@ def test_stage_tracker_concurrency_dedup_asset_filter_pause_and_cleanup(
     ):
         raise RuntimeError("boom")
     assert pid not in service._AUTOPILOT_STAGE_TRACKERS
+
+
+def test_stage_tracker_never_overwrites_pause_persisted_by_another_process(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pause written by another process (API vs worker) must survive per-shot progress saves.
+
+    The worker's in-memory pause event is only set after the remote cancel signal arrives, so a
+    still/video passing in that window must not persist ``status='running'`` over ``paused``.
+    """
+    pid = _create_prepared_demo_project(client, "SF-175 Cross-Process Pause")
+    job = AutopilotJob(
+        status="running",
+        current_step="stills",
+        step_index=3,
+        total_steps=6,
+        completed_shots=0,
+        total_shots=4,
+        started_at=service._utc_now_ms(),
+    )
+    service._save_autopilot_job(pid, job)
+
+    # Another process pauses the run: only the persisted row changes, not this process's event.
+    paused = job.model_copy(deep=True)
+    paused.status = "paused"
+    service._save_autopilot_job(pid, paused)
+
+    pause_ev = threading.Event()
+    with service._track_autopilot_stage_shots(
+        pid,
+        job,
+        asset_kind=AssetKind.STILL,
+        initial_completed=set(),
+        total_shots=4,
+        pause_event=pause_ev,
+    ):
+        service._update_autopilot_progress_from_event(
+            pid, {"kind": "asset_passed", "asset": "still", "shot_id": "s01"}
+        )
+    persisted = service.get_project_row(pid)["autopilot"]
+    assert persisted["status"] == "paused"
+    assert persisted["completed_shots"] == 0
+
+    # A newer run (different started_at) is also never overwritten by a stale tracker.
+    newer = job.model_copy(deep=True)
+    newer.status = "running"
+    newer.started_at = "2099-01-01T00:00:00.000Z"
+    newer.completed_shots = 0
+    service._save_autopilot_job(pid, newer)
+    with service._track_autopilot_stage_shots(
+        pid,
+        job,
+        asset_kind=AssetKind.STILL,
+        initial_completed=set(),
+        total_shots=4,
+        pause_event=threading.Event(),
+    ):
+        service._update_autopilot_progress_from_event(
+            pid, {"kind": "asset_passed", "asset": "still", "shot_id": "s02"}
+        )
+    persisted = service.get_project_row(pid)["autopilot"]
+    assert persisted["started_at"] == "2099-01-01T00:00:00.000Z"
+    assert persisted["completed_shots"] == 0
+
+    # Sanity: the same run still persists progress while its row is running.
+    service._save_autopilot_job(pid, job)
+    with service._track_autopilot_stage_shots(
+        pid,
+        job,
+        asset_kind=AssetKind.STILL,
+        initial_completed=set(),
+        total_shots=4,
+        pause_event=threading.Event(),
+    ):
+        service._update_autopilot_progress_from_event(
+            pid, {"kind": "asset_passed", "asset": "still", "shot_id": "s03"}
+        )
+    assert service.get_project_row(pid)["autopilot"]["completed_shots"] >= 1

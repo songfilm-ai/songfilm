@@ -23288,6 +23288,22 @@ def _track_autopilot_stage_shots(
                     _AUTOPILOT_STAGE_TRACKERS.pop(project_id, None)
 
 
+def _autopilot_row_superseded(project_id: str, job: AutopilotJob) -> bool:
+    """True when the persisted Autopilot row no longer belongs to this active run.
+
+    A pause (or a newer run) may be written by another process (for example an API process
+    pausing a run executing on a separate worker) before this process's in-memory pause event
+    is set. Per-shot progress saves must never overwrite that row with ``status='running'``.
+    """
+    persisted = get_project_row(project_id).get("autopilot")
+    if not isinstance(persisted, Mapping):
+        return False
+    if persisted.get("status") not in ("queued", "running"):
+        return True
+    persisted_started = persisted.get("started_at")
+    return bool(persisted_started) and persisted_started != job.started_at
+
+
 def _update_autopilot_progress_from_event(project_id: str, event: Mapping[str, Any]) -> None:
     """Increment active Autopilot ``completed_shots`` as individual stills/videos pass."""
     with _AUTOPILOT_LOCK:
@@ -23329,6 +23345,8 @@ def _update_autopilot_progress_from_event(project_id: str, event: Mapping[str, A
             return
         try:
             with use_request_context(tracker.ctx):
+                if _autopilot_row_superseded(project_id, tracker.job):
+                    return
                 _save_autopilot_job(project_id, tracker.job)
         except Exception:
             logger.warning(
