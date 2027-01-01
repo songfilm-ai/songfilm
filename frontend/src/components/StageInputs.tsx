@@ -34,6 +34,7 @@ import {
 } from "../lib/lipsyncShare";
 import type {
   MixConfigUpdate,
+  MixVisualPacing,
   ProjectDetail,
   ProjectMode,
   TuneResult,
@@ -74,14 +75,17 @@ export const StageInputs: React.FC<StageInputsProps> = ({
   const [visualSource, setVisualSource] = useState<"clips" | "stills">(
     project.mix_config?.visual_source || "clips"
   );
+  const [visualPacing, setVisualPacing] = useState<MixVisualPacing>(
+    project.mix_config?.visual_pacing || "visual_acts"
+  );
   const [clipsPerSegment, setClipsPerSegment] = useState<number>(
-    project.mix_config?.clips_per_segment ?? 2
+    project.mix_config?.clips_per_segment ?? 3
   );
   const [clipSeconds, setClipSeconds] = useState<number>(
-    project.mix_config?.clip_seconds ?? 4.0
+    project.mix_config?.clip_seconds ?? 8.0
   );
   const [xfadeSeconds, setXfadeSeconds] = useState<number>(
-    project.mix_config?.xfade_seconds ?? 0.6
+    project.mix_config?.xfade_seconds ?? 1.0
   );
   const [beatPulse, setBeatPulse] = useState<number>(
     project.mix_config?.beat_pulse ?? 0.35
@@ -173,6 +177,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
     setPerformersAlwaysOnScreen(project.max_broll_share === 0);
     if (project.mix_config) {
       setVisualSource(project.mix_config.visual_source);
+      setVisualPacing(project.mix_config.visual_pacing || "visual_acts");
       setClipsPerSegment(project.mix_config.clips_per_segment);
       setClipSeconds(project.mix_config.clip_seconds);
       setXfadeSeconds(project.mix_config.xfade_seconds);
@@ -221,6 +226,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
 
   const buildMixConfigPatch = (): MixConfigUpdate => ({
     visual_source: visualSource,
+    visual_pacing: visualPacing,
     clips_per_segment: clipsPerSegment,
     clip_seconds: clipSeconds,
     xfade_seconds: xfadeSeconds,
@@ -886,6 +892,36 @@ export const StageInputs: React.FC<StageInputsProps> = ({
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
+              <label className="block col-span-2 sm:col-span-3">
+                <span className="text-[10px] text-slate-400 block mb-1">Visual Pacing</span>
+                <select
+                  value={visualPacing}
+                  onChange={(e) => setVisualPacing(e.target.value as MixVisualPacing)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white"
+                >
+                  <option value="visual_acts">
+                    Visual Acts (Recommended — 3–4 cohesive chapters, ~1.5–2 min cycle)
+                  </option>
+                  <option value="living_scene">
+                    Living Scene (1 seamless locked-camera ambient loop/track, zero mid-song cuts)
+                  </option>
+                  <option value="unified_pool">
+                    Unified Mix Pool (All clips shuffled across the mix with cooldown)
+                  </option>
+                  <option value="per_track">
+                    Per-Track Loops (Classic isolated per-track clip loop)
+                  </option>
+                </select>
+                <span className="text-[10px] text-slate-500 block mt-1">
+                  {visualPacing === "visual_acts"
+                    ? "Groups long mixes into cohesive visual acts (~12–15 clips per act) so visuals evolve over the hour without short mid-song loops."
+                    : visualPacing === "living_scene"
+                      ? "Generates 1 stationary ambient loop per track using smooth circular dissolves—lowest GPU cost with distinct per-track scenes."
+                      : visualPacing === "unified_pool"
+                        ? "Shuffles clips across the whole mix with adjacent-track cooldown so no clip repeats mid-song."
+                        : "Each track cycles only its own clips (tip: use 4–6 clips/track on long songs to reduce repetition)."}
+                </span>
+              </label>
               <label className="block">
                 <span className="text-[10px] text-slate-400 block mb-1">Visual Source</span>
                 <select
@@ -898,14 +934,19 @@ export const StageInputs: React.FC<StageInputsProps> = ({
                 </select>
               </label>
               <label className="block">
-                <span className="text-[10px] text-slate-400 block mb-1">Loops / Chapter (1–6)</span>
+                <span className="text-[10px] text-slate-400 block mb-1">
+                  {visualPacing === "living_scene"
+                    ? "Loops / Chapter (Locked to 1)"
+                    : "Loops / Chapter (1–6)"}
+                </span>
                 <input
                   type="number"
                   min={1}
                   max={6}
-                  value={clipsPerSegment}
+                  disabled={visualPacing === "living_scene"}
+                  value={visualPacing === "living_scene" ? 1 : clipsPerSegment}
                   onChange={(e) => setClipsPerSegment(Math.max(1, Math.min(6, Number(e.target.value) || 1)))}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white disabled:opacity-50"
                 />
               </label>
               <label className="block">
@@ -916,7 +957,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
                   max={8}
                   step={0.5}
                   value={clipSeconds}
-                  onChange={(e) => setClipSeconds(Math.max(4, Math.min(8, Number(e.target.value) || 6)))}
+                  onChange={(e) => setClipSeconds(Math.max(4, Math.min(8, Number(e.target.value) || 8)))}
                   className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white"
                 />
               </label>

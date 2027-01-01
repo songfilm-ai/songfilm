@@ -38,6 +38,7 @@ import {
   type LetterboxAspect,
   type MixHudPosition,
   type MixLoopBlend,
+  type MixVisualPacing,
   type MixVisualSource,
   type ProjectDetail,
   type TransitionMode,
@@ -109,6 +110,9 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
   const [mixVisualSource, setMixVisualSource] = useState<MixVisualSource>(
     ps?.mix_visual_source ?? "clips"
   );
+  const [mixVisualPacing, setMixVisualPacing] = useState<MixVisualPacing>(
+    ps?.mix_visual_pacing ?? project.mix_config?.visual_pacing ?? "visual_acts"
+  );
   const [mixLoopBlend, setMixLoopBlend] = useState<MixLoopBlend>(ps?.mix_loop_blend ?? "xfade");
   const [mixBeatPulse, setMixBeatPulse] = useState<number>(ps?.mix_beat_pulse ?? 0.35);
   const [mixHudEnabled, setMixHudEnabled] = useState<boolean>(ps?.mix_hud_enabled ?? true);
@@ -139,6 +143,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
     setIntercutMinIntensity(s?.assembly_intercut_min_intensity ?? 0.7);
     setIntercutAnticipation(s?.assembly_intercut_anticipation_frames ?? 1);
     setMixVisualSource(s?.mix_visual_source ?? "clips");
+    setMixVisualPacing(s?.mix_visual_pacing ?? project.mix_config?.visual_pacing ?? "visual_acts");
     setMixLoopBlend(s?.mix_loop_blend ?? "xfade");
     setMixBeatPulse(s?.mix_beat_pulse ?? 0.35);
     setMixHudEnabled(s?.mix_hud_enabled ?? true);
@@ -161,6 +166,8 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
     project.pipeline_settings?.assembly_intercut_min_intensity,
     project.pipeline_settings?.assembly_intercut_anticipation_frames,
     project.pipeline_settings?.mix_visual_source,
+    project.pipeline_settings?.mix_visual_pacing,
+    project.mix_config?.visual_pacing,
     project.pipeline_settings?.mix_loop_blend,
     project.pipeline_settings?.mix_beat_pulse,
     project.pipeline_settings?.mix_hud_enabled,
@@ -230,6 +237,7 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
         ...(isMixMode
           ? {
               mix_visual_source: mixVisualSource,
+              mix_visual_pacing: mixVisualPacing,
               mix_loop_blend: mixLoopBlend,
               mix_beat_pulse: mixBeatPulse,
               mix_hud_enabled: mixHudEnabled,
@@ -877,7 +885,23 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
                 <div className="font-semibold text-[#2DD4BF] uppercase tracking-wider text-[10px]">
                   WeaveShift Mix HUD &amp; Circular Loops
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <label className="space-y-1 text-[#D8D1C6]">
+                    <span className="block text-[#A8A095]">Visual Pacing</span>
+                    <select
+                      value={mixVisualPacing}
+                      onChange={(e) => {
+                        setMixVisualPacing(e.target.value as MixVisualPacing);
+                        setFinishingSaved(false);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6]"
+                    >
+                      <option value="visual_acts">Visual Acts (Cohesive Chapters)</option>
+                      <option value="living_scene">Living Scene (1 Loop / Track)</option>
+                      <option value="unified_pool">Unified Mix Pool (Shuffled)</option>
+                      <option value="per_track">Per-Track Loops (Isolated)</option>
+                    </select>
+                  </label>
                   <label className="space-y-1 text-[#D8D1C6]">
                     <span className="block text-[#A8A095]">Loop Source</span>
                     <select

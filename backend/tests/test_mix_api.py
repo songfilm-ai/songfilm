@@ -351,6 +351,7 @@ def test_two_track_plan_preview_execute_custom_profile_and_bridge(client: TestCl
             "video_style": "visual",
             "demo_mode": True,
             "include_timeline_in_guidance": True,
+            "mix_config": {"visual_pacing": "living_scene", "clips_per_segment": 3},
         },
     )
     assert bridge_res.status_code == 200, bridge_res.text
@@ -358,6 +359,7 @@ def test_two_track_plan_preview_execute_custom_profile_and_bridge(client: TestCl
     assert proj["title"] == "EDM Two-Track Visual"
     assert proj["video_style"] == "visual"
     assert proj["inputs"]["has_mix"] is True
+    assert proj["mix_config"]["visual_pacing"] == "living_scene"
     assert "WeaveShift" in proj["director_guidance"]
 
     # Confirm the imported mix works directly with SongFilm's mvdirector plan pipeline

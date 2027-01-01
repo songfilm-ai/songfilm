@@ -1530,6 +1530,7 @@ def send_mix_to_video_project(
             director_guidance=req.director_guidance or None,
             append_guidance=timeline_note or None,
             tracklist_entries=tracklist_entries or None,
+            mix_config=req.mix_config,
         )
 
     profile_label = (exec_row["profile_name"] or "continuous").replace("_", " ").title()
@@ -1549,6 +1550,7 @@ def send_mix_to_video_project(
             audio_path,
             append_guidance=timeline_note or None,
             tracklist_entries=tracklist_entries or None,
+            mix_config=req.mix_config,
         )
     except Exception:
         video_service.delete_project(created.id)

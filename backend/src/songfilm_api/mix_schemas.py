@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 from songfilm_api.mix_profiles import BUILTIN_PROFILE_NAMES
 from songfilm_api.schemas import (
     MAX_DIRECTOR_GUIDANCE_CHARS,
+    MixConfigUpdate,
     StrictSchema,
     _reject_title_control_chars,
 )
@@ -252,6 +253,7 @@ class SendMixToVideoRequest(StrictSchema):
     demo_mode: bool = True
     video_style: VideoStyle = VideoStyle.VISUAL
     include_timeline_in_guidance: bool = True
+    mix_config: MixConfigUpdate | None = None
 
     @field_validator("title")
     @classmethod

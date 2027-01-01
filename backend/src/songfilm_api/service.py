@@ -5629,6 +5629,7 @@ def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
         min_free_vram_gb=config.comfy.min_free_vram_gb,
         max_prompt_chars=config.comfy.max_prompt_chars,
         mix_visual_source=config.mix.visual_source,
+        mix_visual_pacing=getattr(config.mix, "visual_pacing", "visual_acts"),
         mix_clips_per_segment=config.mix.clips_per_segment,
         mix_clip_seconds=config.mix.clip_seconds,
         mix_xfade_seconds=config.mix.xfade_seconds,
@@ -7356,6 +7357,7 @@ def import_local_mix_into_project(
     director_guidance: str | None = None,
     append_guidance: str | None = None,
     tracklist_entries: list[dict[str, Any]] | None = None,
+    mix_config: MixConfigUpdate | None = None,
 ) -> ProjectDetail:
     """Copy/convert an already-validated local mix audio file into a project's inputs/mix.wav."""
     meta = get_project_row(project_id)
@@ -7441,6 +7443,9 @@ def import_local_mix_into_project(
         tl_path = inputs_dir / "tracklist.json"
         atomic_write(tl_path, json.dumps({"tracks": tracklist_entries}, indent=2) + "\n")
         project.config.inputs.tracklist = "inputs/tracklist.json"
+        config_dirty = True
+
+    if _apply_mix_config_update(project.config, mix_config):
         config_dirty = True
 
     if config_dirty:
@@ -9200,6 +9205,7 @@ _PIPELINE_SETTING_TARGETS: dict[str, tuple[str, str]] = {
     "min_free_vram_gb": ("comfy", "min_free_vram_gb"),
     "max_prompt_chars": ("comfy", "max_prompt_chars"),
     "mix_visual_source": ("mix", "visual_source"),
+    "mix_visual_pacing": ("mix", "visual_pacing"),
     "mix_clips_per_segment": ("mix", "clips_per_segment"),
     "mix_clip_seconds": ("mix", "clip_seconds"),
     "mix_xfade_seconds": ("mix", "xfade_seconds"),

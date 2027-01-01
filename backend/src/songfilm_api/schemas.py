@@ -218,9 +218,11 @@ class MixConfigUpdate(StrictSchema):
         default=None, ge=30.0, le=1800.0, allow_inf_nan=False
     )
     visual_source: Literal["clips", "stills"] | None = None
+    visual_pacing: MixVisualPacing | None = None
     clips_per_segment: int | None = Field(default=None, ge=1, le=6)
     clip_seconds: float | None = Field(default=None, ge=4.0, le=8.0, allow_inf_nan=False)
     xfade_seconds: float | None = Field(default=None, ge=0.25, le=3.0, allow_inf_nan=False)
+    loop_blend: MixLoopBlend | None = None
     chapter_fade_seconds: float | None = Field(default=None, ge=0.0, le=5.0, allow_inf_nan=False)
     beat_pulse: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     chapters_sidecar: bool | None = None
@@ -1437,6 +1439,7 @@ ReferenceLayout = Literal["row", "grid", "columns", "headless_3panel"]
 LetterboxAspect = Literal["none", "21:9", "2.39:1"]
 LlmErrorKind = Literal["", "auth", "quota", "rate_limit", "not_found", "unreachable", "error"]
 MixVisualSource = Literal["clips", "stills"]
+MixVisualPacing = Literal["visual_acts", "living_scene", "unified_pool", "per_track"]
 MixLoopBlend = Literal["xfade", "smoothstep"]
 MixHudPosition = Literal["bottom_left", "bottom_right", "top_left", "top_right"]
 ComfyAuthType = Literal["none", "bearer", "basic", "header"]
@@ -1587,8 +1590,9 @@ class PipelineSettings(BaseModel):
     max_prompt_chars: int | None = Field(default=None, ge=120, le=8000)
     # Long-Form Mix / WeaveShift settings
     mix_visual_source: MixVisualSource = "clips"
+    mix_visual_pacing: MixVisualPacing = "visual_acts"
     mix_clips_per_segment: int = Field(default=3, ge=1, le=6)
-    mix_clip_seconds: float = Field(default=6.0, ge=4.0, le=8.0, allow_inf_nan=False)
+    mix_clip_seconds: float = Field(default=8.0, ge=4.0, le=8.0, allow_inf_nan=False)
     mix_xfade_seconds: float = Field(default=1.0, ge=0.25, le=3.0, allow_inf_nan=False)
     mix_loop_blend: MixLoopBlend = "xfade"
     mix_beat_pulse: float = Field(default=0.35, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -1685,6 +1689,7 @@ class UpdatePipelineSettingsRequest(StrictSchema):
     min_free_vram_gb: float | None = Field(default=None, ge=0.5, le=256.0, allow_inf_nan=False)
     max_prompt_chars: int | None = Field(default=None, ge=120, le=8000)
     mix_visual_source: MixVisualSource | None = None
+    mix_visual_pacing: MixVisualPacing | None = None
     mix_clips_per_segment: int | None = Field(default=None, ge=1, le=6)
     mix_clip_seconds: float | None = Field(default=None, ge=4.0, le=8.0, allow_inf_nan=False)
     mix_xfade_seconds: float | None = Field(default=None, ge=0.25, le=3.0, allow_inf_nan=False)
