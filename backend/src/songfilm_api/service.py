@@ -5636,7 +5636,7 @@ def _extract_pipeline_settings(config: ProjectConfig) -> PipelineSettings:
         min_free_vram_gb=config.comfy.min_free_vram_gb,
         max_prompt_chars=config.comfy.max_prompt_chars,
         mix_visual_source=config.mix.visual_source,
-        mix_visual_pacing=getattr(config.mix, "visual_pacing", "visual_acts"),
+        mix_visual_pacing=getattr(config.mix, "visual_pacing", "per_track"),
         mix_clips_per_segment=config.mix.clips_per_segment,
         mix_clip_seconds=config.mix.clip_seconds,
         mix_xfade_seconds=config.mix.xfade_seconds,

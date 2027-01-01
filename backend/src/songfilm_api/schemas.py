@@ -1605,7 +1605,7 @@ class PipelineSettings(BaseModel):
     max_prompt_chars: int | None = Field(default=None, ge=120, le=8000)
     # Long-Form Mix / WeaveShift settings
     mix_visual_source: MixVisualSource = "clips"
-    mix_visual_pacing: MixVisualPacing = "visual_acts"
+    mix_visual_pacing: MixVisualPacing = "per_track"
     mix_clips_per_segment: int = Field(default=3, ge=1, le=6)
     mix_clip_seconds: float = Field(default=8.0, ge=4.0, le=8.0, allow_inf_nan=False)
     mix_xfade_seconds: float = Field(default=1.0, ge=0.25, le=3.0, allow_inf_nan=False)
