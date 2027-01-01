@@ -13,16 +13,16 @@ flowchart TD
     Main["main.tsx / index.ts"] --> App["App.tsx\nOwns: workspace, projects, activeProject, activeStep,\nshowAutopilotView, settingsOpen, coDirectorOpen, focusedShotId"]
 
     App --> Header["Header.tsx\nVideo/Mix Switcher, Dynamic Stepper,\nNew video, Ask the AI & Settings Buttons"]
-    App --> Settings["SettingsModal.tsx\nStudio & Keys | Project | Advanced"]
+    App --> Settings["SettingsModal.tsx\nGeneral | Advanced (+ DynamicProviderForm)"]
     App -- "coDirectorOpen = true" --> CoDir["CoDirectorPanel.tsx\nLive Shot Monitor, Chat & Apply Fix Cards"]
     App -- "workspace = mix" --> MixStudio["mix/AudioMixStudio.tsx\n4-Step WeaveShift Wizard & History Modal"]
 
     App -- "workspace = video" --> StepRouter{"activeStep / Autopilot"}
-    StepRouter -- "inputs / landing" --> DropStart["DropStartView.tsx\nProject Picker, Audio/Stems, AudioPolishPanel,\nMoodboardList & ExclusionsInput"]
+    StepRouter -- "inputs / landing" --> DropStart["DropStartView.tsx\nProject Picker, Audio/Stems, BandLineupBuilder,\nAudioPolishPanel, MoodboardList, ExclusionsInput & PlanningProgress"]
     StepRouter -- "autopilot" --> Autopilot["AutopilotMonitor.tsx\nHands-Free Run Monitor & Take Control"]
-    StepRouter -- "prompts" --> Blueprint["BlueprintView.tsx\nMusical Feel, Visual Bible, Cast/Sets,\nMentionTextarea, CoverageLintCard"]
-    StepRouter -- "cast" --> CastWorld["CastAndWorldView.tsx\nCharacter Sheets, BandPhotoModal,\nSet Plates, Hero Props & CoverageLintCard"]
-    StepRouter -- "stills / videos" --> ReviewDesk["CinemaReviewDesk.tsx\nLiveGenerationBar, Opening-First Queue,\nQCBadges, OtherTakes & SFX Attach"]
+    StepRouter -- "prompts" --> Blueprint["BlueprintView.tsx\nMusical Feel, Visual Bible, Cast/Sets, ShotCastPicker,\nExclusionsInput, MentionTextarea & PlanningProgress"]
+    StepRouter -- "cast" --> CastWorld["CastAndWorldView.tsx\nCharacter Turnarounds, BandPhotoModal, TurnaroundQcBadge,\nLiveGenerationBar, Set Plates & Edits, Hero Props"]
+    StepRouter -- "stills / videos" --> ReviewDesk["CinemaReviewDesk.tsx\nLiveGenerationBar, CoverageLintCard, Embedded CoDirectorPanel,\nLip-Sync QA Bar, Opening-First Queue, QCBadges, OtherTakes & SFX Attach"]
     StepRouter -- "assemble" --> Assemble["StageAssemble.tsx\nRough Cut, Master Cinema Player, Timeline,\nOffline Final Render & ShortsGeneratorPanel"]
 
     DropStart & Blueprint & CastWorld & ReviewDesk & Assemble & CoDir --> ApiClient["api.ts\nTyped REST Client & projectFileUrl()"]
@@ -60,7 +60,9 @@ frontend/
     │   ├── continuityAssets.ts      # Continuity / reference / prop asset helpers
     │   ├── storyMentions.ts         # @-mention parsing for cast, sets & props
     │   ├── mixHelpers.ts            # WeaveShift profile suggestion, verdict tone & score explanations
-    │   └── ...                      # exclusions, inputDraftSync, notifications, progressSummary, propHelpers, referenceTargets, renderSelection, studioFeatures, styleFields, wardrobePlan
+    │   ├── lipsyncQaUtils.ts        # Lip-Sync QA frame-step, mouth mask & phoneme anchor helpers
+    │   ├── turnaroundQc.ts          # Reference sheet turnaround QC badge/verdict helpers
+    │   └── ...                      # appVersion, bandRoster, coDirectorMedia, draftPreviewUtils, etaEstimate, exclusions, friendlyLabels, inputDraftSync, lipsyncShare, notifications, progressSummary, propHelpers, referenceTargets, renderSelection, shotLyrics, stepGuide, studioFeatures, styleFields, visualBibleRules, wardrobePlan
     ├── hooks/
     │   ├── useSpeechDictation.ts    # Browser Web Speech API hook for microphone voice dictation
     │   ├── useAudioPlayback.ts      # Page-wide single-active <audio> player coordinator
@@ -68,12 +70,13 @@ frontend/
     │   └── useMixJob.ts             # Audio Mix plan/review/preview/execute/cues state machine
     └── components/
         ├── Header.tsx               # Top studio bar, Video/Mix switcher, dynamic stage stepper, Settings & Co-Director buttons
-        ├── SettingsModal.tsx        # 3-tab Studio & Keys, Project & Advanced settings + connection/wiring checks
+        ├── SettingsModal.tsx        # 2-tab General & Advanced settings modal + DynamicProviderForm + connection/wiring checks
+        ├── DynamicProviderForm.tsx  # Schema-driven BYOK provider config & secret form from /api/settings/providers
         ├── CoDirectorPanel.tsx      # AI Co-Director drawer with live shot monitor & one-click prompt fix cards
-        ├── DropStartView.tsx        # Stage 1 / Landing: project list, audio/stem drop, polish, moodboard & style
-        ├── BlueprintView.tsx        # Stage 2: Musical Feel, Song Interpretation, Visual Bible, Cast/Sets & Shot Prompts
-        ├── CastAndWorldView.tsx     # Stage 3: Character sheets, BandPhotoModal, Set Plates & Hero Props
-        ├── CinemaReviewDesk.tsx     # Stage 4/5: Unified Stills & Video Clips review desk with LiveGenerationBar & OtherTakes
+        ├── DropStartView.tsx        # Stage 1 / Landing: project list, audio/stem drop, BandLineupBuilder, polish, moodboard & PlanningProgress
+        ├── BlueprintView.tsx        # Stage 2: Musical Feel, Song Interpretation, Visual Bible, Cast/Sets, ShotCastPicker & Shot Prompts
+        ├── CastAndWorldView.tsx     # Stage 3: Character turnarounds, BandPhotoModal, TurnaroundQcBadge, Set Plates & Hero Props
+        ├── CinemaReviewDesk.tsx     # Stage 4/5: Stills & Video Clips review desk with CoverageLintCard, embedded CoDirectorPanel, Lip-Sync QA Bar, LiveGenerationBar & OtherTakes
         ├── StageAssemble.tsx        # Stage 6: Rough Cut, Master Cut player, Offline Final Render, Shorts & Cleanup
         ├── AutopilotMonitor.tsx     # Hands-free end-to-end Autopilot monitor with Pause & Take Control
         ├── AudioPolishPanel.tsx     # Non-destructive EBU R128 mastering controls & PolishABCompare
@@ -81,7 +84,8 @@ frontend/
         ├── CoverageLintCard.tsx     # Asset coverage lint + 1-click Hero Prop creation
         ├── QCBadges.tsx             # Reusable mvdirector QC score & check breakdown badges
         ├── SimpleMarkdown.tsx       # Renders lib/markdown.ts AST as React elements
-        └── mix/                     # WeaveShift Audio Mix Studio (4-step wizard, previews, cue sheet, video bridge)
+        ├── mix/                     # WeaveShift Audio Mix Studio (4-step wizard, previews, cue sheet, video bridge)
+        └── ...                      # BandLineupBuilder, BandPhotoModal, ExclusionsInput, HelpTooltip, LiveGenerationBar, MentionTextarea, MoodboardList, OtherTakes, PlanningProgress, PolishABCompare, PreviewModeNotice, ShotCastPicker, StepGuide, TurnaroundQcBadge (plus legacy library exports ProjectSidebar, StageInputs, StagePrompts, StageStills, StageVideos)
 ```
 
 ---

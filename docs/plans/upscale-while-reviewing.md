@@ -1,7 +1,10 @@
 # Plan: upscale while you review (background per-shot upscale)
 
-Status: **planned, not started.** Estimated effort 4 to 6 days. Risk: **high** (locking), so do Phase A
-first, on its own, with its stress test. Read [README](README.md) for what is already built.
+Status: **Phase A shipped in `mvdirector` and wired in SongFilm (`_mvd_run_guardrail_kwargs(..., lock_free=True)` -> `hold_project_lock=False`); Phases B–E
+(SongFilm background coordinator & UI) not started.** Phase A (`mvdirector.api.upscale(...,
+hold_project_lock=False)` with per-shot manifest merges and stale-result discard) is shipped and
+already called by SongFilm's final render path; remaining estimated effort for Phases B–E is 3 to 4
+days. Read [README](README.md) for what is already built.
 
 ## Goal
 
@@ -20,20 +23,22 @@ final render is mostly assembly. The wait is hidden behind time you spend review
 - Recommended: concurrent upscale (mvdirector PR 62) if you run on serverless.
 - Recommended: the improved time-left estimate (SongFilm PR 40) for the new progress chip.
 
-## What makes this hard (verified in the code)
+## What makes this hard (updated for current codebase)
 
-1. **mvdirector holds the project lock for the whole upscale.** `api.upscale` runs
-   `with project.run_lock(), _lease(...)` around the entire pass, and `run_lock` is the exclusive
-   `.run.lock` file (`Project.state.lock()`). While it is held, every other writer fails with
-   `ProjectLocked`, which SongFilm turns into a 409 (the `ProjectLocked` handler in `main.py`, whose
-   message since PR 40 is "Another generation or render job is currently running"). A background
-   upscale would therefore **block approvals, regeneration and edits for hours**.
-2. **`upscale_videos` loads the manifest once and saves the whole file after each shot.** If anything
-   else writes the manifest in between (an approval, a take selection), the next upscale save
-   **overwrites it** (lost update). Today the lock hides this; removing the lock exposes it.
-3. **SongFilm keeps one live-progress slot per project** (`_LIVE_PROGRESS[project_id]`,
-   `_track_live_progress`). Generation and a background upscale would overwrite each other's progress
-   and the single `LiveGenerationBar` would show whichever wrote last.
+1. ~~**mvdirector holds the project lock for the whole upscale.**~~ **Resolved (Phase A shipped):**
+   `mvdirector.api.upscale(..., hold_project_lock=False)` runs ComfyUI without holding `.run.lock`
+   and acquires `project.acquire_run_lock(wait_seconds=15.0)` briefly per shot (`merge_on_save=True`),
+   discarding stale outputs if `selected_attempt` changed or status became `PENDING`. SongFilm
+   already invokes `mvd_api.upscale` with `hold_project_lock=False` via
+   `_mvd_run_guardrail_kwargs(..., lock_free=True)`.
+2. ~~**`upscale_videos` loads the manifest once and saves the whole file after each shot.**~~
+   **Resolved (Phase A shipped):** `merge_on_save=True` reloads the manifest under the short-wait
+   lock and merges only that shot's upscale fields.
+3. **SongFilm's `GET /progress` exposes one top foreground entry per project.** SongFilm now tracks
+   overlapping operations via `_LIVE_PROGRESS_STACKS` and context-bound
+   `_CURRENT_LIVE_PROGRESS_ENTRIES`, but `GET /progress` still returns the top `_LIVE_PROGRESS`
+   entry, so Phase C still needs a separate `background` progress channel/field for background
+   upscales.
 4. **`@serialized` takes a per-project lock** (via `lock_provider`) around mutating operations such as
    approvals and generation. A background job must never hold it for a whole upscale; only for the short
    manifest writes.
@@ -46,8 +51,12 @@ final render is mostly assembly. The wait is hidden behind time you spend review
 
 ## Design
 
-### Phase A: make upscaling safe to run beside other work (mvdirector)
-This is the foundation and ships on its own.
+### Phase A: make upscaling safe to run beside other work (`mvdirector`) — **Shipped**
+Implemented via `mvdirector.api.upscale(..., hold_project_lock=False)` (instead of a separate
+`upscale_shots` function), passing `merge_on_save=True` to `upscale_videos` with short-wait
+per-shot locking and stale-result discard. SongFilm already passes `hold_project_lock=False` via
+`_mvd_run_guardrail_kwargs(..., lock_free=True)`. Original
+design notes:
 
 - New `mvdirector.api.upscale_shots(project, shot_ids, *, comfy_provider, width, height, on_shot_done,
   max_concurrency)` that **does not hold `run_lock` across the GPU job**. Per shot:
@@ -95,7 +104,7 @@ A per-project in-process `UpscaleCoordinator` (new module `upscale_background.py
 - Feed the background chip from the same `EtaTracker` used by the main bar.
 
 ### Phase D: the UI
-- A switch under Settings -> Pipeline and on the Video Clips stage: "Upscale approved shots in the
+- A switch under **Settings → Advanced** and on the Video Clips stage: "Upscale approved shots in the
   background".
 - A small progress chip (not the main `LiveGenerationBar`), with its own Stop button that cancels queued
   shots and lets the running one finish.

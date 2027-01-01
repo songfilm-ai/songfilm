@@ -56,9 +56,12 @@ CI runs all of these, and every one must pass:
 cd backend
 .venv/bin/pytest -n auto   # heavy audio DSP and ComfyUI probes are stubbed by default
 .venv/bin/pytest -n auto --real-audio   # optional: full mvdirector DSP (CI runs this nightly)
-.venv/bin/ruff check .
-.venv/bin/ruff format --check .
-.venv/bin/mypy
+.venv/bin/ruff check . ../scripts
+.venv/bin/ruff format --check . ../scripts
+.venv/bin/mypy && .venv/bin/mypy ../scripts
+cd ..
+python3 scripts/check_oss_model_agnostic.py
+python3 scripts/check_prompt_writers.py
 
 # Frontend (same on macOS, Linux, and Windows)
 cd frontend
@@ -77,7 +80,7 @@ npm run build
 
 ### Backend
 
-- Routers (`routers/*.py`) validate input and delegate. Business logic and stage gates live in `service.py`, and Co-Director logic lives in `assistant.py`.
+- Routers (`routers/*.py`) validate input and delegate. Business logic and stage gates live in `service.py` (with audio mix orchestration in `mix_service.py`, Shorts in `shorts.py`, and audio mastering in `audio_polish.py`), and Co-Director logic lives in `assistant.py`.
 - Call `mvdirector` through its public `mvdirector.api` functions wherever possible.
 - Validate every identifier that ends up in a filesystem path with `_require_safe_id` / `validate_safe_id`, and resolve project files through `Project.path()`.
 - Add or extend a test in `backend/tests/` for every behavior change. Tests run in Demo Mode against a temporary data directory.

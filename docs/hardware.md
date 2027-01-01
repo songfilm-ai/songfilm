@@ -6,7 +6,7 @@ SongFilm is split across up to three machines, and each has different needs:
 2. **The GPU machine** runs ComfyUI, which renders every image, video clip and upscale. This is where almost all the hardware cost is. It can be the same computer as the studio machine, a PC on your network, or a cloud GPU (RunPod, Vast.ai, Lambda, …).
 3. **The LLM** plans shots and runs vision checks. A cloud API (Claude, OpenAI, Gemini) needs no hardware. A local Ollama model needs RAM or VRAM, and shares it with ComfyUI if both run on one machine.
 
-Demo Mode uses none of the GPU or LLM hardware: any computer that runs Python 3.12 and Node.js 20 can try the whole pipeline with synthetic output.
+Demo Mode uses none of the GPU or LLM hardware: any computer that runs Python 3.11+ (3.12 or 3.13 recommended) and Node.js 20 can try the whole pipeline with synthetic output.
 
 > [!NOTE]
 > SongFilm and `mvdirector` are model-agnostic: the GPU requirements depend entirely on the ComfyUI workflows you choose. Paid ComfyUI Partner/API nodes move the rendering to the vendor, and the GPU machine can then be a CPU-only ComfyUI.
@@ -23,7 +23,7 @@ Size the GPU machine for the largest workflow you run. Weight files on disk are 
 | **Recommended** | 48 GB VRAM, 64 GB system RAM, 300 GB free NVMe SSD | A large video model and its text encoder fit together at int8 / fp8 with room for the VAE decode, so nothing is offloaded. |
 | **Ideal** | 80–96 GB VRAM, 128 GB system RAM, 500 GB+ NVMe SSD | Image and video models stay loaded together, a local LLM fits on the same GPU, and there is headroom for larger upscales. |
 
-- SongFilm sends ComfyUI's `/free` between the still and video phases, so image and video models never need to be loaded at the same time. A free-VRAM guard (`min_free_vram_gb`) is suggested automatically.
+- SongFilm sends ComfyUI's `/free` between the still and video phases, so image and video models never need to be loaded at the same time. Clicking **Auto-Optimize for Setup** in Settings suggests and applies a free-VRAM guard (`min_free_vram_gb`).
 - Describe each workflow's limits (size grid, frame rule, audio offset, VRAM class) in its bindings `profile` block; SongFilm applies the declared size grid and lip-sync audio offset automatically.
 - **Use an SSD.** Loading tens of GB of weights from a spinning disk or a slow network volume can take longer than rendering the clip.
 - **Apple Silicon:** run ComfyUI and Ollama natively on macOS (Docker on a Mac cannot reach the Apple GPU). Expect renders to be several times slower than on a 48 GB NVIDIA card; a Mac is good for drafts and stills, and a cloud GPU for final renders. Some custom nodes (for example CUDA-only upscalers) do not run on a Mac.
@@ -56,7 +56,7 @@ A cloud LLM needs nothing here. For a local model, the LLM must support vision, 
 | `gemma3:12b` *(default)* | ~8 GB | Machines with 32 GB+ RAM or VRAM in total |
 | `qwen2.5vl:7b` | ~6 GB | 16–24 GB laptops; also lower `llm.shots_per_request` to 5–10 |
 
-When Ollama and ComfyUI run on the same machine, SongFilm unloads the Ollama model before each ComfyUI job and frees ComfyUI's VRAM afterwards, so the two take turns. That keeps both working on one GPU, at the cost of reloading the models between steps. Run only one large model in Ollama at a time: a second large model left loaded makes vision checks time out.
+When Ollama and ComfyUI run on the same machine, SongFilm evicts the Ollama model on LLM→ComfyUI transitions and frees ComfyUI's VRAM lazily when switching back to the local LLM, so the two take turns. That keeps both working on one GPU, at the cost of reloading the models between steps. Run only one large model in Ollama at a time: a second large model left loaded makes vision checks time out.
 
 ---
 
@@ -75,7 +75,7 @@ When Ollama and ComfyUI run on the same machine, SongFilm unloads the Ollama mod
 | **Total before projects** | **~5 GB** | |
 | Each project | see [Per project](#per-project) | |
 
-The Docker image bundles the Python environment, FFmpeg and CPU PyTorch; the Whisper, SyncNet and Demucs weights download on first use into the `/data` volume or user cache.
+The default Docker image bundles the Python environment, FFmpeg, and CPU PyTorch (`SYNCNET=1`), and downloads SyncNet and MediaPipe weights on first use into `~/.cache/mvdirector/` inside the container (set `MVD_SYNCNET_CACHE_DIR` / `MVD_MEDIAPIPE_CACHE_DIR` under `/data` to persist them across container recreations). It does **not** install the optional `mvdirector[stems]` (Demucs) or `mvdirector[align]` (`faster-whisper`) extras by default; install those extras explicitly if you need in-container stem separation or transcription.
 
 ### Local LLM (only if you use Ollama)
 
