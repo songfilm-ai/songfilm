@@ -60,7 +60,7 @@ Saved in `<SONGFILM_DATA_DIR>/studio_settings.json` (`0600`) and applied to newl
 | --- | --- | --- |
 | `media_engine_id` | `"comfyui"` | Active registered media-engine adapter ID. |
 | `provider_configs` / `provider_secrets` | `{}` / `{}` | Generic per-provider configuration and write-only secrets keyed by registered `provider_id` (HTTP `GET /api/settings` exposes `has_secrets` / `env_secrets` maps, never plaintext secrets). |
-| `llm_provider`, `llm_model`, `llm_base_url`, `llm_stream`, `llm_max_tokens` | `"ollama"` / `"gemma3:12b"` / `""` / `false` / `null` | Primary studio-wide LLM routing defaults. |
+| `llm_provider`, `llm_model`, `llm_base_url`, `llm_stream`, `llm_max_tokens` | `"ollama"` / `null` *(provider default, e.g. `gemma3:12b`)* / `null` / `false` / `null` | Primary studio-wide LLM routing defaults. |
 | `qc_llm_provider`, `qc_llm_model`, `qc_llm_base_url`, `qc_llm_stream` | *(inherits primary LLM)* | Dedicated Vision QC model routing (flat fields on `PATCH /api/settings`). |
 | `audio_listen`, `audio_llm_provider`, `audio_llm_model`, `audio_llm_base_url`, `audio_llm_stream` | `"auto"` / *(optional)* | Native MP3 listening pass before planning (reuses an audio-capable `qc_llm` when available; flat fields on `PATCH /api/settings`). |
 
@@ -70,7 +70,7 @@ Each project workspace contains an `mvdirector` `project.yaml`. SongFilm writes 
 
 | Setting | Studio value | Why |
 | --- | --- | --- |
-| `qc_llm` / `audio_llm` (`provider`, `model`, `base_url`, `api_key_env`, `stream`) | *(inherits studio defaults)* | Nested per-project `OptionalLlmConfig` overrides for Vision QC and native MP3 listening (`audio_listen`: `"auto"` \| `"always"` \| `"never"`). |
+| `qc_llm` / `audio_llm` (`provider`, `model`, `base_url`, `stream`) | *(inherits studio defaults)* | Nested per-project `OptionalLlmConfig` overrides for Vision QC and native MP3 listening (`audio_listen`: `"auto"` \| `"always"` \| `"never"`). |
 | `vision_spec` / `vision_artifacts` / `vision_character` | *(mvdirector defaults)* | Per-project hard-minimum Vision QC shorthands applied to both image and video gates. |
 | `mode` | `"standard"` or `"mix"` | Selects single-song lip-sync/narrative pipeline vs. 30–90+ minute long-form mix pipeline (`mix` config section). |
 | `auto_tune` | `true` | Automatically adapts `project.yaml` settings to the detected `TrackProfile` during `mvd analyze` / `mvd tune`. |

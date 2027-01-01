@@ -41,7 +41,7 @@ backend/
 │   ├── audio_intel.py           # Optional audio-native style/lyric refinement delegating to registered `audio_analysis` adapters
 │   ├── audio_polish.py          # Non-destructive two-pass FFmpeg EBU R128 mastering + .mix_original.wav A/B backup
 │   ├── band_photo.py            # MediaPipe group-photo face detection & neighbor-aware member cropping
-│   ├── cutouts.py               # Opt-in neutral-grey cutout generation (`save_derived_cutout`) via BackgroundRemovalResolver
+│   ├── cutouts.py               # Opt-in neutral-gray cutout generation (`save_derived_cutout`) via BackgroundRemovalResolver
 │   ├── lipsync_inspection.py    # Lip-sync QA inspection payloads (mouth box, M/B/P/W phoneme anchors, tail cutaway metrics)
 │   ├── shot_merge.py            # Shot delete/merge timeline integration over `mvdirector.shot_edit`
 │   ├── ffmpeg_check.py          # FFmpeg 7.0+ capability check (`showfreqs:rate`, `xfade:expr` -> 424 Failed Dependency)
@@ -57,7 +57,7 @@ backend/
 │       ├── projects.py          # /api/projects/* CRUD, pipeline stages, polish, shorts, autopilot, final render, Co-Director & media streaming
 │       ├── settings.py          # /api/settings/* studio defaults, dynamic /providers metadata & provider actions, LLM connection tests & Ollama model pull
 │       └── mix.py               # /api/mix/* profiles, tracks, 2-track/setlist mix jobs, cues & video bridge
-└── tests/                       # 95+ pytest modules covering API, pipeline, security, extensions, and mvdirector integration
+└── tests/                       # 90+ pytest modules covering API, pipeline, security, extensions, and mvdirector integration
     ├── conftest.py              # Shared pytest client fixture
     ├── test_api.py              # End-to-end API, pipeline, Co-Director & security test suite
     ├── test_audio_intel.py      # Audio-native LLM target resolution & fallback tests

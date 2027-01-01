@@ -22,7 +22,7 @@ sample video super-resolution (VSR) workflow graph on a ~70-shot project.
 | 1 | Don't redo finished shots (resume) | **Merged.** mvdirector PR 64, SongFilm PR 43 |
 | 6 | Guard against off-size clips | **Merged.** mvdirector PR 64 |
 | 2 | [Trim to the frames the cut uses](trim-before-upscale.md) | **Shipped in `mvdirector`** (`upscale.trim_handles` / `trim_margin_frames`, including intercut/coverage/xfade/cross-FPS support and mandatory slice-before-VSR in v2.18.0); optional SongFilm Settings UI toggle not yet exposed |
-| 3 | [Upscale while you review](upscale-while-reviewing.md) | **Phase A shipped** (`mvdirector` `hold_project_lock=False` + SongFilm `lock_free=True`); SongFilm Phases B–E (background coordinator & UI) remain planned |
+| 3 | [Upscale while you review](upscale-while-reviewing.md) | **Phase A shipped** (`mvdirector` `hold_project_lock=False`, wired via SongFilm's `_mvd_run_guardrail_kwargs(..., lock_free=True)`); SongFilm Phases B–E (background coordinator & UI) remain planned |
 | - | Concurrent upscale across workers | **Merged.** mvdirector PR 62 (helps on serverless only) |
 
 Ideas considered and parked: generating non-lip-sync clips at 12 fps (needs interpolation, and the

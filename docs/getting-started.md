@@ -291,7 +291,7 @@ You have two equivalent ways to configure credentials and endpoints:
 Open **Settings → General** in SongFilm:
 1. **Render Engine**: Set **Default Render Server URL** to your remote GPU endpoint (e.g., `https://<pod-id>-8188.proxy.runpod.net` or `http://192.168.1.50:8188`).
    - **Private / LAN / Tailscale IPs**: Add the host or domain suffix (e.g. `192.168.1.50` or `.ts.net`) to **Allowed LAN / Remote Hosts (comma-separated)** (this protects against SSRF while letting you reach private GPUs).
-   - **Render Server Authentication**: If your remote ComfyUI sits behind a reverse proxy or auth gateway, configure `Basic Auth`, `Bearer Token`, or `Custom Header` (`X-API-Key`, etc.).
+   - **Server Authentication**: If your remote ComfyUI sits behind a reverse proxy or auth gateway, configure `Basic Auth`, `Bearer Token`, or `Custom Header` (`X-API-Key`, etc.).
    - **Comfy.org API Key** *(optional)*: Set this if your ComfyUI workflows invoke paid ComfyUI Cloud / Partner API nodes.
 2. **Default LLM & Provider API Keys**:
    - Choose a **Default Provider** (`Anthropic`, `OpenAI`, `Gemini`, or `OpenAI-Compatible`), enter a **Default Model**, and paste your API key.
@@ -333,9 +333,9 @@ flowchart TD
     Plan --> Blueprint["2. Shot Plan\n(BlueprintView)\nReview Musical Feel, Visual Bible,\nCast, Sets, Props & Shot Prompts"]
 
     Blueprint -- "Edit or Ask the AI" --> Blueprint
-    Blueprint -- "Approve Shot Plan" --> Cast["3. Characters & Places\n(CastAndWorldView)\nLock Character Sheets / Band Photo Splitter,\nSet Plates & Hero Props + Coverage Lint"]
+    Blueprint -- "Approve Shot Plan" --> Cast["3. Characters & Places\n(CastAndWorldView)\nLock Character Sheets / Band Photo Splitter,\nSet Plates & Hero Props"]
 
-    Cast --> Stills["4. Storyboard\n(CinemaReviewDesk - Stills)\nGenerate Stills, Inspect QC & Takes,\nOpening-Hook First Review"]
+    Cast --> Stills["4. Storyboard\n(CinemaReviewDesk - Stills)\nCoverage Lint, Generate Stills, Inspect QC & Takes,\nOpening-Hook First Review"]
     Stills -- "Reject / Redo or AI Fix" --> Stills
     Stills -- "All Stills Approved" --> Videos["5. Video Clips\n(CinemaReviewDesk - Videos)\nReview Motion Prompts, Generate Clips,\nAdd Diegetic SFX & Inspect QC"]
 
@@ -363,7 +363,7 @@ flowchart TD
 3. **Characters & Places (`CastAndWorldView`)** *(Standard Song `lipsync`/`narrative` modes)*:
    - Lock 4-panel character reference sheets (`mvd reference`), upload a real lead portrait, or use the **Band Photo Splitter** (MediaPipe face detection + role tagging). Uploaded angle photos can be used **directly** as the reference sheet (`POST /api/projects/{id}/references/synthesize-turnaround` with `mode=direct`: no GPU, EXIF/GPS stripped, a `face` close-up derived from the front photo) or sent through GPU turnaround synthesis (`mode=generate`), which keeps uploaded angles verbatim by default (`preserve_uploaded_angles`) and judges the synthesized sheet against the uploaded photos as identity ground truth (`turnaround_qc.source_photo_audit`). `reference_panel_sources` reports which panels are `original` and which are `ai_generated`.
    - Generated reference sheets are checked by Vision QC (one automatic retry on drift); each candidate shows its QC verdict before you lock it.
-   - After planning, uploading a portrait queues a 4-panel turnaround built around your photo when a generator is configured (otherwise the photo is locked directly), and locked sheets show their QC badge. The band lineup builder accepts several angle photos per member. Uploads can pass `clean_background: true` to also save a neutral-grey cutout for generation when the host provides a background-removal model.
+   - After planning, uploading a portrait queues a 4-panel turnaround built around your photo when a generator is configured (otherwise the photo is locked directly), and locked sheets show their QC badge. The band lineup builder accepts several angle photos per member. Uploads can pass `clean_background: true` to also save a neutral-gray cutout for generation when the host provides a background-removal model.
    - API: build a 4-angle turnaround from uploaded photos, even before planning (`POST /api/projects/{id}/references/synthesize-turnaround`), or swap one angle for a real photo (`POST /api/projects/{id}/references/replace-panel`). Pre-plan turnarounds are kept when the plan is regenerated.
    - Generate and lock empty **Places** (set plates, `mvd plates`) and recurring **Key objects** (hero props, `mvd props`).
    - API: `POST /api/projects/{id}/plates/{set_name}/turnaround` builds a 4-angle set turnaround (`wide`, `reverse`, `side`, `detail`). Creator-uploaded angle photos are kept verbatim and only missing angles are synthesized (`preserve_uploaded_angles`, default `true`; no GPU job when all four angles are uploaded). A set with only an uploaded angle panel and no main plate can still seed a turnaround.

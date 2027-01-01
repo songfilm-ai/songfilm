@@ -1,6 +1,6 @@
 # Plan: upscale while you review (background per-shot upscale)
 
-Status: **Phase A shipped in `mvdirector` and wired in SongFilm (`lock_free=True`); Phases B–E
+Status: **Phase A shipped in `mvdirector` and wired in SongFilm (`_mvd_run_guardrail_kwargs(..., lock_free=True)` -> `hold_project_lock=False`); Phases B–E
 (SongFilm background coordinator & UI) not started.** Phase A (`mvdirector.api.upscale(...,
 hold_project_lock=False)` with per-shot manifest merges and stale-result discard) is shipped and
 already called by SongFilm's final render path; remaining estimated effort for Phases B–E is 3 to 4
@@ -29,7 +29,8 @@ final render is mostly assembly. The wait is hidden behind time you spend review
    `mvdirector.api.upscale(..., hold_project_lock=False)` runs ComfyUI without holding `.run.lock`
    and acquires `project.acquire_run_lock(wait_seconds=15.0)` briefly per shot (`merge_on_save=True`),
    discarding stale outputs if `selected_attempt` changed or status became `PENDING`. SongFilm
-   already calls `mvd_api.upscale` with `lock_free=True`.
+   already invokes `mvd_api.upscale` with `hold_project_lock=False` via
+   `_mvd_run_guardrail_kwargs(..., lock_free=True)`.
 2. ~~**`upscale_videos` loads the manifest once and saves the whole file after each shot.**~~
    **Resolved (Phase A shipped):** `merge_on_save=True` reloads the manifest under the short-wait
    lock and merges only that shot's upscale fields.
@@ -53,7 +54,8 @@ final render is mostly assembly. The wait is hidden behind time you spend review
 ### Phase A: make upscaling safe to run beside other work (`mvdirector`) — **Shipped**
 Implemented via `mvdirector.api.upscale(..., hold_project_lock=False)` (instead of a separate
 `upscale_shots` function), passing `merge_on_save=True` to `upscale_videos` with short-wait
-per-shot locking and stale-result discard. SongFilm already passes `lock_free=True`. Original
+per-shot locking and stale-result discard. SongFilm already passes `hold_project_lock=False` via
+`_mvd_run_guardrail_kwargs(..., lock_free=True)`. Original
 design notes:
 
 - New `mvdirector.api.upscale_shots(project, shot_ids, *, comfy_provider, width, height, on_shot_done,
