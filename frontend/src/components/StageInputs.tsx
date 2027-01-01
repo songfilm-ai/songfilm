@@ -91,7 +91,7 @@ export const StageInputs: React.FC<StageInputsProps> = ({
     project.mix_config?.beat_pulse ?? 0.35
   );
   const [defaultSegmentSeconds, setDefaultSegmentSeconds] = useState<number>(
-    project.mix_config?.default_segment_seconds ?? 180.0
+    project.mix_config?.default_segment_seconds ?? 240.0
   );
   const [chaptersSidecar, setChaptersSidecar] = useState<boolean>(
     project.mix_config?.chapters_sidecar ?? true

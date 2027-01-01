@@ -906,7 +906,10 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
                     <span className="block text-[#A8A095]">Loop Source</span>
                     <select
                       value={mixVisualSource}
-                      onChange={(e) => setMixVisualSource(e.target.value as MixVisualSource)}
+                      onChange={(e) => {
+                        setMixVisualSource(e.target.value as MixVisualSource);
+                        setFinishingSaved(false);
+                      }}
                       className="w-full px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6]"
                     >
                       <option value="clips">Animated I2V Loops</option>
@@ -914,11 +917,19 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
                     </select>
                   </label>
                   <label className="space-y-1 text-[#D8D1C6]">
-                    <span className="block text-[#A8A095]">Loop Blend</span>
+                    <span className="block text-[#A8A095]">
+                      {mixVisualPacing === "living_scene"
+                        ? "Loop Blend (Smoothstep — Living Scene)"
+                        : "Loop Blend"}
+                    </span>
                     <select
-                      value={mixLoopBlend}
-                      onChange={(e) => setMixLoopBlend(e.target.value as MixLoopBlend)}
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6]"
+                      disabled={mixVisualPacing === "living_scene"}
+                      value={mixVisualPacing === "living_scene" ? "smoothstep" : mixLoopBlend}
+                      onChange={(e) => {
+                        setMixLoopBlend(e.target.value as MixLoopBlend);
+                        setFinishingSaved(false);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#12110F] border border-[#2E2B26] text-xs text-[#F4EFE6] disabled:opacity-60"
                     >
                       <option value="smoothstep">Smoothstep</option>
                       <option value="xfade">Crossfade</option>
@@ -934,7 +945,10 @@ export const StageAssemble: React.FC<StageAssembleProps> = ({ project, onUpdated
                       max={1}
                       step={0.05}
                       value={mixBeatPulse}
-                      onChange={(e) => setMixBeatPulse(Number(e.target.value))}
+                      onChange={(e) => {
+                        setMixBeatPulse(Number(e.target.value));
+                        setFinishingSaved(false);
+                      }}
                       className="w-full accent-[#3B82F6] mt-1.5"
                     />
                   </label>

@@ -368,7 +368,20 @@ def test_two_track_plan_preview_execute_custom_profile_and_bridge(client: TestCl
     assert planned.json()["stage"] == "prompts_review"
     assert len(planned.json()["manifest"]["shots"]) >= 1
 
-    # Also test bridging into an existing SongFilm project
+    # Invalid mix_config on new-project send-to-video returns 400 and leaves no orphan project
+    projects_before = len(client.get("/api/projects").json())
+    bad_new = client.post(
+        f"/api/mix/jobs/{exec_job['id']}/send-to-video",
+        json={
+            "title": "Orphan Guard Mix",
+            "demo_mode": True,
+            "mix_config": {"clip_seconds": 4.0, "xfade_seconds": 2.5},
+        },
+    )
+    assert bad_new.status_code == 400
+    assert len(client.get("/api/projects").json()) == projects_before
+
+    # Also test bridging into an existing SongFilm project with mix_config + atomicity on 400
     existing = client.post(
         "/api/projects",
         json={"title": "Existing Studio Project", "demo_mode": True, "video_style": "visual"},
@@ -378,11 +391,31 @@ def test_two_track_plan_preview_execute_custom_profile_and_bridge(client: TestCl
         json={
             "target_project_id": existing["id"],
             "include_timeline_in_guidance": True,
+            "mix_config": {"visual_pacing": "unified_pool", "loop_blend": "smoothstep"},
         },
     )
     assert bridge_existing.status_code == 200, bridge_existing.text
     assert bridge_existing.json()["id"] == existing["id"]
     assert bridge_existing.json()["inputs"]["has_mix"] is True
+    assert bridge_existing.json()["mix_config"]["visual_pacing"] == "unified_pool"
+    assert bridge_existing.json()["mix_config"]["loop_blend"] == "smoothstep"
+
+    # Cross-field invalid mix_config against an existing project must NOT corrupt mix.wav or
+    # wipe analysis.json!
+    proj_dir = get_settings().projects_dir / existing["id"]
+    orig_wav = (proj_dir / "inputs" / "mix.wav").read_bytes()
+    analysis_marker = proj_dir / "analysis.json"
+    analysis_marker.write_text('{"sentinel": true}\n', encoding="utf-8")
+    bad_existing = client.post(
+        f"/api/mix/jobs/{exec_job['id']}/send-to-video",
+        json={
+            "target_project_id": existing["id"],
+            "mix_config": {"clip_seconds": 4.0, "xfade_seconds": 2.5},
+        },
+    )
+    assert bad_existing.status_code == 400
+    assert (proj_dir / "inputs" / "mix.wav").read_bytes() == orig_wav
+    assert analysis_marker.is_file() and '"sentinel": true' in analysis_marker.read_text("utf-8")
 
 
 def test_sample_setlist_cues_delete_and_restart_recovery(client: TestClient) -> None:

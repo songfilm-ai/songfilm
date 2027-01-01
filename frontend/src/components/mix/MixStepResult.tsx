@@ -16,6 +16,7 @@ import {
 import { mixApi, mixFileUrl } from "../../api";
 import { formatCueTime } from "../../lib/mixHelpers";
 import type {
+  MixVisualPacing,
   ProjectDetail,
   ProjectSummary,
   SetlistPlanResult,
@@ -71,6 +72,7 @@ export const MixStepResult: React.FC<MixStepResultProps> = ({
   const [projectTitle, setProjectTitle] = useState(defaultTitle);
   const [targetProjectId, setTargetProjectId] = useState(projects[0]?.id ?? "");
   const [videoStyle, setVideoStyle] = useState<VideoStyle>("visual");
+  const [visualPacing, setVisualPacing] = useState<MixVisualPacing>("visual_acts");
   const [demoMode, setDemoMode] = useState(true);
   const [includeTimeline, setIncludeTimeline] = useState(true);
   const [sending, setSending] = useState(false);
@@ -105,6 +107,7 @@ export const MixStepResult: React.FC<MixStepResultProps> = ({
         demo_mode: demoMode,
         video_style: videoStyle,
         include_timeline_in_guidance: includeTimeline,
+        mix_config: { visual_pacing: visualPacing },
       });
       onSentToVideoProject(updated);
     } catch (err) {
@@ -234,6 +237,20 @@ export const MixStepResult: React.FC<MixStepResultProps> = ({
                   <option value="visual">Visual (B-roll / DJ set — no vocals required)</option>
                   <option value="narrative">Narrative (recurring characters, no lip-sync)</option>
                   <option value="lipsync">Lip-Sync (singer performance + cutaways)</option>
+                </select>
+              </label>
+
+              <label className="flex items-center gap-2">
+                <span className="text-[#A8A095]">Visual pacing:</span>
+                <select
+                  value={visualPacing}
+                  onChange={(e) => setVisualPacing(e.target.value as MixVisualPacing)}
+                  className="px-2.5 py-1.5 bg-[#12110F] border border-[#3A3630] rounded-lg text-xs text-[#F4EFE6]"
+                >
+                  <option value="visual_acts">Visual Acts (Recommended — 3–4 cohesive chapters)</option>
+                  <option value="living_scene">Living Scene (1 locked-camera loop/track)</option>
+                  <option value="unified_pool">Unified Mix Pool (Shuffled across mix)</option>
+                  <option value="per_track">Per-Track Loops (Classic isolated)</option>
                 </select>
               </label>
 

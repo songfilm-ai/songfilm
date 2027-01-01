@@ -205,19 +205,32 @@ class RenameProjectRequest(StrictSchema):
         return _reject_title_control_chars(value)
 
 
+MixVisualSource = Literal["clips", "stills"]
+MixVisualPacing = Literal["visual_acts", "living_scene", "unified_pool", "per_track"]
+MixLoopBlend = Literal["xfade", "smoothstep"]
+MixHudPosition = Literal["bottom_left", "bottom_right", "top_left", "top_right"]
+
+
+def _reject_bool_for_number(value: Any, info: ValidationInfo) -> Any:
+    """Reject Python/JSON booleans for numeric fields instead of coercing True/False to 1/0."""
+    if isinstance(value, bool):
+        raise ValueError(f"{info.field_name} must be a number, not a boolean.")
+    return value
+
+
 class MixHudConfigUpdate(StrictSchema):
     enabled: bool | None = None
     show_title: bool | None = None
     watermark: str | None = Field(default=None, max_length=200)
     show_spectrum: bool | None = None
-    position: Literal["bottom_left", "bottom_right", "top_left", "top_right"] | None = None
+    position: MixHudPosition | None = None
 
 
 class MixConfigUpdate(StrictSchema):
     default_segment_seconds: float | None = Field(
         default=None, ge=30.0, le=1800.0, allow_inf_nan=False
     )
-    visual_source: Literal["clips", "stills"] | None = None
+    visual_source: MixVisualSource | None = None
     visual_pacing: MixVisualPacing | None = None
     clips_per_segment: int | None = Field(default=None, ge=1, le=6)
     clip_seconds: float | None = Field(default=None, ge=4.0, le=8.0, allow_inf_nan=False)
@@ -227,6 +240,19 @@ class MixConfigUpdate(StrictSchema):
     beat_pulse: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     chapters_sidecar: bool | None = None
     hud: MixHudConfigUpdate | None = None
+
+    @field_validator(
+        "default_segment_seconds",
+        "clips_per_segment",
+        "clip_seconds",
+        "xfade_seconds",
+        "chapter_fade_seconds",
+        "beat_pulse",
+        mode="before",
+    )
+    @classmethod
+    def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_for_number(value, info)
 
 
 class UpdateProjectModeRequest(StrictSchema):
@@ -382,13 +408,6 @@ class BriefRequest(StrictSchema):
     @classmethod
     def _clean_exclusions(cls, value: Any) -> list[str] | None:
         return None if value is None else validate_exclusions_list(value)
-
-
-def _reject_bool_for_number(value: Any, info: ValidationInfo) -> Any:
-    """Reject Python/JSON booleans for numeric fields instead of coercing True/False to 1/0."""
-    if isinstance(value, bool):
-        raise ValueError(f"{info.field_name} must be a number, not a boolean.")
-    return value
 
 
 PlanPhase = Literal["full", "treatment", "shots"]
@@ -1438,10 +1457,6 @@ ReferenceBackground = Literal["white", "grey"]
 ReferenceLayout = Literal["row", "grid", "columns", "headless_3panel"]
 LetterboxAspect = Literal["none", "21:9", "2.39:1"]
 LlmErrorKind = Literal["", "auth", "quota", "rate_limit", "not_found", "unreachable", "error"]
-MixVisualSource = Literal["clips", "stills"]
-MixVisualPacing = Literal["visual_acts", "living_scene", "unified_pool", "per_track"]
-MixLoopBlend = Literal["xfade", "smoothstep"]
-MixHudPosition = Literal["bottom_left", "bottom_right", "top_left", "top_right"]
 ComfyAuthType = Literal["none", "bearer", "basic", "header"]
 LlmProviderName = str
 

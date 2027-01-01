@@ -3015,6 +3015,13 @@ def _apply_mix_config_update(config: ProjectConfig, patch: MixConfigUpdate | Non
     if not patch_data:
         return False
     hud_patch = patch_data.pop("hud", None)
+    supported_fields = type(config.mix).model_fields
+    for key in patch_data:
+        if key not in supported_fields:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"mix.{key} needs a newer mvdirector than the one installed.",
+            )
     raw.update(patch_data)
     if isinstance(hud_patch, dict) and isinstance(raw.get("hud"), dict):
         raw["hud"].update(hud_patch)
@@ -7407,6 +7414,10 @@ def import_local_mix_into_project(
         _require_safe_input_path(
             project, project.config.inputs.style, label="style", disallow_paths=disallow_dirs
         )
+    # Validate and apply mix_config before mutating any on-disk audio/analysis artifacts so
+    # cross-field validation errors (HTTP 400) leave existing projects completely untouched.
+    visual_source_before = project.config.mix.visual_source
+    config_dirty = _apply_mix_config_update(project.config, mix_config)
     inputs_dir.mkdir(parents=True, exist_ok=True)
     vocals_matched_old_mix = vocals_marker.is_file() or _files_identical(mix_target, vocals_target)
 
@@ -7414,8 +7425,6 @@ def import_local_mix_into_project(
     _safe_unlink_file(inputs_dir / ".mix_from_stems")
     audio_polish.clear_polish_backup(project)
     _invalidate_analysis_artifacts(project)
-
-    config_dirty = False
     if (
         project.config.mode is ProjectMode.STANDARD
         and project.config.planning.video_style is VideoStyle.LIPSYNC
@@ -7445,9 +7454,6 @@ def import_local_mix_into_project(
         project.config.inputs.tracklist = "inputs/tracklist.json"
         config_dirty = True
 
-    if _apply_mix_config_update(project.config, mix_config):
-        config_dirty = True
-
     if config_dirty:
         _write_project_config(root, project.config)
 
@@ -7466,6 +7472,8 @@ def import_local_mix_into_project(
         music_style=new_style,
         director_guidance=new_guidance,
     )
+    if project.config.mix.visual_source != visual_source_before:
+        _sync_approvals_for_visual_source(project_id, project)
     return build_project_detail(project_id)
 
 
