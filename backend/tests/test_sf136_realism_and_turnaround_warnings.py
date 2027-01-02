@@ -184,7 +184,9 @@ def test_preplan_temp_manifest_propagates_style_and_realism_from_guidance_and_st
         assert body_a["reference_turnaround_warnings"][pre_a["sheet"]] == pre_a["warnings"]
 
         manifest_a = captured_manifests[-1]
-        assert manifest_a.visual_bible.is_realistic_style is False
+        # No-LLM demo fallback leaves VisualBible.is_realistic_style as None (never stamps a
+        # heuristic guess as a typed boolean); mvdirector infers stylized from Style:.
+        assert manifest_a.visual_bible.is_realistic_style is None
         assert "cinematic live action" not in manifest_a.visual_bible.style.lower()
         assert "3d render" in manifest_a.visual_bible.style.lower()
         # Verify mvdirector v2.19.0's seed_sheet_prompt honors Style: & skips Natural skin texture.
@@ -218,7 +220,7 @@ def test_preplan_temp_manifest_propagates_style_and_realism_from_guidance_and_st
         )
         assert res_b.status_code == 200, res_b.text
         manifest_b = captured_manifests[-1]
-        assert manifest_b.visual_bible.is_realistic_style is False
+        assert manifest_b.visual_bible.is_realistic_style is None
         assert "watercolor" in manifest_b.visual_bible.style.lower()
         assert "cinematic live action" not in manifest_b.visual_bible.style.lower()
         prompt_b = mvd_prompts.seed_sheet_prompt(manifest_b, "grid", character_id="lead")
@@ -247,7 +249,7 @@ def test_preplan_temp_manifest_propagates_style_and_realism_from_guidance_and_st
         assert pre_c["panel_sources"]["front"] == "original"
         assert pre_c["warnings"] == []
         manifest_c = captured_manifests[-1]
-        assert manifest_c.visual_bible.is_realistic_style is True
+        assert manifest_c.visual_bible.is_realistic_style is None
         assert "Natural skin texture." in mvd_prompts.seed_sheet_prompt(
             manifest_c, "grid", character_id="lead"
         )
