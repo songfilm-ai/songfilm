@@ -16362,13 +16362,36 @@ def lock_reference_sheet(
                     locked_panel_paths = {
                         ang: project.path(prel) for ang, prel in locked_ref.panels.items() if prel
                     }
-                    promote_candidate_original_panels(
-                        project,
-                        resolved_img,
-                        locked_panel_paths,
-                        sources,
-                        cleanup=True,
+                    promoted_rels = set(
+                        promote_candidate_original_panels(
+                            project,
+                            resolved_img,
+                            locked_panel_paths,
+                            sources,
+                            cleanup=True,
+                        )
                     )
+                    # A panel labelled "original" whose verbatim full-res file could not be
+                    # restored (missing/corrupt/oversized/unsafe original) is only the
+                    # re-cropped sheet cell: keep the label truthful instead of claiming it.
+                    not_restored = [
+                        ang
+                        for ang, src in sources.items()
+                        if src == "original"
+                        and ang in locked_panel_paths
+                        and project.rel(locked_panel_paths[ang]) not in promoted_rels
+                    ]
+                    for ang in not_restored:
+                        sources[ang] = "ai_generated"
+                    if not_restored:
+                        src_warnings = _merge_turnaround_warnings(
+                            src_warnings,
+                            [
+                                "Could not restore the full-resolution uploaded "
+                                f"{', '.join(sorted(not_restored))} panel(s) on lock; "
+                                "they are marked ai_generated."
+                            ],
+                        )
                 if sources or src_warnings:
                     if ps_path := _write_panel_sources_sidecar(
                         project, sheet_dst, sources, warnings=src_warnings

@@ -1028,3 +1028,101 @@ def test_invalidate_stateless_promote_and_symlink_fail_closed_for_candidate_orig
         )
         assert stale_remote_front in deleted
         assert stale_remote_front not in remote_blobs
+
+
+@pytest.mark.parametrize("fault", ["missing", "corrupt"])
+def test_lock_downgrades_original_label_when_full_res_original_cannot_be_restored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Approve & Lock must not label a re-cropped sheet cell as "original" (review of 17a83f49).
+
+    If the saved ``<cand>.originals/<angle>.png`` is missing (e.g. stateless pod pull failed) or
+    corrupt, promotion is skipped; the locked panel is then only the letterboxed/inset crop of
+    the candidate cell, so its panel_sources label must become ``ai_generated`` with a warning.
+    """
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(service, "_comfy_provider", lambda *_a, **_kw: _FakeProvider())
+    monkeypatch.setattr(service, "_fresh_candidate_seeds", lambda _p: nullcontext())
+    monkeypatch.setattr(service, "_demo_qc_context", lambda _d: nullcontext())
+    monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: None)
+
+    portrait_bytes = _textured_portrait_bytes((768, 1024))
+    upload_rgb_hash = _rgb_sha256_bytes(portrait_bytes)
+
+    def _fake_api_seed(
+        project: Any, _photos: Any, **kwargs: Any
+    ) -> mvd_reference.SeedReferenceResult:
+        layout = kwargs.get("layout") or "grid"
+        cand = _write_solid_grid(project.reference_dir / "lead_base_seed_candidate_01.png")
+        mvd_reference.sheet_metadata_sidecar_path(cand).write_text(
+            json.dumps({"layout": layout}), encoding="utf-8"
+        )
+        return mvd_reference.SeedReferenceResult(
+            reference=None, sheet=None, panels={}, candidates=[cand], mode="generate", layout=layout
+        )
+
+    monkeypatch.setattr(service.mvd_api, "seed_reference_from_photos", _fake_api_seed)
+
+    with TestClient(app) as tc:
+        pid = tc.post(
+            "/api/projects",
+            json={
+                "title": "Lock Label Truth",
+                "demo_mode": False,
+                "music_style": "35mm live-action concert",
+                "is_realistic_style": True,
+            },
+        ).json()["id"]
+        proj = service.open_project(pid)
+        _seed_planned_manifest(proj)
+        cand_rel = "assets/reference/lead_base_seed_candidate_01.png"
+
+        def _upload_unlocked() -> None:
+            r = tc.post(
+                f"/api/projects/{pid}/references/upload-multi",
+                data={
+                    "character": "lead",
+                    "state": "base",
+                    "mode": "generate",
+                    "layout": "grid",
+                    "include_back": "false",
+                    "lock": "false",
+                },
+                files=[("files", ("front.png", portrait_bytes, "image/png"))],
+            )
+            assert r.status_code == 200, r.text
+            assert r.json()["reference_panel_sources"][cand_rel]["front"] == "original"
+
+        def _lock() -> tuple[dict[str, str], Any, list[str]]:
+            r = tc.post(
+                f"/api/projects/{pid}/references/lock",
+                json={"image_path": cand_rel, "character": "lead", "state": "base"},
+            )
+            assert r.status_code == 200, r.text
+            ref = proj.load_manifest().characters["lead"].references["base"]
+            assert ref.sheet is not None
+            return (
+                r.json()["reference_panel_sources"][ref.sheet],
+                ref,
+                service._read_turnaround_warnings_sidecar(proj, ref.sheet),
+            )
+
+        # Healthy path: verbatim restore keeps the "original" label.
+        _upload_unlocked()
+        sources, ref, _ = _lock()
+        assert sources["front"] == "original" and sources["face"] == "original"
+        assert _rgb_sha256_path(proj.path(ref.panels["front"])) == upload_rgb_hash
+
+        # Faulted originals: label must not claim "original" for the re-cropped cell.
+        _upload_unlocked()
+        orig_dir = proj.reference_dir / "lead_base_seed_candidate_01.originals"
+        for child in orig_dir.iterdir():
+            if fault == "missing":
+                child.unlink()
+            else:
+                child.write_bytes(b"TRUNCATED_NOT_A_PNG")
+        sources, ref, warnings = _lock()
+        assert _rgb_sha256_path(proj.path(ref.panels["front"])) != upload_rgb_hash
+        assert sources["front"] == "ai_generated"
+        assert sources["face"] == "ai_generated"
+        assert any("full-resolution" in w for w in warnings)
