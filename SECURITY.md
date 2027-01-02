@@ -6,7 +6,7 @@ Security fixes go into the latest release and the `main` branch only.
 
 | Version | Supported |
 | ------- | --------- |
-| `2.x` (`2.18.0`) | Yes |
+| `2.x` (`2.19.0`) | Yes |
 | `< 2.0.0` | No |
 
 ## Reporting a vulnerability
@@ -33,6 +33,7 @@ SongFilm is a **single-user, local studio with no authentication**. The built-in
 - **Path safety:** identifiers must match `^[A-Za-z0-9][A-Za-z0-9_-]*\Z` (forbidding trailing newlines); every path is resolved (following symlinks) inside the project root; only `inputs/`, `assets/`, and `output/` can be served, and hidden dotfiles (internal markers and in-flight temp files) never are; reference/plate lock endpoints only accept files inside their own folders (`403` otherwise).
 - **SSRF protection:** a user-supplied `comfy_url` cannot point at loopback, private, link-local, or cloud-metadata addresses unless the host is listed in `SONGFILM_ALLOWED_COMFY_HOSTS`. Cloud metadata endpoints (including IPv4-mapped/6to4/decimal spellings, trailing-dot names, link-local addresses, and DNS names resolving to them) are refused for both `comfy_url` and `llm_base_url`, even for allowlisted hosts.
 - **Input limits:** strict request schemas (unknown fields are rejected), configurable per-file and per-request upload size limits (`SONGFILM_MAX_UPLOAD_MB`, `SONGFILM_MAX_REQUEST_MB`) enforced while the body streams in, a 50 KB lyrics limit, size caps on every free-text field (JSON and multipart alike), blank project titles rejected (`400`), and `ffmpeg` invoked with argument lists (never a shell). A missing `ffmpeg` returns `503` instead of a crash.
+- **Identity (biometric) QC is opt-in per project:** Vision checks that compare faces across reference panels, such as the post-paste turnaround re-audit, run only when `qc.vision_identity` is enabled; otherwise a pasted sheet is marked unverified and no vision call is made. The upload style-domain check only classifies a portrait's rendering medium (photo vs. stylized) and does no face matching.
 - **Write safety:** mutations to one project are serialized, so concurrent requests (for example approving several shots at once) cannot overwrite each other's approvals. Audio replacement is atomic: a failed conversion leaves the previous file intact.
 
 ## Known limitations

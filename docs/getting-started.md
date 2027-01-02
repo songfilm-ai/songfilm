@@ -84,7 +84,7 @@ Clone `songfilm`, [`mvdirector`](https://github.com/songfilm-ai/mvdirector), and
 
 ```bash
 git clone https://github.com/songfilm-ai/songfilm.git
-git clone https://github.com/songfilm-ai/mvdirector.git          # checkout a stable v2.x tag >=2.19.0 (or --branch latest)
+git clone https://github.com/songfilm-ai/mvdirector.git          # checkout a stable v2.x tag >=2.20.0 (or --branch latest)
 git clone --branch v1.2.0 https://github.com/songfilm-ai/weaveshift.git   # the weaveshift release SongFilm pins
 ```
 
@@ -121,7 +121,7 @@ py -3.12 -m venv .venv
 ```
 
 Verify the backend is up:
-- Health check: `http://127.0.0.1:8000/api/health` → `{"status":"ok","version":"2.18.0","engine":"mvdirector","mix_engine":"weaveshift"}`
+- Health check: `http://127.0.0.1:8000/api/health` → `{"status":"ok","version":"2.19.0","engine":"mvdirector","mix_engine":"weaveshift"}`
 - Environment diagnostics: `http://127.0.0.1:8000/api/environment`
 - Interactive Swagger / OpenAPI docs: `http://127.0.0.1:8000/docs`
 
@@ -365,6 +365,8 @@ flowchart TD
    - Lock 4-panel character reference sheets (`mvd reference`), upload a real lead portrait, or use the **Band Photo Splitter** (MediaPipe face detection + role tagging). Uploaded angle photos can be used **directly** as the reference sheet (`POST /api/projects/{id}/references/synthesize-turnaround` with `mode=direct`: no GPU, EXIF/GPS stripped, a `face` close-up derived from the front photo) or sent through GPU turnaround synthesis (`mode=generate`), which keeps uploaded angles verbatim by default (`preserve_uploaded_angles`) and judges the synthesized sheet against the uploaded photos as identity ground truth (`turnaround_qc.source_photo_audit`). `reference_panel_sources` reports which panels are `original` and which are `ai_generated`.
    - Generated reference sheets are checked by Vision QC (one automatic retry on drift); each candidate shows its QC verdict before you lock it.
    - After planning, uploading a portrait queues a 4-panel turnaround built around your photo when a generator is configured (otherwise the photo is locked directly), and locked sheets show their QC badge. The band lineup builder accepts several angle photos per member. Uploads can pass `clean_background: true` to also save a neutral-gray cutout for generation when the host provides a background-removal model.
+   - On a realistic project, uploading a stylized, CG or illustrated portrait (or a mix of photo and stylized angles) makes **Auto** restyle all four angles instead of pasting your upload verbatim, and the Studio shows a warning. Choose to keep the original angles to override it. If you replace panels on a sheet that already passed QC, its badge shows **QC Unverified · Panels Replaced** until the composed sheet is re-audited; that re-audit compares faces, so it only runs when identity QC (`qc.vision_identity`) is enabled.
+   - 2x2 grid turnaround sheets (for example `1536x1536`) lock on projects whose `reference.layout` is `row`: the layout is recorded next to the sheet, or pass `layout` to `POST /api/projects/{id}/references/lock` or `/references/upload`.
    - API: build a 4-angle turnaround from uploaded photos, even before planning (`POST /api/projects/{id}/references/synthesize-turnaround`), or swap one angle for a real photo (`POST /api/projects/{id}/references/replace-panel`). Pre-plan turnarounds are kept when the plan is regenerated.
    - Generate and lock empty **Places** (set plates, `mvd plates`) and recurring **Key objects** (hero props, `mvd props`).
    - API: `POST /api/projects/{id}/plates/{set_name}/turnaround` builds a 4-angle set turnaround (`wide`, `reverse`, `side`, `detail`). Creator-uploaded angle photos are kept verbatim and only missing angles are synthesized (`preserve_uploaded_angles`, default `true`; no GPU job when all four angles are uploaded). A set with only an uploaded angle panel and no main plate can still seed a turnaround.
@@ -379,7 +381,7 @@ flowchart TD
    - On lip-sync clips, the **Lip-Sync QA** bar steps one frame at a time (`,` / `.`), overlays a draggable mouth mask, and marks M/B/P/W lip closures and the recommended tail-cutaway point. Click a mark to jump to it.
 6. **Finish (`StageAssemble`)**:
    - Click **Make free draft preview** (or **Free preview now (pictures fill in missing clips)**), then **Make the final video** for the offline 1080p render. Finishing options (beat-locked intercut, color grade, film grain, transitions, sound check, hardware H.264 encoder & parallel workers) are folded under **Color, sound check & advanced options**.
-   - Use **Make short clips** (`ShortsGeneratorPanel`) to plan and render phrase-aligned 9:16 / 16:9 YouTube Shorts / Reels with a staggered rollout schedule.
+   - Use **Make short clips** (`ShortsGeneratorPanel`) to plan and render phrase-aligned 9:16 / 16:9 YouTube Shorts / Reels with a staggered rollout schedule. Each short's crop centre, face detection and safe-zone checks are saved with it and shown again after a reload. Deleting a short also removes its hidden pre-title-card backup.
    - Use **Storage Cleanup** (`mvd clean`) to reclaim disk space from superseded takes.
 
 ### Audio Mix Studio (`weaveshift`)
