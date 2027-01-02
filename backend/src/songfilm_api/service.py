@@ -98,6 +98,7 @@ from mvdirector.models import (
     Framing,
     Manifest,
     ProjectMode,
+    ReferenceLayout,
     RetryStrategy,
     Review,
     ReviewDecision,
@@ -223,6 +224,7 @@ from songfilm_api.schemas import (
     PullOllamaModelRequest,
     PullOllamaModelResponse,
     QcReportOut,
+    ReferenceLockLayout,
     ResumeAutopilotRequest,
     SectionMarkerItem,
     ShortClipOut,
@@ -13864,6 +13866,170 @@ def _copy_reference_qc_sidecar(project: Project, src_image: Path, dst_image: Pat
         return None
 
 
+def _reference_layout_sidecar_path(image_path: Path) -> Path:
+    """Return the ``<image>.layout.json`` sidecar path for a reference sheet or candidate."""
+    return mvd_reference.sheet_metadata_sidecar_path(image_path)
+
+
+def _valid_layout_sidecar_panel_names(
+    layout: str, panel_names: Sequence[str] | None
+) -> list[str] | None:
+    if not panel_names:
+        return None
+    expected_count = 3 if layout == "headless_3panel" else 4
+    allowed = getattr(mvd_reference, "_ALLOWED_SHEET_PANEL_NAMES", _PANEL_SOURCE_ANGLES)
+    clean = [str(name) for name in panel_names if isinstance(name, str) and name in allowed]
+    if len(clean) != expected_count or len(set(clean)) != expected_count:
+        return None
+    return clean
+
+
+def _contained_reference_path(project: Project, image_path: Path) -> Path | None:
+    """Resolve ``image_path`` when it is a non-symlink strictly inside ``project.reference_dir``."""
+    if project.reference_dir.is_symlink() or image_path.is_symlink():
+        return None
+    resolved_root = project.root.resolve()
+    resolved_ref = project.reference_dir.resolve()
+    if not resolved_ref.is_relative_to(resolved_root):
+        return None
+    resolved_img = image_path.resolve()
+    return resolved_img if resolved_img.is_relative_to(resolved_ref) else None
+
+
+def _pull_reference_layout_sidecar(project: Project, image_path: Path) -> Path | None:
+    """Materialize a candidate/sheet ``.layout.json`` from remote storage if absent locally."""
+    try:
+        resolved_img = _contained_reference_path(project, image_path)
+        if resolved_img is None:
+            return None
+        sidecar = _reference_layout_sidecar_path(resolved_img)
+        if sidecar.is_symlink():
+            return sidecar
+        if not sidecar.is_file():
+            pull_file = getattr(project.storage, "pull_file", None)
+            if callable(pull_file):
+                with suppress(Exception):
+                    pull_file(project.rel(sidecar))
+        return sidecar if sidecar.is_file() and not sidecar.is_symlink() else None
+    except (MVDError, OSError):
+        return None
+
+
+def _recorded_reference_layout(image_path: Path) -> ReferenceLayout | None:
+    """Read the layout recorded in ``<image>.layout.json`` via ``mvdirector``."""
+    return mvd_reference.recorded_sheet_layout(image_path)
+
+
+def _write_reference_layout_sidecar(
+    project: Project,
+    image_path: Path,
+    layout: str,
+    *,
+    panel_names: Sequence[str] | None = None,
+) -> Path | None:
+    """Persist ``<image>.layout.json`` safely inside ``project.reference_dir``."""
+    if layout not in _supported_reference_layouts(project.config):
+        return None
+    try:
+        resolved_img = _contained_reference_path(project, image_path)
+        if resolved_img is None:
+            return None
+        sidecar = _reference_layout_sidecar_path(resolved_img)
+        if sidecar.is_symlink():
+            return None
+        payload: dict[str, Any] = {"layout": layout}
+        valid_names = _valid_layout_sidecar_panel_names(layout, panel_names)
+        if valid_names is not None:
+            payload["panel_names"] = valid_names
+        atomic_write(sidecar, json.dumps(payload, indent=2) + "\n")
+        return sidecar
+    except (MVDError, OSError):
+        return None
+
+
+def _copy_reference_layout_sidecar(
+    project: Project, src_image: Path, dst_image: Path
+) -> Path | None:
+    """Copy a reference sheet's ``.layout.json`` sidecar safely inside ``project.reference_dir``."""
+    try:
+        src_resolved = _contained_reference_path(project, src_image)
+        dst_resolved = _contained_reference_path(project, dst_image)
+        if src_resolved is None or dst_resolved is None:
+            return None
+        src_sidecar = _pull_reference_layout_sidecar(project, src_resolved)
+        if src_sidecar is None or src_sidecar.is_symlink() or not src_sidecar.is_file():
+            return None
+        st = os.lstat(src_sidecar)
+        max_bytes = int(getattr(mvd_reference, "_MAX_SHEET_META_SIDECAR_BYTES", 16_384))
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        dst_sidecar = _reference_layout_sidecar_path(dst_resolved)
+        if dst_sidecar.is_symlink():
+            return None
+        if src_sidecar.resolve() != dst_sidecar.resolve():
+            atomic_write(dst_sidecar, src_sidecar.read_text(encoding="utf-8"))
+        return dst_sidecar
+    except (MVDError, OSError, ValueError):
+        return None
+
+
+def _delete_remote_layout_sidecar(project: Project, sheet_path: Path) -> None:
+    """Delete any remote ``<sheet>.layout.json`` sidecar when locking a single portrait."""
+    try:
+        resolved_sheet = _contained_reference_path(project, sheet_path)
+        if resolved_sheet is None:
+            return
+        sidecar = _reference_layout_sidecar_path(resolved_sheet)
+        delete_obj = getattr(project.storage, "delete_object", None) or getattr(
+            project.storage, "delete_file", None
+        )
+        if callable(delete_obj):
+            with suppress(Exception):
+                delete_obj(project.rel(sidecar))
+    except (MVDError, OSError):
+        return
+
+
+def _collect_layout_sidecars(paths: Sequence[Path]) -> list[Path]:
+    """Return existing regular ``.layout.json`` sidecar files next to ``paths``."""
+    sidecars: list[Path] = []
+    seen: set[Path] = set()
+    for path in paths:
+        with suppress(OSError):
+            sc = _reference_layout_sidecar_path(path)
+            if sc not in seen and not sc.is_symlink() and sc.is_file():
+                seen.add(sc)
+                sidecars.append(sc)
+    return sidecars
+
+
+def _resolve_lock_reference_layout(
+    project: Project,
+    image_path: Path,
+    *,
+    explicit_layout: str | None = None,
+) -> str | None:
+    """Resolve optional ``layout`` for ``mvd_api.lock_reference``.
+
+    Honors explicit layout overrides first, otherwise reads the candidate's ``.layout.json``
+    sidecar (pulling it from remote storage when needed). Returns ``None`` for unannotated
+    images so ``mvdirector`` preserves strict validation against ``project.config.reference.layout``
+    and never silently quarters single square portraits.
+    """
+    _pull_reference_layout_sidecar(project, image_path)
+    if explicit_layout is not None:
+        if explicit_layout != "auto" and explicit_layout not in _supported_reference_layouts(
+            project.config
+        ):
+            allowed = ", ".join((*sorted(_supported_reference_layouts(project.config)), "auto"))
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported reference sheet layout {explicit_layout!r}. Use: {allowed}.",
+            )
+        return explicit_layout
+    return _recorded_reference_layout(image_path)
+
+
 def _audit_reference_candidates(
     project: Project,
     manifest: Manifest,
@@ -13883,17 +14049,18 @@ def _audit_reference_candidates(
         return None, None, None
     if judge is None:
         return candidates[0], None, None
-    eff_layout = layout or project.config.reference.layout
     audit_sources, source_photo_audit, source_photo_count = _resolve_source_photo_audit_plan(
         project, source_photos
     )
     scored: list[tuple[bool, float, Path, Any]] = []
     for cand in candidates:
+        _pull_reference_layout_sidecar(project, cand)
+        cand_layout = layout or _recorded_reference_layout(cand) or project.config.reference.layout
         audit_kwargs: dict[str, Any] = {
             "judge": judge,
             "character_id": character_id,
             "state_id": state_id,
-            "layout": eff_layout,
+            "layout": cand_layout,
             "min_score": min_score,
         }
         if audit_sources:
@@ -13979,7 +14146,9 @@ def _audit_and_retry_reference_candidates(
         backup_token = uuid.uuid4().hex[:8]
         backup_img: Path | None = None
         backup_qc: Path | None = None
+        backup_layout: Path | None = None
         orig_qc = best.with_name(f"{best.name}.qc.json")
+        orig_layout = _reference_layout_sidecar_path(best)
 
         def _restore_attempt1(*, mark_two_attempts: bool) -> None:
             if backup_img is not None and backup_img.is_file():
@@ -13990,6 +14159,13 @@ def _audit_and_retry_reference_candidates(
                     _update_reference_qc_sidecar_attempts(orig_qc, attempts=2)
                 if written_sidecars is not None:
                     written_sidecars.append(orig_qc)
+            if backup_layout is not None and backup_layout.is_file():
+                _atomic_copy_file(backup_layout, orig_layout)
+                if written_sidecars is not None:
+                    written_sidecars.append(orig_layout)
+            elif not orig_layout.is_symlink():
+                with suppress(OSError):
+                    orig_layout.unlink(missing_ok=True)
 
         try:
             if best.is_file() and not best.is_symlink():
@@ -13998,6 +14174,11 @@ def _audit_and_retry_reference_candidates(
             if orig_qc.is_file() and not orig_qc.is_symlink():
                 backup_qc = orig_qc.with_name(f".tmp_retry_bak_{backup_token}_{orig_qc.name}")
                 shutil.copyfile(orig_qc, backup_qc)
+            if orig_layout.is_file() and not orig_layout.is_symlink():
+                backup_layout = orig_layout.with_name(
+                    f".tmp_retry_bak_{backup_token}_{orig_layout.name}"
+                )
+                shutil.copyfile(orig_layout, backup_layout)
 
             try:
                 with _fresh_candidate_seeds(project):
@@ -14045,6 +14226,8 @@ def _audit_and_retry_reference_candidates(
                 backup_img.unlink(missing_ok=True)
             if backup_qc is not None:
                 backup_qc.unlink(missing_ok=True)
+            if backup_layout is not None:
+                backup_layout.unlink(missing_ok=True)
     return best, passed, best_verdict
 
 
@@ -14530,8 +14713,27 @@ def _apply_postplan_panel_preservation_and_sources(
                 _atomic_save_pil(sheet_img, sheet_path)
             if mode == "direct":
                 _unlink_qc_sidecar_if_present(project, sheet_path)
+            effective_ref_layout: ReferenceLayout | None = (
+                existing.layout
+                if preserve_existing_sheet
+                else (
+                    cast(ReferenceLayout, layout)
+                    if layout in _supported_reference_layouts(project.config)
+                    else existing.layout
+                )
+            )
+            if effective_ref_layout is not None:
+                _write_reference_layout_sidecar(
+                    project,
+                    sheet_path,
+                    effective_ref_layout,
+                    panel_names=tuple(panel_rel_map),
+                )
             updated_ref = ReferenceSet(
-                sheet=project.rel(sheet_path), panels=panel_rel_map, video=existing.video
+                sheet=project.rel(sheet_path),
+                panels=panel_rel_map,
+                video=existing.video,
+                layout=effective_ref_layout,
             )
             char_obj.references[key] = updated_ref
             mvd_reference._mirror_primary_reference(manifest, char_id, char_obj, key, updated_ref)
@@ -14696,6 +14898,7 @@ def generate_reference_sheets(
                     sync_paths: list[Path] = list(written_sidecars)
                     if best_cand is not None:
                         sync_paths.append(best_cand)
+                    sync_paths.extend(_collect_layout_sidecars([*candidates, *sync_paths]))
                     _push_storage_paths(scoped, sync_paths)
     _save_project_meta(project_id)
     return build_project_detail(project_id)
@@ -14717,21 +14920,25 @@ def _infer_reference_target(
     if not match:
         return character, state
     prefix = match.group(1)
+    candidate_prefixes = [prefix]
+    if prefix.endswith("_seed") and len(prefix) > 5:
+        candidate_prefixes.append(prefix[:-5])
 
-    if manifest.characters:
-        for cid, char in manifest.characters.items():
-            w_ids = char.wardrobe_ids
-            for st in [*w_ids, "base"]:
-                if prefix == f"{cid}_{st}":
-                    resolved_char = character or cid
-                    resolved_state = state or (st if st in w_ids else None)
-                    return resolved_char, resolved_state
-        if len(manifest.characters) == 1:
-            cid, char = next(iter(manifest.characters.items()))
-            if prefix in char.wardrobe_ids:
-                return character or cid, state or prefix
-    elif prefix in manifest.character.wardrobe_ids:
-        return character, state or prefix
+    for cand_prefix in candidate_prefixes:
+        if manifest.characters:
+            for cid, char in manifest.characters.items():
+                w_ids = char.wardrobe_ids
+                for st in [*w_ids, "base"]:
+                    if cand_prefix == f"{cid}_{st}":
+                        resolved_char = character or cid
+                        resolved_state = state or (st if st in w_ids else None)
+                        return resolved_char, resolved_state
+            if len(manifest.characters) == 1:
+                cid, char = next(iter(manifest.characters.items()))
+                if cand_prefix in char.wardrobe_ids:
+                    return character or cid, state or cand_prefix
+        elif cand_prefix in manifest.character.wardrobe_ids:
+            return character, state or cand_prefix
 
     return character, state
 
@@ -14744,6 +14951,7 @@ def lock_reference_sheet(
     state: str | None = None,
     character: str | None = None,
     single: bool = False,
+    layout: ReferenceLockLayout | None = None,
 ) -> ProjectDetail:
     _ = get_project_row(project_id)
     project = open_project(project_id)
@@ -14774,12 +14982,14 @@ def lock_reference_sheet(
             character, state = _infer_reference_target(manifest, image_path, state, character)
         except MVDError:
             pass
+    resolved_layout = _resolve_lock_reference_layout(project, resolved_img, explicit_layout=layout)
     mvd_api.lock_reference(
         project,
         image=resolved_img,
         state=state,
         character=character,
         single=single,
+        layout=resolved_layout,
     )
     if project.state.has_manifest():
         with suppress(MVDError):
@@ -14798,6 +15008,10 @@ def lock_reference_sheet(
                     for p in (_copy_reference_qc_sidecar(project, resolved_img, sheet_dst),)
                     if p is not None
                 ]
+                if single:
+                    _delete_remote_layout_sidecar(project, sheet_dst)
+                else:
+                    push_sidecars.extend(_collect_layout_sidecars([sheet_dst]))
                 sources = _read_panel_sources_sidecar(project, project.rel(resolved_img)) or {
                     ang: "ai_generated" for ang in locked_ref.panels if ang in _PANEL_SOURCE_ANGLES
                 }
@@ -14926,6 +15140,7 @@ def upload_reference_sheet(
     state: str | None = None,
     character: str | None = None,
     single: bool = True,
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = None,
     clean_background: bool = False,
 ) -> ProjectDetail:
     ctx = current_request_context()
@@ -14947,6 +15162,11 @@ def upload_reference_sheet(
         _require_safe_id(clean_state, "wardrobe state id")
     if clean_character is not None:
         _require_safe_id(clean_character, "character id")
+    if layout is not None and layout not in _supported_reference_layouts(project.config):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"layout '{layout}' needs a newer mvdirector than the one installed.",
+        )
 
     pil = style_refs.read_and_validate_image(
         file,
@@ -14958,12 +15178,13 @@ def upload_reference_sheet(
     cutout_img: Image.Image | None = None
     try:
         pil.save(tmp_path, format="PNG")
-        mvd_api.lock_reference(
+        locked_ref = mvd_api.lock_reference(
             project,
             image=tmp_path,
             state=clean_state,
             character=clean_character,
             single=single,
+            layout=layout,
         )
         if clean_background and single:
             cutout_img, _ = cutouts.run_image_cutout(
@@ -14975,6 +15196,8 @@ def upload_reference_sheet(
             )
         written_cutouts: list[Path] = []
         if single:
+            if locked_ref.sheet:
+                _delete_remote_layout_sidecar(project, project.path(locked_ref.sheet))
             if saved_sheet_cut := _sync_single_reference_sheet_cutout(
                 project,
                 state=clean_state,
@@ -14992,6 +15215,8 @@ def upload_reference_sheet(
                 written_cutouts.append(saved_face_cut)
         else:
             _clear_locked_reference_cutouts(project, state=clean_state, character=clean_character)
+            if locked_ref.sheet:
+                written_cutouts.extend(_collect_layout_sidecars([project.path(locked_ref.sheet)]))
         _record_single_original_panel_sources(
             project, state=clean_state, character=clean_character, push=True
         )
@@ -15434,6 +15659,13 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                 cutouts.copy_or_clear_derived_cutout(project, src_p, dst_p)
                                 copied_panels[str(ang)] = project.rel(dst_p)
                         sheet_dst_rel: str | None = None
+                        raw_preplan_layout = entry.get("preplan_layout")
+                        preplan_layout: ReferenceLayout | None = (
+                            cast(ReferenceLayout, raw_preplan_layout)
+                            if isinstance(raw_preplan_layout, str)
+                            and raw_preplan_layout in _supported_reference_layouts(project.config)
+                            else None
+                        )
                         if isinstance(preplan_sheet_rel, str) and preplan_sheet_rel.strip():
                             src_sheet = project.path(preplan_sheet_rel)
                             if callable(pull_file) and not src_sheet.is_file():
@@ -15448,6 +15680,25 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                 dst_sheet = ref_base / f"{prefix}_sheet.png"
                                 _atomic_copy_file(src_sheet, dst_sheet)
                                 _copy_reference_qc_sidecar(project, src_sheet, dst_sheet)
+                                copied_layout_sc = _copy_reference_layout_sidecar(
+                                    project, src_sheet, dst_sheet
+                                )
+                                if copied_layout_sc is not None:
+                                    if preplan_layout is None:
+                                        preplan_layout = _recorded_reference_layout(dst_sheet)
+                                elif preplan_layout is not None:
+                                    _write_reference_layout_sidecar(
+                                        project,
+                                        dst_sheet,
+                                        preplan_layout,
+                                        panel_names=tuple(copied_panels),
+                                    )
+                                else:
+                                    stale_sc = _reference_layout_sidecar_path(dst_sheet)
+                                    if not stale_sc.is_symlink():
+                                        with suppress(OSError):
+                                            stale_sc.unlink(missing_ok=True)
+                                    _delete_remote_layout_sidecar(project, dst_sheet)
                                 cutouts.copy_or_clear_derived_cutout(project, src_sheet, dst_sheet)
                                 sheet_dst_rel = project.rel(dst_sheet)
                         if sheet_dst_rel or copied_panels:
@@ -15469,6 +15720,7 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                     sheet=fallback_sheet,
                                     panels=copied_panels,
                                     video=existing.video if existing else None,
+                                    layout=preplan_layout if sheet_dst_rel else None,
                                 )
                                 live_char.references[live_key] = ref_set
                                 mvd_reference._mirror_primary_reference(
@@ -15600,14 +15852,19 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                 staged_cutouts: list[Image.Image | None] = []
                 try:
                     if not is_multi_entry:
-                        mvd_api.lock_reference(
+                        locked_staged_ref = mvd_api.lock_reference(
                             project,
                             image=local_paths[0],
                             state=clean_state,
                             character=target_char,
                             single=is_single,
+                            layout=entry_layout,
                         )
                         if is_single:
+                            if locked_staged_ref.sheet:
+                                _delete_remote_layout_sidecar(
+                                    project, project.path(locked_staged_ref.sheet)
+                                )
                             with Image.open(local_paths[0]) as opened_pil:
                                 rgb_pil = opened_pil.convert("RGB")
                                 rgb_pil.info.clear()
@@ -15822,6 +16079,7 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                     sheet=sheet_rel,
                                     panels=merged_panels,
                                     video=existing_ref.video if existing_ref else None,
+                                    layout=existing_ref.layout if existing_ref else None,
                                 )
                                 ov_char.references[ov_key] = ov_ref
                                 mvd_reference._mirror_primary_reference(
@@ -16237,6 +16495,9 @@ def upload_multi_reference_photos(
                             sync_paths = list(written_sidecars)
                             if best_cand is not None:
                                 sync_paths.append(best_cand)
+                            sync_paths.extend(
+                                _collect_layout_sidecars([*seed_candidates, *sync_paths])
+                            )
                             _push_storage_paths(scoped, sync_paths)
                     elif lock:
                         _apply_postplan_panel_preservation_and_sources(
@@ -16329,11 +16590,24 @@ def _lock_seeded_candidate_to_manifest(
                 dst = panel_dir / f"{prefix}_{pname}.png"
                 mvd_reference.atomic_save_png(crop, dst)
                 panel_rel_map[pname] = project.rel(dst)
+            typed_layout: ReferenceLayout | None = (
+                cast(ReferenceLayout, layout)
+                if layout in _supported_reference_layouts(project.config)
+                else None
+            )
+            if typed_layout is not None:
+                _write_reference_layout_sidecar(
+                    project,
+                    sheet_path,
+                    typed_layout,
+                    panel_names=panel_names or tuple(panel_rel_map),
+                )
             existing = char_obj.references.get(key)
             ref_set = ReferenceSet(
                 sheet=project.rel(sheet_path),
                 panels=panel_rel_map,
                 video=existing.video if existing else None,
+                layout=typed_layout,
             )
             char_obj.references[key] = ref_set
             mvd_reference._mirror_primary_reference(manifest, char_id, char_obj, key, ref_set)
@@ -16536,6 +16810,10 @@ def synthesize_character_turnaround(
                 )
                 if sidecar_path := _write_panel_sources_sidecar(project, sheet_dst, panel_sources):
                     written_paths.append(sidecar_path)
+                if layout_sc := _write_reference_layout_sidecar(
+                    project, sheet_dst, eff_layout, panel_names=tuple(panel_rels)
+                ):
+                    written_paths.append(layout_sc)
                 meta_path = _upsert_staged_portrait_entry(
                     project,
                     character=norm_char,
@@ -16774,6 +17052,12 @@ def synthesize_character_turnaround(
                                     panel_sources_out[pname] = "ai_generated"
                         _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)
                         _write_panel_sources_sidecar(scoped, sheet_dst, panel_sources_out)
+                        _write_reference_layout_sidecar(
+                            scoped,
+                            sheet_dst,
+                            seed_res.layout,
+                            panel_names=panel_names or tuple(panel_rels),
+                        )
                     finally:
                         chosen.close()
 
@@ -16802,6 +17086,7 @@ def synthesize_character_turnaround(
             else:
                 sync_paths = list(seed_res.candidates) + list(written_sidecars)
                 sync_paths.append(best_cand)
+                sync_paths.extend(_collect_layout_sidecars(sync_paths))
                 _push_storage_paths(scoped, sync_paths)
     finally:
         for c_im in cutout_images:
@@ -17068,6 +17353,7 @@ def replace_reference_panel(
                     sheet=sheet_rel,
                     panels=merged_panels,
                     video=existing.video if existing is not None else None,
+                    layout=existing.layout if existing is not None else None,
                 )
                 target_char.references[key] = updated_ref
                 mvd_reference._mirror_primary_reference(
@@ -17311,12 +17597,14 @@ def commit_band_members(
             member_cutout: Image.Image | None = None
             try:
                 crop.save(tmp_path, format="PNG")
-                mvd_api.lock_reference(
+                locked_member_ref = mvd_api.lock_reference(
                     project,
                     image=tmp_path,
                     character=member.id,
                     single=True,
                 )
+                if locked_member_ref.sheet:
+                    _delete_remote_layout_sidecar(project, project.path(locked_member_ref.sheet))
                 if clean_background and bg_hook is not None:
                     member_cutout, _ = cutouts.run_image_cutout(
                         crop,
@@ -18687,17 +18975,20 @@ def _ensure_reference_if_needed(
                 lock_kw["character"] = char_id
             if state_id is not None:
                 lock_kw["state"] = state_id
+            _pull_reference_layout_sidecar(project, chosen)
+            if chosen_layout := _recorded_reference_layout(chosen):
+                lock_kw["layout"] = chosen_layout
             mvd_api.lock_reference(project, chosen, **lock_kw)
             with suppress(MVDError):
                 ref_manifest = project.load_manifest()
                 _, char_obj, key, _ = mvd_reference.target_state(ref_manifest, state_id, char_id)
                 locked_ref = char_obj.references.get(key)
                 if locked_ref and locked_ref.sheet:
-                    copied_sc = _copy_reference_qc_sidecar(
-                        project, chosen, project.path(locked_ref.sheet)
-                    )
+                    sheet_dst = project.path(locked_ref.sheet)
+                    copied_sc = _copy_reference_qc_sidecar(project, chosen, sheet_dst)
                     if copied_sc is not None:
                         written_sidecars.append(copied_sc)
+                    written_sidecars.extend(_collect_layout_sidecars([sheet_dst]))
             return True
 
         locked_any = False
