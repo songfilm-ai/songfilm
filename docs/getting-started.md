@@ -385,6 +385,8 @@ flowchart TD
 
 Switch to **Audio Mix** in the top header to upload and order WAV/MP3 tracks, pick a scoring profile (`edm`, `smooth`, `vocal_trance`, `vocal_trance_strict`, `lounge`, `jazz`, `heart`, `cinematic`, or custom TOML), audition transition previews, render a continuous mix + CSV video cue sheet, and under **Turn This Mix Into a Music Video (SongFilm Bridge)** click **Create New Video Project** (and then **Open in Music Video Studio**) to launch a pre-populated Long-Form Mix project.
 
+In a Long-Form Mix project, **Visual Pacing** (in the Finish stage) chooses how clips are spread across the mix: **Visual Acts** (cohesive chapters grouped into 3–4 Acts that share a world), **Living Scene** (one locked-camera loop per track), **Unified Mix Pool** (clips shuffled across the whole mix) or **Per-Track Loops** (each chapter cycles only its own clips). Switching between Visual Acts, Unified Mix Pool and Per-Track Loops re-renders chapters on CPU without regenerating clips. **Loop Blend** (`xfade` or `smoothstep`) sets how a clip loops back into itself; Living Scene always uses `smoothstep`. Mix clips default to 8 seconds (4–8 allowed). These settings need mvdirector 2.19.0 or later.
+
 ---
 
 ## 7. Collaborating with the AI Co-Director
