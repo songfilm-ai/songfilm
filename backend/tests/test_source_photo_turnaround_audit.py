@@ -123,6 +123,13 @@ def test_upload_multi_generate_threads_source_photos_retries_drift_and_persists_
                     artifact_free=0.91,
                     character_match=0.94,
                 ),
+                # SF-135 single-pass post-composition consistency audit after verbatim paste.
+                VisionVerdict(
+                    observed_summary="Recomposed panels match the source photo uniformly.",
+                    spec_match=0.93,
+                    artifact_free=0.92,
+                    character_match=0.94,
+                ),
             ]
         )
 
@@ -141,15 +148,15 @@ def test_upload_multi_generate_threads_source_photos_retries_drift_and_persists_
         assert resp.status_code == 200, resp.text
         body = resp.json()
 
-        # Attempt 1 drifted -> retried -> Attempt 2 passed!
+        # Attempt 1 drifted -> retried -> Attempt 2 passed -> single-pass post-composition audit!
         assert seed_calls["n"] == 2
-        assert len(llm.calls) == 2
-        for call_content in llm.calls:
+        assert len(llm.calls) == 3
+        for call_content in llm.calls[:2]:
             texts = [blk["text"] for blk in call_content if blk["type"] == "text"]
             assert texts[0] == "UPLOADED SOURCE PHOTO (ground truth identity):"
             assert texts[1] == "CANDIDATE character reference turnaround sheet:"
 
-        # Locked sheet copied Attempt 2's .qc.json with accurate metadata.
+        # Locked sheet verified post-composition with accurate provenance and source audit metadata.
         locked_sheet = proj.load_manifest().characters["lead"].references["base"].sheet
         assert locked_sheet is not None
         qc = body["turnaround_qc"][locked_sheet]
@@ -157,6 +164,9 @@ def test_upload_multi_generate_threads_source_photos_retries_drift_and_persists_
         assert qc["attempts"] == 2
         assert qc["source_photo_audit"] == "applied"
         assert qc["source_photo_count"] == 1
+        assert qc["panels_replaced_post_audit"] is True
+        assert qc["post_composition_audit"] == "passed"
+        assert qc["post_composition_passed"] is True
         assert "match the source photo" in qc["reason"]
 
 

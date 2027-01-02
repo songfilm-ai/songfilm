@@ -293,11 +293,15 @@ def test_generate_mode_preserve_uploaded_angles_true_vs_false_and_style_wardrobe
         cand = _write_four_color_grid(project.reference_dir / "lead_seed_01.png")
         return _stub_seed_result(cand, kwargs.get("layout"))
 
+    class _PassingPostCompJudge:
+        def audit_post_composition_sheet(self, *_a: Any, **_kw: Any) -> VisionVerdict:
+            return VisionVerdict(spec_match=0.94, artifact_free=0.93, character_match=0.95)
+
     monkeypatch.setattr(service, "_comfy_provider", lambda *a, **k: _FakeProvider())
     monkeypatch.setattr(
         service, "load_templates", lambda _p, _n: {"still": _make_ref_still_template()}
     )
-    monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: object())
+    monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: _PassingPostCompJudge())
     monkeypatch.setattr(mvd_reference, "seed_from_photos", _fake_seed)
     monkeypatch.setattr(
         mvd_reference,

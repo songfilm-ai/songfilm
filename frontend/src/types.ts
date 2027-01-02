@@ -447,6 +447,8 @@ export interface WardrobeState {
   description: string;
 }
 
+export type PostCompositionAuditStatus = "passed" | "warning" | "unverified" | "skipped";
+
 export interface TurnaroundQC {
   passed: boolean;
   score: number;
@@ -455,6 +457,10 @@ export interface TurnaroundQC {
   attempts?: number | null;
   source_photo_audit?: "applied" | "skipped_identity_disabled" | "not_applicable" | null;
   source_photo_count?: number;
+  panels_replaced_post_audit?: boolean;
+  replaced_panels?: string[];
+  post_composition_audit?: PostCompositionAuditStatus | null;
+  post_composition_passed?: boolean | null;
 }
 
 export type TurnaroundPanelSource = "original" | "ai_generated";

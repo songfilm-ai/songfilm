@@ -2253,6 +2253,13 @@ SourcePhotoAuditStatus = Literal[
     "not_applicable",
 ]
 
+PostCompositionAuditStatus = Literal[
+    "passed",
+    "warning",
+    "unverified",
+    "skipped",
+]
+
 
 class TurnaroundQCOut(BaseModel):
     """Vision QC sidecar summary for a character turnaround sheet or video."""
@@ -2264,6 +2271,10 @@ class TurnaroundQCOut(BaseModel):
     attempts: int | None = None
     source_photo_audit: SourcePhotoAuditStatus | None = None
     source_photo_count: int = 0
+    panels_replaced_post_audit: bool = False
+    replaced_panels: list[str] = Field(default_factory=list)
+    post_composition_audit: PostCompositionAuditStatus | None = None
+    post_composition_passed: bool | None = None
 
 
 def strip_project_detail_manifest_decorations(value: Any) -> Any:

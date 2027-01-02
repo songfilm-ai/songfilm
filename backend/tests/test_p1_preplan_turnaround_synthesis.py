@@ -102,11 +102,17 @@ def test_preplan_turnaround_synthesis_drift_retry_replan_wipe_and_fast_lock(
                 )
             return True, VisionVerdict(spec_match=0.93, artifact_free=0.91, character_match=0.92)
 
+        class _PassingPostCompJudge:
+            def audit_post_composition_sheet(self, *_a: Any, **_kw: Any) -> VisionVerdict:
+                return VisionVerdict(spec_match=0.93, artifact_free=0.92, character_match=0.92)
+
         monkeypatch.setattr(service, "_comfy_provider", lambda *a, **k: _FakeProvider())
         monkeypatch.setattr(
             service, "load_templates", lambda _p, _n: {"still": _make_ref_still_template()}
         )
-        monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: object())
+        monkeypatch.setattr(
+            service, "_build_reference_audit_judge", lambda _p: _PassingPostCompJudge()
+        )
         monkeypatch.setattr(mvd_reference, "seed_from_photos", _fake_seed)
         monkeypatch.setattr(mvd_reference, "audit_reference_sheet", _fake_audit)
 

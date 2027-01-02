@@ -213,6 +213,7 @@ from songfilm_api.schemas import (
     PlannedShortOut,
     PlanPhase,
     PlanShortsRequest,
+    PostCompositionAuditStatus,
     PrepareResultOut,
     PreplanTurnaroundOut,
     ProjectDetail,
@@ -296,6 +297,9 @@ _MAX_TURNAROUND_QC_ISSUE_CHARS = 300
 _MAX_TURNAROUND_QC_REASON_CHARS = 400
 _VALID_SOURCE_PHOTO_AUDIT_STATES: frozenset[str] = frozenset(
     {"applied", "skipped_identity_disabled", "not_applicable"}
+)
+_VALID_POST_COMPOSITION_AUDIT_STATES: frozenset[str] = frozenset(
+    {"passed", "warning", "unverified", "skipped"}
 )
 _SOURCE_PHOTO_AUDIT_ANGLE_PRIORITY: tuple[str, ...] = (
     "front",
@@ -5934,6 +5938,30 @@ def _read_turnaround_qc_sidecar(project: Project, rel_asset_path: str) -> Turnar
         passed = payload.get("passed")
         if not isinstance(passed, bool):
             continue
+        panels_replaced_post_audit = payload.get("panels_replaced_post_audit") is True
+        raw_replaced = payload.get("replaced_panels")
+        replaced_panels: list[str] = []
+        if isinstance(raw_replaced, list):
+            for rp in raw_replaced:
+                if isinstance(rp, str) and rp in _PANEL_SOURCE_ANGLES and rp not in replaced_panels:
+                    replaced_panels.append(rp)
+        raw_post_comp = payload.get("post_composition_audit")
+        post_composition_audit = (
+            cast(PostCompositionAuditStatus, raw_post_comp)
+            if isinstance(raw_post_comp, str)
+            and raw_post_comp in _VALID_POST_COMPOSITION_AUDIT_STATES
+            else None
+        )
+        post_composition_passed: bool | None = None
+        if panels_replaced_post_audit:
+            if post_composition_audit == "passed" and passed is True:
+                post_composition_passed = True
+            elif post_composition_audit == "warning":
+                post_composition_passed = False
+            else:
+                post_composition_passed = None
+            if post_composition_passed is not True:
+                passed = False
         score = _derive_turnaround_qc_score(payload, passed)
         issues: list[str] = []
         raw_issues = payload.get("issues")
@@ -6009,6 +6037,10 @@ def _read_turnaround_qc_sidecar(project: Project, rel_asset_path: str) -> Turnar
             attempts=attempts,
             source_photo_audit=source_photo_audit,
             source_photo_count=source_photo_count,
+            panels_replaced_post_audit=panels_replaced_post_audit,
+            replaced_panels=replaced_panels,
+            post_composition_audit=post_composition_audit,
+            post_composition_passed=post_composition_passed,
         )
     return None
 
@@ -13931,6 +13963,18 @@ def _update_reference_qc_sidecar_attempts(sidecar: Path, *, attempts: int) -> No
         return
 
 
+def _delete_remote_qc_sidecar_paths(project: Project, sidecars: Sequence[Path]) -> None:
+    """Best-effort delete remote storage copies for validated QC sidecars."""
+    delete_obj = getattr(project.storage, "delete_object", None) or getattr(
+        project.storage, "delete_file", None
+    )
+    if not callable(delete_obj):
+        return
+    for sidecar in sidecars:
+        with suppress(Exception):
+            delete_obj(project.rel(sidecar))
+
+
 def _copy_reference_qc_sidecar(project: Project, src_image: Path, dst_image: Path) -> Path | None:
     """Mirror an audited candidate's ``.qc.json`` sidecar onto the locked reference sheet."""
     try:
@@ -13948,23 +13992,37 @@ def _copy_reference_qc_sidecar(project: Project, src_image: Path, dst_image: Pat
             resolved_ref
         ):
             return None
-        src_sidecar = src_resolved.with_name(f"{src_resolved.name}.qc.json")
+        src_canonical = src_resolved.with_name(f"{src_resolved.name}.qc.json")
+        src_legacy = src_resolved.with_suffix(".qc.json")
+        src_sidecar = (
+            src_canonical
+            if src_canonical.is_file() and not src_canonical.is_symlink()
+            else (src_legacy if src_legacy.is_file() and not src_legacy.is_symlink() else None)
+        )
         dst_sidecar = dst_resolved.with_name(f"{dst_resolved.name}.qc.json")
+        dst_legacy = dst_resolved.with_suffix(".qc.json")
         if dst_sidecar.is_symlink():
             return None
-        if not src_sidecar.is_file() or src_sidecar.is_symlink():
-            # Locking an unaudited candidate over a previously audited sheet must clear stale QC.
-            if src_resolved != dst_resolved and dst_sidecar.is_file():
-                dst_sidecar.unlink(missing_ok=True)
-                delete_obj = getattr(project.storage, "delete_file", None) or getattr(
-                    project.storage, "delete_object", None
-                )
-                if callable(delete_obj):
-                    with suppress(Exception):
-                        delete_obj(project.rel(dst_sidecar))
+        if src_sidecar is None:
+            # Locking an unaudited candidate over a previously audited sheet must clear stale QC
+            # locally and remotely (including legacy <stem>.qc.json and even if mvdirector already
+            # unlinked the local file).
+            if src_resolved != dst_resolved:
+                to_clear = [dst_sidecar]
+                if dst_legacy != dst_sidecar:
+                    to_clear.append(dst_legacy)
+                for sc in to_clear:
+                    if not sc.is_symlink():
+                        sc.unlink(missing_ok=True)
+                _delete_remote_qc_sidecar_paths(project, to_clear)
             return None
         if src_sidecar.resolve() != dst_sidecar.resolve():
             atomic_write(dst_sidecar, src_sidecar.read_text(encoding="utf-8"))
+        if dst_legacy != dst_sidecar and not dst_legacy.is_symlink():
+            had_legacy = dst_legacy.is_file()
+            dst_legacy.unlink(missing_ok=True)
+            if had_legacy or src_resolved != dst_resolved:
+                _delete_remote_qc_sidecar_paths(project, (dst_legacy,))
         return dst_sidecar
     except (MVDError, OSError):
         return None
@@ -14747,6 +14805,193 @@ def _write_candidate_warning_sidecars(
     return written
 
 
+def _merge_turnaround_warnings(*groups: Sequence[str] | None) -> list[str]:
+    """Combine advisory turnaround warnings while preserving order and removing duplicates."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        if not group:
+            continue
+        for item in group:
+            cleaned = item.strip() if isinstance(item, str) else ""
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                merged.append(cleaned)
+    return merged
+
+
+def _check_upload_portrait_style_domain(
+    project: Project,
+    photos: Sequence[Path],
+    *,
+    manifest: Manifest | None,
+    style_texts: Sequence[str | None],
+    is_realistic_style: bool | None,
+    requested: bool | None,
+    clean_state: str | None,
+    clean_wardrobe: str | None,
+    demo_mode: bool,
+) -> Any | None:
+    """Classify uploaded portrait medium vs. project realism target outside locks (fails open)."""
+    if demo_mode or not photos or requested is False:
+        return None
+    has_wardrobe = (clean_state is not None and clean_state != "base") or bool(
+        (clean_wardrobe or "").strip()
+    )
+    target_is_realistic = is_realistic_visual_style(
+        *style_texts, is_realistic_style=is_realistic_style
+    )
+    # When Auto already restyles (stylized project or non-base wardrobe), skip the extra vision
+    # call; only realistic base-wardrobe intakes risk pasting a stylized upload verbatim.
+    if requested is None and (has_wardrobe or not target_is_realistic):
+        return None
+    if requested is True and not target_is_realistic:
+        return None
+    checker = getattr(mvd_reference, "check_upload_style_domain_mismatch", None)
+    if not callable(checker):
+        return None
+    try:
+        with _close_reference_audit_judge(_build_reference_audit_judge(project)) as judge:
+            if judge is None or not callable(
+                getattr(judge, "classify_source_portrait_medium", None)
+            ):
+                return None
+            return checker(
+                photos,
+                manifest=manifest,
+                style_texts=style_texts,
+                is_realistic_style=target_is_realistic,
+                judge=judge,
+            )
+    except (ConfigError, DependencyMissing, MVDError, OSError, ValueError) as exc:
+        logger.debug("Skipping upload portrait style-domain check: %s", exc)
+        return None
+
+
+def _existing_qc_sidecar_path(image_path: Path) -> Path | None:
+    canonical = image_path.with_name(f"{image_path.name}.qc.json")
+    if canonical.is_file() and not canonical.is_symlink():
+        return canonical
+    legacy = image_path.with_suffix(".qc.json")
+    if legacy != canonical and legacy.is_file() and not legacy.is_symlink():
+        return legacy
+    return None
+
+
+def _record_post_paste_qc_provenance(
+    project: Project,
+    manifest: Manifest | None,
+    sheet_path: Path,
+    replaced_panels: Sequence[str],
+    *,
+    layout: str = "grid",
+    character_id: str | None = None,
+    state_id: str | None = None,
+    judge: Any | None = None,
+    source_sidecar_path: Path | None = None,
+) -> list[str]:
+    """Record post-audit verbatim panel replacement (single-pass, zero retries) on ``sheet_path``.
+
+    Ensures a recomposed sheet never retains an unverified ``passed: true`` badge from pre-paste
+    candidate QC, cleans legacy ``<stem>.qc.json`` copies locally & remotely, and returns any
+    advisory post-composition warnings.
+    """
+    clean_panels: list[str] = []
+    for p in replaced_panels:
+        if p in _PANEL_SOURCE_ANGLES and p not in clean_panels:
+            clean_panels.append(p)
+    if not clean_panels or sheet_path.is_symlink() or not sheet_path.is_file():
+        return []
+
+    valid_src_sidecar = (
+        source_sidecar_path
+        if (
+            source_sidecar_path is not None
+            and not source_sidecar_path.is_symlink()
+            and source_sidecar_path.is_file()
+        )
+        else None
+    )
+    prior_sidecar = valid_src_sidecar or _existing_qc_sidecar_path(sheet_path)
+    prior_exists = prior_sidecar is not None
+    prior_payload: dict[str, Any] | None = None
+    if prior_sidecar is not None:
+        with suppress(OSError, ValueError):
+            raw_prior = json.loads(prior_sidecar.read_text(encoding="utf-8"))
+            if isinstance(raw_prior, dict):
+                prior_payload = raw_prior
+    legacy_sc = sheet_path.with_suffix(".qc.json")
+    canonical_sc = sheet_path.with_name(f"{sheet_path.name}.qc.json")
+
+    def _clear_legacy_remote() -> None:
+        if legacy_sc != canonical_sc and not legacy_sc.is_symlink():
+            legacy_sc.unlink(missing_ok=True)
+            _delete_remote_qc_sidecar_paths(project, (legacy_sc,))
+
+    try:
+        # If the pre-paste candidate already failed QC, preserve its concrete failure reason and
+        # scores while recording post-audit panel replacement provenance (avoid wasting a vision
+        # call or overwriting an identity-drift failure).
+        if prior_payload is not None and prior_payload.get("passed") is False:
+            updated = dict(prior_payload)
+            updated.update(
+                passed=False,
+                panels_replaced_post_audit=True,
+                replaced_panels=list(clean_panels),
+                pre_replacement_passed=False,
+                post_composition_audit="skipped",
+            )
+            atomic_write(canonical_sc, json.dumps(updated, indent=2) + "\n")
+            _clear_legacy_remote()
+            return []
+
+        audit_post = getattr(mvd_reference, "audit_post_composition_reference_sheet", None)
+        mark_replaced = getattr(mvd_reference, "mark_reference_sheet_panels_replaced", None)
+        has_post_audit = judge is not None and callable(
+            getattr(judge, "audit_post_composition_sheet", None)
+        )
+        if has_post_audit and manifest is not None and callable(audit_post):
+            res = audit_post(
+                sheet_path,
+                manifest,
+                clean_panels,
+                judge=judge,
+                character_id=character_id,
+                state_id=state_id,
+                layout=layout,
+                source_sidecar_path=valid_src_sidecar,
+                write_sidecar=True,
+            )
+            _clear_legacy_remote()
+            return (
+                list(getattr(res, "warnings", ()) or ())
+                if not getattr(res, "passed", False)
+                else []
+            )
+        if prior_exists and callable(mark_replaced):
+            res = mark_replaced(
+                sheet_path,
+                clean_panels,
+                source_sidecar_path=valid_src_sidecar,
+                post_composition_status="unverified",
+                write_sidecar=True,
+            )
+            _clear_legacy_remote()
+            return list(getattr(res, "warnings", ()) or ())
+        if not prior_exists:
+            _unlink_qc_sidecar_if_present(project, sheet_path)
+            return []
+        _unlink_qc_sidecar_if_present(project, sheet_path)
+        return []
+    except (ConfigError, DependencyMissing, MVDError, OSError, ValueError) as exc:
+        logger.warning(
+            "Post-composition turnaround QC provenance failed for %s: %s", sheet_path.name, exc
+        )
+        if prior_exists:
+            _unlink_qc_sidecar_if_present(project, sheet_path)
+        return []
+
+
 def _resolve_preserve_uploaded_angles(
     *,
     requested: bool | None,
@@ -14754,11 +14999,15 @@ def _resolve_preserve_uploaded_angles(
     clean_wardrobe: str | None,
     style_texts: Sequence[str | None],
     is_realistic_style: bool | None = None,
+    domain_check: Any | None = None,
 ) -> tuple[bool, list[str]]:
     has_wardrobe = (clean_state is not None and clean_state != "base") or bool(
         (clean_wardrobe or "").strip()
     )
     is_stylized = not is_realistic_visual_style(*style_texts, is_realistic_style=is_realistic_style)
+    domain_mismatch = bool(getattr(domain_check, "mismatch_detected", False))
+    raw_domain_warn = getattr(domain_check, "warning", None)
+    clean_domain_warn = raw_domain_warn.strip() if isinstance(raw_domain_warn, str) else ""
     reasons = [
         *(["a non-base wardrobe change was requested"] if has_wardrobe else []),
         *(
@@ -14767,27 +15016,44 @@ def _resolve_preserve_uploaded_angles(
             else []
         ),
     ]
-    if not reasons:
+    if not reasons and not domain_mismatch:
         return (True if requested is None else requested), []
-    why = " and ".join(reasons)
-    if requested is None:
-        return (
-            False,
-            [
+    if requested is False:
+        return False, []
+    warnings_out: list[str] = []
+    if reasons:
+        why = " and ".join(reasons)
+        if requested is None:
+            warnings_out.append(
                 f"All 4 turnaround angles were restyled automatically because {why}. "
                 "Choose the option to keep uploaded photos as-is if you want them preserved "
                 "verbatim."
-            ],
-        )
-    if requested:
-        return (
-            True,
-            [
+            )
+        else:
+            warnings_out.append(
                 f"Your uploaded photo(s) were kept as-is even though {why}. "
                 "Switch to full restyling if you want all 4 angles rendered in the same look."
-            ],
+            )
+    if domain_mismatch:
+        base_msg = (
+            clean_domain_warn
+            or "Your uploaded character portrait uses a different rendering style from this "
+            "project's visual style."
         )
-    return False, []
+        warnings_out.append(base_msg)
+        if requested is None:
+            warnings_out.append(
+                "All 4 turnaround angles were restyled automatically so every panel shares the "
+                "same rendering look."
+            )
+        else:
+            warnings_out.append(
+                "Your uploaded photo(s) were kept as-is as requested; switch to full restyling "
+                "if you want all 4 angles rendered uniformly."
+            )
+    if requested is None:
+        return False, warnings_out
+    return True, warnings_out
 
 
 def _default_angle_order_for_layout(layout: str) -> tuple[str, ...]:
@@ -15031,12 +15297,16 @@ def _apply_postplan_panel_preservation_and_sources(
     preserve_existing_sheet: bool = False,
     cutouts_by_angle: Mapping[str, Image.Image] | None = None,
     warnings: Sequence[str] | None = None,
+    audit_judge: Any | None = None,
 ) -> list[Path]:
     """Apply verbatim angle preservation, face-crop derivation, grid re-compose, and provenance."""
     from mvdirector.models import ReferenceSet
 
     owned_images: list[Image.Image] = []
     written_cutouts: list[Path] = []
+    post_paste_audit_ctx: (
+        tuple[Path, list[str], Manifest, str | None, str, dict[str, TurnaroundPanelSource]] | None
+    ) = None
     try:
         with project.edit_manifest() as manifest:
             char_id, char_obj, key, prefix = mvd_reference.target_state(manifest, state, character)
@@ -15108,6 +15378,17 @@ def _apply_postplan_panel_preservation_and_sources(
                 _atomic_save_pil(sheet_img, sheet_path)
             if mode == "direct":
                 _unlink_qc_sidecar_if_present(project, sheet_path)
+            else:
+                replaced = [ang for ang, src in panel_sources.items() if src == "original"]
+                if replaced:
+                    post_paste_audit_ctx = (
+                        sheet_path,
+                        replaced,
+                        manifest.model_copy(deep=True),
+                        char_id,
+                        key,
+                        dict(panel_sources),
+                    )
             effective_ref_layout: ReferenceLayout | None = (
                 existing.layout
                 if preserve_existing_sheet
@@ -15144,6 +15425,28 @@ def _apply_postplan_panel_preservation_and_sources(
                 include_back=include_back,
                 compose_sheet_cutout=(mode == "direct"),
             )
+        # Run single-pass non-retrying post-composition provenance OUTSIDE edit_manifest() lock.
+        if post_paste_audit_ctx is not None:
+            p_sheet, p_replaced, p_manifest, p_char_id, p_state_key, p_sources = (
+                post_paste_audit_ctx
+            )
+            post_warnings = _record_post_paste_qc_provenance(
+                project,
+                p_manifest,
+                p_sheet,
+                p_replaced,
+                layout=layout,
+                character_id=p_char_id,
+                state_id=p_state_key,
+                judge=audit_judge,
+            )
+            if post_warnings:
+                _write_panel_sources_sidecar(
+                    project,
+                    p_sheet,
+                    p_sources,
+                    warnings=_merge_turnaround_warnings(warnings, post_warnings),
+                )
     finally:
         for img in owned_images:
             with suppress(Exception):
@@ -15187,6 +15490,7 @@ def _apply_staged_paths_preservation(
     mode: Literal["direct", "generate"],
     cutouts_by_angle: Mapping[str, Image.Image] | None = None,
     warnings: Sequence[str] | None = None,
+    audit_judge: Any | None = None,
 ) -> list[Path]:
     """Load staged portrait PNGs and apply verbatim preservation + provenance post-plan."""
     opened_staged: list[Image.Image] = []
@@ -15209,6 +15513,7 @@ def _apply_staged_paths_preservation(
             preserve_existing_sheet=(mode == "direct" and len(opened_staged) > len(mapped)),
             cutouts_by_angle=cutouts_by_angle,
             warnings=warnings,
+            audit_judge=audit_judge,
         )
     finally:
         for im in opened_staged:
@@ -16377,15 +16682,28 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                             staged_is_realistic = _resolve_project_is_realistic_style(
                                 project_id, project, meta, manifest, allow_llm=True
                             )
+                            staged_style_texts = [
+                                manifest.visual_bible.style,
+                                *_project_preplan_style_texts(project, meta),
+                            ]
+                            staged_domain_check = _check_upload_portrait_style_domain(
+                                project,
+                                local_paths,
+                                manifest=manifest,
+                                style_texts=staged_style_texts,
+                                is_realistic_style=staged_is_realistic,
+                                requested=entry_preserve,
+                                clean_state=clean_state,
+                                clean_wardrobe="",
+                                demo_mode=bool(meta["demo_mode"]),
+                            )
                             eff_pres, staged_preserve_warnings = _resolve_preserve_uploaded_angles(
                                 requested=entry_preserve,
                                 clean_state=clean_state,
                                 clean_wardrobe="",
-                                style_texts=[
-                                    manifest.visual_bible.style,
-                                    *_project_preplan_style_texts(project, meta),
-                                ],
+                                style_texts=staged_style_texts,
                                 is_realistic_style=staged_is_realistic,
+                                domain_check=staged_domain_check,
                             )
                             _apply_staged_paths_preservation(
                                 project,
@@ -16787,15 +17105,29 @@ def upload_multi_reference_photos(
                     project_id, project, meta, loaded_manifest, allow_llm=True
                 )
             )
+            postplan_style_texts = [
+                loaded_manifest.visual_bible.style,
+                *_project_preplan_style_texts(project, meta),
+            ]
+            # Run intake upload-domain check BEFORE acquiring manifest/run locks.
+            postplan_domain_check = _check_upload_portrait_style_domain(
+                project,
+                staged_paths,
+                manifest=loaded_manifest,
+                style_texts=postplan_style_texts,
+                is_realistic_style=typed_postplan_realistic,
+                requested=preserve_uploaded_angles,
+                clean_state=clean_state,
+                clean_wardrobe="",
+                demo_mode=bool(meta["demo_mode"]),
+            )
             effective_preserve, preserve_warnings = _resolve_preserve_uploaded_angles(
                 requested=preserve_uploaded_angles,
                 clean_state=clean_state,
                 clean_wardrobe="",
-                style_texts=[
-                    loaded_manifest.visual_bible.style,
-                    *_project_preplan_style_texts(project, meta),
-                ],
+                style_texts=postplan_style_texts,
                 is_realistic_style=typed_postplan_realistic,
+                domain_check=postplan_domain_check,
             )
             all_postplan_warnings = [*preserve_warnings, *cutout_warnings]
             if (
@@ -16929,6 +17261,7 @@ def upload_multi_reference_photos(
                                 mode="generate",
                                 cutouts_by_angle=cutouts_by_angle,
                                 warnings=all_postplan_warnings,
+                                audit_judge=audit_judge,
                             )
                             scoped.storage.push()
                         else:
@@ -17300,15 +17633,6 @@ def synthesize_character_turnaround(
             _save_project_meta(project_id)
             return build_project_detail(project_id)
 
-        effective_preserve, preserve_warnings = _resolve_preserve_uploaded_angles(
-            requested=preserve_uploaded_angles,
-            clean_state=clean_state,
-            clean_wardrobe=clean_wardrobe,
-            style_texts=_project_preplan_style_texts(project, meta),
-            is_realistic_style=preplan_is_realistic,
-        )
-        all_preplan_warnings = [*preserve_warnings, *cutout_warnings]
-
         staging_dir.mkdir(parents=True, exist_ok=True)
         staged_paths: list[Path] = []
         for idx, pil in enumerate(validated_images, start=1):
@@ -17320,6 +17644,29 @@ def synthesize_character_turnaround(
             if clean_background
             else list(staged_paths)
         )
+
+        preplan_style_texts = _project_preplan_style_texts(project, meta)
+        # Run intake upload-domain check BEFORE acquiring scoped run_lock().
+        preplan_domain_check = _check_upload_portrait_style_domain(
+            project,
+            staged_paths,
+            manifest=temp_manifest,
+            style_texts=preplan_style_texts,
+            is_realistic_style=preplan_is_realistic,
+            requested=preserve_uploaded_angles,
+            clean_state=clean_state,
+            clean_wardrobe=clean_wardrobe,
+            demo_mode=bool(meta["demo_mode"]),
+        )
+        effective_preserve, preserve_warnings = _resolve_preserve_uploaded_angles(
+            requested=preserve_uploaded_angles,
+            clean_state=clean_state,
+            clean_wardrobe=clean_wardrobe,
+            style_texts=preplan_style_texts,
+            is_realistic_style=preplan_is_realistic,
+            domain_check=preplan_domain_check,
+        )
+        all_preplan_warnings = [*preserve_warnings, *cutout_warnings]
 
         op = OperationContext(
             operation="reference",
@@ -17505,6 +17852,26 @@ def synthesize_character_turnaround(
                                 include_back=include_back,
                                 compose_sheet_cutout=False,
                             )
+                            replaced_preplan = [
+                                ang for ang, src in panel_sources_out.items() if src == "original"
+                            ]
+                            if replaced_preplan:
+                                post_preplan_warnings = _record_post_paste_qc_provenance(
+                                    scoped,
+                                    temp_manifest,
+                                    sheet_dst,
+                                    replaced_preplan,
+                                    layout=seed_res.layout,
+                                    character_id=char_key,
+                                    state_id=clean_state,
+                                    judge=audit_judge,
+                                    source_sidecar_path=_existing_qc_sidecar_path(best_cand),
+                                )
+                                all_preplan_warnings = _merge_turnaround_warnings(
+                                    all_preplan_warnings, post_preplan_warnings
+                                )
+                            else:
+                                _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)
                         else:
                             _atomic_save_pil(chosen, sheet_dst)
                             cutouts.sync_asset_cutout(scoped, sheet_dst, None)
@@ -17515,7 +17882,7 @@ def synthesize_character_turnaround(
                                 panel_rels[pname] = scoped.rel(p_dst)
                                 if pname in _PANEL_SOURCE_ANGLES:
                                     panel_sources_out[pname] = "ai_generated"
-                        _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)
+                            _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)
                         _write_panel_sources_sidecar(
                             scoped, sheet_dst, panel_sources_out, warnings=all_preplan_warnings
                         )
@@ -17592,6 +17959,7 @@ def _stage_preplan_panel_file(
     safe_char_dir = norm_char or "default"
     state_tag = norm_state or "base"
     written_sidecar: Path | None = None
+    written_qc_sidecar: Path | None = None
     with _staged_portraits_lock(project):
         preplan_dir = _require_contained_ref_dir(project, "preplan", safe_char_dir, create=True)
         dst = preplan_dir / f"{state_tag}_{angle}.png"
@@ -17605,7 +17973,7 @@ def _stage_preplan_panel_file(
         panel_rel = project.rel(dst)
 
         def _merge_panel(existing: dict[str, Any] | None) -> dict[str, Any]:
-            nonlocal written_sidecar
+            nonlocal written_sidecar, written_qc_sidecar
             if existing is not None:
                 base = dict(existing)
                 panels_map = dict(base.get("preplan_panels") or {})
@@ -17627,9 +17995,15 @@ def _stage_preplan_panel_file(
                 sheet_rel_existing = base.get("preplan_sheet")
                 if isinstance(sheet_rel_existing, str) and sheet_rel_existing.strip():
                     with suppress(MVDError):
+                        sheet_existing_path = project.path(sheet_rel_existing)
                         written_sidecar = _write_panel_sources_sidecar(
-                            project, project.path(sheet_rel_existing), sources_map
+                            project, sheet_existing_path, sources_map
                         )
+                        if _existing_qc_sidecar_path(sheet_existing_path) is not None:
+                            _record_post_paste_qc_provenance(
+                                project, None, sheet_existing_path, [angle], judge=None
+                            )
+                            written_qc_sidecar = _existing_qc_sidecar_path(sheet_existing_path)
                 base["staged_at"] = _utc_now_ms()
                 return base
             return {
@@ -17654,6 +18028,8 @@ def _stage_preplan_panel_file(
             paths.append(saved_cutout)
         if written_sidecar is not None:
             paths.append(written_sidecar)
+        if written_qc_sidecar is not None:
+            paths.append(written_qc_sidecar)
         return paths
 
 
@@ -17832,6 +18208,7 @@ def replace_reference_panel(
                     manifest, char_id, target_char, key, updated_ref
                 )
                 if sheet_rel:
+                    sheet_target = project.path(sheet_rel)
                     cur_sources = _read_panel_sources_sidecar(project, sheet_rel)
                     if not cur_sources:
                         for existing_ang in merged_panels:
@@ -17839,7 +18216,11 @@ def replace_reference_panel(
                                 cur_sources[existing_ang] = "ai_generated"
                     if clean_angle in _PANEL_SOURCE_ANGLES:
                         cur_sources[clean_angle] = "original"
-                    _write_panel_sources_sidecar(project, project.path(sheet_rel), cur_sources)
+                    _write_panel_sources_sidecar(project, sheet_target, cur_sources)
+                    if _existing_qc_sidecar_path(sheet_target) is not None:
+                        _record_post_paste_qc_provenance(
+                            project, None, sheet_target, [clean_angle], judge=None
+                        )
             project.storage.push()
         else:
             synced_paths = _stage_preplan_panel_file(

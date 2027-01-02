@@ -340,3 +340,57 @@ test("BandLineupBuilder and DropStartView wire optional per-member staging with 
   assert.match(DROP_START_SRC, /preplanTurnarounds=\{project\?\.preplan_turnarounds\}/);
   assert.match(DROP_START_SRC, /onProjectUpdated=\{\(updated\)\s*=>\s*onUpdated\(updated\)\}/);
 });
+
+test("describeTurnaroundQcBadge never displays QC Pass on unaudited or warning post-paste sheets", () => {
+  const unverified = describeTurnaroundQcBadge({
+    passed: true,
+    score: 0.95,
+    panels_replaced_post_audit: true,
+    replaced_panels: ["front", "face"],
+    post_composition_audit: "unverified",
+    post_composition_passed: null,
+    reason: "Panels (front, face) were replaced verbatim after candidate Vision QC.",
+  });
+  assert.equal(unverified.tone, "warn");
+  assert.equal(unverified.label, "QC Unverified · Panels Replaced");
+  assert.doesNotMatch(unverified.label, /QC Pass/i);
+  assert.match(unverified.tooltip, /front, face/i);
+  assert.ok(unverified.warningDetail);
+
+  const skipped = describeTurnaroundQcBadge({
+    passed: false,
+    score: 0.0,
+    panels_replaced_post_audit: true,
+    replaced_panels: ["front"],
+    post_composition_audit: "skipped",
+    post_composition_passed: null,
+  });
+  assert.equal(skipped.tone, "warn");
+  assert.equal(skipped.label, "QC Unverified · Panels Replaced");
+
+  const splitWarn = describeTurnaroundQcBadge({
+    passed: false,
+    score: 0.42,
+    panels_replaced_post_audit: true,
+    replaced_panels: ["front", "face"],
+    post_composition_audit: "warning",
+    post_composition_passed: false,
+    issues: ["Cross-panel rendering-domain split detected."],
+  });
+  assert.equal(splitWarn.tone, "warn");
+  assert.equal(splitWarn.label, "QC Warning · 42%");
+  assert.match(splitWarn.warningDetail ?? "", /Cross-panel rendering-domain split/i);
+
+  const verifiedPass = describeTurnaroundQcBadge({
+    passed: true,
+    score: 0.92,
+    panels_replaced_post_audit: true,
+    replaced_panels: ["front", "face"],
+    post_composition_audit: "passed",
+    post_composition_passed: true,
+    source_photo_audit: "applied",
+    source_photo_count: 1,
+  });
+  assert.equal(verifiedPass.tone, "pass");
+  assert.equal(verifiedPass.label, "QC Pass · 92% · Verified");
+});
