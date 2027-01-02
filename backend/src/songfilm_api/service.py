@@ -16368,7 +16368,10 @@ def lock_reference_sheet(
                             resolved_img,
                             locked_panel_paths,
                             sources,
-                            cleanup=True,
+                            # Keep originals while the candidate PNG exists: the candidate stays
+                            # lockable (re-lock after locking a sibling must stay verbatim).
+                            # Redo/regenerate overwrites or clears them with the candidate.
+                            cleanup=False,
                         )
                     )
                     # A panel labelled "original" whose verbatim full-res file could not be

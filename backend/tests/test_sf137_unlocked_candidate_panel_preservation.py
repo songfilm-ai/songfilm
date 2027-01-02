@@ -381,9 +381,10 @@ def test_postplan_unlocked_candidate_matches_lock_true_full_res_hash_and_qc_thro
         assert _rgb_sha256_path(locked_face) == lock_true_face_hash
         assert _is_blue(_center_rgb(proj.path(locked_ref.panels["profile"])))
         assert _is_blue(_center_rgb(proj.path(locked_ref.panels["three_quarter"])))
-        assert not cand1_orig_dir.exists()
-        assert proj.rel(cand1_orig_dir / "front.png") in deleted_rels
-        assert proj.rel(cand1_orig_dir / "face.png") in deleted_rels
+        # Originals stay while the candidate is lockable (re-lock stays verbatim).
+        assert (cand1_orig_dir / "front.png").is_file()
+        assert proj.rel(cand1_orig_dir / "front.png") not in deleted_rels
+        assert proj.rel(cand1_orig_dir / "face.png") not in deleted_rels
         body_lock1 = r_lock1.json()
         assert body_lock1["reference_panel_sources"][locked_ref.sheet] == expected_sources
         qc_lock1 = body_lock1["turnaround_qc"][locked_ref.sheet]
@@ -436,7 +437,8 @@ def test_postplan_unlocked_candidate_matches_lock_true_full_res_hash_and_qc_thro
         assert _image_size(proj.path(locked_ref2.panels["front"])) == (768, 1024)
         assert _rgb_sha256_path(proj.path(locked_ref2.panels["front"])) == upload_rgb_hash
         assert _rgb_sha256_path(proj.path(locked_ref2.panels["face"])) == lock_true_face_hash
-        assert not (proj.reference_dir / "lead_base_seed_cand_03.originals").exists()
+        # Originals stay while the candidate is lockable (re-lock stays verbatim).
+        assert (proj.reference_dir / "lead_base_seed_cand_03.originals" / "front.png").is_file()
         qc_lock2 = r_lock2.json()["turnaround_qc"][locked_ref2.sheet]
         assert qc_lock2["passed"] is False
         assert qc_lock2["post_composition_audit"] == "unverified"
@@ -685,7 +687,8 @@ def test_preplan_unlocked_candidate_preserves_full_res_originals_outside_locks(
         locked3 = proj.load_manifest().characters["lead"].references["base"]
         assert _image_size(proj.path(locked3.panels["front"])) == (768, 1024)
         assert _rgb_sha256_path(proj.path(locked3.panels["front"])) == upload_rgb_hash
-        assert not (proj.reference_dir / "preplan_unlocked_03.originals").exists()
+        # Originals stay while the candidate is lockable (re-lock stays verbatim).
+        assert (proj.reference_dir / "preplan_unlocked_03.originals" / "front.png").is_file()
 
 
 def test_unlocked_grid_with_include_back_preserves_exact_panel_names_and_full_res_front(
@@ -804,7 +807,7 @@ def test_unlocked_grid_with_include_back_preserves_exact_panel_names_and_full_re
         assert _image_size(proj.path(locked.panels["front"])) == (768, 1024)
         assert _rgb_sha256_path(proj.path(locked.panels["front"])) == upload_rgb_hash
         assert _is_blue(_center_rgb(proj.path(locked.panels["back"])))
-        assert not cand1_orig_dir.exists()
+        assert (cand1_orig_dir / "front.png").is_file()
         assert r_lock.json()["reference_panel_sources"][locked.sheet] == expected_back_sources
 
         # 2) SEED_GRID_PANEL_NAMES ("front", "profile", "back", "face") with 2 uploads (front +
@@ -843,7 +846,8 @@ def test_unlocked_grid_with_include_back_preserves_exact_panel_names_and_full_re
         assert _rgb_sha256_path(proj.path(locked2.panels["front"])) == upload_rgb_hash
         assert _rgb_sha256_path(proj.path(locked2.panels["face"])) == expected_face_hash
         assert _is_blue(_center_rgb(proj.path(locked2.panels["back"])))
-        assert not (proj.reference_dir / "lead_back_cand_02.originals").exists()
+        # Originals stay while the candidate is lockable (re-lock stays verbatim).
+        assert (proj.reference_dir / "lead_back_cand_02.originals" / "front.png").is_file()
 
 
 def test_invalidate_stateless_promote_and_symlink_fail_closed_for_candidate_originals(
@@ -1126,3 +1130,83 @@ def test_lock_downgrades_original_label_when_full_res_original_cannot_be_restore
         assert sources["front"] == "ai_generated"
         assert sources["face"] == "ai_generated"
         assert any("full-resolution" in w for w in warnings)
+
+
+def test_relock_candidate_after_locking_sibling_stays_verbatim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lock _01, lock _02, lock _01 again: the re-locked front must still be the upload."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(service, "_comfy_provider", lambda *_a, **_kw: _FakeProvider())
+    monkeypatch.setattr(service, "_fresh_candidate_seeds", lambda _p: nullcontext())
+    monkeypatch.setattr(service, "_demo_qc_context", lambda _d: nullcontext())
+    monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: None)
+
+    portrait_bytes = _textured_portrait_bytes((768, 1024))
+    upload_rgb_hash = _rgb_sha256_bytes(portrait_bytes)
+
+    def _fake_api_seed(
+        project: Any, _photos: Any, **kwargs: Any
+    ) -> mvd_reference.SeedReferenceResult:
+        layout = kwargs.get("layout") or "grid"
+        cands = []
+        for i in range(2):
+            cand = _write_solid_grid(
+                project.reference_dir / f"lead_base_seed_candidate_{i + 1:02d}.png"
+            )
+            mvd_reference.sheet_metadata_sidecar_path(cand).write_text(
+                json.dumps({"layout": layout}), encoding="utf-8"
+            )
+            cands.append(cand)
+        return mvd_reference.SeedReferenceResult(
+            reference=None, sheet=None, panels={}, candidates=cands, mode="generate", layout=layout
+        )
+
+    monkeypatch.setattr(service.mvd_api, "seed_reference_from_photos", _fake_api_seed)
+
+    with TestClient(app) as tc:
+        pid = tc.post(
+            "/api/projects",
+            json={
+                "title": "Relock Sibling",
+                "demo_mode": False,
+                "music_style": "35mm live-action concert",
+                "is_realistic_style": True,
+            },
+        ).json()["id"]
+        proj = service.open_project(pid)
+        _seed_planned_manifest(proj)
+        r = tc.post(
+            f"/api/projects/{pid}/references/upload-multi",
+            data={
+                "character": "lead",
+                "state": "base",
+                "mode": "generate",
+                "layout": "grid",
+                "include_back": "false",
+                "lock": "false",
+                "count": "2",
+            },
+            files=[("files", ("front.png", portrait_bytes, "image/png"))],
+        )
+        assert r.status_code == 200, r.text
+
+        front_file_hashes: list[str] = []
+        for idx in ("01", "02", "01"):
+            rl = tc.post(
+                f"/api/projects/{pid}/references/lock",
+                json={
+                    "image_path": f"assets/reference/lead_base_seed_candidate_{idx}.png",
+                    "character": "lead",
+                    "state": "base",
+                },
+            )
+            assert rl.status_code == 200, rl.text
+            ref = proj.load_manifest().characters["lead"].references["base"]
+            front = proj.path(ref.panels["front"])
+            assert _image_size(front) == (768, 1024)
+            assert _rgb_sha256_path(front) == upload_rgb_hash
+            assert rl.json()["reference_panel_sources"][ref.sheet]["front"] == "original"
+            assert rl.json()["reference_panel_sources"][ref.sheet]["face"] == "original"
+            front_file_hashes.append(hashlib.sha256(front.read_bytes()).hexdigest())
+        assert len(set(front_file_hashes)) == 1
