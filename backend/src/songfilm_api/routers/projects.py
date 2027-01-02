@@ -1403,6 +1403,9 @@ def start_autopilot(
         auto_continue_if_qc_pass_rate_gte=(
             req.auto_continue_if_qc_pass_rate_gte if req is not None else 0.85
         ),
+        auto_prepare_cast_after_plan=(
+            req.auto_prepare_cast_after_plan if req is not None else None
+        ),
     )
 
 

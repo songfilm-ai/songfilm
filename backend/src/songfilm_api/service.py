@@ -23398,6 +23398,59 @@ def _save_autopilot_job(project_id: str, job: AutopilotJob) -> None:
     _publish_project_event(project_id, "autopilot_updated", job_dict, ctx)
 
 
+def _has_prepared_casting_assets(project: Project, manifest: Manifest) -> bool:
+    """Return True when the manifest has no cast/sets to prepare, or >= 1 prepared/locked asset."""
+    settings = manifest.visual_bible.settings
+    has_expected_assets = bool(settings)
+    if settings:
+        existing_plate_stems = {
+            Path(p).stem for p in _list_candidate_files(project, project.plates_dir)
+        }
+        for scene in settings:
+            if scene.plate or scene.sheet or scene.panels:
+                return True
+            slug = mvd_plates.plate_slug(scene.name)
+            if any(stem.startswith(f"{slug}_candidate_") for stem in existing_plate_stems):
+                return True
+
+    if (
+        project.config.mode is not ProjectMode.MIX
+        and project.config.planning.video_style is not VideoStyle.VISUAL
+    ):
+        entries: list[tuple[str | None, Character, bool]] = (
+            [
+                (cid, char, len(manifest.characters) == 1)
+                for cid, char in manifest.characters.items()
+            ]
+            if manifest.characters
+            else [(None, manifest.character, True)]
+        )
+        eligible = [
+            (cid, char, is_solo) for cid, char, is_solo in entries if char.appearance.strip()
+        ]
+        if eligible:
+            has_expected_assets = True
+            existing_ref_stems = {
+                Path(p).stem for p in _list_candidate_files(project, project.reference_dir)
+            }
+            for char_id, char, is_solo in eligible:
+                if char.default_reference is not None or any(
+                    ref.sheet or ref.panels for ref in char.references.values()
+                ):
+                    return True
+                keys = [char.reference_key(None), *(w.id for w in char.wardrobe[1:])]
+                for key in keys:
+                    prefix = f"{char_id}_{key}" if char_id else key
+                    if any(stem.startswith(f"{prefix}_candidate_") for stem in existing_ref_stems):
+                        return True
+                    if is_solo and any(
+                        stem.startswith(f"{key}_candidate_") for stem in existing_ref_stems
+                    ):
+                        return True
+
+    return not has_expected_assets
+
+
 def _run_checkpoint_autopilot_job(
     project_id: str,
     job: AutopilotJob,
@@ -23410,6 +23463,8 @@ def _run_checkpoint_autopilot_job(
     check_paused_fn: Callable[[], bool],
     skip_casting_prepare: bool = False,
     skip_stills_qc_pause: bool = False,
+    prepare_casting_on_mix: bool | None = None,
+    resumed_from_treatment: bool = False,
 ) -> None:
     ctx = current_request_context()
     initial_stage = str(get_project_row(project_id)["stage"])
@@ -23520,11 +23575,35 @@ def _run_checkpoint_autopilot_job(
     if check_paused_fn():
         return
 
+    # Mix Mode plans all chapters in one pass (no separate phase="treatment"). When the user
+    # asked for a "treatment" (Shot Plan / World Brief) checkpoint without opting into automatic
+    # set preparation after planning, pause at "treatment" after planning or while 0 sets are
+    # prepared instead of falling straight through to "casting" with 0 prepared sets.
     if (
+        detail.mode is ProjectMode.MIX
+        and "treatment" in job.checkpoints
+        and prepare_casting_on_mix is not True
+        and (
+            needs_full_or_treatment
+            or detail.manifest is None
+            or not _has_prepared_casting_assets(
+                open_project(project_id, read_only=True), detail.manifest
+            )
+        )
+    ):
+        _pause_at_checkpoint("treatment", step_name="treatment", stage_name=detail.stage)
+        return
+
+    should_prepare_casting = (
         not skip_casting_prepare
         and detail.manifest is not None
-        and detail.mode is not ProjectMode.MIX
-    ):
+        and (
+            detail.mode is not ProjectMode.MIX
+            or prepare_casting_on_mix is True
+            or "casting" in job.checkpoints
+        )
+    )
+    if should_prepare_casting and detail.manifest is not None:
         fresh_project = open_project(project_id, read_only=True)
         missing_casting = _collect_missing_casting_tasks(
             fresh_project,
@@ -23542,8 +23621,25 @@ def _run_checkpoint_autopilot_job(
         return
 
     if "casting" in job.checkpoints:
-        _pause_at_checkpoint("casting", step_name="casting", stage_name=detail.stage)
-        return
+        # Across both standard and Mix modes, when casting auto-preparation was skipped and
+        # 0 characters and 0 sets are prepared, fall back to pausing at "treatment" (even if
+        # "treatment" was omitted from checkpoints) so clients never show an unprepared "casting"
+        # checkpoint. If the user already resumed from "treatment" with casting disabled, skip
+        # straight into Wave 2/3 without looping.
+        lacks_prepared_casting = (
+            not should_prepare_casting
+            and detail.manifest is not None
+            and not _has_prepared_casting_assets(
+                open_project(project_id, read_only=True), detail.manifest
+            )
+        )
+        if lacks_prepared_casting:
+            if not resumed_from_treatment:
+                _pause_at_checkpoint("treatment", step_name="treatment", stage_name=detail.stage)
+                return
+        else:
+            _pause_at_checkpoint("casting", step_name="casting", stage_name=detail.stage)
+            return
 
     # --- Wave 2: Optional Hero Section Proof ---
     if "hero_section" in job.checkpoints:
@@ -23897,6 +23993,8 @@ def _run_autopilot_job(
     pause_event: threading.Event,
     skip_casting_prepare: bool = False,
     skip_stills_qc_pause: bool = False,
+    prepare_casting_on_mix: bool | None = None,
+    resumed_from_treatment: bool = False,
 ) -> None:
     autopilot_cancel_event = threading.Event()
 
@@ -23934,6 +24032,8 @@ def _run_autopilot_job(
                     check_paused_fn=_check_paused,
                     skip_casting_prepare=skip_casting_prepare,
                     skip_stills_qc_pause=skip_stills_qc_pause,
+                    prepare_casting_on_mix=prepare_casting_on_mix,
+                    resumed_from_treatment=resumed_from_treatment,
                 )
                 return
 
@@ -24159,6 +24259,8 @@ def _launch_autopilot_thread(
     pause_event: threading.Event,
     skip_casting_prepare: bool = False,
     skip_stills_qc_pause: bool = False,
+    prepare_casting_on_mix: bool | None = None,
+    resumed_from_treatment: bool = False,
 ) -> None:
     _save_autopilot_job(project_id, job)
     copied_ctx = contextvars.copy_context()
@@ -24174,6 +24276,8 @@ def _launch_autopilot_thread(
                 pause_event=pause_event,
                 skip_casting_prepare=skip_casting_prepare,
                 skip_stills_qc_pause=skip_stills_qc_pause,
+                prepare_casting_on_mix=prepare_casting_on_mix,
+                resumed_from_treatment=resumed_from_treatment,
             )
         finally:
             with _AUTOPILOT_LOCK:
@@ -24263,8 +24367,15 @@ def start_autopilot(
     checkpoints: Sequence[AutopilotCheckpoint] | None = None,
     hero_section_name: str | None = None,
     auto_continue_if_qc_pass_rate_gte: float = 0.85,
+    auto_prepare_cast_after_plan: bool | None = None,
 ) -> ProjectDetail:
-    """Start a background Autopilot run (legacy 1-click when ``checkpoints`` is empty)."""
+    """Start a background Autopilot run (legacy 1-click when ``checkpoints`` is empty).
+
+    When ``auto_prepare_cast_after_plan`` is ``False`` (or omitted on Mix Mode) and 0 cast/set
+    previews are prepared, Checkpoint Autopilot falls back to pausing at ``"treatment"`` (even
+    if ``"treatment"`` was omitted from ``checkpoints``) instead of pausing at an unprepared
+    ``"casting"`` checkpoint.
+    """
     ctx = current_request_context()
     _check_autopilot_start_conflicts(project_id, get_project_row(project_id), resume=False)
     with get_extensions().lock_provider.acquire(project_id, ctx):
@@ -24298,10 +24409,13 @@ def start_autopilot(
         prev_checkpoint = (
             existing_ap.get("active_checkpoint") if isinstance(existing_ap, dict) else None
         )
-        skip_casting_prepare = bool(
-            already_at_checkpoint
-            and prev_checkpoint != "treatment"
-            and "casting" not in normalized_checkpoints
+        skip_casting_prepare = auto_prepare_cast_after_plan is False or (
+            auto_prepare_cast_after_plan is not True
+            and bool(
+                already_at_checkpoint
+                and prev_checkpoint != "treatment"
+                and "casting" not in normalized_checkpoints
+            )
         )
         if _is_unsafe_local_state_file(project, "manifest.json"):
             raise HTTPException(
@@ -24332,6 +24446,7 @@ def start_autopilot(
             mode=mode,
             pause_event=pause_event,
             skip_casting_prepare=skip_casting_prepare,
+            prepare_casting_on_mix=auto_prepare_cast_after_plan,
         )
         return build_project_detail(project_id)
 
@@ -24443,17 +24558,28 @@ def resume_project_autopilot(
             stills_qc_pass_rate=prev_job.stills_qc_pass_rate,
             failed_shot_ids=list(prev_job.failed_shot_ids),
         )
+        resumed_from_treatment = (
+            prev_job.status == "paused_at_checkpoint" and prev_job.active_checkpoint == "treatment"
+        )
+        explicit_auto_prepare = req.auto_prepare_cast_after_plan if req is not None else None
+        skip_casting_prepare = (
+            not explicit_auto_prepare
+            if explicit_auto_prepare is not None
+            else (
+                prev_job.status == "paused_at_checkpoint"
+                and prev_job.active_checkpoint != "treatment"
+            )
+        )
         _launch_autopilot_thread(
             project_id,
             job,
             pause_event=pause_event,
-            skip_casting_prepare=(
-                prev_job.status == "paused_at_checkpoint"
-                and prev_job.active_checkpoint != "treatment"
-            ),
+            skip_casting_prepare=skip_casting_prepare,
             skip_stills_qc_pause=(
                 prev_job.status == "paused_at_checkpoint" and prev_job.active_checkpoint == "stills"
             ),
+            prepare_casting_on_mix=explicit_auto_prepare,
+            resumed_from_treatment=resumed_from_treatment,
         )
         return build_project_detail(project_id)
 
