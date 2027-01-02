@@ -79,7 +79,7 @@ Publishing on `127.0.0.1` keeps the unauthenticated app off your network. Open *
 ```bash
 git clone https://github.com/songfilm-ai/songfilm.git
 git clone https://github.com/songfilm-ai/mvdirector.git          # checkout a stable v2.x tag >=2.17.0 (or --branch latest)
-git clone https://github.com/songfilm-ai/weaveshift.git
+git clone --branch v1.1.0 https://github.com/songfilm-ai/weaveshift.git   # the weaveshift release SongFilm pins
 ```
 
 ```text
