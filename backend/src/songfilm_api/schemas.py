@@ -2658,12 +2658,25 @@ class PlannedShortOut(BaseModel):
     segments: list[ShortSegmentOut] = Field(default_factory=list)
 
 
+class SafeZoneWarningOut(BaseModel):
+    platform: str
+    platform_name: str
+    edge: str
+    inset_pct: float
+    message: str
+
+
 class ShortClipOut(PlannedShortOut):
     aspect_ratio: ShortsAspectRatioName
     reframe_mode: ShortsReframeModeName
     video_path: str
     thumbnail_path: str | None = None
     created_at: str
+    crop_center_x: float | None = None
+    crop_center_y: float | None = None
+    face_detected: bool | None = None
+    safe_zone_ok: bool | None = None
+    safe_zone_warnings: list[SafeZoneWarningOut] = Field(default_factory=list)
 
 
 class PlanShortsRequest(StrictSchema):
@@ -2721,6 +2734,12 @@ class ShortsStateOut(BaseModel):
     reframe_mode: ShortsReframeModeName | None = None
     generated_at: str | None = None
     clips: list[ShortClipOut] = Field(default_factory=list)
+    crop_center_x: float | None = None
+    crop_x_ratio: float | None = None
+    face_detected: bool | None = None
+    safe_zone_ok: bool | None = None
+    safe_zone_warnings: list[SafeZoneWarningOut] = Field(default_factory=list)
+    safe_zone_targets: list[str] = Field(default_factory=list)
 
 
 class MergeOrDeleteShotRequest(StrictSchema):

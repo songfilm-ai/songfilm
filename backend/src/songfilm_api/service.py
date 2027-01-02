@@ -229,6 +229,7 @@ from songfilm_api.schemas import (
     QcReportOut,
     ReferenceLockLayout,
     ResumeAutopilotRequest,
+    SafeZoneWarningOut,
     SectionMarkerItem,
     ShortClipOut,
     ShortSegmentOut,
@@ -27245,6 +27246,29 @@ def _serialize_planned_short(clip: shorts.PlannedShort) -> PlannedShortOut:
     )
 
 
+def _parse_optional_unit_ratio(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return round(val, 4) if math.isfinite(val) and 0.0 <= val <= 1.0 else None
+
+
+def _parse_safe_zone_warnings(raw: Any) -> list[SafeZoneWarningOut]:
+    if not isinstance(raw, list):
+        return []
+    parsed: list[SafeZoneWarningOut] = []
+    for item in raw:
+        if not isinstance(item, dict) or isinstance(item.get("inset_pct"), bool):
+            continue
+        try:
+            warning = SafeZoneWarningOut.model_validate(item)
+        except ValidationError:
+            continue
+        if math.isfinite(warning.inset_pct):
+            parsed.append(warning)
+    return parsed
+
+
 def _build_shorts_state(project_id: str, project: Project) -> ShortsStateOut:
     meta = get_project_row(project_id)
     analysis, manifest = _load_project_analysis_and_manifest(project)
@@ -27286,10 +27310,47 @@ def _build_shorts_state(project_id: str, project: Project) -> ShortsStateOut:
                 continue
             if not video_abs.is_file() or video_abs.is_symlink():
                 continue
+            clip_payload = dict(raw_clip)
+            clip_payload["crop_center_x"] = _parse_optional_unit_ratio(
+                raw_clip.get("crop_center_x")
+            )
+            clip_payload["crop_center_y"] = _parse_optional_unit_ratio(
+                raw_clip.get("crop_center_y")
+            )
+            raw_face = raw_clip.get("face_detected")
+            clip_payload["face_detected"] = raw_face if isinstance(raw_face, bool) else None
+            raw_sz = raw_clip.get("safe_zone_ok")
+            clip_payload["safe_zone_ok"] = raw_sz if isinstance(raw_sz, bool) else None
+            parsed_clip_warnings = _parse_safe_zone_warnings(raw_clip.get("safe_zone_warnings"))
+            clip_payload["safe_zone_warnings"] = [w.model_dump() for w in parsed_clip_warnings]
             try:
-                clips_out.append(ShortClipOut.model_validate(raw_clip))
+                clips_out.append(ShortClipOut.model_validate(clip_payload))
             except ValidationError:
                 continue
+
+    crop_center_x: float | None = None
+    crop_x_ratio: float | None = None
+    face_detected: bool | None = None
+    safe_zone_ok: bool | None = None
+    safe_zone_warnings: list[SafeZoneWarningOut] = []
+    safe_zone_targets: list[str] = []
+    if stored and clips_out:
+        crop_center_x = _parse_optional_unit_ratio(stored.get("crop_center_x"))
+        crop_x_ratio = _parse_optional_unit_ratio(stored.get("crop_x_ratio"))
+        if crop_x_ratio is None and crop_center_x is not None:
+            crop_x_ratio = crop_center_x
+        elif crop_center_x is None and crop_x_ratio is not None:
+            crop_center_x = crop_x_ratio
+        raw_batch_face = stored.get("face_detected")
+        if isinstance(raw_batch_face, bool):
+            face_detected = raw_batch_face
+        raw_batch_sz = stored.get("safe_zone_ok")
+        if isinstance(raw_batch_sz, bool):
+            safe_zone_ok = raw_batch_sz
+        safe_zone_warnings = _parse_safe_zone_warnings(stored.get("safe_zone_warnings"))
+        raw_targets = stored.get("safe_zone_targets")
+        if isinstance(raw_targets, list):
+            safe_zone_targets = [t.strip() for t in raw_targets if isinstance(t, str) and t.strip()]
 
     return ShortsStateOut(
         available=source_video is not None,
@@ -27301,6 +27362,12 @@ def _build_shorts_state(project_id: str, project: Project) -> ShortsStateOut:
         reframe_mode=stored.get("reframe_mode") if stored else None,
         generated_at=stored.get("generated_at") if stored else None,
         clips=clips_out,
+        crop_center_x=crop_center_x,
+        crop_x_ratio=crop_x_ratio,
+        face_detected=face_detected,
+        safe_zone_ok=safe_zone_ok,
+        safe_zone_warnings=safe_zone_warnings,
+        safe_zone_targets=safe_zone_targets,
     )
 
 
@@ -27350,7 +27417,13 @@ def plan_project_shorts(project_id: str, req: PlanShortsRequest) -> ShortsPlanOu
 
 
 @serialized
-def generate_project_shorts(project_id: str, req: GenerateShortsRequest) -> ShortsStateOut:
+def generate_project_shorts(
+    project_id: str,
+    req: GenerateShortsRequest,
+    *,
+    clip_render_hook: shorts.ShortClipRenderHook | None = None,
+    batch_metadata_hook: shorts.ShortsBatchMetadataHook | None = None,
+) -> ShortsStateOut:
     """Plan (or use custom clip specs) and render short clips from the final video."""
     meta = get_project_row(project_id)
     project = open_project(project_id)
@@ -27441,6 +27514,9 @@ def generate_project_shorts(project_id: str, req: GenerateShortsRequest) -> Shor
         clips=planned,
         aspect_ratio=req.aspect_ratio,
         reframe_mode=reframe_mode,
+        manifest=manifest,
+        clip_render_hook=clip_render_hook,
+        batch_metadata_hook=batch_metadata_hook,
     )
     project.storage.push()
     _save_project_meta(project_id)

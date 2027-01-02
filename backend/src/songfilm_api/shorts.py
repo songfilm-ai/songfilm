@@ -30,8 +30,10 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -266,6 +268,64 @@ class ResolvedSourceVideo:
     relative_path: str
     abs_path: Path
     duration: float
+
+
+@dataclass(frozen=True)
+class ShortClipRenderPlan:
+    """Optional caller-supplied single-pass FFmpeg filter overrides and framing metadata.
+
+    Allows an external caller to customize video framing, compositing, post-processing,
+    and persisted framing/safe-zone diagnostics inside the single FFmpeg render pass
+    without re-encoding generated clips.
+    """
+
+    video_filter: str | None = None
+    filter_complex: str | None = None
+    segment_video_filters: Sequence[str] | None = None
+    post_concat_video_filter: str | None = None
+    overlay_image_path: Path | None = None
+    post_render: Callable[[Path, Path | None, str], None] | None = None
+    crop_center_x: float | None = None
+    crop_center_y: float | None = None
+    face_detected: bool | None = None
+    safe_zone_ok: bool | None = None
+    safe_zone_warnings: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ShortsRenderContext:
+    """Context passed to ``clip_render_hook`` before rendering each short clip."""
+
+    project: Project
+    source_video: ResolvedSourceVideo
+    clip: PlannedShort
+    clip_id: str
+    clip_index: int
+    total_clips: int
+    aspect_ratio: ShortsAspectRatio
+    reframe_mode: ShortsReframeMode
+    has_audio: bool
+    manifest: Manifest | None = None
+
+
+ShortClipRenderHook = Callable[[ShortsRenderContext], ShortClipRenderPlan | None]
+ShortsBatchMetadataHook = Callable[[list[dict[str, Any]]], Mapping[str, Any] | None]
+
+_BATCH_FRAMING_META_KEYS: tuple[str, ...] = (
+    "crop_center_x",
+    "crop_x_ratio",
+    "face_detected",
+    "safe_zone_ok",
+    "safe_zone_warnings",
+    "safe_zone_targets",
+)
+_CLIP_FRAMING_META_KEYS: tuple[str, ...] = (
+    "crop_center_x",
+    "crop_center_y",
+    "face_detected",
+    "safe_zone_ok",
+    "safe_zone_warnings",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1728,6 +1788,224 @@ def _extract_poster(mp4_path: Path, dest_jpg: Path, duration: float) -> None:
         tmp_jpg.unlink(missing_ok=True)
 
 
+def _validate_filter_expr(expr: str, field_name: str) -> str:
+    if not isinstance(expr, str):
+        raise ValueError(f"{field_name} must be a string.")
+    cleaned = expr.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be empty.")
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        raise ValueError(f"{field_name} contains invalid control characters.")
+    return cleaned
+
+
+def _validate_overlay_path(path: Path | None) -> Path | None:
+    if path is None:
+        return None
+    if not isinstance(path, Path):
+        raise ValueError("overlay_image_path must be a pathlib.Path.")
+    if any(ch in str(path) for ch in ("\x00", "\r", "\n")):
+        raise ValueError("overlay_image_path contains invalid control characters.")
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(
+            f"overlay_image_path must point to an existing regular file: {path}"
+        ) from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"overlay_image_path must point to an existing regular file: {path}")
+    return path.resolve()
+
+
+def _validate_unit_ratio(value: Any, field_name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number in [0.0, 1.0].")
+    fval = float(value)
+    if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
+        raise ValueError(f"{field_name} must be a finite number in [0.0, 1.0].")
+    return round(fval, 4)
+
+
+def _normalize_safe_zone_warnings(raw_warnings: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_warnings, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for item in raw_warnings:
+        if not isinstance(item, Mapping):
+            continue
+        platform = item.get("platform")
+        platform_name = item.get("platform_name")
+        edge = item.get("edge")
+        inset_pct = item.get("inset_pct")
+        message = item.get("message")
+        if not (
+            isinstance(platform, str)
+            and isinstance(platform_name, str)
+            and isinstance(edge, str)
+            and isinstance(message, str)
+            and not isinstance(inset_pct, bool)
+            and isinstance(inset_pct, (int, float))
+            and math.isfinite(float(inset_pct))
+        ):
+            continue
+        key = (platform, edge, message)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "platform": platform,
+                "platform_name": platform_name,
+                "edge": edge,
+                "inset_pct": round(float(inset_pct), 4),
+                "message": message,
+            }
+        )
+    return out
+
+
+def _validate_render_plan(plan: ShortClipRenderPlan) -> tuple[Path | None, list[str] | None]:
+    if plan.video_filter is not None and plan.filter_complex is not None:
+        raise ValueError("Cannot set both video_filter and filter_complex on ShortClipRenderPlan.")
+    if plan.video_filter is not None:
+        _validate_filter_expr(plan.video_filter, "video_filter")
+    if plan.filter_complex is not None:
+        fc = _validate_filter_expr(plan.filter_complex, "filter_complex")
+        if "[vout]" not in fc:
+            raise ValueError("filter_complex must produce a [vout] output pad.")
+    seg_filters: list[str] | None = None
+    if plan.segment_video_filters is not None:
+        if isinstance(plan.segment_video_filters, (str, bytes)):
+            raise ValueError("segment_video_filters must be a sequence of filter strings.")
+        seg_filters = [
+            _validate_filter_expr(expr, "segment_video_filters")
+            for expr in plan.segment_video_filters
+        ]
+        if not seg_filters:
+            raise ValueError("segment_video_filters must not be empty when provided.")
+    if plan.post_concat_video_filter is not None:
+        _validate_filter_expr(plan.post_concat_video_filter, "post_concat_video_filter")
+    overlay_path = _validate_overlay_path(plan.overlay_image_path)
+    _validate_unit_ratio(plan.crop_center_x, "crop_center_x")
+    _validate_unit_ratio(plan.crop_center_y, "crop_center_y")
+    return overlay_path, seg_filters
+
+
+def _extract_clip_framing_metadata(plan: ShortClipRenderPlan | None) -> dict[str, Any]:
+    if plan is None:
+        return {}
+    meta: dict[str, Any] = {}
+    cx = _validate_unit_ratio(plan.crop_center_x, "crop_center_x")
+    if cx is not None:
+        meta["crop_center_x"] = cx
+    cy = _validate_unit_ratio(plan.crop_center_y, "crop_center_y")
+    if cy is not None:
+        meta["crop_center_y"] = cy
+    if plan.face_detected is not None:
+        meta["face_detected"] = bool(plan.face_detected)
+    if plan.safe_zone_ok is not None:
+        meta["safe_zone_ok"] = bool(plan.safe_zone_ok)
+    warnings = _normalize_safe_zone_warnings(plan.safe_zone_warnings)
+    if warnings:
+        meta["safe_zone_warnings"] = warnings
+    return meta
+
+
+def _summarize_batch_framing_metadata(
+    clips: Sequence[Mapping[str, Any]],
+    *,
+    safe_zone_targets: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Aggregate per-clip framing and safe-zone diagnostics into batch metadata."""
+    face_values: list[bool] = []
+    face_crop_xs: list[float] = []
+    all_crop_xs: list[float] = []
+    safe_zone_oks: list[bool] = []
+    raw_warnings: list[Any] = []
+
+    for clip in clips:
+        raw_face = clip.get("face_detected")
+        if isinstance(raw_face, bool):
+            face_values.append(raw_face)
+        raw_cx = clip.get("crop_center_x")
+        if not isinstance(raw_cx, bool) and isinstance(raw_cx, (int, float)):
+            fcx = float(raw_cx)
+            if math.isfinite(fcx) and 0.0 <= fcx <= 1.0:
+                all_crop_xs.append(fcx)
+                if raw_face is True:
+                    face_crop_xs.append(fcx)
+        raw_sz = clip.get("safe_zone_ok")
+        if isinstance(raw_sz, bool):
+            safe_zone_oks.append(raw_sz)
+        clip_warnings = clip.get("safe_zone_warnings")
+        if isinstance(clip_warnings, list):
+            raw_warnings.extend(clip_warnings)
+
+    warnings_out = _normalize_safe_zone_warnings(raw_warnings)
+    targets_out = (
+        [t.strip() for t in safe_zone_targets if isinstance(t, str) and t.strip()]
+        if safe_zone_targets is not None
+        else []
+    )
+    if not (face_values or all_crop_xs or safe_zone_oks or warnings_out or targets_out):
+        return {}
+
+    summary: dict[str, Any] = {}
+    cx_pool = face_crop_xs if face_crop_xs else all_crop_xs
+    if cx_pool:
+        avg_cx = round(sum(cx_pool) / len(cx_pool), 4)
+        summary["crop_center_x"] = avg_cx
+        summary["crop_x_ratio"] = avg_cx
+    if face_values:
+        summary["face_detected"] = any(face_values)
+    if safe_zone_oks:
+        summary["safe_zone_ok"] = all(safe_zone_oks)
+    elif warnings_out:
+        summary["safe_zone_ok"] = False
+    if warnings_out or safe_zone_oks:
+        summary["safe_zone_warnings"] = warnings_out
+    if targets_out:
+        summary["safe_zone_targets"] = targets_out
+    return summary
+
+
+def _merge_batch_framing_override(
+    base: dict[str, Any],
+    override: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    merged = dict(base)
+    if not override:
+        return merged
+    if "crop_center_x" in override and override["crop_center_x"] is not None:
+        cx = _validate_unit_ratio(override["crop_center_x"], "crop_center_x")
+        if cx is not None:
+            merged["crop_center_x"] = cx
+            if "crop_x_ratio" not in override or override["crop_x_ratio"] is None:
+                merged["crop_x_ratio"] = cx
+    if "crop_x_ratio" in override and override["crop_x_ratio"] is not None:
+        rx = _validate_unit_ratio(override["crop_x_ratio"], "crop_x_ratio")
+        if rx is not None:
+            merged["crop_x_ratio"] = rx
+            if "crop_center_x" not in merged:
+                merged["crop_center_x"] = rx
+    if "face_detected" in override and override["face_detected"] is not None:
+        merged["face_detected"] = bool(override["face_detected"])
+    if "safe_zone_ok" in override and override["safe_zone_ok"] is not None:
+        merged["safe_zone_ok"] = bool(override["safe_zone_ok"])
+    if "safe_zone_warnings" in override and override["safe_zone_warnings"] is not None:
+        merged["safe_zone_warnings"] = _normalize_safe_zone_warnings(override["safe_zone_warnings"])
+    if "safe_zone_targets" in override and override["safe_zone_targets"] is not None:
+        raw_targets = override["safe_zone_targets"]
+        if isinstance(raw_targets, (list, tuple)):
+            merged["safe_zone_targets"] = [
+                t.strip() for t in raw_targets if isinstance(t, str) and t.strip()
+            ]
+    return merged
+
+
 def _render_single_clip(
     source_path: Path,
     dest_mp4: Path,
@@ -1739,7 +2017,12 @@ def _render_single_clip(
     has_audio: bool,
     *,
     is_loop: bool = False,
+    render_plan: ShortClipRenderPlan | None = None,
 ) -> None:
+    overlay_path: Path | None = None
+    if render_plan is not None:
+        overlay_path, _ = _validate_render_plan(render_plan)
+
     vf = _build_video_filter(aspect_ratio, reframe_mode)
     tmp_mp4 = dest_mp4.parent / f".tmp_{uuid.uuid4().hex[:8]}.mp4"
 
@@ -1751,10 +2034,45 @@ def _render_single_clip(
         "-i",
         str(source_path),
     ]
-    if aspect_ratio == "9:16" and reframe_mode == "blur_pad":
-        args.extend(["-filter_complex", f"[0:v]{vf}[vout]", "-map", "[vout]"])
+    if overlay_path is not None:
+        args.extend(["-i", str(overlay_path)])
+
+    if render_plan is not None and render_plan.filter_complex is not None:
+        fc = _validate_filter_expr(render_plan.filter_complex, "filter_complex").rstrip(";").strip()
+        if overlay_path is not None:
+            args.extend(
+                [
+                    "-filter_complex",
+                    f"{fc};[vout][1:v]overlay=0:0:format=auto[vfinal]",
+                    "-map",
+                    "[vfinal]",
+                ]
+            )
+        else:
+            args.extend(["-filter_complex", fc, "-map", "[vout]"])
     else:
-        args.extend(["-vf", vf, "-map", "0:v:0"])
+        custom_vf = (
+            _validate_filter_expr(render_plan.video_filter, "video_filter")
+            if (render_plan is not None and render_plan.video_filter is not None)
+            else None
+        )
+        active_vf = custom_vf if custom_vf is not None else vf
+        is_complex_default = (
+            custom_vf is None and aspect_ratio == "9:16" and reframe_mode == "blur_pad"
+        )
+        if overlay_path is not None:
+            args.extend(
+                [
+                    "-filter_complex",
+                    f"[0:v]{active_vf}[vbase];[vbase][1:v]overlay=0:0:format=auto[vout]",
+                    "-map",
+                    "[vout]",
+                ]
+            )
+        elif is_complex_default:
+            args.extend(["-filter_complex", f"[0:v]{active_vf}[vout]", "-map", "[vout]"])
+        else:
+            args.extend(["-vf", active_vf, "-map", "0:v:0"])
 
     if has_audio:
         if is_loop:
@@ -1816,18 +2134,38 @@ def _render_medley_clip(
     aspect_ratio: ShortsAspectRatio,
     reframe_mode: ShortsReframeMode,
     has_audio: bool,
+    *,
+    render_plan: ShortClipRenderPlan | None = None,
 ) -> float:
     """Render a multi-segment Mini-Medley supercut via FFmpeg concat."""
+    overlay_path: Path | None = None
+    seg_filters: list[str] | None = None
+    plan_vf: str | None = None
+    post_vf: str | None = None
+    if render_plan is not None:
+        overlay_path, seg_filters = _validate_render_plan(render_plan)
+        if render_plan.filter_complex is not None:
+            raise ValueError(
+                "filter_complex is not supported for multi-segment medley clips; "
+                "use segment_video_filters and/or post_concat_video_filter."
+            )
+        if render_plan.video_filter is not None:
+            plan_vf = _validate_filter_expr(render_plan.video_filter, "video_filter")
+        if render_plan.post_concat_video_filter is not None:
+            post_vf = _validate_filter_expr(
+                render_plan.post_concat_video_filter, "post_concat_video_filter"
+            )
+
     vf = _build_video_filter(aspect_ratio, reframe_mode)
     tmp_mp4 = dest_mp4.parent / f".tmp_{uuid.uuid4().hex[:8]}.mp4"
 
     args: list[str] = []
-    valid_segs: list[tuple[float, float]] = []
+    valid_segs: list[tuple[int, float, float]] = []
     remaining_budget = MAX_SHORT_SECONDS
-    for seg in segments:
+    for seg_idx, seg in enumerate(segments):
         dur = min(seg.end - seg.start, remaining_budget)
         if dur >= _MIN_RENDERABLE_SECONDS:
-            valid_segs.append((seg.start, dur))
+            valid_segs.append((seg_idx, seg.start, dur))
             args.extend(["-ss", f"{seg.start:.3f}", "-t", f"{dur:.3f}", "-i", str(source_path)])
             remaining_budget -= dur
             if remaining_budget < _MIN_RENDERABLE_SECONDS:
@@ -1839,12 +2177,26 @@ def _render_medley_clip(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Medley clip has no renderable segments (each must be at least 2.0s).",
         )
-    total_dur = sum(d for _, d in valid_segs)
+    if overlay_path is not None:
+        args.extend(["-i", str(overlay_path)])
+
+    total_dur = sum(d for _, _, d in valid_segs)
 
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
-    for i in range(n):
-        if aspect_ratio == "9:16" and reframe_mode == "blur_pad":
+    for i, (orig_idx, _, seg_d) in enumerate(valid_segs):
+        seg_override: str | None = None
+        if seg_filters is not None:
+            if orig_idx < len(seg_filters):
+                seg_override = seg_filters[orig_idx]
+            elif i < len(seg_filters):
+                seg_override = seg_filters[i]
+        elif plan_vf is not None:
+            seg_override = plan_vf
+
+        if seg_override is not None:
+            filter_parts.append(f"[{i}:v]{seg_override},setpts=PTS-STARTPTS[v{i}]")
+        elif aspect_ratio == "9:16" and reframe_mode == "blur_pad":
             filter_parts.append(
                 f"[{i}:v]split[bg{i}][fg{i}];"
                 f"[bg{i}]scale=1080:1920:force_original_aspect_ratio=increase,"
@@ -1856,7 +2208,6 @@ def _render_medley_clip(
             filter_parts.append(f"[{i}:v]{vf},setpts=PTS-STARTPTS[v{i}]")
         concat_inputs.append(f"[v{i}]")
         if has_audio:
-            seg_d = valid_segs[i][1]
             micro_out = max(0.0, seg_d - 0.03)
             filter_parts.append(
                 f"[{i}:a]asetpts=PTS-STARTPTS,"
@@ -1864,8 +2215,22 @@ def _render_medley_clip(
             )
             concat_inputs.append(f"[a{i}]")
 
+    has_post_chain = post_vf is not None or overlay_path is not None
+    concat_vlabel = "[vcat]" if has_post_chain else "[vout]"
     if has_audio:
-        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[vout][aout]")
+        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1{concat_vlabel}[aout]")
+    else:
+        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=0{concat_vlabel}")
+
+    cur_vlabel = concat_vlabel
+    if post_vf is not None:
+        next_vlabel = "[vpost]" if overlay_path is not None else "[vout]"
+        filter_parts.append(f"{cur_vlabel}{post_vf}{next_vlabel}")
+        cur_vlabel = next_vlabel
+    if overlay_path is not None:
+        filter_parts.append(f"{cur_vlabel}[{n}:v]overlay=0:0:format=auto[vout]")
+
+    if has_audio:
         args.extend(
             [
                 "-filter_complex",
@@ -1881,7 +2246,6 @@ def _render_medley_clip(
             ]
         )
     else:
-        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=0[vout]")
         args.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]", "-an"])
 
     args.extend(
@@ -1918,6 +2282,9 @@ def render_shorts(
     *,
     aspect_ratio: ShortsAspectRatio = "9:16",
     reframe_mode: ShortsReframeMode = "crop",
+    manifest: Manifest | None = None,
+    clip_render_hook: ShortClipRenderHook | None = None,
+    batch_metadata_hook: ShortsBatchMetadataHook | None = None,
 ) -> list[dict[str, Any]]:
     """Render planned short clips from ``source_video`` into ``output/shorts/``."""
     out_dir = shorts_output_dir(project)
@@ -1933,6 +2300,7 @@ def render_shorts(
 
     keep_names: set[str] = set()
     rendered_items: list[dict[str, Any]] = []
+    total_clips = len(clips)
     for idx, clip in enumerate(clips, start=1):
         clip_id = validate_safe_id(clip.id or f"short_{idx:02d}", "short id")
         mp4_name = f"{clip_id}.mp4"
@@ -1943,6 +2311,22 @@ def render_shorts(
         dest_mp4 = out_dir / mp4_name
         dest_jpg = out_dir / jpg_name
 
+        render_plan: ShortClipRenderPlan | None = None
+        if clip_render_hook is not None:
+            ctx = ShortsRenderContext(
+                project=project,
+                source_video=source_video,
+                clip=clip,
+                clip_id=clip_id,
+                clip_index=idx - 1,
+                total_clips=total_clips,
+                aspect_ratio=aspect_ratio,
+                reframe_mode=reframe_mode,
+                has_audio=has_audio,
+                manifest=manifest,
+            )
+            render_plan = clip_render_hook(ctx)
+
         if len(clip.segments) >= 2:
             clip_dur = _render_medley_clip(
                 source_path=source_video.abs_path,
@@ -1952,6 +2336,7 @@ def render_shorts(
                 aspect_ratio=aspect_ratio,
                 reframe_mode=reframe_mode,
                 has_audio=has_audio,
+                render_plan=render_plan,
             )
             clip_start = round(clip.segments[0].start, 2)
             clip_end = round(clip_start + clip_dur, 2)
@@ -1967,44 +2352,57 @@ def render_shorts(
                 reframe_mode=reframe_mode,
                 has_audio=has_audio,
                 is_loop=clip.is_loop or clip.category == "seamless_loop",
+                render_plan=render_plan,
             )
             clip_start = round(clip.start, 2)
             clip_end = round(clip_start + clip_dur, 2)
 
-        rendered_items.append(
-            {
-                "id": clip_id,
-                "title": clip.title,
-                "category": clip.category,
-                "category_label": clip.category_label,
-                "reason": clip.reason,
-                "start": clip_start,
-                "end": clip_end,
-                "duration": round(clip_dur, 2),
-                "score": round(clip.score, 3),
-                "aspect_ratio": aspect_ratio,
-                "reframe_mode": reframe_mode,
-                "video_path": project.rel(dest_mp4),
-                "thumbnail_path": project.rel(dest_jpg) if dest_jpg.is_file() else None,
-                "section": clip.section,
-                "chapter_ids": list(clip.chapter_ids),
-                "lyric_excerpt": clip.lyric_excerpt,
-                "hook_text": clip.hook_text,
-                "bar_count": clip.bar_count,
-                "is_loop": clip.is_loop or clip.category == "seamless_loop",
-                "rollout_day": clip.rollout_day,
-                "segments": [
-                    {
-                        "start": seg.start,
-                        "end": seg.end,
-                        "label": seg.label,
-                        "chapter_id": seg.chapter_id,
-                    }
-                    for seg in clip.segments
-                ],
-                "created_at": now_iso,
-            }
-        )
+        if render_plan is not None and render_plan.post_render is not None:
+            try:
+                render_plan.post_render(
+                    dest_mp4,
+                    dest_jpg if dest_jpg.is_file() else None,
+                    clip_id,
+                )
+            except Exception:
+                dest_mp4.unlink(missing_ok=True)
+                dest_jpg.unlink(missing_ok=True)
+                raise
+
+        clip_entry: dict[str, Any] = {
+            "id": clip_id,
+            "title": clip.title,
+            "category": clip.category,
+            "category_label": clip.category_label,
+            "reason": clip.reason,
+            "start": clip_start,
+            "end": clip_end,
+            "duration": round(clip_dur, 2),
+            "score": round(clip.score, 3),
+            "aspect_ratio": aspect_ratio,
+            "reframe_mode": reframe_mode,
+            "video_path": project.rel(dest_mp4),
+            "thumbnail_path": project.rel(dest_jpg) if dest_jpg.is_file() else None,
+            "section": clip.section,
+            "chapter_ids": list(clip.chapter_ids),
+            "lyric_excerpt": clip.lyric_excerpt,
+            "hook_text": clip.hook_text,
+            "bar_count": clip.bar_count,
+            "is_loop": clip.is_loop or clip.category == "seamless_loop",
+            "rollout_day": clip.rollout_day,
+            "segments": [
+                {
+                    "start": seg.start,
+                    "end": seg.end,
+                    "label": seg.label,
+                    "chapter_id": seg.chapter_id,
+                }
+                for seg in clip.segments
+            ],
+            "created_at": now_iso,
+        }
+        clip_entry.update(_extract_clip_framing_metadata(render_plan))
+        rendered_items.append(clip_entry)
 
     # Remove stale clip files from prior runs
     for child in out_dir.iterdir():
@@ -2016,7 +2414,7 @@ def render_shorts(
         ):
             child.unlink(missing_ok=True)
 
-    payload = {
+    payload: dict[str, Any] = {
         "profile": profile_id,
         "source_kind": source_video.source_kind,
         "source_video_path": source_video.relative_path,
@@ -2026,6 +2424,12 @@ def render_shorts(
         "generated_at": now_iso,
         "clips": rendered_items,
     }
+    batch_framing = _summarize_batch_framing_metadata(rendered_items)
+    if batch_metadata_hook is not None:
+        batch_framing = _merge_batch_framing_override(
+            batch_framing, batch_metadata_hook(rendered_items)
+        )
+    payload.update(batch_framing)
     atomic_write(shorts_meta_path(project), json.dumps(payload, indent=2))
     return rendered_items
 
@@ -2061,6 +2465,20 @@ def delete_short_clip(project: Project, short_id: str) -> list[dict[str, Any]]:
             candidate.unlink(missing_ok=True)
 
     meta["clips"] = remaining
+    had_clip_framing = any(
+        any(k in c for k in _CLIP_FRAMING_META_KEYS) for c in (removed, *remaining)
+    )
+    if not remaining:
+        for key in _BATCH_FRAMING_META_KEYS:
+            meta.pop(key, None)
+    elif had_clip_framing:
+        raw_targets = meta.get("safe_zone_targets")
+        targets = raw_targets if isinstance(raw_targets, list) else None
+        refreshed = _summarize_batch_framing_metadata(remaining, safe_zone_targets=targets)
+        for key in _BATCH_FRAMING_META_KEYS:
+            meta.pop(key, None)
+        meta.update(refreshed)
+
     atomic_write(shorts_meta_path(project), json.dumps(meta, indent=2))
     return remaining
 
