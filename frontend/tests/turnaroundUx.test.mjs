@@ -393,4 +393,26 @@ test("describeTurnaroundQcBadge never displays QC Pass on unaudited or warning p
   });
   assert.equal(verifiedPass.tone, "pass");
   assert.equal(verifiedPass.label, "QC Pass · 92% · Verified");
+
+  const contradictoryFalse = describeTurnaroundQcBadge({
+    passed: true,
+    score: 0.94,
+    panels_replaced_post_audit: true,
+    replaced_panels: ["front"],
+    post_composition_audit: "passed",
+    post_composition_passed: false,
+  });
+  assert.equal(contradictoryFalse.tone, "warn");
+  assert.doesNotMatch(contradictoryFalse.label, /QC Pass/i);
+
+  const contradictoryWarn = describeTurnaroundQcBadge({
+    passed: true,
+    score: 0.94,
+    panels_replaced_post_audit: true,
+    replaced_panels: ["front"],
+    post_composition_audit: "warning",
+    post_composition_passed: true,
+  });
+  assert.equal(contradictoryWarn.tone, "warn");
+  assert.doesNotMatch(contradictoryWarn.label, /QC Pass/i);
 });

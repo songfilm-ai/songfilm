@@ -173,7 +173,10 @@ export function describeTurnaroundQcBadge(qc: TurnaroundQcLike): TurnaroundQcBad
   const panelsReplaced = Boolean(qc.panels_replaced_post_audit);
   const postCompStatus = qc.post_composition_audit ?? null;
   const postCompVerifiedPass =
-    !panelsReplaced || qc.post_composition_passed === true || postCompStatus === "passed";
+    !panelsReplaced ||
+    (qc.post_composition_passed === true &&
+      (postCompStatus === null || postCompStatus === "passed")) ||
+    (qc.post_composition_passed == null && postCompStatus === "passed");
   const effectivePassed = Boolean(qc.passed) && postCompVerifiedPass;
 
   const issueText = Array.isArray(qc.issues)

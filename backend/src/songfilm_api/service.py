@@ -5954,15 +5954,27 @@ def _read_turnaround_qc_sidecar(project: Project, rel_asset_path: str) -> Turnar
         )
         post_composition_passed: bool | None = None
         if panels_replaced_post_audit:
-            if post_composition_audit == "passed" and passed is True:
-                post_composition_passed = True
-            elif post_composition_audit == "warning":
+            raw_post_passed = payload.get("post_composition_passed")
+            if raw_post_passed is False or post_composition_audit == "warning":
                 post_composition_passed = False
+            elif (
+                post_composition_audit == "passed"
+                and passed is True
+                and raw_post_passed in (None, True)
+            ):
+                post_composition_passed = True
             else:
                 post_composition_passed = None
             if post_composition_passed is not True:
                 passed = False
-        score = _derive_turnaround_qc_score(payload, passed)
+        if (
+            panels_replaced_post_audit
+            and post_composition_passed is None
+            and payload.get("pre_replacement_passed") is not False
+        ):
+            score = 0.0
+        else:
+            score = _derive_turnaround_qc_score(payload, passed)
         issues: list[str] = []
         raw_issues = payload.get("issues")
         if isinstance(raw_issues, list):
@@ -14916,10 +14928,22 @@ def _record_post_paste_qc_provenance(
     prior_exists = prior_sidecar is not None
     prior_payload: dict[str, Any] | None = None
     if prior_sidecar is not None:
-        with suppress(OSError, ValueError):
-            raw_prior = json.loads(prior_sidecar.read_text(encoding="utf-8"))
-            if isinstance(raw_prior, dict):
-                prior_payload = raw_prior
+        safe_prior = _safe_ref_sidecar(project, sheet_path, prior_sidecar)
+        if safe_prior is not None:
+            with suppress(OSError, ValueError):
+                if safe_prior.stat().st_size <= _MAX_TURNAROUND_QC_BYTES:
+                    raw_prior = json.loads(safe_prior.read_text(encoding="utf-8"))
+                    if isinstance(raw_prior, dict):
+                        prior_payload = raw_prior
+    if prior_payload is not None and prior_payload.get("panels_replaced_post_audit") is True:
+        prev_replaced = prior_payload.get("replaced_panels")
+        if isinstance(prev_replaced, list):
+            merged_panels: list[str] = []
+            for p in (*prev_replaced, *clean_panels):
+                if isinstance(p, str) and p in _PANEL_SOURCE_ANGLES and p not in merged_panels:
+                    merged_panels.append(p)
+            if merged_panels:
+                clean_panels = merged_panels
     legacy_sc = sheet_path.with_suffix(".qc.json")
     canonical_sc = sheet_path.with_name(f"{sheet_path.name}.qc.json")
 
@@ -14929,10 +14953,14 @@ def _record_post_paste_qc_provenance(
             _delete_remote_qc_sidecar_paths(project, (legacy_sc,))
 
     try:
-        # If the pre-paste candidate already failed QC, preserve its concrete failure reason and
-        # scores while recording post-audit panel replacement provenance (avoid wasting a vision
-        # call or overwriting an identity-drift failure).
-        if prior_payload is not None and prior_payload.get("passed") is False:
+        # If the pre-paste candidate already failed QC (before any post-audit replacement),
+        # preserve its concrete failure reason and scores while recording replacement provenance
+        # (avoid wasting a vision call or overwriting an identity-drift failure).
+        if (
+            prior_payload is not None
+            and prior_payload.get("passed") is False
+            and prior_payload.get("panels_replaced_post_audit") is not True
+        ):
             updated = dict(prior_payload)
             updated.update(
                 passed=False,
@@ -17690,88 +17718,86 @@ def synthesize_character_turnaround(
             ),
             _register_active_run_cancel(project_id) as cancel_event,
             scoped_project(project, op) as scoped,
-            scoped.run_lock(),
-            _fresh_candidate_seeds(scoped),
+            _demo_qc_context(meta["demo_mode"]),
+            _close_reference_audit_judge(_build_reference_audit_judge(scoped)) as audit_judge,
         ):
-            templates = load_templates(scoped, ["still"])
-            if not templates["still"].accepts("reference_image"):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=(
-                        "The configured still workflow does not accept reference_image "
-                        "conditioning for character turnaround synthesis."
-                    ),
-                )
-            budget_fn = getattr(mvd_api, "_build_run_budget", None)
-            run_budget = budget_fn(scoped) if callable(budget_fn) else None
-            provider = _comfy_provider(
-                project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
-            )
             written_sidecars: list[Path] = []
             panel_sources_out: dict[str, TurnaroundPanelSource] = {}
-            with (
-                (provider or StaticComfyProvider()).lease(scoped) as client,
-                _demo_qc_context(meta["demo_mode"]),
-                _close_reference_audit_judge(_build_reference_audit_judge(scoped)) as audit_judge,
-            ):
-                seed_res = mvd_reference.seed_from_photos(
-                    scoped,
-                    temp_manifest,
-                    seed_input_paths,
-                    angles=parsed_angles,
-                    state_id=clean_state,
-                    character_id=char_key,
-                    mode="generate",
-                    layout=eff_layout,
-                    include_back=include_back,
-                    count=count,
-                    lock=False,
-                    comfy=client,
-                    templates=templates,
-                    cancel_event=cancel_event,
-                    budget=run_budget,
-                )
-                if not seed_res.candidates:
+            post_paste_preplan_ctx: tuple[Path, list[str], str, Path | None] | None = None
+            with scoped.run_lock(), _fresh_candidate_seeds(scoped):
+                templates = load_templates(scoped, ["still"])
+                if not templates["still"].accepts("reference_image"):
                     raise HTTPException(
-                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                        detail="Character turnaround synthesis returned no candidates.",
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            "The configured still workflow does not accept reference_image "
+                            "conditioning for character turnaround synthesis."
+                        ),
                     )
-                seed_layout = cast(
-                    Literal["row", "grid", "columns", "headless_3panel"],
-                    seed_res.layout,
+                budget_fn = getattr(mvd_api, "_build_run_budget", None)
+                run_budget = budget_fn(scoped) if callable(budget_fn) else None
+                provider = _comfy_provider(
+                    project_id, scoped, demo_mode=meta["demo_mode"], workload="reference"
                 )
-                audit_source_photos = _select_audit_source_photos(staged_paths, parsed_angles)
-                best_cand, _, _ = _audit_and_retry_reference_candidates(
-                    scoped,
-                    temp_manifest,
-                    seed_res.candidates,
-                    character_id=char_key,
-                    state_id=clean_state,
-                    layout=seed_layout,
-                    judge=audit_judge,
-                    cancel_event=cancel_event,
-                    written_sidecars=written_sidecars,
-                    source_photos=audit_source_photos,
-                    retry_fn=lambda: (
-                        mvd_reference.seed_from_photos(
-                            scoped,
-                            temp_manifest,
-                            seed_input_paths,
-                            angles=parsed_angles,
-                            state_id=clean_state,
-                            character_id=char_key,
-                            mode="generate",
-                            layout=seed_layout,
-                            include_back=include_back,
-                            count=1,
-                            lock=False,
-                            comfy=client,
-                            templates=templates,
-                            cancel_event=cancel_event,
-                            budget=run_budget,
-                        ).candidates
-                    ),
-                )
+                with (provider or StaticComfyProvider()).lease(scoped) as client:
+                    seed_res = mvd_reference.seed_from_photos(
+                        scoped,
+                        temp_manifest,
+                        seed_input_paths,
+                        angles=parsed_angles,
+                        state_id=clean_state,
+                        character_id=char_key,
+                        mode="generate",
+                        layout=eff_layout,
+                        include_back=include_back,
+                        count=count,
+                        lock=False,
+                        comfy=client,
+                        templates=templates,
+                        cancel_event=cancel_event,
+                        budget=run_budget,
+                    )
+                    if not seed_res.candidates:
+                        raise HTTPException(
+                            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            detail="Character turnaround synthesis returned no candidates.",
+                        )
+                    seed_layout = cast(
+                        Literal["row", "grid", "columns", "headless_3panel"],
+                        seed_res.layout,
+                    )
+                    audit_source_photos = _select_audit_source_photos(staged_paths, parsed_angles)
+                    best_cand, _, _ = _audit_and_retry_reference_candidates(
+                        scoped,
+                        temp_manifest,
+                        seed_res.candidates,
+                        character_id=char_key,
+                        state_id=clean_state,
+                        layout=seed_layout,
+                        judge=audit_judge,
+                        cancel_event=cancel_event,
+                        written_sidecars=written_sidecars,
+                        source_photos=audit_source_photos,
+                        retry_fn=lambda: (
+                            mvd_reference.seed_from_photos(
+                                scoped,
+                                temp_manifest,
+                                seed_input_paths,
+                                angles=parsed_angles,
+                                state_id=clean_state,
+                                character_id=char_key,
+                                mode="generate",
+                                layout=seed_layout,
+                                include_back=include_back,
+                                count=1,
+                                lock=False,
+                                comfy=client,
+                                templates=templates,
+                                cancel_event=cancel_event,
+                                budget=run_budget,
+                            ).candidates
+                        ),
+                    )
                 if best_cand is None:
                     raise HTTPException(
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -17856,19 +17882,11 @@ def synthesize_character_turnaround(
                                 ang for ang, src in panel_sources_out.items() if src == "original"
                             ]
                             if replaced_preplan:
-                                post_preplan_warnings = _record_post_paste_qc_provenance(
-                                    scoped,
-                                    temp_manifest,
+                                post_paste_preplan_ctx = (
                                     sheet_dst,
                                     replaced_preplan,
-                                    layout=seed_res.layout,
-                                    character_id=char_key,
-                                    state_id=clean_state,
-                                    judge=audit_judge,
-                                    source_sidecar_path=_existing_qc_sidecar_path(best_cand),
-                                )
-                                all_preplan_warnings = _merge_turnaround_warnings(
-                                    all_preplan_warnings, post_preplan_warnings
+                                    seed_res.layout,
+                                    _existing_qc_sidecar_path(best_cand),
                                 )
                             else:
                                 _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)
@@ -17883,9 +17901,6 @@ def synthesize_character_turnaround(
                                 if pname in _PANEL_SOURCE_ANGLES:
                                     panel_sources_out[pname] = "ai_generated"
                             _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)
-                        _write_panel_sources_sidecar(
-                            scoped, sheet_dst, panel_sources_out, warnings=all_preplan_warnings
-                        )
                         _write_reference_layout_sidecar(
                             scoped,
                             sheet_dst,
@@ -17895,7 +17910,28 @@ def synthesize_character_turnaround(
                     finally:
                         chosen.close()
 
+            # Run single-pass post-paste audit strictly outside run_lock() and GPU lease.
+            if post_paste_preplan_ctx is not None:
+                p_sheet, p_replaced, p_layout, p_src_sc = post_paste_preplan_ctx
+                post_preplan_warnings = _record_post_paste_qc_provenance(
+                    scoped,
+                    temp_manifest,
+                    p_sheet,
+                    p_replaced,
+                    layout=p_layout,
+                    character_id=char_key,
+                    state_id=clean_state,
+                    judge=audit_judge,
+                    source_sidecar_path=p_src_sc,
+                )
+                all_preplan_warnings = _merge_turnaround_warnings(
+                    all_preplan_warnings, post_preplan_warnings
+                )
+
             if lock:
+                _write_panel_sources_sidecar(
+                    scoped, sheet_dst, panel_sources_out, warnings=all_preplan_warnings
+                )
                 with _staged_portraits_lock(scoped):
                     norm_char = None if clean_character in (None, "default") else clean_character
                     norm_state = None if clean_state in (None, "base") else clean_state

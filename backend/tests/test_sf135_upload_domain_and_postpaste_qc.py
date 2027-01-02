@@ -396,7 +396,9 @@ def test_postplan_mixed_upload_post_paste_invalidation_panel_replace_and_r2_lega
         assert qc_skip["post_composition_passed"] is None
         assert set(qc_skip["replaced_panels"]) == {"front", "face"}
 
-        # 3) Single-panel replacement on an audited sheet invalidates stale "passed: true" badge!
+        # 3) Single-panel replacement on an audited sheet invalidates stale "passed: true" badge,
+        #    and a second sequential panel replacement accumulates replaced_panels without flipping
+        #    pre_replacement_passed or post_composition_audit!
         sheet_abs = proj.path(sheet_rel)
         canonical_qc = sheet_abs.with_name(f"{sheet_abs.name}.qc.json")
         canonical_qc.write_text(
@@ -417,6 +419,24 @@ def test_postplan_mixed_upload_post_paste_invalidation_panel_replace_and_r2_lega
         assert qc_rep["replaced_panels"] == ["front"]
         assert qc_rep["post_composition_audit"] == "unverified"
         assert qc_rep["post_composition_passed"] is None
+
+        res_rep2 = tc.post(
+            f"/api/projects/{pid}/references/replace-panel",
+            data={"angle": "profile", "character": "lead", "state": "base"},
+            files={
+                "file": ("new_profile.png", _png_bytes((256, 256), (130, 150, 170)), "image/png")
+            },
+        )
+        assert res_rep2.status_code == 200, res_rep2.text
+        qc_rep2 = res_rep2.json()["turnaround_qc"][sheet_rel]
+        assert qc_rep2["passed"] is False
+        assert qc_rep2["score"] == 0.0
+        assert qc_rep2["panels_replaced_post_audit"] is True
+        assert qc_rep2["replaced_panels"] == ["front", "profile"]
+        assert qc_rep2["post_composition_audit"] == "unverified"
+        assert qc_rep2["post_composition_passed"] is None
+        raw_rep2 = json.loads(canonical_qc.read_text(encoding="utf-8"))
+        assert raw_rep2["pre_replacement_passed"] is True
 
         # 4) Cross-repo R2 legacy cleanup in _copy_reference_qc_sidecar: even if local canonical
         #    was already unlinked before calling _copy_reference_qc_sidecar, remote deletes fire
@@ -500,7 +520,7 @@ def test_upload_domain_check_fails_open_and_tampered_unverified_sidecar_never_pa
         assert pre["panel_sources"]["front"] == "original"
 
         # Tampered sidecar with passed=True + panels_replaced_post_audit=True + unverified MUST
-        # be coerced to passed=False by _read_turnaround_qc_sidecar!
+        # be coerced to passed=False and score=0.0 by _read_turnaround_qc_sidecar!
         proj = service.open_project(pid)
         tampered_sheet = _write_grid_png(proj.reference_dir / "tampered_sheet.png")
         tampered_qc = tampered_sheet.with_name("tampered_sheet.png.qc.json")
@@ -519,5 +539,119 @@ def test_upload_domain_check_fails_open_and_tampered_unverified_sidecar_never_pa
         parsed = service._read_turnaround_qc_sidecar(proj, proj.rel(tampered_sheet))
         assert parsed is not None
         assert parsed.passed is False
+        assert parsed.score == 0.0
         assert parsed.panels_replaced_post_audit is True
         assert parsed.post_composition_passed is None
+
+        # Contradictory explicit post_composition_passed=False or non-bool "true" MUST fail closed!
+        for bad_val, expected_post in ((False, False), ("true", None)):
+            tampered_qc.write_text(
+                json.dumps(
+                    {
+                        "passed": True,
+                        "score": 0.97,
+                        "panels_replaced_post_audit": True,
+                        "replaced_panels": ["front"],
+                        "post_composition_audit": "passed",
+                        "post_composition_passed": bad_val,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_parsed = service._read_turnaround_qc_sidecar(proj, proj.rel(tampered_sheet))
+            assert bad_parsed is not None
+            assert bad_parsed.passed is False
+            assert bad_parsed.post_composition_passed is expected_post
+
+
+def test_preplan_post_paste_audit_runs_outside_run_lock_and_gpu_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post-paste vision audit in synthesize_character_turnaround releases GPU lease & run_lock."""
+    from contextlib import contextmanager
+
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(service, "_fresh_candidate_seeds", lambda _p: nullcontext())
+    monkeypatch.setattr(
+        service, "load_templates", lambda *_a, **_kw: {"still": _make_ref_still_template()}
+    )
+    monkeypatch.setattr(service, "_demo_qc_context", lambda _d: nullcontext())
+
+    lease_active = {"held": False}
+
+    class _TrackingProvider:
+        @contextmanager
+        def lease(self, _proj: Any) -> Any:
+            lease_active["held"] = True
+            try:
+                yield object()
+            finally:
+                lease_active["held"] = False
+
+    monkeypatch.setattr(service, "_comfy_provider", lambda *_a, **_kw: _TrackingProvider())
+
+    def _fake_seed(
+        project: Any, _manifest: Manifest, _photos: Any, **kwargs: Any
+    ) -> mvd_reference.SeedReferenceResult:
+        layout = kwargs.get("layout") or "grid"
+        cand = _write_grid_png(project.reference_dir / "lockcheck_cand.png", size=(1024, 1024))
+        mvd_reference.sheet_metadata_sidecar_path(cand).write_text(
+            json.dumps({"layout": layout}), encoding="utf-8"
+        )
+        return mvd_reference.SeedReferenceResult(
+            reference=None,
+            sheet=None,
+            panels={},
+            candidates=[cand],
+            mode="generate",
+            layout=layout,
+        )
+
+    monkeypatch.setattr(mvd_reference, "seed_from_photos", _fake_seed)
+
+    observed: dict[str, bool] = {}
+
+    class _LockInspectingJudge(_FakeVisionJudge):
+        def audit_post_composition_sheet(
+            self,
+            _sheet_path: Path,
+            _character: Character,
+            _manifest: Manifest,
+            replaced_panels: tuple[str, ...],
+            **_kwargs: Any,
+        ) -> VisionVerdict:
+            observed["gpu_lease_held"] = lease_active["held"]
+            # Attempt a non-blocking run_lock() acquisition to prove run_lock is NOT held!
+            proj_root = _sheet_path.parents[4]
+            probe_proj = service.open_local_project(proj_root)
+            with probe_proj.run_lock():
+                observed["run_lock_reacquired"] = True
+            return super().audit_post_composition_sheet(
+                _sheet_path, _character, _manifest, replaced_panels, **_kwargs
+            )
+
+    judge = _LockInspectingJudge(
+        medium_by_photo=_make_medium_from_top_pixel,
+        post_comp_verdict=VisionVerdict(
+            spec_match=0.92, artifact_free=0.93, character_match=0.91, issues=[], fix=""
+        ),
+    )
+    monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: judge)
+
+    with TestClient(app) as tc:
+        pid = tc.post(
+            "/api/projects",
+            json={
+                "title": "Lock Hygiene Realistic",
+                "demo_mode": False,
+                "music_style": "35mm live-action concert",
+                "is_realistic_style": True,
+            },
+        ).json()["id"]
+        res = tc.post(
+            f"/api/projects/{pid}/references/synthesize-turnaround",
+            data={"character": "lead", "mode": "generate", "layout": "grid", "lock": "true"},
+            files=[("files", ("real.png", _png_bytes((256, 256), (40, 210, 80)), "image/png"))],
+        )
+        assert res.status_code == 200, res.text
+        assert observed == {"gpu_lease_held": False, "run_lock_reacquired": True}
