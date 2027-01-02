@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **weaveshift pin bumped to `v1.2.0`:** CI (`ci.yml`, `nightly-real-audio.yml`), the Docker image (`WEAVESHIFT_SPEC`) and the setup instructions now install weaveshift `v1.2.0`, and `backend/pyproject.toml` requires `weaveshift>=1.2.0,<2.0`. weaveshift 1.2.0 keeps Demucs-backed transitions from cueing past Track B's opening vocal or trimming into Track A's closing vocal phrase (SF-158), and adds the `TransitionCandidate.b_opening_vocal_clip_sec` / `a_closing_vocal_clip_sec` fields.
+
 ## [2.18.0] - 2027-01-02
 
 Minor release: Checkpoint Autopilot no longer stops at an unprepared Characters & Places checkpoint (Mix Mode pauses at the Shot Plan instead), Autopilot shot counts update live as each still or clip passes, and weaveshift is pinned to the v1.1.0 release tag.

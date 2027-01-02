@@ -31,7 +31,7 @@ dependencies = [
     "tomli-w>=1.0,<2",
     # Not yet on PyPI: install from source first (see backend/README.md).
     "mvdirector>=2.19.0,<3.0",
-    "weaveshift>=1.1.0,<2.0",
+    "weaveshift>=1.2.0,<2.0",
 ]
 
 [project.optional-dependencies]
