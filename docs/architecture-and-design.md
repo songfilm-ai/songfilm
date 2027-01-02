@@ -43,7 +43,7 @@ flowchart TB
     end
 
     subgraph Engines["Python Engines + External Providers"]
-        MVD["mvdirector (>=2.17.0,<3.0)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
+        MVD["mvdirector (>=2.19.0,<3.0)\n(analyze, plan, lint_assets, generate, qc, assemble)"]
         WS["weaveshift (>=1.0.0)\n(track analysis, transition scoring, render, cue sheets)"]
         Providers["Execution Backends\nDemoComfyProvider | Registered Local/GGUF Media & LLM Adapters\n| Remote BYOK LLM & GPU Providers"]
     end
@@ -287,7 +287,7 @@ How SongFilm wires `mvdirector` to the active backend depending on `demo_mode`, 
 - **YouTube Shorts / Reels Engine ([`shorts.py`](../backend/src/songfilm_api/shorts.py))**:
   - Classifies projects into `single_song` (3–5 clips, 15–35s), `short_medium_mix` (5–8 clips, 25–45s), or `full_mix` (8–12 clips, 30–45s), enforces the 1.5s scrub test, musical phrase-grid alignment (4/8/16 bars), <=59s Content-ID cap, and staggered rollout scheduling, then renders 9:16 (`crop` or `blur_pad`) or 16:9 MP4s to `output/shorts/` with FFmpeg.
 - **Audio Mix Studio & Mix-to-Video Bridge ([`mix_service.py`](../backend/src/songfilm_api/mix_service.py), [`mix_profiles.py`](../backend/src/songfilm_api/mix_profiles.py), [`routers/mix.py`](../backend/src/songfilm_api/routers/mix.py))**:
-  - Wraps `weaveshift` for multi-track upload, format parity validation, 8 built-in or custom TOML scoring profiles, async plan/preview/execute jobs, CSV video cue sheets, and `POST /api/mix/jobs/{execute_job_id}/send-to-video`, which creates a Long-Form Mix (`mode: "mix"`) SongFilm project pre-loaded with the rendered mix and tracklist.
+  - Wraps `weaveshift` for multi-track upload, format parity validation, 8 built-in or custom TOML scoring profiles, async plan/preview/execute jobs, CSV video cue sheets, and `POST /api/mix/jobs/{execute_job_id}/send-to-video`, which creates a Long-Form Mix (`mode: "mix"`) SongFilm project pre-loaded with the rendered mix and tracklist. The request's optional `mix_config` (including `visual_pacing` and `loop_blend`) is validated and applied before any audio is copied, so a rejected setting leaves the project untouched. A `mix.*` field the installed mvdirector does not support returns HTTP 400 instead of being dropped.
 
 ---
 

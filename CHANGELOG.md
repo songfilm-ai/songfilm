@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.17.0] - 2027-01-01
+
+Minor release: Mix projects get a Visual Pacing choice and Loop Blend control in the API and Studio, and the mvdirector floor moves to v2.19.0.
+
+### Added
+
+- **Mix Visual Pacing** (#134, SF-179): `visual_pacing` (`visual_acts`, `living_scene`, `unified_pool`, `per_track`) is accepted by `PATCH` mix config, the pipeline settings (`mix_visual_pacing`) and `send-to-video`'s new optional `mix_config`. The Inputs and Assemble stages add a **Visual Pacing** selector. New projects get Visual Acts from mvdirector's project template; an existing project whose `project.yaml` has no `visual_pacing` keeps the `per_track` behaviour.
+- **Loop Blend** (#134): `loop_blend` (`xfade` or `smoothstep`) is exposed in the same places. Living Scene always uses `smoothstep`, and the selector is locked while it is chosen.
+
+### Changed
+
+- **Mix clip length default** (#134): `mix_clip_seconds` defaults to `8.0` (was `6.0`), matching mvdirector 2.19.0. The allowed range stays `4.0`–`8.0`.
+- **Stricter mix config** (#134): a `mix.*` field the installed mvdirector does not support returns HTTP 400 instead of being silently ignored, and booleans are rejected for numeric mix fields. `send-to-video` validates `mix_config` before it copies audio or changes the project.
+- **mvdirector floor**: `backend/pyproject.toml` now requires `mvdirector>=2.19.0,<3.0`.
+
 ## [2.16.0] - 2026-12-31
 
 Minor release: the Co-Director decides what is on-topic itself, with no keyword gate in front of it, and the mvdirector floor moves to v2.17.0 (audio-measured vocal delivery and a structured Vision QC defect taxonomy).
