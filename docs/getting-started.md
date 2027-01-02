@@ -85,7 +85,7 @@ Clone `songfilm`, [`mvdirector`](https://github.com/songfilm-ai/mvdirector), and
 ```bash
 git clone https://github.com/songfilm-ai/songfilm.git
 git clone https://github.com/songfilm-ai/mvdirector.git          # checkout a stable v2.x tag >=2.19.0 (or --branch latest)
-git clone https://github.com/songfilm-ai/weaveshift.git
+git clone --branch v1.1.0 https://github.com/songfilm-ai/weaveshift.git   # the weaveshift release SongFilm pins
 ```
 
 Expected workspace layout:
@@ -150,11 +150,12 @@ docker run --rm -p 127.0.0.1:8000:8000 -v songfilm-data:/data songfilm
 
 Open **`http://localhost:8000`**. The `127.0.0.1:` prefix keeps the unauthenticated app off your local network.
 
+- The Docker build and CI install one pinned `weaveshift` release tag (currently `v1.1.0`, the `WEAVESHIFT_SPEC` build arg and `WEAVESHIFT_TAG` in CI); a newer weaveshift is adopted by bumping that tag.
 - By default, the Docker build and CI install the newest stable `mvdirector` release tag matching `>=2.0` and `<3.0` (for example `v2.19.0`), so SongFilm always runs on a tagged mvdirector release. Use `--build-arg MVDIRECTOR_TRACK=latest` to install the commit mvdirector's CI-gated `latest` tag points at instead (songfilm-enterprise tracks `latest` by default). Pin an explicit branch, tag, or fork of `mvdirector` or `weaveshift` with build args:
   ```bash
   docker build \
     --build-arg MVDIRECTOR_SPEC="git+https://github.com/songfilm-ai/mvdirector.git@v2.19.0" \
-    --build-arg WEAVESHIFT_SPEC="git+https://github.com/songfilm-ai/weaveshift.git@main" \
+    --build-arg WEAVESHIFT_SPEC="git+https://github.com/songfilm-ai/weaveshift.git@v1.1.0" \
     -t songfilm .
   ```
 - Pass live ComfyUI and LLM credentials into the container:

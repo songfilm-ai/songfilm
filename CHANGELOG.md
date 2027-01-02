@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **weaveshift is pinned to a release tag**: CI (`ci.yml`, `nightly-real-audio.yml`), the Docker image (`WEAVESHIFT_SPEC`) and the setup instructions now use weaveshift `v1.1.0` instead of its `main` branch, and `backend/pyproject.toml` requires `weaveshift>=1.1.0,<2.0`. A newer weaveshift is adopted by bumping the tag.
+
 ## [2.17.0] - 2027-01-01
 
 Minor release: Mix projects get a Visual Pacing choice and Loop Blend control in the API and Studio, and the mvdirector floor moves to v2.19.0.
