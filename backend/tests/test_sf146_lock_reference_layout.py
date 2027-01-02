@@ -238,7 +238,9 @@ def test_unannotated_square_portrait_and_invalid_layouts_rejected(
             },
         )
         assert res_grid.status_code == 200
-        sheet_path = proj.path(proj.load_manifest().characters["lead"].references["base"].sheet)
+        grid_sheet = proj.load_manifest().characters["lead"].references["base"].sheet
+        assert grid_sheet is not None
+        sheet_path = proj.path(grid_sheet)
         assert mvd_reference.sheet_metadata_sidecar_path(sheet_path).is_file()
 
         res_single = tc.post(
@@ -605,3 +607,87 @@ def test_audit_and_seeded_candidate_lock_preserve_grid_layout(
         assert ref.layout == "grid"
         assert mvd_reference.recorded_sheet_layout(sheet_path) == "grid"
         assert list(ref.panels) == ["front", "profile", "back", "face"]
+
+
+def test_layout_sidecar_edge_cases_retry_rollback_seed_ids_and_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify bounded sidecar copy, retry rollback cleanup, _seed IDs, and long names."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    with TestClient(app) as tc:
+        pid = _create_planned_row_project(tc, "Sidecar Edge Cases")
+        proj = service.open_project(pid)
+
+        # 1) _copy_reference_layout_sidecar rejects oversized & invalid UTF-8 sidecars safely.
+        src_img = _write_grid_sheet(proj.reference_dir / "src_cand.png")
+        dst_img = _write_grid_sheet(proj.reference_dir / "dst_sheet.png")
+        src_sc = mvd_reference.sheet_metadata_sidecar_path(src_img)
+        src_sc.write_bytes(b"\xff\xfe\xfd")
+        assert service._copy_reference_layout_sidecar(proj, src_img, dst_img) is None
+        src_sc.write_text('{"layout": "' + ("x" * 20_000) + '"}', encoding="utf-8")
+        assert service._copy_reference_layout_sidecar(proj, src_img, dst_img) is None
+
+        # 2) _collect_layout_sidecars handles ENAMETOOLONG filenames without crashing.
+        assert service._collect_layout_sidecars([proj.reference_dir / ("a" * 300 + ".png")]) == []
+
+        # 3) _audit_and_retry_reference_candidates unlinks Attempt 2's .layout.json on rollback
+        #    when Attempt 1 had no .layout.json.
+        cand = _write_row_sheet(proj.reference_dir / "lead_base_candidate_01.png")
+        cand_sc = mvd_reference.sheet_metadata_sidecar_path(cand)
+        assert not cand_sc.exists()
+
+        scores = iter([(False, 0.55), (False, 0.25)])
+
+        def _fake_audit_rollback(sheet_path: Path, m: Manifest, **kwargs: Any) -> tuple[bool, Any]:
+            del sheet_path, m, kwargs
+            from mvdirector.qc.vision import VisionVerdict
+
+            passed_val, sc_val = next(scores)
+            return passed_val, VisionVerdict(spec_match=sc_val, artifact_free=sc_val)
+
+        def _retry_overwrites_with_layout() -> list[Path]:
+            _write_grid_sheet(cand)
+            cand_sc.write_text(json.dumps({"layout": "grid"}), encoding="utf-8")
+            return [cand]
+
+        monkeypatch.setattr(mvd_reference, "audit_reference_sheet", _fake_audit_rollback)
+        best, passed, _ = service._audit_and_retry_reference_candidates(
+            proj,
+            proj.load_manifest(),
+            [cand],
+            character_id="lead",
+            state_id="base",
+            judge=object(),
+            retry_fn=_retry_overwrites_with_layout,
+        )
+        assert best == cand
+        assert passed is False
+        assert not cand_sc.exists()
+
+        # 4) _infer_reference_target preserves IDs legitimately ending in `_seed` while still
+        #    resolving `<prefix>_seed_candidate_01.png`.
+        seed_char = Character(
+            name="Seed Performer",
+            appearance="Performer with dark jacket.",
+            wardrobe=[
+                WardrobeState(id="base", description="Jacket."),
+                WardrobeState(id="flower_seed", description="Coat."),
+            ],
+        )
+        m_seed = Manifest(
+            title="Seed Names",
+            duration=12.0,
+            fps=24,
+            character=seed_char,
+            characters={"apple_seed": seed_char},
+            visual_bible=VisualBible(style="35mm live-action"),
+        )
+        assert service._infer_reference_target(
+            m_seed, "assets/reference/apple_seed_flower_seed_candidate_01.png", None, None
+        ) == ("apple_seed", "flower_seed")
+        assert service._infer_reference_target(
+            m_seed, "assets/reference/apple_seed_flower_seed_seed_candidate_01.png", None, None
+        ) == ("apple_seed", "flower_seed")
+        assert service._infer_reference_target(
+            m_seed, "assets/reference/apple_seed_base_seed_candidate_01.png", None, None
+        ) == ("apple_seed", "base")

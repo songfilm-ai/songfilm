@@ -13958,20 +13958,27 @@ def _copy_reference_layout_sidecar(
         src_sidecar = _pull_reference_layout_sidecar(project, src_resolved)
         if src_sidecar is None or src_sidecar.is_symlink() or not src_sidecar.is_file():
             return None
+        st = os.lstat(src_sidecar)
+        max_bytes = int(getattr(mvd_reference, "_MAX_SHEET_META_SIDECAR_BYTES", 16_384))
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
         dst_sidecar = _reference_layout_sidecar_path(dst_resolved)
         if dst_sidecar.is_symlink():
             return None
         if src_sidecar.resolve() != dst_sidecar.resolve():
             atomic_write(dst_sidecar, src_sidecar.read_text(encoding="utf-8"))
         return dst_sidecar
-    except (MVDError, OSError):
+    except (MVDError, OSError, ValueError):
         return None
 
 
 def _delete_remote_layout_sidecar(project: Project, sheet_path: Path) -> None:
     """Delete any remote ``<sheet>.layout.json`` sidecar when locking a single portrait."""
     try:
-        sidecar = _reference_layout_sidecar_path(sheet_path)
+        resolved_sheet = _contained_reference_path(project, sheet_path)
+        if resolved_sheet is None:
+            return
+        sidecar = _reference_layout_sidecar_path(resolved_sheet)
         delete_obj = getattr(project.storage, "delete_object", None) or getattr(
             project.storage, "delete_file", None
         )
@@ -13987,10 +13994,11 @@ def _collect_layout_sidecars(paths: Sequence[Path]) -> list[Path]:
     sidecars: list[Path] = []
     seen: set[Path] = set()
     for path in paths:
-        sc = _reference_layout_sidecar_path(path)
-        if sc not in seen and not sc.is_symlink() and sc.is_file():
-            seen.add(sc)
-            sidecars.append(sc)
+        with suppress(OSError):
+            sc = _reference_layout_sidecar_path(path)
+            if sc not in seen and not sc.is_symlink() and sc.is_file():
+                seen.add(sc)
+                sidecars.append(sc)
     return sidecars
 
 
@@ -14154,6 +14162,9 @@ def _audit_and_retry_reference_candidates(
                 _atomic_copy_file(backup_layout, orig_layout)
                 if written_sidecars is not None:
                     written_sidecars.append(orig_layout)
+            elif not orig_layout.is_symlink():
+                with suppress(OSError):
+                    orig_layout.unlink(missing_ok=True)
 
         try:
             if best.is_file() and not best.is_symlink():
@@ -15671,15 +15682,22 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                 copied_layout_sc = _copy_reference_layout_sidecar(
                                     project, src_sheet, dst_sheet
                                 )
-                                if preplan_layout is None:
-                                    preplan_layout = _recorded_reference_layout(dst_sheet)
-                                if copied_layout_sc is None and preplan_layout is not None:
+                                if copied_layout_sc is not None:
+                                    if preplan_layout is None:
+                                        preplan_layout = _recorded_reference_layout(dst_sheet)
+                                elif preplan_layout is not None:
                                     _write_reference_layout_sidecar(
                                         project,
                                         dst_sheet,
                                         preplan_layout,
                                         panel_names=tuple(copied_panels),
                                     )
+                                else:
+                                    stale_sc = _reference_layout_sidecar_path(dst_sheet)
+                                    if not stale_sc.is_symlink():
+                                        with suppress(OSError):
+                                            stale_sc.unlink(missing_ok=True)
+                                    _delete_remote_layout_sidecar(project, dst_sheet)
                                 cutouts.copy_or_clear_derived_cutout(project, src_sheet, dst_sheet)
                                 sheet_dst_rel = project.rel(dst_sheet)
                         if sheet_dst_rel or copied_panels:
@@ -15833,7 +15851,7 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                 staged_cutouts: list[Image.Image | None] = []
                 try:
                     if not is_multi_entry:
-                        mvd_api.lock_reference(
+                        locked_staged_ref = mvd_api.lock_reference(
                             project,
                             image=local_paths[0],
                             state=clean_state,
@@ -15842,6 +15860,10 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                             layout=entry_layout,
                         )
                         if is_single:
+                            if locked_staged_ref.sheet:
+                                _delete_remote_layout_sidecar(
+                                    project, project.path(locked_staged_ref.sheet)
+                                )
                             with Image.open(local_paths[0]) as opened_pil:
                                 rgb_pil = opened_pil.convert("RGB")
                                 rgb_pil.info.clear()
@@ -17574,12 +17596,14 @@ def commit_band_members(
             member_cutout: Image.Image | None = None
             try:
                 crop.save(tmp_path, format="PNG")
-                mvd_api.lock_reference(
+                locked_member_ref = mvd_api.lock_reference(
                     project,
                     image=tmp_path,
                     character=member.id,
                     single=True,
                 )
+                if locked_member_ref.sheet:
+                    _delete_remote_layout_sidecar(project, project.path(locked_member_ref.sheet))
                 if clean_background and bg_hook is not None:
                     member_cutout, _ = cutouts.run_image_cutout(
                         crop,
