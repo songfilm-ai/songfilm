@@ -6,9 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.18.0] - 2027-01-02
+
+Minor release: Checkpoint Autopilot no longer stops at an unprepared Characters & Places checkpoint (Mix Mode pauses at the Shot Plan instead), Autopilot shot counts update live as each still or clip passes, and weaveshift is pinned to the v1.1.0 release tag.
+
+### Added
+
+- **`auto_prepare_cast_after_plan`** (#135, SF-172): optional boolean on `POST /api/projects/{id}/autopilot` and `POST /api/projects/{id}/autopilot/resume`. `true` prepares cast and set previews right after planning (now also in Mix Mode); `false` skips that preparation. Omitted keeps the previous preparation rules for standard projects.
+
 ### Changed
 
-- **weaveshift is pinned to a release tag**: CI (`ci.yml`, `nightly-real-audio.yml`), the Docker image (`WEAVESHIFT_SPEC`) and the setup instructions now use weaveshift `v1.1.0` instead of its `main` branch, and `backend/pyproject.toml` requires `weaveshift>=1.1.0,<2.0`. A newer weaveshift is adopted by bumping the tag.
+- **weaveshift is pinned to a release tag** (#143): CI (`ci.yml`, `nightly-real-audio.yml`), the Docker image (`WEAVESHIFT_SPEC`) and the setup instructions now use weaveshift `v1.1.0` instead of its `main` branch, and `backend/pyproject.toml` requires `weaveshift>=1.1.0,<2.0`. A newer weaveshift is adopted by bumping the tag.
+- **Mix Mode Autopilot pauses at the Shot Plan** (#135, SF-172): when `checkpoints` includes `treatment` and `auto_prepare_cast_after_plan` is not `true`, a Mix project pauses at `treatment` after planning (or when its plan has sets but none has a preview) instead of running straight on to a `casting` checkpoint with 0 sets prepared. Mix Mode now prepares chapter set previews when `auto_prepare_cast_after_plan` is `true` or `casting` is a remaining checkpoint (it never did before), so resuming from `treatment` with `casting` requested prepares the sets and pauses at `casting`.
+- **No empty Characters & Places checkpoint** (#135, SF-172): in both modes, when cast/set preparation was skipped and no character reference or set preview is prepared, Autopilot pauses at `treatment` instead of `casting`, even if `treatment` was not requested. Resuming from that `treatment` pause with `auto_prepare_cast_after_plan: false` continues to stills without looping back.
+- **Live Autopilot shot counts** (#136, SF-175): during the hero-section, stills and videos steps, `completed_shots` and `current_shot_id` on the project's `autopilot` job update as each still or clip passes, instead of only when the whole step ends. `total_shots` and `completed_shots` are reset at the start of each step, so the videos step no longer starts from the stills count.
+- **Docs** (#142, SF-179): `docs/configuration.md` and `docs/getting-started.md` describe Mix `visual_pacing`, `loop_blend` and `clip_seconds`. `docs/architecture-and-design.md` documents Checkpoint Autopilot, and the README setup comment now asks for an mvdirector tag `>=2.19.0` (it still said `>=2.17.0`). The Docker `MVDIRECTOR_SPEC` example in `docs/getting-started.md` now uses mvdirector `v2.20.0`; the floor stays `>=2.19.0`.
+
+### Fixed
+
+- **Autopilot completion counts honour approvals** (#136, SF-175): `completed_shots` counts only stills and clips that passed QC or were approved. A rejected still or clip is no longer counted, and an approved or reviewer-accepted clip is counted even when its QC status is not `passed`. Before, any shot with a selected asset counted.
+- **Pause is not overwritten by progress** (#136, SF-175): a per-shot progress save is skipped once the stored Autopilot job is paused or replaced by a newer run, so a pause made from another process is not turned back into `running`.
 
 ## [2.17.0] - 2027-01-01
 

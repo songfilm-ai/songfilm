@@ -6,7 +6,7 @@ Security fixes go into the latest release and the `main` branch only.
 
 | Version | Supported |
 | ------- | --------- |
-| `2.x` (`2.17.0`) | Yes |
+| `2.x` (`2.18.0`) | Yes |
 | `< 2.0.0` | No |
 
 ## Reporting a vulnerability

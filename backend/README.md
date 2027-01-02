@@ -84,7 +84,7 @@ All settings come from environment variables (`SONGFILM_DATA_DIR`, `SONGFILM_COR
 
 ## Development & Verification
 
-Requires Python 3.11+ and `ffmpeg` / `ffprobe` (**FFmpeg 7.0+** or a build supporting `showfreqs:rate` and `xfade:expr`; generation endpoints return `424 Failed Dependency` otherwise) on your `PATH`. Clone `mvdirector` and `weaveshift` next to this repository first (`../../mvdirector` and `../../weaveshift` relative to this folder).
+Requires Python 3.11+ and `ffmpeg` / `ffprobe` (**FFmpeg 7.0+** or a build supporting `showfreqs:rate` and `xfade:expr`; generation endpoints return `424 Failed Dependency` otherwise) on your `PATH`. Clone `mvdirector` (a stable `v2.x` tag, `>=2.19.0`) and `weaveshift` (the pinned `v1.1.0` release tag, `git clone --branch v1.1.0`) next to this repository first (`../../mvdirector` and `../../weaveshift` relative to this folder).
 
 **macOS / Linux:**
 
