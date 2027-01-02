@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.20.0] - 2027-01-02
+
+Minor release: turnaround candidates created with `lock=False` now keep the creator's uploaded angles verbatim, run the same post-paste QC provenance as a locked sheet and report their panel sources, and Approve & Lock carries all of it over to the locked sheet (SF-137). The mvdirector floor stays `>=2.20.0`.
+
+### Added
+
+- **Candidate original-panel helpers** (#148, SF-137): `service.promote_candidate_original_panels(project, candidate_path, locked_panels, panel_sources, *, cleanup=True)` copies a candidate's saved full-resolution uploaded panels (`<cand_stem>.originals/<angle>.png`) onto the locked panel paths and returns the promoted paths. `service.invalidate_candidate_original_panel(project, candidate_path, panel_name)` removes one saved original locally and remotely and marks that panel `ai_generated` in the candidate's `.panel_sources.json`. Both only touch regular, non-symlinked files inside the project's reference directory, and promotion only accepts PNGs within the upload size limit.
+- **Panel sources for unlocked candidates** (#148, SF-137): `ProjectDetail.reference_panel_sources` (upload responses and `GET /api/projects/{id}`) now also lists unlocked reference candidates, not just locked and pre-plan sheets.
+
+### Fixed
+
+- **Verbatim panels on `lock=False` candidates** (#148, SF-137): `upload_multi_reference_photos` (with or without a source-photo audit judge) and `synthesize_character_turnaround` with `mode="generate"` applied verbatim panel preservation, post-paste QC and `.panel_sources.json` only when locking. With `lock=False`, creators reviewing candidates got 100% AI panels and the uploaded originals were deleted with the staging directory. Each candidate is now finalized like a locked sheet: its layout and `panel_names` come from `<cand>.layout.json` (so a 2x2 `grid` with `back` keeps its `back` slot and never grows to five panels), uploaded angles are pasted verbatim and the sheet is recomposed in slot order, the originals are kept under `<cand_stem>.originals/`, the single-pass post-paste QC provenance runs (gated on `qc.vision_identity`, otherwise `post_composition_audit: "unverified"` with no vision call), and the panel-source, warning, layout and QC sidecars are written and pushed to storage. With preserve off, AI pixels are kept and all panels are recorded as `ai_generated`.
+- **Lock keeps candidate provenance** (#148, SF-137): `POST /api/projects/{id}/references/lock` aligns the candidate's panel sources to the locked panels, keeps its warnings, post-composition QC provenance and layout `panel_names`, and restores the full-resolution uploaded panels onto the locked panel files. A panel whose original cannot be restored is marked `ai_generated` with a warning.
+
+### Compatibility
+
+- No REST API, SQLite schema or on-disk layout breaks. `reference_panel_sources` gains entries for candidates; existing entries are unchanged. Candidates written by earlier releases have no `.originals/` directory and lock as before.
+- Requires mvdirector `>=2.20.0,<3.0` (unchanged); tested against mvdirector v2.20.1.
+
 ## [2.19.0] - 2027-01-02
 
 Minor release: 2x2 turnaround sheets keep their layout when locked, realism is decided by mvdirector and survives Auto reset, stylized portrait uploads on realistic projects are restyled instead of pasted verbatim, pasted panels never show a stale "QC Pass", Shorts gain a single-pass per-clip render hook and persisted framing metadata, deleting a short also removes its title-card backup, and the floors move to mvdirector `>=2.20.0` and weaveshift `>=1.2.0`.
