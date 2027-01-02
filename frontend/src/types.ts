@@ -1134,6 +1134,8 @@ export interface ProjectDetail {
   reference_candidates: string[];
   turnaround_qc?: Record<string, TurnaroundQC>;
   reference_panel_sources?: Record<string, Record<string, TurnaroundPanelSource>>;
+  reference_turnaround_warnings?: Record<string, string[]>;
+  turnaround_auto_preserve_uploaded_angles?: boolean;
   preplan_turnarounds?: Record<string, PreplanTurnaround>;
   plate_candidates: string[];
   prop_candidates?: string[];

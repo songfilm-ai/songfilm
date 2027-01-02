@@ -117,6 +117,7 @@ from mvdirector.planning import prompts as mvd_prompts
 from mvdirector.planning.resolver import (
     effective_shot_motion_action,
     effective_shot_still_scene,
+    is_realistic_visual_style,
 )
 from mvdirector.project import Project
 from mvdirector.qc import factory as qc_factory
@@ -5731,38 +5732,79 @@ def _safe_ref_sidecar(project: Project, asset_path: Path, sidecar: Path) -> Path
     return None
 
 
+def _sanitize_turnaround_warnings(raw: Any) -> list[str]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = " ".join(item.split()).strip()[:300]
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+            if len(out) >= 8:
+                break
+    return out
+
+
 def _write_panel_sources_sidecar(
-    project: Project, sheet_path: Path, panel_sources: Mapping[str, str]
+    project: Project,
+    sheet_path: Path,
+    panel_sources: Mapping[str, str],
+    *,
+    warnings: Sequence[str] | None = None,
 ) -> Path | None:
     clean = _sanitize_panel_sources(panel_sources)
+    clean_warnings = _sanitize_turnaround_warnings(warnings)
     sidecar = (
         _safe_ref_sidecar(project, sheet_path, _panel_sources_sidecar_path(sheet_path))
-        if clean
+        if (clean or clean_warnings)
         else None
     )
     if sidecar is None:
         return None
+    payload: dict[str, Any] = {"panel_sources": clean}
+    if clean_warnings:
+        payload["warnings"] = clean_warnings
     with suppress(MVDError, OSError, ValueError):
-        atomic_write(sidecar, json.dumps({"panel_sources": clean}, indent=2))
+        atomic_write(sidecar, json.dumps(payload, indent=2))
         return sidecar
     return None
+
+
+def _read_panel_sources_sidecar_payload(
+    project: Project, rel_asset_path: str
+) -> dict[str, Any] | None:
+    if not rel_asset_path or not isinstance(rel_asset_path, str):
+        return None
+    try:
+        asset_path = project.path(rel_asset_path)
+        sidecar = _safe_ref_sidecar(project, asset_path, _panel_sources_sidecar_path(asset_path))
+        if sidecar is None or not sidecar.is_file() or sidecar.stat().st_size > 65_536:
+            return None
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (MVDError, OSError, ValueError, TypeError):
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def _read_panel_sources_sidecar(
     project: Project, rel_asset_path: str
 ) -> dict[str, TurnaroundPanelSource]:
-    if not rel_asset_path or not isinstance(rel_asset_path, str):
+    payload = _read_panel_sources_sidecar_payload(project, rel_asset_path)
+    if payload is None:
         return {}
-    try:
-        asset_path = project.path(rel_asset_path)
-        sidecar = _safe_ref_sidecar(project, asset_path, _panel_sources_sidecar_path(asset_path))
-        if sidecar is None or not sidecar.is_file() or sidecar.stat().st_size > 65_536:
-            return {}
-        payload = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (MVDError, OSError, ValueError, TypeError):
-        return {}
-    raw = payload.get("panel_sources") if isinstance(payload, dict) else payload
+    raw = payload.get("panel_sources")
     return _sanitize_panel_sources(raw if isinstance(raw, Mapping) else payload)
+
+
+def _read_turnaround_warnings_sidecar(project: Project, rel_asset_path: str) -> list[str]:
+    payload = _read_panel_sources_sidecar_payload(project, rel_asset_path)
+    if payload is None:
+        return []
+    return _sanitize_turnaround_warnings(payload.get("warnings"))
 
 
 def _unlink_ref_sidecars(project: Project, sheet_path: Path, candidates: Sequence[Path]) -> None:
@@ -5810,6 +5852,32 @@ def _collect_reference_panel_sources(
     for item in preplan_turnarounds.values():
         if item.sheet and item.panel_sources and item.sheet not in results:
             results[item.sheet] = dict(item.panel_sources)
+    return results
+
+
+def _collect_reference_turnaround_warnings(
+    project: Project,
+    manifest: Manifest | None,
+    preplan_turnarounds: Mapping[str, PreplanTurnaroundOut],
+    reference_candidates: Sequence[str] = (),
+) -> dict[str, list[str]]:
+    results: dict[str, list[str]] = {}
+    seen: set[str] = set()
+    if manifest is not None:
+        for ch in (manifest.character, *manifest.characters.values()):
+            for ref in ch.references.values():
+                if ref.sheet and ref.sheet not in seen:
+                    seen.add(ref.sheet)
+                    if warnings := _read_turnaround_warnings_sidecar(project, ref.sheet):
+                        results[ref.sheet] = warnings
+    for cand in reference_candidates:
+        if cand and cand not in seen:
+            seen.add(cand)
+            if warnings := _read_turnaround_warnings_sidecar(project, cand):
+                results[cand] = warnings
+    for item in preplan_turnarounds.values():
+        if item.sheet and item.warnings and item.sheet not in results:
+            results[item.sheet] = list(item.warnings)
     return results
 
 
@@ -6560,6 +6628,10 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     reference_panel_sources = _collect_reference_panel_sources(
         project, manifest, preplan_turnarounds
     )
+    reference_turnaround_warnings = _collect_reference_turnaround_warnings(
+        project, manifest, preplan_turnarounds, reference_candidates
+    )
+    turnaround_auto_preserve = _resolve_project_is_realistic_style(project, meta, manifest)
     reference_cutouts = cutouts.collect_project_cutouts(project, manifest, preplan_turnarounds)
 
     section_marker_items = [
@@ -6643,6 +6715,8 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         reference_candidates=reference_candidates,
         turnaround_qc=turnaround_qc,
         reference_panel_sources=reference_panel_sources,
+        reference_turnaround_warnings=reference_turnaround_warnings,
+        turnaround_auto_preserve_uploaded_angles=turnaround_auto_preserve,
         reference_cutouts=reference_cutouts,
         preplan_turnarounds=preplan_turnarounds,
         plate_candidates=_list_candidate_files(project, project.plates_dir),
@@ -14307,55 +14381,67 @@ def _atomic_save_pil(pil: Image.Image, dst: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
-_NON_PHOTOREALISTIC_TERMS_PATTERN = (
-    r"anime|cel\s+animation|2d\s+animat(?:ion|ed)|3d\s+(?:animat(?:ion|ed)|render(?:ed|ing)?)|"
-    r"cartoon|chibi|stylized\s+(?:2d|3d|illustration|figurine)|hand[- ]painted|watercolor|"
-    r"oil\s+painting|comic\s+book|graphic\s+novel|manga|pixel[- ]art|claymation|stop[- ]motion|"
-    r"puppet|marionette|felt\s+doll|cel[- ]shaded|storybook|rotoscop(?:e|ed|ing)|low[- ]poly|"
-    r"voxel|woodblock|ukiyo[- ]e"
-)
-_NEGATED_STYLE_RE = re.compile(
-    rf"\b(?:no|not|never|avoid|without|non)(?:(?:\s+(?:a|an|any|like))?\s+|-)"
-    rf"(?:(?:[a-z0-9-]+\s+){{0,2}})?(?:{_NON_PHOTOREALISTIC_TERMS_PATTERN})\b",
-    re.IGNORECASE,
-)
-_NON_PHOTOREALISTIC_STYLE_RE = re.compile(
-    rf"\b(?:{_NON_PHOTOREALISTIC_TERMS_PATTERN})\b",
-    re.IGNORECASE,
-)
-
-
-def _is_non_photorealistic_style(
-    *texts: str | None,
-    is_realistic_style: bool | None = None,
-) -> bool:
-    """Return True when the project's visual style is non-photorealistic / stylized."""
-    if is_realistic_style is False:
-        return True
-    if is_realistic_style is True:
-        return False
-    combined = " ".join(t.strip() for t in texts if isinstance(t, str) and t.strip())
-    if not combined:
-        return False
-    scrubbed = _NEGATED_STYLE_RE.sub(" ", combined)
-    return bool(_NON_PHOTOREALISTIC_STYLE_RE.search(scrubbed))
-
-
 def _project_preplan_style_texts(project: Project, meta: Mapping[str, Any]) -> list[str]:
     texts = [
         val.strip()
         for key in ("music_style", "director_guidance")
         if isinstance(val := meta.get(key), str) and val.strip()
     ]
-    style_path = project.root / "inputs" / "style.md"
-    with suppress(OSError):
+    style_rel = getattr(project.config.inputs, "style", None) or "inputs/style.md"
+    with suppress(MVDError, OSError):
+        style_path = project.path(style_rel)
         if (
             not style_path.is_symlink()
             and style_path.is_file()
             and style_path.stat().st_size <= 65_536
         ):
-            texts.append(style_path.read_text(encoding="utf-8", errors="ignore"))
+            raw_style = style_path.read_text(encoding="utf-8", errors="ignore")
+            is_starter = getattr(mvd_tuning, "is_starter_input_text", None)
+            if raw_style.strip() and not (
+                callable(is_starter) and is_starter(raw_style, "style.md")
+            ):
+                texts.append(raw_style)
     return texts
+
+
+def _resolve_project_is_realistic_style(
+    project: Project,
+    meta: Mapping[str, Any],
+    manifest: Manifest | None = None,
+) -> bool:
+    """Resolve whether the project targets a realistic style via ``mvdirector``."""
+    if manifest is not None:
+        if manifest.visual_bible.is_realistic_style is not None:
+            return bool(manifest.visual_bible.is_realistic_style)
+        return is_realistic_visual_style(
+            manifest.visual_bible.style,
+            *_project_preplan_style_texts(project, meta),
+        )
+    return is_realistic_visual_style(*_project_preplan_style_texts(project, meta))
+
+
+def _build_preplan_visual_bible_style(
+    project: Project, meta: Mapping[str, Any]
+) -> tuple[str, bool]:
+    """Derive concise pre-plan ``(style, is_realistic_style)`` from all project style inputs."""
+    raw_texts = _project_preplan_style_texts(project, meta)
+    is_realistic = is_realistic_visual_style(*raw_texts)
+    parts: list[str] = []
+    seen_lower: list[str] = []
+    for raw in raw_texts:
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        content_lines = [ln.lstrip("*- ").strip() for ln in lines if not ln.startswith("#")]
+        selected = content_lines or [ln.lstrip("#*- ").strip() for ln in lines]
+        cleaned = sanitize_single_line_text(" ".join(selected), max_chars=240)
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if any(low == prev or low in prev for prev in seen_lower):
+            continue
+        seen_lower.append(low)
+        parts.append(cleaned)
+    combined = sanitize_single_line_text("; ".join(parts), max_chars=320)
+    return (combined or "cinematic live action"), is_realistic
 
 
 def _resolve_preserve_uploaded_angles(
@@ -14369,10 +14455,14 @@ def _resolve_preserve_uploaded_angles(
     has_wardrobe = (clean_state is not None and clean_state != "base") or bool(
         (clean_wardrobe or "").strip()
     )
-    is_stylized = _is_non_photorealistic_style(*style_texts, is_realistic_style=is_realistic_style)
+    is_stylized = not is_realistic_visual_style(*style_texts, is_realistic_style=is_realistic_style)
     reasons = [
-        *(["a non-base wardrobe override was requested"] if has_wardrobe else []),
-        *(["the project uses a non-photorealistic visual style"] if is_stylized else []),
+        *(["a non-base wardrobe change was requested"] if has_wardrobe else []),
+        *(
+            ["this project uses a stylized (non-photorealistic) visual style"]
+            if is_stylized
+            else []
+        ),
     ]
     if not reasons:
         return (True if requested is None else requested), []
@@ -14381,16 +14471,17 @@ def _resolve_preserve_uploaded_angles(
         return (
             False,
             [
-                f"Restyling all 4 turnaround angles automatically because {why}. "
-                "Pass preserve_uploaded_angles=true to keep uploaded real photos verbatim."
+                f"All 4 turnaround angles were restyled automatically because {why}. "
+                "Choose the option to keep uploaded photos as-is if you want them preserved "
+                "verbatim."
             ],
         )
     if requested:
         return (
             True,
             [
-                f"Uploaded real photo(s) were preserved verbatim even though {why}. "
-                "Enable restyling if you want all 4 angles restyled to match."
+                f"Your uploaded photo(s) were kept as-is even though {why}. "
+                "Switch to full restyling if you want all 4 angles rendered in the same look."
             ],
         )
     return False, []
@@ -14636,6 +14727,7 @@ def _apply_postplan_panel_preservation_and_sources(
     mode: Literal["direct", "generate"],
     preserve_existing_sheet: bool = False,
     cutouts_by_angle: Mapping[str, Image.Image] | None = None,
+    warnings: Sequence[str] | None = None,
 ) -> list[Path]:
     """Apply verbatim angle preservation, face-crop derivation, grid re-compose, and provenance."""
     from mvdirector.models import ReferenceSet
@@ -14663,7 +14755,7 @@ def _apply_postplan_panel_preservation_and_sources(
                 all_ai: dict[str, TurnaroundPanelSource] = {
                     ang: "ai_generated" for ang in existing.panels if ang in _PANEL_SOURCE_ANGLES
                 }
-                _write_panel_sources_sidecar(project, sheet_path, all_ai)
+                _write_panel_sources_sidecar(project, sheet_path, all_ai, warnings=warnings)
                 cutouts.sync_asset_cutout(project, sheet_path, None)
                 for prel in existing.panels.values():
                     with suppress(MVDError, OSError):
@@ -14737,7 +14829,7 @@ def _apply_postplan_panel_preservation_and_sources(
             )
             char_obj.references[key] = updated_ref
             mvd_reference._mirror_primary_reference(manifest, char_id, char_obj, key, updated_ref)
-            _write_panel_sources_sidecar(project, sheet_path, panel_sources)
+            _write_panel_sources_sidecar(project, sheet_path, panel_sources, warnings=warnings)
             written_cutouts = _sync_panel_cutouts_for_map(
                 project,
                 panel_paths=panel_path_map,
@@ -14791,6 +14883,7 @@ def _apply_staged_paths_preservation(
     preserve_originals: bool,
     mode: Literal["direct", "generate"],
     cutouts_by_angle: Mapping[str, Image.Image] | None = None,
+    warnings: Sequence[str] | None = None,
 ) -> list[Path]:
     """Load staged portrait PNGs and apply verbatim preservation + provenance post-plan."""
     opened_staged: list[Image.Image] = []
@@ -14812,6 +14905,7 @@ def _apply_staged_paths_preservation(
             mode=mode,
             preserve_existing_sheet=(mode == "direct" and len(opened_staged) > len(mapped)),
             cutouts_by_angle=cutouts_by_angle,
+            warnings=warnings,
         )
     finally:
         for im in opened_staged:
@@ -15012,11 +15106,15 @@ def lock_reference_sheet(
                     _delete_remote_layout_sidecar(project, sheet_dst)
                 else:
                     push_sidecars.extend(_collect_layout_sidecars([sheet_dst]))
-                sources = _read_panel_sources_sidecar(project, project.rel(resolved_img)) or {
+                src_rel = project.rel(resolved_img)
+                sources = _read_panel_sources_sidecar(project, src_rel) or {
                     ang: "ai_generated" for ang in locked_ref.panels if ang in _PANEL_SOURCE_ANGLES
                 }
-                if sources:
-                    if ps_path := _write_panel_sources_sidecar(project, sheet_dst, sources):
+                src_warnings = _read_turnaround_warnings_sidecar(project, src_rel)
+                if sources or src_warnings:
+                    if ps_path := _write_panel_sources_sidecar(
+                        project, sheet_dst, sources, warnings=src_warnings
+                    ):
                         push_sidecars.append(ps_path)
                 else:
                     _unlink_panel_sources_sidecar_if_present(project, sheet_dst)
@@ -15738,14 +15836,20 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                         for ang in copied_panels
                                         if ang in _PANEL_SOURCE_ANGLES
                                     }
-                                if entry_sources:
+                                entry_warnings = _sanitize_turnaround_warnings(
+                                    entry.get("warnings")
+                                )
+                                if entry_sources or entry_warnings:
                                     filtered_sources = {
                                         ang: src
                                         for ang, src in entry_sources.items()
                                         if ang in copied_panels
                                     } or entry_sources
                                     _write_panel_sources_sidecar(
-                                        project, project.path(fallback_sheet), filtered_sources
+                                        project,
+                                        project.path(fallback_sheet),
+                                        filtered_sources,
+                                        warnings=entry_warnings,
                                     )
                             applied += 1
                     except (MVDError, OSError, ValueError, HTTPException) as exc:
@@ -15963,11 +16067,14 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                             cutouts_by_angle_map = _map_cutouts_to_angles(
                                 staged_cutouts, parsed_angles, layout=eff_layout_gen
                             )
-                            eff_pres, _ = _resolve_preserve_uploaded_angles(
+                            eff_pres, staged_preserve_warnings = _resolve_preserve_uploaded_angles(
                                 requested=entry_preserve,
                                 clean_state=clean_state,
                                 clean_wardrobe="",
-                                style_texts=[manifest.visual_bible.style],
+                                style_texts=[
+                                    manifest.visual_bible.style,
+                                    *_project_preplan_style_texts(project, meta),
+                                ],
                                 is_realistic_style=manifest.visual_bible.is_realistic_style,
                             )
                             _apply_staged_paths_preservation(
@@ -15981,6 +16088,7 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                 preserve_originals=eff_pres,
                                 mode="generate",
                                 cutouts_by_angle=cutouts_by_angle_map,
+                                warnings=staged_preserve_warnings,
                             )
                     else:
                         seed_res = mvd_api.seed_reference_from_photos(
@@ -16311,8 +16419,9 @@ def upload_multi_reference_photos(
             staged_paths.append(staged_path)
 
         seed_input_paths: list[Path] = list(staged_paths)
+        cutout_warnings: list[str] = []
         if clean_background:
-            cutout_images, _ = cutouts.build_cutouts_for_images(
+            cutout_images, cutout_warnings = cutouts.build_cutouts_for_images(
                 validated_images,
                 project_id=project_id,
                 project=project,
@@ -16355,17 +16464,22 @@ def upload_multi_reference_photos(
                     mode="direct",
                     preserve_existing_sheet=(len(validated_images) > len(uploaded_by_angle)),
                     cutouts_by_angle=cutouts_by_angle,
+                    warnings=cutout_warnings,
                 )
             project.storage.push()
         else:
             loaded_manifest = project.load_manifest()
-            effective_preserve, _ = _resolve_preserve_uploaded_angles(
+            effective_preserve, preserve_warnings = _resolve_preserve_uploaded_angles(
                 requested=preserve_uploaded_angles,
                 clean_state=clean_state,
                 clean_wardrobe="",
-                style_texts=[loaded_manifest.visual_bible.style],
+                style_texts=[
+                    loaded_manifest.visual_bible.style,
+                    *_project_preplan_style_texts(project, meta),
+                ],
                 is_realistic_style=loaded_manifest.visual_bible.is_realistic_style,
             )
+            all_postplan_warnings = [*preserve_warnings, *cutout_warnings]
             op = OperationContext(
                 operation="reference",
                 project_id=project_id,
@@ -16489,12 +16603,19 @@ def upload_multi_reference_photos(
                                 preserve_originals=effective_preserve,
                                 mode="generate",
                                 cutouts_by_angle=cutouts_by_angle,
+                                warnings=all_postplan_warnings,
                             )
                             scoped.storage.push()
                         else:
                             sync_paths = list(written_sidecars)
                             if best_cand is not None:
                                 sync_paths.append(best_cand)
+                                if all_postplan_warnings and (
+                                    warn_sc := _write_panel_sources_sidecar(
+                                        scoped, best_cand, {}, warnings=all_postplan_warnings
+                                    )
+                                ):
+                                    sync_paths.append(warn_sc)
                             sync_paths.extend(
                                 _collect_layout_sidecars([*seed_candidates, *sync_paths])
                             )
@@ -16510,9 +16631,14 @@ def upload_multi_reference_photos(
                             preserve_originals=effective_preserve,
                             mode="generate",
                             cutouts_by_angle=cutouts_by_angle,
+                            warnings=all_postplan_warnings,
                         )
                         scoped.storage.push()
                     else:
+                        if all_postplan_warnings and seed_candidates:
+                            _write_panel_sources_sidecar(
+                                scoped, seed_candidates[0], {}, warnings=all_postplan_warnings
+                            )
                         scoped.storage.push()
     finally:
         for c_im in cutout_images:
@@ -16723,13 +16849,17 @@ def synthesize_character_turnaround(
             else []
         ),
     )
+    preplan_style, preplan_is_realistic = _build_preplan_visual_bible_style(project, meta)
     temp_manifest = Manifest(
         title=meta["title"] or project_id,
         duration=1.0,
         fps=int(project.config.video.fps),
         character=temp_char,
         characters={char_key: temp_char},
-        visual_bible=VisualBible(style=meta.get("music_style") or "cinematic live action"),
+        visual_bible=VisualBible(
+            style=preplan_style,
+            is_realistic_style=preplan_is_realistic,
+        ),
     )
 
     max_bytes = get_settings().max_upload_bytes
@@ -16841,6 +16971,7 @@ def synthesize_character_turnaround(
             clean_state=clean_state,
             clean_wardrobe=clean_wardrobe,
             style_texts=_project_preplan_style_texts(project, meta),
+            is_realistic_style=preplan_is_realistic,
         )
         all_preplan_warnings = [*preserve_warnings, *cutout_warnings]
 
@@ -17051,7 +17182,9 @@ def synthesize_character_turnaround(
                                 if pname in _PANEL_SOURCE_ANGLES:
                                     panel_sources_out[pname] = "ai_generated"
                         _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)
-                        _write_panel_sources_sidecar(scoped, sheet_dst, panel_sources_out)
+                        _write_panel_sources_sidecar(
+                            scoped, sheet_dst, panel_sources_out, warnings=all_preplan_warnings
+                        )
                         _write_reference_layout_sidecar(
                             scoped,
                             sheet_dst,
@@ -17086,6 +17219,12 @@ def synthesize_character_turnaround(
             else:
                 sync_paths = list(seed_res.candidates) + list(written_sidecars)
                 sync_paths.append(best_cand)
+                if all_preplan_warnings and (
+                    warn_sc := _write_panel_sources_sidecar(
+                        scoped, best_cand, {}, warnings=all_preplan_warnings
+                    )
+                ):
+                    sync_paths.append(warn_sc)
                 sync_paths.extend(_collect_layout_sidecars(sync_paths))
                 _push_storage_paths(scoped, sync_paths)
     finally:

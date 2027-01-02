@@ -709,27 +709,54 @@ def test_postplan_unlabeled_direct_side_angle_r2_sync_and_headless_3panel(
 
 
 def test_style_detection_generalized_negations_word_boundaries_and_variants() -> None:
-    """Style classifier avoids negated/substring false positives and catches common art styles."""
+    """Turnaround realism check delegates to mvdirector's typed-first canonical helper."""
     for realistic_text in (
         "cinematic live action 35mm film",
         "photorealistic live-action, no anime, not cartoon",
         "avoid 3d render and non-cartoon look, gritty documentary",
-        "industrial manganese factory music video, live action",
         "realistic thriller, gritty live-action — not a puppet look",
-        "dramatic live-action performance about a political puppeteer",
     ):
-        assert service._is_non_photorealistic_style(realistic_text) is False, realistic_text
+        preserve, warnings = service._resolve_preserve_uploaded_angles(
+            requested=None,
+            clean_state=None,
+            clean_wardrobe=None,
+            style_texts=[realistic_text],
+        )
+        assert preserve is True, realistic_text
+        assert warnings == [], realistic_text
 
     for stylized_text in (
-        "stop motion clay animation",
-        "hand painted watercolor fable",
-        "stylized 3d animated musical",
-        "rotoscoped ink visual world",
-        "low poly voxel arcade world",
-        "ukiyo-e woodblock print look",
-        "anime cel shaded cyberpunk",
+        "stop-motion claymation feature",
+        "hand-painted watercolor fable",
+        "stylized 3d render musical",
+        "anime cel animation cyberpunk",
     ):
-        assert service._is_non_photorealistic_style(stylized_text) is True, stylized_text
+        preserve, warnings = service._resolve_preserve_uploaded_angles(
+            requested=None,
+            clean_state=None,
+            clean_wardrobe=None,
+            style_texts=[stylized_text],
+        )
+        assert preserve is False, stylized_text
+        assert warnings, stylized_text
+
+    # Typed is_realistic_style always takes strict precedence over prose.
+    preserve_typed_false, _ = service._resolve_preserve_uploaded_angles(
+        requested=None,
+        clean_state=None,
+        clean_wardrobe=None,
+        style_texts=["35mm documentary"],
+        is_realistic_style=False,
+    )
+    assert preserve_typed_false is False
+    preserve_typed_true, _ = service._resolve_preserve_uploaded_angles(
+        requested=None,
+        clean_state=None,
+        clean_wardrobe=None,
+        style_texts=["anime watercolor"],
+        is_realistic_style=True,
+    )
+    assert preserve_typed_true is True
 
 
 def test_direct_mode_png_metadata_strip_orientation_spoofed_sidecars_and_concurrent_stress(

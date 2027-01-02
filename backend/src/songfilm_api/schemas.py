@@ -2441,6 +2441,22 @@ class ProjectDetail(BaseModel):
     reference_panel_sources: dict[str, dict[str, TurnaroundPanelSource]] = Field(
         default_factory=dict
     )
+    reference_turnaround_warnings: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Creator-facing advisory warnings keyed by reference sheet or candidate relative "
+            "path (for example, when Auto restyled all 4 angles for a stylized project or "
+            "wardrobe override)."
+        ),
+    )
+    turnaround_auto_preserve_uploaded_angles: bool = Field(
+        default=True,
+        description=(
+            "Backend Auto default for character turnaround synthesis: True when Auto preserves "
+            "uploaded portrait angles verbatim (realistic/photographic project styles), False "
+            "when Auto restyles all 4 angles to match a stylized/non-photorealistic project."
+        ),
+    )
     reference_cutouts: dict[str, str] = Field(default_factory=dict)
     preplan_turnarounds: dict[str, PreplanTurnaroundOut] = Field(default_factory=dict)
     plate_candidates: list[str] = Field(default_factory=list)

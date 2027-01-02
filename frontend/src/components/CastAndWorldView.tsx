@@ -58,6 +58,7 @@ import {
   isTurnaroundGenerationAvailable,
   resolveLockedTurnaroundQc,
   resolveSinglePortraitUploadMode,
+  resolveTurnaroundPreserveUploadedAngles,
   shouldFallbackToDirectUpload,
 } from "../lib/turnaroundQc";
 import { useStudioConfig } from "../studio";
@@ -549,7 +550,6 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
             character: charArg,
             state: stateArg,
             mode: "generate",
-            preserve_uploaded_angles: true,
             lock: true,
           });
         } catch (synthErr) {
@@ -690,7 +690,7 @@ export const CastAndWorldView: React.FC<CastAndWorldViewProps> = ({ project, onU
           mode: effectiveSeedMode,
           include_back: effectiveSeedMode === "generate" ? seedIncludeBack : true,
           lock: true,
-          preserve_uploaded_angles: true,
+          preserve_uploaded_angles: resolveTurnaroundPreserveUploadedAngles(effectiveSeedMode),
         }
       );
       if (isStale()) return;

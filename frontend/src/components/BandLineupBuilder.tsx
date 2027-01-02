@@ -197,7 +197,6 @@ export const BandLineupBuilder: React.FC<BandLineupBuilderProps> = ({
             character_name: roleName,
             wardrobe: wardrobeText,
             mode: "generate",
-            preserve_uploaded_angles: true,
             lock: true,
           });
         } catch (synthErr) {
