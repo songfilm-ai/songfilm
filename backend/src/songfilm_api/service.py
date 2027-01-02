@@ -12297,6 +12297,13 @@ def _run_plan_stages(
                 )
             _issue_plan_token(scoped)
             _clear_still_choices(scoped)
+            if phase != "shots":
+                cached_realism = _read_cached_style_realism_entry(scoped, pull_if_missing=True)
+                if (
+                    cached_realism is not None
+                    and cached_realism.get("has_planner_snapshot") is True
+                ):
+                    _clear_cached_style_realism(scoped)
             if had_prior_manifest:
                 did_replan = True
                 wipe_stale_plan_assets(scoped, phase=phase, preserve_staged_portraits=True)
@@ -14485,20 +14492,27 @@ def _atomic_save_pil(pil: Image.Image, dst: Path) -> None:
 _STYLE_REALISM_SYSTEM = (
     "Classify whether a music video project's visual style direction describes a realistic, "
     "photographic live-action look (is_realistic_style=true) or a stylized, animated, or "
-    "non-photographic art medium (is_realistic_style=false).\n"
-    "- Return true for live-action cinema, documentary, concert performance, film/camera "
-    "photography, neutral/genre-only descriptions, or realistic direction that explicitly negates "
-    "stylized art (e.g. '35mm live action, no anime or cartoon elements').\n"
-    "- Return false for stylized or non-photographic mediums including 3D CG/CGI animation or "
-    "renders, 2D animation, anime/manga, cel-shaded art, painterly/oil/watercolor/ink "
-    "illustrations, comic book/graphic novel art, storybook art, stop-motion/clay/puppet figures, "
-    "or vector/pixel/low-poly art."
+    "non-photographic art medium (is_realistic_style=false), and extract a concise "
+    "style_directive describing ONLY the visual rendering medium and look.\n"
+    "- Return is_realistic_style=true for live-action cinema, documentary, concert performance, "
+    "film/camera photography, neutral/genre-only descriptions, or realistic direction that "
+    "explicitly negates stylized art (e.g. '35mm live action, no anime or cartoon elements').\n"
+    "- Return is_realistic_style=false for stylized or non-photographic mediums including 3D "
+    "CG/CGI animation or renders, 2D animation, anime/manga, cel-shaded art, painterly/oil/"
+    "watercolor/ink illustrations, comic book/graphic novel art, storybook art, stop-motion/"
+    "clay/puppet figures, or vector/pixel/low-poly art.\n"
+    "- For style_directive, write a short phrase (3-12 words) naming ONLY the visual rendering "
+    "medium, camera/lighting finish, or art style (e.g. 'stylized 3D CG animation', "
+    "'painterly oil-on-canvas illustration', '35mm live-action cinema'). Explicitly exclude "
+    "story plot, characters, narrative events, props, and specific locations; return null if "
+    "the inputs contain no visual medium or look cues."
 )
 
 
 class _StyleRealismVerdict(BaseModel):
     model_config = ConfigDict(extra="ignore")
     is_realistic_style: bool
+    style_directive: str | None = None
 
 
 def _project_preplan_style_texts(project: Project, meta: Mapping[str, Any]) -> list[str]:
@@ -14552,8 +14566,21 @@ def _style_realism_cache_path(project: Project, *, create_dir: bool = False) -> 
         return None
 
 
-def _read_cached_style_realism(project: Project, fingerprint: str) -> bool | None:
+def _read_cached_style_realism_entry(
+    project: Project,
+    *,
+    pull_if_missing: bool = False,
+) -> dict[str, Any] | None:
     cache_path = _style_realism_cache_path(project)
+    if (cache_path is None or not cache_path.is_file()) and pull_if_missing:
+        refs_dir = project.root / "refs"
+        raw_cache = refs_dir / "style_realism.json"
+        pull_file = getattr(project.storage, "pull_file", None)
+        with suppress(OSError):
+            if not refs_dir.is_symlink() and not raw_cache.is_symlink() and callable(pull_file):
+                with suppress(Exception):
+                    pull_file("refs/style_realism.json")
+        cache_path = _style_realism_cache_path(project)
     if cache_path is None or not cache_path.is_file():
         return None
     try:
@@ -14562,7 +14589,17 @@ def _read_cached_style_realism(project: Project, fingerprint: str) -> bool | Non
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return None
-    if not isinstance(payload, dict):
+    return payload if isinstance(payload, dict) else None
+
+
+def _read_cached_style_realism(
+    project: Project,
+    fingerprint: str,
+    *,
+    pull_if_missing: bool = False,
+) -> bool | None:
+    payload = _read_cached_style_realism_entry(project, pull_if_missing=pull_if_missing)
+    if payload is None:
         return None
     # An explicit creator choice outranks LLM classification and survives later style-text edits
     # until the creator clears it (PATCH is_realistic_style=null); LLM verdicts are
@@ -14573,21 +14610,54 @@ def _read_cached_style_realism(project: Project, fingerprint: str) -> bool | Non
     return val if isinstance(val, bool) else None
 
 
+def _read_cached_style_directive(
+    project: Project,
+    fingerprint: str,
+    *,
+    pull_if_missing: bool = False,
+) -> str | None:
+    payload = _read_cached_style_realism_entry(project, pull_if_missing=pull_if_missing)
+    if payload is None or payload.get("fingerprint") != fingerprint:
+        return None
+    raw = payload.get("style_directive")
+    if not isinstance(raw, str):
+        return None
+    cleaned = sanitize_single_line_text(raw, max_chars=200)
+    return cleaned or None
+
+
 def _write_cached_style_realism(
     project: Project,
     *,
     is_realistic_style: bool,
     fingerprint: str,
     source: Literal["explicit", "llm"],
+    style_directive: str | None = None,
+    has_planner_snapshot: bool = False,
+    planner_is_realistic_style: bool | None = None,
 ) -> Path | None:
     cache_path = _style_realism_cache_path(project, create_dir=True)
     if cache_path is None:
         return None
-    payload = {
+    payload: dict[str, Any] = {
         "is_realistic_style": bool(is_realistic_style),
         "fingerprint": fingerprint,
         "source": source,
     }
+    clean_directive = (
+        sanitize_single_line_text(style_directive, max_chars=200)
+        if isinstance(style_directive, str)
+        else ""
+    )
+    if clean_directive:
+        payload["style_directive"] = clean_directive
+    if has_planner_snapshot:
+        payload["has_planner_snapshot"] = True
+        payload["planner_is_realistic_style"] = (
+            bool(planner_is_realistic_style)
+            if isinstance(planner_is_realistic_style, bool)
+            else None
+        )
     try:
         atomic_write(cache_path, json.dumps(payload, indent=2) + "\n")
     except (MVDError, OSError):
@@ -14621,8 +14691,8 @@ def _classify_style_realism_with_llm(
     style_texts: Sequence[str],
     *,
     demo_mode: bool,
-) -> bool | None:
-    """Run a lightweight structured LLM boolean check for pre-plan/legacy style realism."""
+) -> tuple[bool, str | None] | None:
+    """Run a lightweight structured LLM check for style realism and concise medium directive."""
     if demo_mode or not project.config.llm.enabled:
         return None
     joined = "\n\n".join(t.strip() for t in style_texts if isinstance(t, str) and t.strip())
@@ -14648,10 +14718,14 @@ def _classify_style_realism_with_llm(
             content=[mvd_llm_base.text_block(f"PROJECT VISUAL STYLE INPUTS:\n{joined[:4000]}")],
             schema=_StyleRealismVerdict,
             cache_system=True,
-            max_tokens=128,
+            max_tokens=160,
             reasoning_effort="low",
         )
-        return bool(verdict.is_realistic_style)
+        raw_dir = getattr(verdict, "style_directive", None)
+        clean_dir = (
+            sanitize_single_line_text(raw_dir, max_chars=200) if isinstance(raw_dir, str) else ""
+        )
+        return bool(verdict.is_realistic_style), (clean_dir or None)
     except (ConfigError, DependencyMissing, MVDError, OSError, ValueError) as exc:
         logger.warning("Pre-plan visual style realism classification skipped: %s", exc)
         return None
@@ -14690,19 +14764,68 @@ def _sync_project_style_realism(
     raw_texts = _project_style_texts_for_realism(project, meta, manifest)
     fp = _preplan_style_fingerprint(raw_texts)
     if update_explicit:
+        existing_entry = _read_cached_style_realism_entry(project, pull_if_missing=True)
         if explicit_is_realistic_style is not None:
             flag = bool(explicit_is_realistic_style)
+            preserved_directive = (
+                existing_entry.get("style_directive")
+                if existing_entry is not None
+                and existing_entry.get("fingerprint") == fp
+                and isinstance(existing_entry.get("style_directive"), str)
+                else None
+            )
+            if existing_entry is not None and existing_entry.get("has_planner_snapshot") is True:
+                has_snapshot = True
+                raw_snap = existing_entry.get("planner_is_realistic_style")
+                planner_snapshot: bool | None = raw_snap if isinstance(raw_snap, bool) else None
+            elif manifest is not None:
+                has_snapshot = True
+                planner_snapshot = manifest.visual_bible.is_realistic_style
+            else:
+                has_snapshot = False
+                planner_snapshot = None
             _write_cached_style_realism(
                 project,
                 is_realistic_style=flag,
                 fingerprint=fp,
                 source="explicit",
+                style_directive=preserved_directive,
+                has_planner_snapshot=has_snapshot,
+                planner_is_realistic_style=planner_snapshot,
             )
             if manifest is not None and manifest.visual_bible.is_realistic_style != flag:
-                with suppress(MVDError, OSError), project.edit_manifest() as live_m:
-                    live_m.visual_bible.is_realistic_style = flag
+                with suppress(MVDError, OSError):
+                    with project.edit_manifest() as live_m:
+                        live_m.visual_bible.is_realistic_style = flag
+                    manifest.visual_bible.is_realistic_style = flag
+                    _push_storage_paths(project, [project.path("manifest.json")])
             return flag
-        _clear_cached_style_realism(project)
+        # Clearing back to Auto: restore the original planner realism flag FIRST if snapshotted
+        # before a post-plan override, then remove the explicit cache entry locally & remotely so
+        # a transient manifest write failure never loses the snapshot before retry.
+        restored_ok = True
+        if (
+            manifest is not None
+            and existing_entry is not None
+            and existing_entry.get("has_planner_snapshot") is True
+        ):
+            raw_restored = existing_entry.get("planner_is_realistic_style")
+            restored: bool | None = raw_restored if isinstance(raw_restored, bool) else None
+            if manifest.visual_bible.is_realistic_style != restored:
+                try:
+                    with project.edit_manifest() as live_m:
+                        live_m.visual_bible.is_realistic_style = restored
+                    manifest.visual_bible.is_realistic_style = restored
+                    _push_storage_paths(project, [project.path("manifest.json")])
+                except (MVDError, OSError) as exc:
+                    restored_ok = False
+                    logger.warning(
+                        "Auto realism reset kept the explicit override: restoring the planner "
+                        "flag on manifest.json failed (%s); retry the reset.",
+                        exc,
+                    )
+        if restored_ok:
+            _clear_cached_style_realism(project)
     return _resolve_project_is_realistic_style(
         project_id, project, meta, manifest, allow_llm=allow_llm
     )
@@ -14721,29 +14844,26 @@ def _resolve_typed_project_is_realistic_style(
         return bool(manifest.visual_bible.is_realistic_style)
     raw_texts = _project_style_texts_for_realism(project, meta, manifest)
     fp = _preplan_style_fingerprint(raw_texts)
-    cached = _read_cached_style_realism(project, fp)
+    cached = _read_cached_style_realism(project, fp, pull_if_missing=True)
     if cached is not None:
         return cached
-    if allow_llm:
-        pull_file = getattr(project.storage, "pull_file", None)
-        if callable(pull_file):
-            with suppress(Exception):
-                pull_file("refs/style_realism.json")
-            cached = _read_cached_style_realism(project, fp)
-            if cached is not None:
-                return cached
-        if raw_texts:
-            classified = _classify_style_realism_with_llm(
-                project_id,
+    if allow_llm and raw_texts:
+        classified = _classify_style_realism_with_llm(
+            project_id,
+            project,
+            raw_texts,
+            demo_mode=bool(meta.get("demo_mode", False)),
+        )
+        if classified is not None:
+            is_real, directive = classified
+            _write_cached_style_realism(
                 project,
-                raw_texts,
-                demo_mode=bool(meta.get("demo_mode", False)),
+                is_realistic_style=is_real,
+                fingerprint=fp,
+                source="llm",
+                style_directive=directive,
             )
-            if classified is not None:
-                _write_cached_style_realism(
-                    project, is_realistic_style=classified, fingerprint=fp, source="llm"
-                )
-                return classified
+            return is_real
     return None
 
 
@@ -14764,6 +14884,16 @@ def _resolve_project_is_realistic_style(
     return is_realistic_visual_style(*_project_style_texts_for_realism(project, meta, manifest))
 
 
+def _extract_clean_style_text(raw: str, *, max_chars: int = 240) -> str:
+    """Normalize plain or markdown bulleted style prose into clean semicolon-joined text."""
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    content_lines = [ln.lstrip("*- ").strip() for ln in lines if not ln.startswith("#")]
+    selected = [
+        item for item in (content_lines or [ln.lstrip("#*- ").strip() for ln in lines]) if item
+    ]
+    return sanitize_single_line_text("; ".join(selected), max_chars=max_chars) or ""
+
+
 def _build_preplan_visual_bible_style(
     project_id: str,
     project: Project,
@@ -14771,23 +14901,45 @@ def _build_preplan_visual_bible_style(
     *,
     explicit_is_realistic_style: bool | None = None,
     allow_llm: bool = True,
-) -> tuple[str, bool]:
-    """Derive concise pre-plan ``(style, is_realistic_style)`` from all project style inputs."""
+) -> tuple[str, bool | None]:
+    """Derive concise pre-plan ``(style, typed_is_realistic_style)`` without narrative leakage."""
     raw_texts = _project_preplan_style_texts(project, meta)
-    is_realistic = (
+    fp = _preplan_style_fingerprint(raw_texts)
+    typed_is_realistic = (
         bool(explicit_is_realistic_style)
         if explicit_is_realistic_style is not None
-        else _resolve_project_is_realistic_style(
+        else _resolve_typed_project_is_realistic_style(
             project_id, project, meta, manifest=None, allow_llm=allow_llm
         )
     )
+    # 1) Prefer typed LLM style_directive (medium/look only, excluding narrative plot).
+    cached_directive = _read_cached_style_directive(
+        project, fp, pull_if_missing=(explicit_is_realistic_style is not None)
+    )
+    if cached_directive:
+        return cached_directive, typed_is_realistic
+
+    # 2) Otherwise prefer music_style when non-empty (never append narrative director_guidance).
+    raw_music = meta.get("music_style")
+    if isinstance(raw_music, str) and raw_music.strip():
+        cleaned_music = _extract_clean_style_text(raw_music, max_chars=240)
+        if cleaned_music:
+            return cleaned_music, typed_is_realistic
+
+    # 3) Fall back to non-starter inputs/style.md, then narrative director_guidance only when
+    #    music_style and style.md are both empty (never mix story prose into a real style.md look).
+    raw_guidance = meta.get("director_guidance")
+    guidance_text = raw_guidance.strip() if isinstance(raw_guidance, str) else ""
+    non_guidance_texts = [t for t in raw_texts if not guidance_text or t != guidance_text]
+    fallback_texts = (
+        non_guidance_texts
+        if any(_extract_clean_style_text(t, max_chars=240) for t in non_guidance_texts)
+        else raw_texts
+    )
     parts: list[str] = []
     seen_lower: list[str] = []
-    for raw in raw_texts:
-        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-        content_lines = [ln.lstrip("*- ").strip() for ln in lines if not ln.startswith("#")]
-        selected = content_lines or [ln.lstrip("#*- ").strip() for ln in lines]
-        cleaned = sanitize_single_line_text(" ".join(selected), max_chars=240)
+    for raw in fallback_texts:
+        cleaned = _extract_clean_style_text(raw, max_chars=240)
         if not cleaned:
             continue
         low = cleaned.lower()
@@ -14796,7 +14948,7 @@ def _build_preplan_visual_bible_style(
         seen_lower.append(low)
         parts.append(cleaned)
     combined = sanitize_single_line_text("; ".join(parts), max_chars=320)
-    return (combined or "cinematic live action"), is_realistic
+    return (combined or "cinematic live action"), typed_is_realistic
 
 
 def _write_candidate_warning_sidecars(
@@ -17179,12 +17331,17 @@ def upload_multi_reference_photos(
             project.storage.push()
         else:
             loaded_manifest = project.load_manifest()
-            typed_postplan_realistic = (
-                bool(is_realistic_style)
-                if is_realistic_style is not None
-                else _resolve_typed_project_is_realistic_style(
+            project_typed_realistic = (
+                _resolve_typed_project_is_realistic_style(
                     project_id, project, meta, loaded_manifest, allow_llm=True
                 )
+                if is_realistic_style is None
+                else None
+            )
+            effective_request_realistic = (
+                bool(is_realistic_style)
+                if is_realistic_style is not None
+                else project_typed_realistic
             )
             postplan_style_texts = [
                 loaded_manifest.visual_bible.style,
@@ -17196,7 +17353,7 @@ def upload_multi_reference_photos(
                 staged_paths,
                 manifest=loaded_manifest,
                 style_texts=postplan_style_texts,
-                is_realistic_style=typed_postplan_realistic,
+                is_realistic_style=effective_request_realistic,
                 requested=preserve_uploaded_angles,
                 clean_state=clean_state,
                 clean_wardrobe="",
@@ -17207,17 +17364,19 @@ def upload_multi_reference_photos(
                 clean_state=clean_state,
                 clean_wardrobe="",
                 style_texts=postplan_style_texts,
-                is_realistic_style=typed_postplan_realistic,
+                is_realistic_style=effective_request_realistic,
                 domain_check=postplan_domain_check,
             )
             all_postplan_warnings = [*preserve_warnings, *cutout_warnings]
+            # Backfill legacy manifest ONLY with the project-resolved realism flag; never persist
+            # a one-off per-request form override permanently into manifest.json.
             if (
                 loaded_manifest.visual_bible.is_realistic_style is None
-                and typed_postplan_realistic is not None
+                and project_typed_realistic is not None
             ):
                 with project.edit_manifest() as live_m:
                     if live_m.visual_bible.is_realistic_style is None:
-                        live_m.visual_bible.is_realistic_style = typed_postplan_realistic
+                        live_m.visual_bible.is_realistic_style = project_typed_realistic
             op = OperationContext(
                 operation="reference",
                 project_id=project_id,
