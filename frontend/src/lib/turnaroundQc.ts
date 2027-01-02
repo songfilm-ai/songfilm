@@ -30,6 +30,10 @@ export interface TurnaroundQcLike {
   attempts?: number | null;
   source_photo_audit?: "applied" | "skipped_identity_disabled" | "not_applicable" | null;
   source_photo_count?: number;
+  panels_replaced_post_audit?: boolean;
+  replaced_panels?: string[];
+  post_composition_audit?: "passed" | "warning" | "unverified" | "skipped" | null;
+  post_composition_passed?: boolean | null;
 }
 
 export interface LockedReferenceLike {
@@ -166,11 +170,14 @@ export function resolveLockedTurnaroundQc<T extends TurnaroundQcLike>(
  * Format a turnaround Vision QC verdict for badge rendering across Cast & World and Storyboard.
  */
 export function describeTurnaroundQcBadge(qc: TurnaroundQcLike): TurnaroundQcBadgePresentation {
-  const finiteScore = Number.isFinite(qc.score);
-  const clampedScore = finiteScore ? Math.max(0, Math.min(1, qc.score)) : null;
-  const pct = clampedScore !== null ? Math.round(clampedScore * 100) : null;
-  const pctSuffix = pct !== null ? ` · ${pct}%` : "";
-  const baseLabel = qc.passed ? `QC Pass${pctSuffix}` : `QC Warning${pctSuffix}`;
+  const panelsReplaced = Boolean(qc.panels_replaced_post_audit);
+  const postCompStatus = qc.post_composition_audit ?? null;
+  const postCompVerifiedPass =
+    !panelsReplaced ||
+    (qc.post_composition_passed === true &&
+      (postCompStatus === null || postCompStatus === "passed")) ||
+    (qc.post_composition_passed == null && postCompStatus === "passed");
+  const effectivePassed = Boolean(qc.passed) && postCompVerifiedPass;
 
   const issueText = Array.isArray(qc.issues)
     ? qc.issues
@@ -179,6 +186,34 @@ export function describeTurnaroundQcBadge(qc: TurnaroundQcLike): TurnaroundQcBad
     : "";
   const cleanReason =
     typeof qc.reason === "string" && qc.reason.trim() ? qc.reason.trim() : issueText;
+
+  if (
+    panelsReplaced &&
+    !effectivePassed &&
+    (postCompStatus === "unverified" ||
+      postCompStatus === "skipped" ||
+      (postCompStatus === null && qc.post_composition_passed == null))
+  ) {
+    const panelNames = Array.isArray(qc.replaced_panels)
+      ? qc.replaced_panels.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+      : [];
+    const panelNote = panelNames.length > 0 ? ` (${panelNames.join(", ")})` : "";
+    const fallbackNote = `Panels${panelNote} were replaced verbatim after candidate Vision QC and have not passed post-composition verification.`;
+    const detail = cleanReason || fallbackNote;
+    return {
+      label: "QC Unverified · Panels Replaced",
+      tone: "warn",
+      sourceAuditState: qc.source_photo_audit === "skipped_identity_disabled" ? "gated_off" : "none",
+      tooltip: detail,
+      warningDetail: detail,
+    };
+  }
+
+  const finiteScore = Number.isFinite(qc.score);
+  const clampedScore = finiteScore ? Math.max(0, Math.min(1, qc.score)) : null;
+  const pct = clampedScore !== null ? Math.round(clampedScore * 100) : null;
+  const pctSuffix = pct !== null ? ` · ${pct}%` : "";
+  const baseLabel = effectivePassed ? `QC Pass${pctSuffix}` : `QC Warning${pctSuffix}`;
 
   const audit = qc.source_photo_audit ?? null;
   if (audit === "skipped_identity_disabled") {
@@ -190,7 +225,7 @@ export function describeTurnaroundQcBadge(qc: TurnaroundQcLike): TurnaroundQcBad
       tone: "warn",
       sourceAuditState: "gated_off",
       tooltip,
-      warningDetail: !qc.passed && cleanReason ? cleanReason : undefined,
+      warningDetail: !effectivePassed && cleanReason ? cleanReason : undefined,
     };
   }
 
@@ -203,25 +238,25 @@ export function describeTurnaroundQcBadge(qc: TurnaroundQcLike): TurnaroundQcBad
         : 1;
     const defaultTooltip = `Visually verified against ${count} uploaded source photo${count === 1 ? "" : "s"}.`;
     return {
-      label: qc.passed ? `${baseLabel} · Verified` : baseLabel,
-      tone: qc.passed ? "pass" : "warn",
+      label: effectivePassed ? `${baseLabel} · Verified` : baseLabel,
+      tone: effectivePassed ? "pass" : "warn",
       sourceAuditState: "verified",
       tooltip: cleanReason || defaultTooltip,
-      warningDetail: !qc.passed && cleanReason ? cleanReason : undefined,
+      warningDetail: !effectivePassed && cleanReason ? cleanReason : undefined,
     };
   }
 
   const fallbackTooltip =
     cleanReason ||
-    (qc.passed
+    (effectivePassed
       ? `Turnaround Vision QC passed${clampedScore !== null ? ` (score ${clampedScore.toFixed(2)})` : ""}`
       : `Turnaround Vision QC warning${clampedScore !== null ? ` (score ${clampedScore.toFixed(2)})` : ""}`);
 
   return {
     label: baseLabel,
-    tone: qc.passed ? "pass" : "warn",
+    tone: effectivePassed ? "pass" : "warn",
     sourceAuditState: "none",
     tooltip: fallbackTooltip,
-    warningDetail: !qc.passed && cleanReason ? cleanReason : undefined,
+    warningDetail: !effectivePassed && cleanReason ? cleanReason : undefined,
   };
 }
