@@ -33,7 +33,6 @@ import os
 import re
 import subprocess
 import uuid
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2045,10 +2044,13 @@ def _short_artifact_names(safe_id: str) -> tuple[str, ...]:
 
 
 def _has_symlink_ancestor(path: Path, boundary: Path) -> bool:
-    """Return True if ``path`` or any ancestor below ``boundary`` is a symlink."""
+    """Return True if ``path`` or any ancestor below ``boundary`` is a symlink (fail-closed)."""
     cur = path
     while True:
-        if cur.is_symlink():
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
             return True
         if cur == boundary or cur.parent == cur:
             return False
@@ -2067,16 +2069,19 @@ def _unlink_safe_short_artifact(
     locally so stateless workers still purge remote storage), or ``None`` if unsafe (symlink,
     directory, or path escape).
     """
-    if path.is_symlink() or path.is_dir():
-        return None
     try:
+        if path.is_symlink() or path.is_dir():
+            return None
         resolved = path.resolve()
     except OSError:
         return None
     if not resolved.is_relative_to(resolved_out_dir) or not resolved.is_relative_to(resolved_root):
         return None
-    if path.is_file():
-        path.unlink(missing_ok=True)
+    try:
+        if path.is_file():
+            path.unlink(missing_ok=True)
+    except OSError:
+        return None
     return resolved.relative_to(resolved_root).as_posix()
 
 
@@ -2171,21 +2176,30 @@ def clear_all_shorts(project: Project) -> None:
         for item in meta["clips"]:
             raw_id = item.get("id") if isinstance(item, dict) else None
             if isinstance(raw_id, str) and raw_id.strip():
-                with suppress(ValueError):
+                try:
                     known_clip_ids.append(validate_safe_id(raw_id, "short id"))
+                except ValueError:
+                    continue
 
     out_dir = shorts_output_dir(project)
     resolved_root = project.root.resolve()
     remote_rel_paths: list[str] = []
+    shorts_prefix = f"{SHORTS_OUTPUT_SUBDIR}/"
+    skipped_symlink_rels: set[str] = set()
+    out_dir_safe = False
     if not _has_symlink_ancestor(out_dir, project.root):
         try:
             resolved_out_dir = out_dir.resolve()
         except OSError:
             resolved_out_dir = None
         if resolved_out_dir is not None and resolved_out_dir.is_relative_to(resolved_root):
+            out_dir_safe = True
             if out_dir.is_dir():
                 for child in out_dir.iterdir():
                     if child.suffix.lower() in {".mp4", ".jpg"}:
+                        if child.is_symlink():
+                            skipped_symlink_rels.add(f"{shorts_prefix}{child.name}")
+                            continue
                         rel = _unlink_safe_short_artifact(
                             child,
                             resolved_root=resolved_root,
@@ -2205,18 +2219,26 @@ def clear_all_shorts(project: Project) -> None:
 
     storage = getattr(project, "storage", None)
     list_remote = getattr(storage, "list_relative_paths", None)
-    if callable(list_remote):
-        shorts_prefix = f"{SHORTS_OUTPUT_SUBDIR}/"
+    if out_dir_safe and callable(list_remote):
         try:
             for raw_rel in list_remote(SHORTS_OUTPUT_SUBDIR):
                 rel_str = str(raw_rel).strip()
                 if (
-                    rel_str.startswith(shorts_prefix)
-                    and "\\" not in rel_str
-                    and ".." not in rel_str.split("/")
-                    and Path(rel_str).suffix.lower() in {".mp4", ".jpg"}
+                    not rel_str.startswith(shorts_prefix)
+                    or "\\" in rel_str
+                    or "\x00" in rel_str
+                    or rel_str in skipped_symlink_rels
                 ):
-                    remote_rel_paths.append(rel_str)
+                    continue
+                rel_tail = rel_str[len(shorts_prefix) :]
+                if (
+                    not rel_tail
+                    or "/" in rel_tail
+                    or rel_tail in (".", "..")
+                    or Path(rel_tail).suffix.lower() not in {".mp4", ".jpg"}
+                ):
+                    continue
+                remote_rel_paths.append(rel_str)
         except Exception:
             logger.warning(
                 "Could not list remote short artifacts for project %s",

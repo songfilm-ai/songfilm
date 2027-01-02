@@ -179,6 +179,9 @@ def test_clear_all_shorts_cleans_local_orphans_remote_objects_and_tolerates_remo
         assert prefix == "output/shorts"
         return [
             "output/shorts/.remote_only_orphan.pre_title_card.mp4",
+            "output/shorts/.sym_orphan.pre_title_card.mp4",  # collides with local symlink -> reject
+            "output/shorts/sub/nested.mp4",  # nested subdir -> reject
+            "output/shorts/bad\x00name.mp4",  # NUL byte -> reject
             "output/shorts/../escape.mp4",  # must be rejected
             "other/unrelated.mp4",  # outside shorts prefix -> must be rejected
         ]
@@ -222,6 +225,8 @@ def test_clear_all_shorts_cleans_local_orphans_remote_objects_and_tolerates_remo
         "shorts.json",
     }.issubset(deleted_set)
     assert "output/shorts/.sym_orphan.pre_title_card.mp4" not in deleted_set
+    assert "output/shorts/sub/nested.mp4" not in deleted_set
+    assert "output/shorts/bad\x00name.mp4" not in deleted_set
     assert "output/shorts/../escape.mp4" not in deleted_set
     assert "other/unrelated.mp4" not in deleted_set
 
@@ -238,3 +243,71 @@ def test_clear_all_shorts_cleans_local_orphans_remote_objects_and_tolerates_remo
     assert not (out_dir_err / "s9.mp4").exists()
     assert not (out_dir_err / ".s9.pre_title_card.mp4").exists()
     assert not (project_err.root / shorts.SHORTS_META_FILENAME).exists()
+
+
+def test_symlinked_output_ancestor_stateless_worker_and_symlinked_meta_guards(
+    tmp_path: Path,
+) -> None:
+    # 1. Symlinked intermediate `output` directory is refused by both delete and clear.
+    outside_out = tmp_path / "outside_out"
+    (outside_out / "shorts").mkdir(parents=True)
+    victim_clip = outside_out / "shorts" / "c1.mp4"
+    victim_bak = outside_out / "shorts" / ".c1.pre_title_card.mp4"
+    victim_clip.write_bytes(b"victim")
+    victim_bak.write_bytes(b"victim-bak")
+
+    deleted_anc: list[list[str]] = []
+    proj_anc = _make_fake_project(
+        tmp_path / "anc",
+        storage=SimpleNamespace(
+            list_relative_paths=lambda _p: ["output/shorts/c1.mp4"],
+            delete_objects=lambda rels: deleted_anc.append(list(rels)),
+        ),
+    )
+    (proj_anc.root / "output").symlink_to(outside_out)
+    (proj_anc.root / shorts.SHORTS_META_FILENAME).write_text(
+        json.dumps({"clips": [{"id": "c1"}]}), encoding="utf-8"
+    )
+
+    shorts.delete_short_clip(proj_anc, "c1")
+    assert victim_clip.is_file()
+    assert victim_bak.is_file()
+    assert deleted_anc == []
+
+    # 2. Stateless worker where output/shorts does NOT exist locally still purges remote objects.
+    deleted_stateless: list[list[str]] = []
+    proj_stateless = _make_fake_project(
+        tmp_path / "stateless",
+        storage=SimpleNamespace(
+            list_relative_paths=lambda _p: ["output/shorts/.orphan.pre_title_card.mp4"],
+            delete_objects=lambda rels: deleted_stateless.append(list(rels)),
+        ),
+    )
+    (proj_stateless.root / shorts.SHORTS_META_FILENAME).write_text(
+        json.dumps({"clips": [{"id": "remote_01"}]}), encoding="utf-8"
+    )
+    assert not (proj_stateless.root / shorts.SHORTS_OUTPUT_SUBDIR).exists()
+
+    shorts.clear_all_shorts(proj_stateless)
+    assert len(deleted_stateless) == 1
+    assert set(deleted_stateless[0]) == {
+        "output/shorts/remote_01.mp4",
+        "output/shorts/remote_01.jpg",
+        "output/shorts/.remote_01.pre_title_card.mp4",
+        "output/shorts/.orphan.pre_title_card.mp4",
+        "shorts.json",
+    }
+
+    # 3. Symlinked shorts.json is not unlinked or remotely deleted in clear_all_shorts.
+    outside_meta = tmp_path / "outside_shorts.json"
+    outside_meta.write_text('{"clips": []}', encoding="utf-8")
+    deleted_meta: list[list[str]] = []
+    proj_sym_meta = _make_fake_project(
+        tmp_path / "sym_meta",
+        storage=SimpleNamespace(delete_objects=lambda rels: deleted_meta.append(list(rels))),
+    )
+    (proj_sym_meta.root / shorts.SHORTS_META_FILENAME).symlink_to(outside_meta)
+    shorts.clear_all_shorts(proj_sym_meta)
+    assert outside_meta.is_file()
+    assert (proj_sym_meta.root / shorts.SHORTS_META_FILENAME).is_symlink()
+    assert deleted_meta == []
