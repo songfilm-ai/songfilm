@@ -829,11 +829,22 @@ class GenerateReferenceRequest(StrictSchema):
     count: int = Field(default=2, ge=1, le=8)
 
 
+ReferenceLockLayout = Literal["row", "grid", "columns", "headless_3panel", "auto"]
+
+
 class LockReferenceRequest(StrictSchema):
     image_path: str = Field(min_length=1, max_length=300)
     state: str | None = None
     character: str | None = None
     single: bool = False
+    layout: ReferenceLockLayout | None = Field(
+        default=None,
+        description=(
+            "Optional sheet layout override ('row', 'grid', 'columns', 'headless_3panel', "
+            "or 'auto'). When omitted, uses the candidate's .layout.json sidecar if present "
+            "or falls back to the project's configured reference.layout."
+        ),
+    )
 
 
 class GeneratePlatesRequest(StrictSchema):

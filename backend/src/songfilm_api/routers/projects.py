@@ -772,6 +772,7 @@ def lock_reference(project_id: str, req: LockReferenceRequest) -> ProjectDetail:
         state=req.state,
         character=req.character,
         single=req.single,
+        layout=req.layout,
     )
 
 
@@ -782,6 +783,7 @@ def upload_reference(
     state: str | None = Form(default=None, max_length=128),
     character: str | None = Form(default=None, max_length=128),
     single: bool = Form(default=True),
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = Form(default=None),
     clean_background: bool = Form(default=False),
 ) -> ProjectDetail:
     if service.is_plan_active(project_id):
@@ -791,6 +793,7 @@ def upload_reference(
             character=character,
             state=state,
             single=single,
+            layout=layout,
             is_multi=False,
             clean_background=clean_background,
         )
@@ -800,6 +803,7 @@ def upload_reference(
         state=state,
         character=character,
         single=single,
+        layout=layout,
         clean_background=clean_background,
     )
 
