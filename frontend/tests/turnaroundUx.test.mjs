@@ -15,6 +15,7 @@ import {
   isTurnaroundGenerationAvailable,
   resolveLockedTurnaroundQc,
   resolveSinglePortraitUploadMode,
+  resolveTurnaroundPreserveUploadedAngles,
   shouldFallbackToDirectUpload,
 } from "../.test-dist/turnaroundQc.js";
 
@@ -264,6 +265,8 @@ test("findPreplanTurnaroundForMember resolves disambiguated character slugs", ()
 test("api.synthesizeCharacterTurnaround and types match backend contract", () => {
   assert.match(TYPES_SRC, /export interface PreplanTurnaround/);
   assert.match(TYPES_SRC, /preplan_turnarounds\?:\s*Record<string,\s*PreplanTurnaround>/);
+  assert.match(TYPES_SRC, /reference_turnaround_warnings\?:\s*Record<string,\s*string\[\]>/);
+  assert.match(TYPES_SRC, /turnaround_auto_preserve_uploaded_angles\?:\s*boolean/);
   assert.match(
     API_SRC,
     /synthesizeCharacterTurnaround\([\s\S]*?\/api\/projects\/\$\{encodeURIComponent\(projectId\)\}\/references\/synthesize-turnaround[\s\S]*?method:\s*"POST"/
@@ -271,12 +274,17 @@ test("api.synthesizeCharacterTurnaround and types match backend contract", () =>
   assert.match(API_SRC, /form\.append\("preserve_uploaded_angles",\s*String\(opts\.preserve_uploaded_angles\)\)/);
 });
 
+test("resolveTurnaroundPreserveUploadedAngles omits override in generate mode and preserves in direct mode", () => {
+  assert.equal(resolveTurnaroundPreserveUploadedAngles("generate"), undefined);
+  assert.equal(resolveTurnaroundPreserveUploadedAngles("direct"), true);
+});
+
 const TURNAROUND_BADGE_SRC = fs.readFileSync(
   path.resolve(import.meta.dirname, "../src/components/TurnaroundQcBadge.tsx"),
   "utf8"
 );
 
-test("StageStills and CastAndWorldView default post-plan portrait uploads to generate with direct fallback, studio probe, and project-switch safety", () => {
+test("StageStills and CastAndWorldView default post-plan portrait uploads to generate with backend Auto preservation, direct fallback, studio probe, and project-switch safety", () => {
   for (const src of [STAGE_STILLS_SRC, CAST_WORLD_SRC]) {
     assert.match(src, /isTurnaroundGenerationAvailable\(/);
     assert.match(src, /resolveSinglePortraitUploadMode\(/);
@@ -284,7 +292,10 @@ test("StageStills and CastAndWorldView default post-plan portrait uploads to gen
     assert.match(src, /api\s*\.\s*getStudioSettings\(\)/);
     assert.match(src, /studioMediaConfigured/);
     assert.match(src, /api\.synthesizeCharacterTurnaround\(/);
-    assert.match(src, /preserve_uploaded_angles:\s*true/);
+    assert.doesNotMatch(
+      src,
+      /mode:\s*"generate"[\s\S]{0,120}preserve_uploaded_angles:\s*true/
+    );
     assert.match(src, /lock:\s*true/);
     assert.match(src, /api\.uploadReference\(/);
     assert.match(src, /single:\s*true/);
@@ -294,16 +305,28 @@ test("StageStills and CastAndWorldView default post-plan portrait uploads to gen
     assert.match(src, /refUploadReqIdRef/);
     assert.match(src, /if\s*\(isStale\(\)\)\s*return;/);
   }
+  assert.match(
+    CAST_WORLD_SRC,
+    /preserve_uploaded_angles:\s*resolveTurnaroundPreserveUploadedAngles\(effectiveSeedMode\)/
+  );
   assert.match(STAGE_STILLS_SRC, /data-testid="stage-stills-locked-turnaround"/);
   assert.match(STAGE_STILLS_SRC, /testId="stage-stills-turnaround-qc-badge"/);
   assert.match(TURNAROUND_BADGE_SRC, /data-testid=\{testId\}/);
   assert.match(STAGE_STILLS_SRC, /orderedReferencePanels\(/);
 });
 
-test("BandLineupBuilder and DropStartView wire optional per-member staging with duplicate-role slug disambiguation, race guards, and non-error >4 truncation notice", () => {
+test("BandLineupBuilder and DropStartView wire optional per-member staging with backend Auto generate preservation, direct preserve, slug disambiguation, race guards, and >4 notice", () => {
   assert.match(BAND_LINEUP_SRC, /deriveBandLineupCharacterSlugs\(/);
   assert.match(BAND_LINEUP_SRC, /findPreplanTurnaroundForMember\(/);
   assert.match(BAND_LINEUP_SRC, /api\.synthesizeCharacterTurnaround\(targetProjectId,/);
+  assert.doesNotMatch(
+    BAND_LINEUP_SRC,
+    /mode:\s*"generate"[\s\S]{0,120}preserve_uploaded_angles:\s*true/
+  );
+  assert.match(
+    BAND_LINEUP_SRC,
+    /mode:\s*"direct"[\s\S]{0,120}preserve_uploaded_angles:\s*true/
+  );
   assert.match(BAND_LINEUP_SRC, /shouldFallbackToDirectUpload\(/);
   assert.match(BAND_LINEUP_SRC, /mountedRef/);
   assert.match(BAND_LINEUP_SRC, /activeProjectIdRef/);

@@ -337,7 +337,6 @@ export const StageStills: React.FC<StageStillsProps> = ({
             character: charArg,
             state: stateArg,
             mode: "generate",
-            preserve_uploaded_angles: true,
             lock: true,
           });
         } catch (synthErr) {

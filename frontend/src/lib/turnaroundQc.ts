@@ -127,6 +127,18 @@ export function resolveSinglePortraitUploadMode(
 }
 
 /**
+ * Resolve ``preserve_uploaded_angles`` for turnaround uploads:
+ * - ``"direct"`` performs zero AI synthesis, so uploaded angles stay verbatim (``true``).
+ * - ``"generate"`` omits the override (``undefined``) so backend Auto decides based on
+ *   the project's visual style and wardrobe state.
+ */
+export function resolveTurnaroundPreserveUploadedAngles(
+  mode: TurnaroundSeedModeLike
+): boolean | undefined {
+  return mode === "direct" ? true : undefined;
+}
+
+/**
  * Resolve the TurnaroundQC entry for a locked character reference set, checking the embedded
  * field first and then falling back to project.turnaround_qc by sheet or video path.
  */

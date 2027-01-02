@@ -179,6 +179,15 @@ class CreateProjectRequest(StrictSchema):
     exclusions: list[str] = Field(default_factory=list, max_length=MAX_LIST_ITEMS)
     demo_mode: bool = True
     video_style: VideoStyle = VideoStyle.LIPSYNC
+    is_realistic_style: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed visual-style realism flag (True for live-action/photorealistic, "
+            "False for stylized/animated/CG/illustrated mediums). When omitted, SongFilm "
+            "classifies non-empty pre-plan style inputs via LLM when configured or falls back "
+            "to mvdirector's realism helper."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -335,6 +344,7 @@ class UpdateTextInputsRequest(StrictSchema):
     vocals: Literal["auto", "solo", "multi"] | None = None
     max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     max_broll_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    is_realistic_style: bool | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -366,6 +376,7 @@ class PatchInputsRequest(StrictSchema):
     vocals: Literal["auto", "solo", "multi"] | None = None
     max_lipsync_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     max_broll_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    is_realistic_style: bool | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -2440,6 +2451,22 @@ class ProjectDetail(BaseModel):
     turnaround_qc: dict[str, TurnaroundQCOut] = Field(default_factory=dict)
     reference_panel_sources: dict[str, dict[str, TurnaroundPanelSource]] = Field(
         default_factory=dict
+    )
+    reference_turnaround_warnings: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Creator-facing advisory warnings keyed by reference sheet or candidate relative "
+            "path (for example, when Auto restyled all 4 angles for a stylized project or "
+            "wardrobe override)."
+        ),
+    )
+    turnaround_auto_preserve_uploaded_angles: bool = Field(
+        default=True,
+        description=(
+            "Backend Auto default for character turnaround synthesis: True when Auto preserves "
+            "uploaded portrait angles verbatim (realistic/photographic project styles), False "
+            "when Auto restyles all 4 angles to match a stylized/non-photorealistic project."
+        ),
     )
     reference_cutouts: dict[str, str] = Field(default_factory=dict)
     preplan_turnarounds: dict[str, PreplanTurnaroundOut] = Field(default_factory=dict)
