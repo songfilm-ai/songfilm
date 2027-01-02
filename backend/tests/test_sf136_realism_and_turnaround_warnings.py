@@ -926,3 +926,54 @@ def test_legacy_manifest_all_candidate_warnings_and_preplan_sidecar_fallback(
             is None
         )
         assert '"fingerprint": "x"' in outside_cache.read_text("utf-8")
+
+
+def test_explicit_realism_choice_survives_style_text_edits_until_cleared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit creator realism choice outranks LLM reclassification after style edits."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    # The mock LLM always answers "realistic", so a stylized answer can only come from the
+    # creator's explicit choice.
+    mock_llm = _MockRealismLLM(lambda _text: True)
+    monkeypatch.setattr(service.mvd_llm_factory, "build_llm", lambda *_a, **_kw: mock_llm)
+
+    with TestClient(app) as tc:
+        created = tc.post(
+            "/api/projects",
+            json={
+                "title": "Explicit Choice Sticks",
+                "demo_mode": False,
+                "music_style": "acoustic folk",
+                "is_realistic_style": False,
+            },
+        )
+        assert created.status_code == 201, created.text
+        pid = created.json()["id"]
+        assert created.json()["turnaround_auto_preserve_uploaded_angles"] is False
+        calls_before = len(mock_llm.calls)
+
+        edited = tc.patch(
+            f"/api/projects/{pid}/inputs",
+            json={"director_guidance": "Warm golden-hour palette, slow dolly moves"},
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["turnaround_auto_preserve_uploaded_angles"] is False
+        assert len(mock_llm.calls) == calls_before
+        assert (
+            tc.get(f"/api/projects/{pid}").json()["turnaround_auto_preserve_uploaded_angles"]
+            is False
+        )
+
+        cleared = tc.patch(f"/api/projects/{pid}/inputs", json={"is_realistic_style": None})
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["turnaround_auto_preserve_uploaded_angles"] is True
+        assert len(mock_llm.calls) == calls_before + 1
+
+        # After clearing, LLM verdicts are fingerprint-keyed again: an edit re-classifies once.
+        reedited = tc.patch(
+            f"/api/projects/{pid}/inputs",
+            json={"director_guidance": "Handheld 16mm concert footage"},
+        )
+        assert reedited.status_code == 200, reedited.text
+        assert len(mock_llm.calls) == calls_before + 2

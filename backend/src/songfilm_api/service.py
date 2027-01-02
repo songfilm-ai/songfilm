@@ -14491,7 +14491,12 @@ def _read_cached_style_realism(project: Project, fingerprint: str) -> bool | Non
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return None
-    if not isinstance(payload, dict) or payload.get("fingerprint") != fingerprint:
+    if not isinstance(payload, dict):
+        return None
+    # An explicit creator choice outranks LLM classification and survives later style-text edits
+    # until the creator clears it (PATCH is_realistic_style=null); LLM verdicts are
+    # fingerprint-keyed and re-run when the style inputs change.
+    if payload.get("source") != "explicit" and payload.get("fingerprint") != fingerprint:
         return None
     val = payload.get("is_realistic_style")
     return val if isinstance(val, bool) else None
