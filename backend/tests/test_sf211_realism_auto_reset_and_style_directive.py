@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -452,7 +453,7 @@ def test_per_request_upload_multi_override_is_non_permanent_and_stateless_pod_pu
 
 
 def test_replan_clears_stale_planner_snapshot_and_cache_security_and_retry_safety(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Re-plan clears stale Plan #1 snapshot; symlinks/malformed cache/write failures fail safe."""
     import os
@@ -549,11 +550,20 @@ def test_replan_clears_stale_planner_snapshot_and_cache_security_and_retry_safet
             return p
 
         monkeypatch.setattr(service, "open_project", _open_failing_edit)
-        assert (
-            tc.patch(f"/api/projects/{pid}/inputs", json={"is_realistic_style": None}).status_code
-            == 200
-        )
+        with caplog.at_level(logging.WARNING, logger=service.logger.name):
+            assert (
+                tc.patch(
+                    f"/api/projects/{pid}/inputs", json={"is_realistic_style": None}
+                ).status_code
+                == 200
+            )
         assert cache_path.exists(), "Snapshot must remain intact when manifest restore fails."
+        # The kept override must not fail silently: operators see why Auto did not take effect.
+        assert any(
+            "Auto realism reset kept the explicit override" in rec.getMessage()
+            and "disk busy" in rec.getMessage()
+            for rec in caplog.records
+        )
         monkeypatch.setattr(service, "open_project", orig_open)
         assert (
             tc.patch(f"/api/projects/{pid}/inputs", json={"is_realistic_style": None}).status_code
@@ -599,3 +609,50 @@ def test_replan_clears_stale_planner_snapshot_and_cache_security_and_retry_safet
         assert "\n" not in sanitized
         assert "\x00" not in sanitized
         assert service._read_cached_style_directive(proj, "different-fp") is None
+
+
+def test_preplan_style_md_fallback_excludes_narrative_director_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty music_style + real style.md look: Style: uses style.md, never story guidance."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    narrative = (
+        "She searches the flooded subway for her missing brother, finds his red scarf, "
+        "and forgives him at dawn."
+    )
+    with TestClient(app) as tc:
+        pid = tc.post(
+            "/api/projects",
+            json={"title": "Comic Look", "demo_mode": True, "director_guidance": narrative},
+        ).json()["id"]
+        proj = service.open_project(pid)
+        style_rel = getattr(proj.config.inputs, "style", None) or "inputs/style.md"
+        style_path = proj.path(style_rel)
+        style_path.parent.mkdir(parents=True, exist_ok=True)
+        style_path.write_text("# Look\n- hand-inked comic panels\n- halftone shading\n")
+        meta = service.get_project_row(pid)
+
+        style, _typed = service._build_preplan_visual_bible_style(pid, proj, meta, allow_llm=False)
+        assert style == "hand-inked comic panels; halftone shading"
+        assert "subway" not in style.lower()
+        temp_char = Character(name="Lead", appearance="Lead performer", wardrobe=[])
+        prompt = mvd_prompts.seed_sheet_prompt(
+            Manifest(
+                title="t",
+                duration=1.0,
+                fps=24,
+                character=temp_char,
+                characters={"lead": temp_char},
+                visual_bible=VisualBible(style=style, is_realistic_style=_typed),
+            ),
+            "grid",
+            character_id="lead",
+        )
+        assert "subway" not in prompt.lower()
+
+        # With no music_style AND no style.md, director_guidance remains the last-resort source.
+        style_path.unlink()
+        style_only_guidance, _ = service._build_preplan_visual_bible_style(
+            pid, proj, service.get_project_row(pid), allow_llm=False
+        )
+        assert "subway" in style_only_guidance.lower()

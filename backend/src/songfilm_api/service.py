@@ -14817,8 +14817,13 @@ def _sync_project_style_realism(
                         live_m.visual_bible.is_realistic_style = restored
                     manifest.visual_bible.is_realistic_style = restored
                     _push_storage_paths(project, [project.path("manifest.json")])
-                except (MVDError, OSError):
+                except (MVDError, OSError) as exc:
                     restored_ok = False
+                    logger.warning(
+                        "Auto realism reset kept the explicit override: restoring the planner "
+                        "flag on manifest.json failed (%s); retry the reset.",
+                        exc,
+                    )
         if restored_ok:
             _clear_cached_style_realism(project)
     return _resolve_project_is_realistic_style(
@@ -14921,10 +14926,19 @@ def _build_preplan_visual_bible_style(
         if cleaned_music:
             return cleaned_music, typed_is_realistic
 
-    # 3) Fall back to director_guidance / non-starter inputs/style.md only when both are empty.
+    # 3) Fall back to non-starter inputs/style.md, then narrative director_guidance only when
+    #    music_style and style.md are both empty (never mix story prose into a real style.md look).
+    raw_guidance = meta.get("director_guidance")
+    guidance_text = raw_guidance.strip() if isinstance(raw_guidance, str) else ""
+    non_guidance_texts = [t for t in raw_texts if not guidance_text or t != guidance_text]
+    fallback_texts = (
+        non_guidance_texts
+        if any(_extract_clean_style_text(t, max_chars=240) for t in non_guidance_texts)
+        else raw_texts
+    )
     parts: list[str] = []
     seen_lower: list[str] = []
-    for raw in raw_texts:
+    for raw in fallback_texts:
         cleaned = _extract_clean_style_text(raw, max_chars=240)
         if not cleaned:
             continue
