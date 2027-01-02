@@ -14521,17 +14521,22 @@ def _write_cached_style_realism(
 
 
 def _clear_cached_style_realism(project: Project) -> None:
-    cache_path = _style_realism_cache_path(project)
-    if cache_path is None:
+    refs_dir = project.root / "refs"
+    try:
+        if refs_dir.is_symlink():
+            return
+    except OSError:
         return
-    with suppress(OSError):
-        cache_path.unlink(missing_ok=True)
+    cache_path = _style_realism_cache_path(project)
+    if cache_path is not None:
+        with suppress(OSError):
+            cache_path.unlink(missing_ok=True)
     delete_remote = getattr(project.storage, "delete_object", None) or getattr(
         project.storage, "delete_file", None
     )
     if callable(delete_remote):
         with suppress(Exception):
-            delete_remote(project.rel(cache_path))
+            delete_remote("refs/style_realism.json")
 
 
 def _classify_style_realism_with_llm(
@@ -14610,13 +14615,17 @@ def _sync_project_style_realism(
     fp = _preplan_style_fingerprint(raw_texts)
     if update_explicit:
         if explicit_is_realistic_style is not None:
+            flag = bool(explicit_is_realistic_style)
             _write_cached_style_realism(
                 project,
-                is_realistic_style=explicit_is_realistic_style,
+                is_realistic_style=flag,
                 fingerprint=fp,
                 source="explicit",
             )
-            return bool(explicit_is_realistic_style)
+            if manifest is not None and manifest.visual_bible.is_realistic_style != flag:
+                with suppress(MVDError, OSError), project.edit_manifest() as live_m:
+                    live_m.visual_bible.is_realistic_style = flag
+            return flag
         _clear_cached_style_realism(project)
     return _resolve_project_is_realistic_style(
         project_id, project, meta, manifest, allow_llm=allow_llm
@@ -15700,7 +15709,6 @@ def stage_early_character_portrait(
     is_multi: bool | None = None,
     preserve_uploaded_angles: bool | None = None,
     clean_background: bool = False,
-    is_realistic_style: bool | None = None,
 ) -> ProjectDetail:
     """Stage early character portrait upload(s) without acquiring the project run lock."""
     ctx = current_request_context()

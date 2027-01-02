@@ -899,3 +899,30 @@ def test_legacy_manifest_all_candidate_warnings_and_preplan_sidecar_fallback(
         assert adopted_sheet is not None
         detail_adopted = tc.get(f"/api/projects/{pid_adopt}").json()
         assert detail_adopted["reference_turnaround_warnings"][adopted_sheet] == [sidecar_warning]
+
+        # 4) Explicit PATCH /inputs is_realistic_style updates an already-planned manifest too.
+        with proj_adopt.edit_manifest() as live_m:
+            live_m.visual_bible.is_realistic_style = True
+        patched_manifest = tc.patch(
+            f"/api/projects/{pid_adopt}/inputs",
+            json={"is_realistic_style": False},
+        )
+        assert patched_manifest.status_code == 200, patched_manifest.text
+        assert proj_adopt.load_manifest().visual_bible.is_realistic_style is False
+        assert patched_manifest.json()["turnaround_auto_preserve_uploaded_angles"] is False
+
+        # 5) Symlinked refs/style_realism.json pointing outside workspace is refused safely.
+        outside_cache = tmp_path / "outside_realism.json"
+        outside_cache.write_text('{"is_realistic_style": false, "fingerprint": "x"}', "utf-8")
+        cache_file = proj_adopt.root / "refs" / "style_realism.json"
+        cache_file.unlink(missing_ok=True)
+        cache_file.symlink_to(outside_cache)
+        assert service._style_realism_cache_path(proj_adopt) is None
+        assert service._read_cached_style_realism(proj_adopt, "x") is None
+        assert (
+            service._write_cached_style_realism(
+                proj_adopt, is_realistic_style=True, fingerprint="y", source="explicit"
+            )
+            is None
+        )
+        assert '"fingerprint": "x"' in outside_cache.read_text("utf-8")
