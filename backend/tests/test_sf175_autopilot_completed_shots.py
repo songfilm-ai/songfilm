@@ -16,7 +16,17 @@ import numpy as np
 import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
-from mvdirector.models import AssetKind, AssetStatus
+from mvdirector.models import (
+    AssetKind,
+    AssetState,
+    AssetStatus,
+    Attempt,
+    AudioSlice,
+    Manifest,
+    RetryStrategy,
+    Shot,
+    ShotType,
+)
 
 from songfilm_api import service
 from songfilm_api.extensions import RequestContext, use_request_context
@@ -455,3 +465,156 @@ def test_stage_tracker_never_overwrites_pause_persisted_by_another_process(
             pid, {"kind": "asset_passed", "asset": "still", "shot_id": "s03"}
         )
     assert service.get_project_row(pid)["autopilot"]["completed_shots"] >= 1
+
+
+def _shot_with_video(
+    shot_id: str,
+    *,
+    status: AssetStatus,
+    has_selected: bool = True,
+    accepted_by_reviewer: bool = False,
+) -> Shot:
+    attempts = (
+        [
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=42,
+                prompt="test",
+                path=f"v/{shot_id}.mp4",
+            )
+        ]
+        if has_selected
+        else []
+    )
+    return Shot(
+        id=shot_id,
+        index=0,
+        start=0.0,
+        end=4.0,
+        type=ShotType.BROLL,
+        audio_slice=AudioSlice(path=f"audio/{shot_id}.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=96,
+        video=AssetState(
+            status=status,
+            attempts=attempts,
+            selected_attempt=1 if has_selected else None,
+            accepted_by_reviewer=accepted_by_reviewer,
+        ),
+    )
+
+
+def test_completed_video_shot_ids_honors_video_approvals_symmetrically() -> None:
+    """_completed_video_shot_ids matches _still_passed_qc and frontend video_approvals 1:1."""
+    shots = [
+        # 1) passed + selected + video_approvals="rejected" -> NOT counted (0)
+        _shot_with_video("s_passed_rejected", status=AssetStatus.PASSED),
+        # 2) exhausted + selected + accepted_by_reviewer + video_approvals="rejected" -> NOT counted
+        _shot_with_video(
+            "s_exhausted_accepted_rejected",
+            status=AssetStatus.EXHAUSTED,
+            accepted_by_reviewer=True,
+        ),
+        # 3) exhausted + selected + not accepted + video_approvals="approved" -> counted (1)
+        _shot_with_video("s_exhausted_approved", status=AssetStatus.EXHAUSTED),
+        # 4) exhausted + selected + not accepted + no approval -> NOT counted (0)
+        _shot_with_video("s_exhausted_plain", status=AssetStatus.EXHAUSTED),
+        # 5) passed + selected + no approval -> counted (1)
+        _shot_with_video("s_passed_plain", status=AssetStatus.PASSED),
+        # 6) case-insensitive / whitespace approvals + non-pending/selected guards
+        _shot_with_video("s_passed_mixed_rejected", status=AssetStatus.PASSED),
+        _shot_with_video("s_exhausted_mixed_approved", status=AssetStatus.EXHAUSTED),
+        _shot_with_video("s_pending_approved", status=AssetStatus.PENDING),
+        _shot_with_video(
+            "s_exhausted_no_selected_approved",
+            status=AssetStatus.EXHAUSTED,
+            has_selected=False,
+        ),
+    ]
+    manifest = Manifest(title="SF-175 Video Approvals Parity", duration=16.0, fps=24, shots=shots)
+    approvals = {
+        "s_passed_rejected": "rejected",
+        "s_exhausted_accepted_rejected": "rejected",
+        "s_exhausted_approved": "approved",
+        "s_passed_mixed_rejected": " ReJeCtEd ",
+        "s_exhausted_mixed_approved": " Approved ",
+        "s_pending_approved": "approved",
+        "s_exhausted_no_selected_approved": "approved",
+    }
+
+    completed = service._completed_video_shot_ids(manifest, approvals)
+    assert completed == {
+        "s_exhausted_approved",
+        "s_passed_plain",
+        "s_exhausted_mixed_approved",
+    }
+
+    # Backward-compatible default (video_approvals=None) still counts passed + accepted shots.
+    completed_default = service._completed_video_shot_ids(manifest)
+    assert completed_default == {
+        "s_passed_rejected",
+        "s_exhausted_accepted_rejected",
+        "s_passed_plain",
+        "s_passed_mixed_rejected",
+    }
+
+
+def test_autopilot_videos_resume_honors_video_approvals_reject_and_approve(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Autopilot videos step excludes rejected videos and counts approved exhausted videos."""
+    pid = _create_prepared_demo_project(client, "SF-175 Video Approvals Resume")
+    assert client.post(f"/api/projects/{pid}/plan", json={"force": True}).status_code == 200
+    assert client.post(f"/api/projects/{pid}/prompts/approve", json={}).status_code == 200
+    assert (
+        client.post(
+            f"/api/projects/{pid}/stills/generate",
+            json={"skip_preflight": True},
+        ).status_code
+        == 200
+    )
+
+    proj = service.open_project(pid)
+    manifest = proj.load_manifest()
+    assert len(manifest.shots) >= 3
+    rejected_id, approved_exhausted_id = manifest.shots[0].id, manifest.shots[1].id
+
+    service._save_project_meta(pid, stage="videos_review", video_prompts_approved=True)
+    service.generate_project_videos(
+        pid,
+        shot_ids=[rejected_id, approved_exhausted_id],
+        draft=True,
+        auto_draft_assemble=False,
+    )
+    with proj.edit_manifest() as ed:
+        ex_shot = ed.shot(approved_exhausted_id)
+        ex_shot.video.status = AssetStatus.EXHAUSTED
+        ex_shot.video.accepted_by_reviewer = False
+
+    meta = service.get_project_row(pid)
+    video_approvals = dict(meta["video_approvals"])
+    video_approvals[rejected_id] = "rejected"
+    video_approvals[approved_exhausted_id] = "approved"
+    service._save_project_meta(pid, video_approvals=video_approvals)
+
+    updates = _capture_autopilot_updates(monkeypatch)
+    start_res = client.post(
+        f"/api/projects/{pid}/autopilot",
+        json={
+            "draft": True,
+            "checkpoints": ["screening_room"],
+            "auto_continue_if_qc_pass_rate_gte": 0.0,
+        },
+    )
+    assert start_res.status_code == 202, start_res.text
+
+    done = _wait_for_autopilot(client, pid, ("completed", "failed"))
+    assert done["autopilot"]["status"] == "completed"
+    total_shots = len(done["manifest"]["shots"])
+
+    # Videos starts at 1 (counts approved_exhausted_id; excludes rejected_id!) and ends at
+    # total_shots - 1 (all remaining pending videos pass while rejected_id stays rejected).
+    _assert_incremental_stage_progression(
+        updates, step="videos", expected_start=1, expected_end=total_shots - 1
+    )

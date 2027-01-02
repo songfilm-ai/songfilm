@@ -23246,13 +23246,23 @@ def _completed_still_shot_ids(
     return {s.id for s in manifest.shots if _still_passed_qc(s, approvals)}
 
 
-def _completed_video_shot_ids(manifest: Manifest) -> set[str]:
-    return {
-        s.id
-        for s in manifest.shots
-        if s.video.selected is not None
-        and (s.video.status is AssetStatus.PASSED or s.video.accepted_by_reviewer)
-    }
+def _video_passed_qc(shot: Shot, video_approvals: Mapping[str, str]) -> bool:
+    approval = (video_approvals.get(shot.id) or "").strip().lower()
+    if approval == "rejected":
+        return False
+    if shot.video.selected is None or shot.video.status is AssetStatus.PENDING:
+        return False
+    if approval == "approved" or shot.video.accepted_by_reviewer:
+        return True
+    return shot.video.status is AssetStatus.PASSED
+
+
+def _completed_video_shot_ids(
+    manifest: Manifest,
+    video_approvals: Mapping[str, str] | None = None,
+) -> set[str]:
+    approvals = video_approvals or {}
+    return {s.id for s in manifest.shots if _video_passed_qc(s, approvals)}
 
 
 @contextmanager
@@ -23632,7 +23642,9 @@ def _run_checkpoint_autopilot_job(
                 and manifest.shot(sid).video.status is AssetStatus.PENDING
             ]
             if pending_hero_videos:
-                initial_hero_videos = _completed_video_shot_ids(manifest)
+                initial_hero_videos = _completed_video_shot_ids(
+                    manifest, get_project_row(project_id)["video_approvals"]
+                )
                 job.total_shots = len(manifest.shots)
                 job.completed_shots = min(len(initial_hero_videos), job.total_shots)
                 job.current_shot_id = None
@@ -23678,7 +23690,9 @@ def _run_checkpoint_autopilot_job(
             completed_hero = (
                 _completed_still_shot_ids(detail.manifest, still_approvals)
                 if stills_only
-                else _completed_video_shot_ids(detail.manifest)
+                else _completed_video_shot_ids(
+                    detail.manifest, get_project_row(project_id)["video_approvals"]
+                )
             )
             job.completed_shots = min(len(completed_hero), job.total_shots)
         _pause_at_checkpoint(
@@ -23763,7 +23777,9 @@ def _run_checkpoint_autopilot_job(
     stills_only = uses_stills_only(manifest, project.config)
     if not stills_only:
         videos_total = len(manifest.shots)
-        initial_videos = _completed_video_shot_ids(manifest)
+        initial_videos = _completed_video_shot_ids(
+            manifest, get_project_row(project_id)["video_approvals"]
+        )
         job.step_index = 4
         job.current_step = "videos"
         job.total_shots = videos_total
@@ -23800,7 +23816,12 @@ def _run_checkpoint_autopilot_job(
             if detail.manifest:
                 job.total_shots = len(detail.manifest.shots)
                 job.completed_shots = min(
-                    len(_completed_video_shot_ids(detail.manifest)), job.total_shots
+                    len(
+                        _completed_video_shot_ids(
+                            detail.manifest, get_project_row(project_id)["video_approvals"]
+                        )
+                    ),
+                    job.total_shots,
                 )
                 job.current_shot_id = None
                 save_fn()
@@ -23998,7 +24019,9 @@ def _run_autopilot_job(
                     else open_project(project_id, read_only=True).load_manifest()
                 )
                 legacy_videos_total = len(legacy_videos_manifest.shots)
-                legacy_initial_videos = _completed_video_shot_ids(legacy_videos_manifest)
+                legacy_initial_videos = _completed_video_shot_ids(
+                    legacy_videos_manifest, get_project_row(project_id)["video_approvals"]
+                )
                 job.step_index = 4
                 job.current_step = "videos"
                 job.total_shots = legacy_videos_total
@@ -24019,7 +24042,12 @@ def _run_autopilot_job(
                 if detail.manifest:
                     job.total_shots = len(detail.manifest.shots)
                     job.completed_shots = min(
-                        len(_completed_video_shot_ids(detail.manifest)), job.total_shots
+                        len(
+                            _completed_video_shot_ids(
+                                detail.manifest, get_project_row(project_id)["video_approvals"]
+                            )
+                        ),
+                        job.total_shots,
                     )
                     job.current_shot_id = None
                     _save()
