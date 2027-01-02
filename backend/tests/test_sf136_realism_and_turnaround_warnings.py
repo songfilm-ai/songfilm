@@ -15,9 +15,11 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from mvdirector.comfy.workflow import Binding, WorkflowBindings, WorkflowTemplate
+from mvdirector.errors import LLMError
 from mvdirector.generation import reference as mvd_reference
 from mvdirector.models import Character, Manifest, VisualBible, WardrobeState
 from mvdirector.planning import prompts as mvd_prompts
+from mvdirector.qc.vision import VisionJudge, VisionVerdict
 from PIL import Image
 
 from songfilm_api import service
@@ -429,3 +431,471 @@ def test_postplan_warnings_propagate_and_project_detail_exposes_auto_preserve_si
             ]
             is True
         )
+
+
+class _MockRealismLLM:
+    """Generic model-agnostic mock LLM for structured visual style realism verdicts."""
+
+    def __init__(self, decide: Any, *, raise_error: Exception | None = None) -> None:
+        self._decide = decide
+        self._raise_error = raise_error
+        self.calls: list[str] = []
+
+    def complete_json(
+        self,
+        *,
+        system: str,
+        content: list[dict[str, Any]],
+        schema: type[Any],
+        **_: Any,
+    ) -> Any:
+        text = "\n".join(str(block.get("text", "")) for block in content if isinstance(block, dict))
+        self.calls.append(text)
+        if self._raise_error is not None:
+            raise self._raise_error
+        return schema(is_realistic_style=bool(self._decide(text)))
+
+    def close(self) -> None:
+        return None
+
+
+class _MockTurnaroundJudgeLLM:
+    """Generic mock vision LLM that captures turnaround QC prompts sent by VisionJudge."""
+
+    def __init__(self) -> None:
+        self.spec_texts: list[str] = []
+
+    def complete_json(
+        self,
+        *,
+        system: str,
+        content: list[dict[str, Any]],
+        schema: type[Any],
+        **_: Any,
+    ) -> Any:
+        combined = "\n".join(
+            str(block.get("text", "")) for block in content if isinstance(block, dict)
+        )
+        self.spec_texts.append(combined)
+        return VisionVerdict(
+            spec_match=0.95,
+            artifact_free=0.95,
+            character_match=0.95,
+            issues=[],
+            fix="",
+        )
+
+
+def test_llm_classified_stylized_mediums_cg_cgi_painterly_and_fingerprint_caching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SF-136: LLM-backed typed realism classifies CG/CGI/painterly & negated live-action."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+
+    class _FakeProvider:
+        def lease(self, _proj: Any) -> Any:
+            return nullcontext(object())
+
+    monkeypatch.setattr(
+        service, "load_templates", lambda _p, _k: {"still": _make_ref_still_template()}
+    )
+    monkeypatch.setattr(service, "_comfy_provider", lambda *_a, **_kw: _FakeProvider())
+    monkeypatch.setattr(service, "_fresh_candidate_seeds", lambda _p: nullcontext())
+    monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: None)
+    monkeypatch.setattr(service, "_demo_qc_context", lambda _d: nullcontext())
+
+    def _classify_prompt(text: str) -> bool:
+        low = text.lower()
+        if "live action" in low:
+            return True
+        return not any(tok in low for tok in ("cg", "cgi", "painterly", "oil-on-canvas"))
+
+    mock_llm = _MockRealismLLM(_classify_prompt)
+    monkeypatch.setattr(service.mvd_llm_factory, "build_llm", lambda *_a, **_kw: mock_llm)
+
+    captured_manifests: list[Manifest] = []
+    captured_prompts: list[str] = []
+    judge_llm = _MockTurnaroundJudgeLLM()
+
+    def _fake_seed(
+        project: Any,
+        manifest: Manifest,
+        photos: Any,
+        **kwargs: Any,
+    ) -> mvd_reference.SeedReferenceResult:
+        captured_manifests.append(manifest)
+        layout = kwargs.get("layout") or "grid"
+        char = next(iter(manifest.characters.values()))
+        prompt = mvd_prompts.seed_sheet_prompt(manifest, layout, character_id="lead")
+        captured_prompts.append(prompt)
+        cand = _write_grid_png(
+            project.reference_dir / f"preplan_llm_cand_{len(captured_manifests)}.png",
+            size=(1024, 1024),
+            color=(110, 140, 175),
+        )
+        mvd_reference.sheet_metadata_sidecar_path(cand).write_text(
+            json.dumps({"layout": layout}), encoding="utf-8"
+        )
+        VisionJudge(judge_llm).judge_reference_sheet(
+            cand,
+            char,
+            manifest,
+            layout=layout,
+            source_photos=list(photos),
+        )
+        return mvd_reference.SeedReferenceResult(
+            reference=None,
+            sheet=None,
+            panels={},
+            candidates=[cand],
+            mode="generate",
+            layout=layout,
+        )
+
+    monkeypatch.setattr(mvd_reference, "seed_from_photos", _fake_seed)
+
+    stylized_cases = [
+        (
+            "CG Director Guidance",
+            {"music_style": "", "director_guidance": "Stylized 3D CG animation with warm lighting"},
+            None,
+            "Stylized 3D CG animation",
+        ),
+        (
+            "CGI Music Style",
+            {"music_style": "CGI feature animation, synth pop", "director_guidance": ""},
+            None,
+            "CGI feature animation",
+        ),
+        (
+            "Painterly Style Doc Only",
+            {"music_style": "", "director_guidance": ""},
+            "# Visual Style\nPainterly oil-on-canvas illustration with bold brushwork\n",
+            "Painterly oil-on-canvas illustration",
+        ),
+    ]
+
+    with TestClient(app) as tc:
+        for title, create_kwargs, style_doc, expected_phrase in stylized_cases:
+            calls_before = len(mock_llm.calls)
+            resp = tc.post(
+                "/api/projects",
+                json={"title": title, "demo_mode": False, **create_kwargs},
+            )
+            assert resp.status_code == 201, resp.text
+            pid = resp.json()["id"]
+            if style_doc is not None:
+                # Write custom inputs/style.md directly (no music_style/director_guidance set).
+                proj = service.open_project(pid)
+                proj.write_text("inputs/style.md", style_doc)
+                assert len(mock_llm.calls) == calls_before
+            else:
+                assert len(mock_llm.calls) == calls_before + 1
+                assert resp.json()["turnaround_auto_preserve_uploaded_angles"] is False
+
+            # Read-only GET must NEVER trigger outbound LLM calls!
+            calls_before_get = len(mock_llm.calls)
+            tc.get(f"/api/projects/{pid}")
+            tc.get(f"/api/projects/{pid}")
+            assert len(mock_llm.calls) == calls_before_get
+
+            synth = tc.post(
+                f"/api/projects/{pid}/references/synthesize-turnaround",
+                data={"character": "lead", "mode": "generate", "layout": "grid", "lock": "true"},
+                files=[
+                    ("files", ("front.png", _png_bytes((256, 256), (220, 70, 50)), "image/png"))
+                ],
+            )
+            assert synth.status_code == 200, synth.text
+            # Projects classified at create_project hit the SHA-256 fingerprint cache (0 extra
+            # LLM calls); the style.md-only project classifies once on synthesis.
+            expected_calls = calls_before + 1
+            assert len(mock_llm.calls) == expected_calls
+
+            manifest_used = captured_manifests[-1]
+            prompt_used = captured_prompts[-1]
+            qc_spec_used = judge_llm.spec_texts[-1]
+            assert manifest_used.visual_bible.is_realistic_style is False
+            assert expected_phrase in manifest_used.visual_bible.style
+            assert f"Style: {manifest_used.visual_bible.style}" in prompt_used
+            assert "Natural skin texture." not in prompt_used
+            assert "cinematic live action" not in prompt_used.lower()
+            assert "Style mode: stylized" in qc_spec_used
+            assert "target Look is stylized" in qc_spec_used
+
+            detail = synth.json()
+            assert detail["turnaround_auto_preserve_uploaded_angles"] is False
+            entry = detail["preplan_turnarounds"]["lead:base"]
+            assert all(src == "ai_generated" for src in entry["panel_sources"].values())
+            _assert_plain_creator_warnings(entry["warnings"])
+
+        # Negated live-action update invalidates fingerprint cache, classifies once -> True,
+        # and saving identical text hits the cache with 0 extra LLM calls!
+        pid_cache = tc.post(
+            "/api/projects",
+            json={
+                "title": "Fingerprint Cache Invalidation",
+                "demo_mode": False,
+                "director_guidance": "Stylized 3D CG animation",
+            },
+        ).json()["id"]
+        assert (
+            tc.get(f"/api/projects/{pid_cache}").json()["turnaround_auto_preserve_uploaded_angles"]
+            is False
+        )
+        calls_after_create = len(mock_llm.calls)
+
+        patch_live = tc.patch(
+            f"/api/projects/{pid_cache}/inputs",
+            json={"director_guidance": "35mm live action, no anime or cartoon elements"},
+        )
+        assert patch_live.status_code == 200, patch_live.text
+        assert patch_live.json()["turnaround_auto_preserve_uploaded_angles"] is True
+        assert len(mock_llm.calls) == calls_after_create + 1
+
+        # Re-saving identical text hits the fingerprint cache (0 extra LLM calls).
+        patch_same = tc.patch(
+            f"/api/projects/{pid_cache}/inputs",
+            json={"director_guidance": "35mm live action, no anime or cartoon elements"},
+        )
+        assert patch_same.status_code == 200
+        assert patch_same.json()["turnaround_auto_preserve_uploaded_angles"] is True
+        assert len(mock_llm.calls) == calls_after_create + 1
+
+        # Explicit is_realistic_style=False on CreateProjectRequest bypasses LLM (0 calls).
+        calls_before_explicit = len(mock_llm.calls)
+        res_explicit = tc.post(
+            "/api/projects",
+            json={
+                "title": "Explicit Stylized Flag",
+                "demo_mode": False,
+                "music_style": "acoustic folk",
+                "is_realistic_style": False,
+            },
+        )
+        assert res_explicit.status_code == 201
+        assert len(mock_llm.calls) == calls_before_explicit
+        assert res_explicit.json()["turnaround_auto_preserve_uploaded_angles"] is False
+
+        # Clearing explicit override (is_realistic_style=None) re-evaluates via LLM cleanly.
+        pid_exp = res_explicit.json()["id"]
+        res_cleared = tc.patch(
+            f"/api/projects/{pid_exp}/inputs",
+            json={"is_realistic_style": None},
+        )
+        assert res_cleared.status_code == 200
+        assert len(mock_llm.calls) == calls_before_explicit + 1
+        assert res_cleared.json()["turnaround_auto_preserve_uploaded_angles"] is True
+
+        # Demo mode skips outbound LLM calls cleanly and falls back to mvdirector's compact check.
+        calls_before_demo = len(mock_llm.calls)
+        res_demo = tc.post(
+            "/api/projects",
+            json={
+                "title": "Demo Mode Skips LLM",
+                "demo_mode": True,
+                "music_style": "anime rock ballad",
+            },
+        )
+        assert res_demo.status_code == 201
+        assert len(mock_llm.calls) == calls_before_demo
+        assert res_demo.json()["turnaround_auto_preserve_uploaded_angles"] is False
+
+        # Fail-open on LLMError: does not crash, falls back cleanly to mvdirector's compact check.
+        failing_llm = _MockRealismLLM(_classify_prompt, raise_error=LLMError("provider timeout"))
+        monkeypatch.setattr(service.mvd_llm_factory, "build_llm", lambda *_a, **_kw: failing_llm)
+        res_failopen = tc.post(
+            "/api/projects",
+            json={
+                "title": "Fail Open Anime Fallback",
+                "demo_mode": False,
+                "music_style": "cel-shaded anime synthwave",
+            },
+        )
+        assert res_failopen.status_code == 201
+        assert res_failopen.json()["turnaround_auto_preserve_uploaded_angles"] is False
+
+
+def test_legacy_manifest_all_candidate_warnings_and_preplan_sidecar_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SF-136: Legacy manifest backfill, all-candidate warning sidecars, and pre-plan fallback."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+
+    class _FakeProvider:
+        def lease(self, _proj: Any) -> Any:
+            return nullcontext(object())
+
+    monkeypatch.setattr(service, "_comfy_provider", lambda *_a, **_kw: _FakeProvider())
+    monkeypatch.setattr(service, "_fresh_candidate_seeds", lambda _p: nullcontext())
+    monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: None)
+    monkeypatch.setattr(service, "_demo_qc_context", lambda _d: nullcontext())
+
+    mock_llm = _MockRealismLLM(lambda text: "painterly" not in text.lower())
+    monkeypatch.setattr(service.mvd_llm_factory, "build_llm", lambda *_a, **_kw: mock_llm)
+
+    def _seed_two_candidates(
+        project: Any,
+        _photos: Any,
+        *,
+        character: str | None = None,
+        state: str | None = None,
+        layout: str = "grid",
+        **_: Any,
+    ) -> mvd_reference.SeedReferenceResult:
+        c_tag = character or "lead"
+        s_tag = state or "base"
+        c1 = _write_grid_png(
+            project.reference_dir / f"{c_tag}_{s_tag}_seed_candidate_01.png",
+            size=(1024, 1024),
+            color=(80, 110, 150),
+        )
+        c2 = _write_grid_png(
+            project.reference_dir / f"{c_tag}_{s_tag}_seed_candidate_02.png",
+            size=(1024, 1024),
+            color=(150, 110, 80),
+        )
+        for cand in (c1, c2):
+            mvd_reference.sheet_metadata_sidecar_path(cand).write_text(
+                json.dumps({"layout": layout}), encoding="utf-8"
+            )
+        return mvd_reference.SeedReferenceResult(
+            reference=None,
+            sheet=None,
+            panels={},
+            candidates=[c1, c2],
+            mode="generate",
+            layout=layout,
+        )
+
+    monkeypatch.setattr(service.mvd_api, "seed_reference_from_photos", _seed_two_candidates)
+
+    with TestClient(app) as tc:
+        # 1) Legacy manifest (is_realistic_style=None) with painterly style: LLM classifies False,
+        #    backfills manifest, and lock=False writes warning sidecars for ALL candidates!
+        pid = tc.post(
+            "/api/projects", json={"title": "Legacy Painterly", "demo_mode": False}
+        ).json()["id"]
+        proj = service.open_project(pid)
+        manifest = Manifest(
+            title="Legacy Painterly",
+            duration=30.0,
+            fps=24,
+            characters={
+                "lead": Character(
+                    name="Lead",
+                    appearance="Lead performer",
+                    wardrobe=[WardrobeState(id="base", description="tailored coat")],
+                )
+            },
+            visual_bible=VisualBible(
+                style="Painterly oil-on-canvas illustration",
+                is_realistic_style=None,
+            ),
+        )
+        proj.save_manifest(manifest)
+
+        res = tc.post(
+            f"/api/projects/{pid}/references/upload-multi",
+            data={
+                "character": "lead",
+                "state": "base",
+                "mode": "generate",
+                "layout": "grid",
+                "count": "2",
+                "lock": "false",
+            },
+            files=[("files", ("front.png", _png_bytes((256, 256), (220, 60, 60)), "image/png"))],
+        )
+        assert res.status_code == 200, res.text
+        # Legacy manifest backfilled to typed False on disk.
+        assert proj.load_manifest().visual_bible.is_realistic_style is False
+
+        cand1_rel = "assets/reference/lead_base_seed_candidate_01.png"
+        cand2_rel = "assets/reference/lead_base_seed_candidate_02.png"
+        warnings_map = res.json()["reference_turnaround_warnings"]
+        _assert_plain_creator_warnings(warnings_map[cand1_rel])
+        _assert_plain_creator_warnings(warnings_map[cand2_rel])
+
+        # Selecting & locking the SECOND candidate preserves its warnings on the locked sheet!
+        res_lock = tc.post(
+            f"/api/projects/{pid}/references/lock",
+            json={"image_path": cand2_rel, "character": "lead", "state": "base"},
+        )
+        assert res_lock.status_code == 200, res_lock.text
+        locked_sheet = proj.load_manifest().characters["lead"].references["base"].sheet
+        assert locked_sheet is not None
+        _assert_plain_creator_warnings(
+            res_lock.json()["reference_turnaround_warnings"][locked_sheet]
+        )
+
+        # 2) Transient LLMError on a legacy manifest must NOT poison manifest.is_realistic_style.
+        pid_err = tc.post(
+            "/api/projects", json={"title": "Legacy LLM Outage", "demo_mode": False}
+        ).json()["id"]
+        proj_err = service.open_project(pid_err)
+        proj_err.save_manifest(manifest)
+        monkeypatch.setattr(
+            service.mvd_llm_factory,
+            "build_llm",
+            lambda *_a, **_kw: _MockRealismLLM(lambda _: True, raise_error=LLMError("offline")),
+        )
+        res_err = tc.post(
+            f"/api/projects/{pid_err}/references/upload-multi",
+            data={
+                "character": "lead",
+                "state": "base",
+                "mode": "generate",
+                "layout": "grid",
+                "count": "1",
+                "lock": "false",
+            },
+            files=[("files", ("front.png", _png_bytes((256, 256), (220, 60, 60)), "image/png"))],
+        )
+        assert res_err.status_code == 200, res_err.text
+        assert proj_err.load_manifest().visual_bible.is_realistic_style is None
+
+        # 3) apply_staged_portraits_to_manifest falls back to sidecar warnings when entry.warnings
+        #    is empty in staged_portraits.json.
+        pid_adopt = tc.post(
+            "/api/projects", json={"title": "Preplan Sidecar Fallback", "demo_mode": True}
+        ).json()["id"]
+        proj_adopt = service.open_project(pid_adopt)
+        preplan_dir = proj_adopt.reference_dir / "preplan" / "lead"
+        sheet_path = _write_grid_png(preplan_dir / "base_sheet.png")
+        panel_paths: dict[str, str] = {}
+        for pname in ("front", "three_quarter", "profile", "face"):
+            pp = _write_grid_png(preplan_dir / f"base_{pname}.png", size=(512, 512))
+            panel_paths[pname] = proj_adopt.rel(pp)
+        sidecar_warning = "All 4 turnaround angles were restyled automatically."
+        service._write_panel_sources_sidecar(
+            proj_adopt,
+            sheet_path,
+            dict.fromkeys(panel_paths, "ai_generated"),
+            warnings=[sidecar_warning],
+        )
+        staged_meta: dict[str, Any] = {
+            "entries": [
+                {
+                    "character": "lead",
+                    "state": None,
+                    "mode": "generate",
+                    "preplan_layout": "grid",
+                    "preplan_sheet": proj_adopt.rel(sheet_path),
+                    "preplan_panels": panel_paths,
+                    "panel_sources": dict.fromkeys(panel_paths, "ai_generated"),
+                    "warnings": [],
+                }
+            ]
+        }
+        meta_path = service._staged_portraits_meta_path(proj_adopt)
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps(staged_meta), encoding="utf-8")
+        proj_adopt.save_manifest(manifest)
+
+        applied = service.apply_staged_portraits_to_manifest(pid_adopt, proj_adopt)
+        assert applied == 1
+        adopted_sheet = proj_adopt.load_manifest().characters["lead"].references["base"].sheet
+        assert adopted_sheet is not None
+        detail_adopted = tc.get(f"/api/projects/{pid_adopt}").json()
+        assert detail_adopted["reference_turnaround_warnings"][adopted_sheet] == [sidecar_warning]

@@ -190,6 +190,7 @@ def create_project(req: CreateProjectRequest) -> ProjectDetail:
         demo_mode=req.demo_mode,
         mode=req.mode,
         video_style=req.video_style,
+        is_realistic_style=req.is_realistic_style,
     )
 
 
@@ -495,6 +496,8 @@ def update_text_inputs(project_id: str, req: UpdateTextInputsRequest) -> Project
         update_max_lipsync_share="max_lipsync_share" in req.model_fields_set,
         max_broll_share=req.max_broll_share,
         update_max_broll_share="max_broll_share" in req.model_fields_set,
+        is_realistic_style=req.is_realistic_style,
+        update_is_realistic_style="is_realistic_style" in req.model_fields_set,
     )
 
 
@@ -517,6 +520,8 @@ def patch_inputs(project_id: str, req: PatchInputsRequest) -> ProjectDetail:
         update_max_lipsync_share="max_lipsync_share" in req.model_fields_set,
         max_broll_share=req.max_broll_share,
         update_max_broll_share="max_broll_share" in req.model_fields_set,
+        is_realistic_style=req.is_realistic_style,
+        update_is_realistic_style="is_realistic_style" in req.model_fields_set,
     )
 
 
@@ -873,6 +878,7 @@ def synthesize_character_turnaround(
     count: int = Form(default=1, ge=1, le=4),
     lock: bool = Form(default=True),
     clean_background: bool = Form(default=False),
+    is_realistic_style: bool | None = Form(default=None),
 ) -> ProjectDetail:
     return service.synthesize_character_turnaround(
         project_id=project_id,
@@ -890,6 +896,7 @@ def synthesize_character_turnaround(
         count=count,
         lock=lock,
         clean_background=clean_background,
+        is_realistic_style=is_realistic_style,
     )
 
 

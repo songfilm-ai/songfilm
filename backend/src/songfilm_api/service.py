@@ -86,6 +86,7 @@ from mvdirector.generation import plates as mvd_plates
 from mvdirector.generation import reference as mvd_reference
 from mvdirector.generation.runner import RunBudget, RunEvent, load_templates
 from mvdirector.llm import audio_block as mvd_audio_block
+from mvdirector.llm import base as mvd_llm_base
 from mvdirector.llm import factory as mvd_llm_factory
 from mvdirector.llm.http import redact_url
 from mvdirector.models import (
@@ -126,7 +127,7 @@ from mvdirector.review.policy import is_ready as mvd_shot_is_ready
 from mvdirector.review.policy import uses_stills_only
 from mvdirector.store import LocalStateStore, atomic_write
 from PIL import Image, ImageDraw, ImageOps
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from songfilm_api import (
     audio_polish,
@@ -3050,6 +3051,7 @@ def create_project(
     demo_mode: bool = True,
     mode: ProjectMode = ProjectMode.STANDARD,
     video_style: VideoStyle = VideoStyle.LIPSYNC,
+    is_realistic_style: bool | None = None,
 ) -> ProjectDetail:
     cleaned_title = title.strip()
     if not cleaned_title:
@@ -3153,7 +3155,7 @@ def create_project(
         project.storage.push()
 
         now = _utc_now_ms()
-        ext.metadata_store.create_project(
+        created_meta = ext.metadata_store.create_project(
             {
                 "id": project_id,
                 "title": cleaned_title,
@@ -3177,6 +3179,14 @@ def create_project(
     except Exception:
         ext.workspace_provider.delete_workspace(project_id, ctx)
         raise
+    _sync_project_style_realism(
+        project_id,
+        project,
+        created_meta,
+        explicit_is_realistic_style=is_realistic_style,
+        update_explicit=(is_realistic_style is not None),
+        allow_llm=bool(music_style.strip() or director_guidance.strip()),
+    )
     return build_project_detail(project_id)
 
 
@@ -6631,7 +6641,9 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
     reference_turnaround_warnings = _collect_reference_turnaround_warnings(
         project, manifest, preplan_turnarounds, reference_candidates
     )
-    turnaround_auto_preserve = _resolve_project_is_realistic_style(project, meta, manifest)
+    turnaround_auto_preserve = _resolve_project_is_realistic_style(
+        project_id, project, meta, manifest, allow_llm=False
+    )
     reference_cutouts = cutouts.collect_project_cutouts(project, manifest, preplan_turnarounds)
 
     section_marker_items = [
@@ -7157,6 +7169,8 @@ def upload_project_inputs(
     update_max_lipsync_share: bool = False,
     max_broll_share: float | None = None,
     update_max_broll_share: bool = False,
+    is_realistic_style: bool | None = None,
+    update_is_realistic_style: bool = False,
 ) -> ProjectDetail:
     # Validate lyrics first so an oversized lyrics payload cannot leave audio half-applied.
     final_lyrics: str | None = lyrics_text
@@ -7420,13 +7434,29 @@ def upload_project_inputs(
         )
 
     project.storage.push()
-    _save_project_meta(
+    updated_meta = _save_project_meta(
         project_id,
         mode=project.config.mode,
         music_style=new_style.strip(),
         director_guidance=new_guidance.strip(),
         exclusions=project.config.inputs.exclusions if exclusions_updated else None,
     )
+    if (
+        update_is_realistic_style
+        or music_style is not None
+        or director_guidance is not None
+        or style_refs_updated
+    ):
+        live_manifest = _load_manifest_safe(project)
+        _sync_project_style_realism(
+            project_id,
+            project,
+            updated_meta,
+            manifest=live_manifest,
+            explicit_is_realistic_style=is_realistic_style,
+            update_explicit=update_is_realistic_style,
+            allow_llm=True,
+        )
     if visual_source_changed:
         _sync_approvals_for_visual_source(project_id, project)
     return build_project_detail(project_id)
@@ -14381,6 +14411,25 @@ def _atomic_save_pil(pil: Image.Image, dst: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+_STYLE_REALISM_SYSTEM = (
+    "Classify whether a music video project's visual style direction describes a realistic, "
+    "photographic live-action look (is_realistic_style=true) or a stylized, animated, or "
+    "non-photographic art medium (is_realistic_style=false).\n"
+    "- Return true for live-action cinema, documentary, concert performance, film/camera "
+    "photography, neutral/genre-only descriptions, or realistic direction that explicitly negates "
+    "stylized art (e.g. '35mm live action, no anime or cartoon elements').\n"
+    "- Return false for stylized or non-photographic mediums including 3D CG/CGI animation or "
+    "renders, 2D animation, anime/manga, cel-shaded art, painterly/oil/watercolor/ink "
+    "illustrations, comic book/graphic novel art, storybook art, stop-motion/clay/puppet figures, "
+    "or vector/pixel/low-poly art."
+)
+
+
+class _StyleRealismVerdict(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    is_realistic_style: bool
+
+
 def _project_preplan_style_texts(project: Project, meta: Mapping[str, Any]) -> list[str]:
     texts = [
         val.strip()
@@ -14404,28 +14453,249 @@ def _project_preplan_style_texts(project: Project, meta: Mapping[str, Any]) -> l
     return texts
 
 
-def _resolve_project_is_realistic_style(
+def _preplan_style_fingerprint(texts: Sequence[str | None]) -> str:
+    normalized = [" ".join(t.split()).lower() for t in texts if isinstance(t, str) and t.strip()]
+    return (
+        hashlib.sha256("\n\x1e\n".join(normalized).encode("utf-8")).hexdigest()
+        if normalized
+        else ""
+    )
+
+
+def _style_realism_cache_path(project: Project, *, create_dir: bool = False) -> Path | None:
+    try:
+        resolved_root = project.root.resolve()
+        refs_dir = project.root / "refs"
+        if refs_dir.is_symlink():
+            return None
+        if create_dir:
+            refs_dir.mkdir(parents=True, exist_ok=True)
+        if not refs_dir.is_dir() or not refs_dir.resolve().is_relative_to(resolved_root):
+            return None
+        cache_path = refs_dir / "style_realism.json"
+        if cache_path.is_symlink():
+            return None
+        resolved_cache = cache_path.resolve()
+        return resolved_cache if resolved_cache.is_relative_to(resolved_root) else None
+    except OSError:
+        return None
+
+
+def _read_cached_style_realism(project: Project, fingerprint: str) -> bool | None:
+    cache_path = _style_realism_cache_path(project)
+    if cache_path is None or not cache_path.is_file():
+        return None
+    try:
+        if cache_path.stat().st_size > 16_384:
+            return None
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("fingerprint") != fingerprint:
+        return None
+    val = payload.get("is_realistic_style")
+    return val if isinstance(val, bool) else None
+
+
+def _write_cached_style_realism(
+    project: Project,
+    *,
+    is_realistic_style: bool,
+    fingerprint: str,
+    source: Literal["explicit", "llm"],
+) -> Path | None:
+    cache_path = _style_realism_cache_path(project, create_dir=True)
+    if cache_path is None:
+        return None
+    payload = {
+        "is_realistic_style": bool(is_realistic_style),
+        "fingerprint": fingerprint,
+        "source": source,
+    }
+    try:
+        atomic_write(cache_path, json.dumps(payload, indent=2) + "\n")
+    except (MVDError, OSError):
+        return None
+    _push_storage_paths(project, [cache_path])
+    return cache_path
+
+
+def _clear_cached_style_realism(project: Project) -> None:
+    cache_path = _style_realism_cache_path(project)
+    if cache_path is None:
+        return
+    with suppress(OSError):
+        cache_path.unlink(missing_ok=True)
+    delete_remote = getattr(project.storage, "delete_object", None) or getattr(
+        project.storage, "delete_file", None
+    )
+    if callable(delete_remote):
+        with suppress(Exception):
+            delete_remote(project.rel(cache_path))
+
+
+def _classify_style_realism_with_llm(
+    project_id: str,
+    project: Project,
+    style_texts: Sequence[str],
+    *,
+    demo_mode: bool,
+) -> bool | None:
+    """Run a lightweight structured LLM boolean check for pre-plan/legacy style realism."""
+    if demo_mode or not project.config.llm.enabled:
+        return None
+    joined = "\n\n".join(t.strip() for t in style_texts if isinstance(t, str) and t.strip())
+    if not joined:
+        return None
+    llm: Any | None = None
+    try:
+        resolver = get_extensions().llm_provider_resolver
+        if resolver is not None:
+            llm = resolver.resolve(
+                project_id, project, purpose="style_refs", ctx=current_request_context()
+            )
+        else:
+            llm = mvd_llm_factory.build_llm(
+                project.config.llm,
+                environ=project.environ() if getattr(project, "_dotenv", None) else None,
+            )
+        if llm is None:
+            return None
+        verdict = mvd_llm_base.call_complete_json(
+            llm,
+            system=_STYLE_REALISM_SYSTEM,
+            content=[mvd_llm_base.text_block(f"PROJECT VISUAL STYLE INPUTS:\n{joined[:4000]}")],
+            schema=_StyleRealismVerdict,
+            cache_system=True,
+            max_tokens=128,
+            reasoning_effort="low",
+        )
+        return bool(verdict.is_realistic_style)
+    except (ConfigError, DependencyMissing, MVDError, OSError, ValueError) as exc:
+        logger.warning("Pre-plan visual style realism classification skipped: %s", exc)
+        return None
+    finally:
+        closer = getattr(llm, "close", None) if llm is not None else None
+        if callable(closer):
+            with suppress(Exception):
+                closer()
+
+
+def _project_style_texts_for_realism(
+    project: Project, meta: Mapping[str, Any], manifest: Manifest | None = None
+) -> list[str]:
+    texts = (
+        [manifest.visual_bible.style.strip()]
+        if manifest is not None
+        and isinstance(manifest.visual_bible.style, str)
+        and manifest.visual_bible.style.strip()
+        else []
+    )
+    texts.extend(_project_preplan_style_texts(project, meta))
+    return texts
+
+
+def _sync_project_style_realism(
+    project_id: str,
+    project: Project,
+    meta: Mapping[str, Any],
+    *,
+    manifest: Manifest | None = None,
+    explicit_is_realistic_style: bool | None = None,
+    update_explicit: bool = False,
+    allow_llm: bool = False,
+) -> bool:
+    """Persist an explicit or LLM-classified typed realism flag keyed by style fingerprint."""
+    raw_texts = _project_style_texts_for_realism(project, meta, manifest)
+    fp = _preplan_style_fingerprint(raw_texts)
+    if update_explicit:
+        if explicit_is_realistic_style is not None:
+            _write_cached_style_realism(
+                project,
+                is_realistic_style=explicit_is_realistic_style,
+                fingerprint=fp,
+                source="explicit",
+            )
+            return bool(explicit_is_realistic_style)
+        _clear_cached_style_realism(project)
+    return _resolve_project_is_realistic_style(
+        project_id, project, meta, manifest, allow_llm=allow_llm
+    )
+
+
+def _resolve_typed_project_is_realistic_style(
+    project_id: str,
     project: Project,
     meta: Mapping[str, Any],
     manifest: Manifest | None = None,
+    *,
+    allow_llm: bool = False,
+) -> bool | None:
+    """Return a typed visual realism flag (manifest -> persisted cache -> LLM), or None."""
+    if manifest is not None and manifest.visual_bible.is_realistic_style is not None:
+        return bool(manifest.visual_bible.is_realistic_style)
+    raw_texts = _project_style_texts_for_realism(project, meta, manifest)
+    fp = _preplan_style_fingerprint(raw_texts)
+    cached = _read_cached_style_realism(project, fp)
+    if cached is not None:
+        return cached
+    if allow_llm:
+        pull_file = getattr(project.storage, "pull_file", None)
+        if callable(pull_file):
+            with suppress(Exception):
+                pull_file("refs/style_realism.json")
+            cached = _read_cached_style_realism(project, fp)
+            if cached is not None:
+                return cached
+        if raw_texts:
+            classified = _classify_style_realism_with_llm(
+                project_id,
+                project,
+                raw_texts,
+                demo_mode=bool(meta.get("demo_mode", False)),
+            )
+            if classified is not None:
+                _write_cached_style_realism(
+                    project, is_realistic_style=classified, fingerprint=fp, source="llm"
+                )
+                return classified
+    return None
+
+
+def _resolve_project_is_realistic_style(
+    project_id: str,
+    project: Project,
+    meta: Mapping[str, Any],
+    manifest: Manifest | None = None,
+    *,
+    allow_llm: bool = False,
 ) -> bool:
-    """Resolve whether the project targets a realistic style via ``mvdirector``."""
-    if manifest is not None:
-        if manifest.visual_bible.is_realistic_style is not None:
-            return bool(manifest.visual_bible.is_realistic_style)
-        return is_realistic_visual_style(
-            manifest.visual_bible.style,
-            *_project_preplan_style_texts(project, meta),
-        )
-    return is_realistic_visual_style(*_project_preplan_style_texts(project, meta))
+    """Resolve visual realism: typed manifest/cache/LLM first, compact heuristic fallback last."""
+    typed = _resolve_typed_project_is_realistic_style(
+        project_id, project, meta, manifest, allow_llm=allow_llm
+    )
+    if typed is not None:
+        return typed
+    return is_realistic_visual_style(*_project_style_texts_for_realism(project, meta, manifest))
 
 
 def _build_preplan_visual_bible_style(
-    project: Project, meta: Mapping[str, Any]
+    project_id: str,
+    project: Project,
+    meta: Mapping[str, Any],
+    *,
+    explicit_is_realistic_style: bool | None = None,
+    allow_llm: bool = True,
 ) -> tuple[str, bool]:
     """Derive concise pre-plan ``(style, is_realistic_style)`` from all project style inputs."""
     raw_texts = _project_preplan_style_texts(project, meta)
-    is_realistic = is_realistic_visual_style(*raw_texts)
+    is_realistic = (
+        bool(explicit_is_realistic_style)
+        if explicit_is_realistic_style is not None
+        else _resolve_project_is_realistic_style(
+            project_id, project, meta, manifest=None, allow_llm=allow_llm
+        )
+    )
     parts: list[str] = []
     seen_lower: list[str] = []
     for raw in raw_texts:
@@ -14442,6 +14712,25 @@ def _build_preplan_visual_bible_style(
         parts.append(cleaned)
     combined = sanitize_single_line_text("; ".join(parts), max_chars=320)
     return (combined or "cinematic live action"), is_realistic
+
+
+def _write_candidate_warning_sidecars(
+    project: Project,
+    candidates: Sequence[Path],
+    warnings: Sequence[str],
+) -> list[Path]:
+    """Persist turnaround warnings on every candidate sheet in ``candidates``."""
+    if not warnings:
+        return []
+    written: list[Path] = []
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if warn_sc := _write_panel_sources_sidecar(project, cand, {}, warnings=warnings):
+            written.append(warn_sc)
+    return written
 
 
 def _resolve_preserve_uploaded_angles(
@@ -15411,6 +15700,7 @@ def stage_early_character_portrait(
     is_multi: bool | None = None,
     preserve_uploaded_angles: bool | None = None,
     clean_background: bool = False,
+    is_realistic_style: bool | None = None,
 ) -> ProjectDetail:
     """Stage early character portrait upload(s) without acquiring the project run lock."""
     ctx = current_request_context()
@@ -15839,6 +16129,10 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                 entry_warnings = _sanitize_turnaround_warnings(
                                     entry.get("warnings")
                                 )
+                                if not entry_warnings and isinstance(preplan_sheet_rel, str):
+                                    entry_warnings = _read_turnaround_warnings_sidecar(
+                                        project, preplan_sheet_rel
+                                    )
                                 if entry_sources or entry_warnings:
                                     filtered_sources = {
                                         ang: src
@@ -16067,6 +16361,9 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                             cutouts_by_angle_map = _map_cutouts_to_angles(
                                 staged_cutouts, parsed_angles, layout=eff_layout_gen
                             )
+                            staged_is_realistic = _resolve_project_is_realistic_style(
+                                project_id, project, meta, manifest, allow_llm=True
+                            )
                             eff_pres, staged_preserve_warnings = _resolve_preserve_uploaded_angles(
                                 requested=entry_preserve,
                                 clean_state=clean_state,
@@ -16075,7 +16372,7 @@ def apply_staged_portraits_to_manifest(project_id: str, project: Project) -> int
                                     manifest.visual_bible.style,
                                     *_project_preplan_style_texts(project, meta),
                                 ],
-                                is_realistic_style=manifest.visual_bible.is_realistic_style,
+                                is_realistic_style=staged_is_realistic,
                             )
                             _apply_staged_paths_preservation(
                                 project,
@@ -16339,6 +16636,7 @@ def upload_multi_reference_photos(
     lock: bool = True,
     preserve_uploaded_angles: bool | None = None,
     clean_background: bool = False,
+    is_realistic_style: bool | None = None,
 ) -> ProjectDetail:
     ctx = current_request_context()
     meta = get_project_row(project_id)
@@ -16469,6 +16767,13 @@ def upload_multi_reference_photos(
             project.storage.push()
         else:
             loaded_manifest = project.load_manifest()
+            typed_postplan_realistic = (
+                bool(is_realistic_style)
+                if is_realistic_style is not None
+                else _resolve_typed_project_is_realistic_style(
+                    project_id, project, meta, loaded_manifest, allow_llm=True
+                )
+            )
             effective_preserve, preserve_warnings = _resolve_preserve_uploaded_angles(
                 requested=preserve_uploaded_angles,
                 clean_state=clean_state,
@@ -16477,9 +16782,16 @@ def upload_multi_reference_photos(
                     loaded_manifest.visual_bible.style,
                     *_project_preplan_style_texts(project, meta),
                 ],
-                is_realistic_style=loaded_manifest.visual_bible.is_realistic_style,
+                is_realistic_style=typed_postplan_realistic,
             )
             all_postplan_warnings = [*preserve_warnings, *cutout_warnings]
+            if (
+                loaded_manifest.visual_bible.is_realistic_style is None
+                and typed_postplan_realistic is not None
+            ):
+                with project.edit_manifest() as live_m:
+                    if live_m.visual_bible.is_realistic_style is None:
+                        live_m.visual_bible.is_realistic_style = typed_postplan_realistic
             op = OperationContext(
                 operation="reference",
                 project_id=project_id,
@@ -16608,14 +16920,15 @@ def upload_multi_reference_photos(
                             scoped.storage.push()
                         else:
                             sync_paths = list(written_sidecars)
+                            cand_targets = list(seed_candidates)
                             if best_cand is not None:
                                 sync_paths.append(best_cand)
-                                if all_postplan_warnings and (
-                                    warn_sc := _write_panel_sources_sidecar(
-                                        scoped, best_cand, {}, warnings=all_postplan_warnings
-                                    )
-                                ):
-                                    sync_paths.append(warn_sc)
+                                cand_targets.append(best_cand)
+                            sync_paths.extend(
+                                _write_candidate_warning_sidecars(
+                                    scoped, cand_targets, all_postplan_warnings
+                                )
+                            )
                             sync_paths.extend(
                                 _collect_layout_sidecars([*seed_candidates, *sync_paths])
                             )
@@ -16636,8 +16949,8 @@ def upload_multi_reference_photos(
                         scoped.storage.push()
                     else:
                         if all_postplan_warnings and seed_candidates:
-                            _write_panel_sources_sidecar(
-                                scoped, seed_candidates[0], {}, warnings=all_postplan_warnings
+                            _write_candidate_warning_sidecars(
+                                scoped, seed_candidates, all_postplan_warnings
                             )
                         scoped.storage.push()
     finally:
@@ -16760,6 +17073,7 @@ def synthesize_character_turnaround(
     count: int = 1,
     lock: bool = True,
     clean_background: bool = False,
+    is_realistic_style: bool | None = None,
 ) -> ProjectDetail:
     """Build or synthesize a 4-angle character turnaround sheet before OR after Stage 2 Plan."""
     ctx = current_request_context()
@@ -16789,6 +17103,7 @@ def synthesize_character_turnaround(
             lock=lock,
             preserve_uploaded_angles=preserve_uploaded_angles,
             clean_background=clean_background,
+            is_realistic_style=is_realistic_style,
         )
 
     clean_state = state.strip() if state and state.strip() else None
@@ -16849,7 +17164,13 @@ def synthesize_character_turnaround(
             else []
         ),
     )
-    preplan_style, preplan_is_realistic = _build_preplan_visual_bible_style(project, meta)
+    preplan_style, preplan_is_realistic = _build_preplan_visual_bible_style(
+        project_id,
+        project,
+        meta,
+        explicit_is_realistic_style=is_realistic_style,
+        allow_llm=(mode == "generate"),
+    )
     temp_manifest = Manifest(
         title=meta["title"] or project_id,
         duration=1.0,
@@ -17219,12 +17540,11 @@ def synthesize_character_turnaround(
             else:
                 sync_paths = list(seed_res.candidates) + list(written_sidecars)
                 sync_paths.append(best_cand)
-                if all_preplan_warnings and (
-                    warn_sc := _write_panel_sources_sidecar(
-                        scoped, best_cand, {}, warnings=all_preplan_warnings
+                sync_paths.extend(
+                    _write_candidate_warning_sidecars(
+                        scoped, [*seed_res.candidates, best_cand], all_preplan_warnings
                     )
-                ):
-                    sync_paths.append(warn_sc)
+                )
                 sync_paths.extend(_collect_layout_sidecars(sync_paths))
                 _push_storage_paths(scoped, sync_paths)
     finally:
