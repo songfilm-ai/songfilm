@@ -5,7 +5,7 @@ SongFilm is a web studio for turning a song into a music video with a human in t
 It is a UI and local API on top of [`mvdirector`](https://github.com/songfilm-ai/mvdirector) (audio analysis, planning, ComfyUI generation, quality checks, and assembly) and [`weaveshift`](https://github.com/songfilm-ai/weaveshift) (profile-driven continuous audio mixing, transition scoring/previews, and video cue sheets).
 
 > [!NOTE]
-> **Project status: v2.18.0 (stable, requires `mvdirector>=2.19.0,<3.0`).** SongFilm follows [Semantic Versioning](https://semver.org/): breaking changes to the REST API, SQLite schema, or on-disk project layout require a major version bump. SongFilm is built for local and small-team use. Read [`SECURITY.md`](SECURITY.md) and the [deployment notes](docs/configuration.md#deployment-notes) before exposing it to the internet.
+> **Project status: v2.19.0 (stable, requires `mvdirector>=2.20.0,<3.0`).** SongFilm follows [Semantic Versioning](https://semver.org/): breaking changes to the REST API, SQLite schema, or on-disk project layout require a major version bump. SongFilm is built for local and small-team use. Read [`SECURITY.md`](SECURITY.md) and the [deployment notes](docs/configuration.md#deployment-notes) before exposing it to the internet.
 
 ---
 
@@ -78,7 +78,7 @@ Publishing on `127.0.0.1` keeps the unauthenticated app off your network. Open *
 
 ```bash
 git clone https://github.com/songfilm-ai/songfilm.git
-git clone https://github.com/songfilm-ai/mvdirector.git          # checkout a stable v2.x tag >=2.19.0 (or --branch latest)
+git clone https://github.com/songfilm-ai/mvdirector.git          # checkout a stable v2.x tag >=2.20.0 (or --branch latest)
 git clone --branch v1.2.0 https://github.com/songfilm-ai/weaveshift.git   # the weaveshift release SongFilm pins
 ```
 
