@@ -15722,6 +15722,206 @@ def _resolve_candidate_sheet_layout_and_panels(
     return eff_layout, slot_names
 
 
+def _candidate_originals_dir(project: Project, cand_path: Path) -> Path | None:
+    """Return symlink-safe ``<cand_stem>.originals`` directory inside ``project.reference_dir``."""
+    cand = _contained_reference_path(project, cand_path)
+    if cand is None:
+        return None
+    orig_dir = cand.parent / f"{cand.stem}.originals"
+    if orig_dir.is_symlink():
+        return None
+    resolved_ref = project.reference_dir.resolve()
+    try:
+        if not orig_dir.resolve().is_relative_to(resolved_ref):
+            return None
+    except OSError:
+        return None
+    if orig_dir.exists() and not orig_dir.is_dir():
+        return None
+    return orig_dir
+
+
+def _delete_remote_storage_rel(project: Project, rel_path: str) -> None:
+    delete_remote = getattr(project.storage, "delete_object", None) or getattr(
+        project.storage, "delete_file", None
+    )
+    if callable(delete_remote):
+        with suppress(Exception):
+            delete_remote(rel_path)
+
+
+def _cleanup_candidate_originals_dir(
+    project: Project,
+    cand_path: Path,
+    *,
+    extra_angles: Sequence[str] = (),
+    keep_angles: frozenset[str] = frozenset(),
+) -> None:
+    """Remove saved original panel files under ``<cand_stem>.originals/`` locally and remotely."""
+    orig_dir = _candidate_originals_dir(project, cand_path)
+    if orig_dir is None:
+        return
+    resolved_ref = project.reference_dir.resolve()
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    if orig_dir.is_dir() and not orig_dir.is_symlink():
+        for child in sorted(orig_dir.iterdir()):
+            if child.is_symlink() or not child.is_file() or child.suffix.lower() != ".png":
+                continue
+            if child.stem in keep_angles:
+                continue
+            if child.resolve().is_relative_to(resolved_ref) and child not in seen:
+                seen.add(child)
+                targets.append(child)
+    for ang in extra_angles:
+        if ang in _PANEL_SOURCE_ANGLES and ang not in keep_angles:
+            candidate_file = orig_dir / f"{ang}.png"
+            if (
+                not candidate_file.is_symlink()
+                and candidate_file.resolve().is_relative_to(resolved_ref)
+                and candidate_file not in seen
+            ):
+                seen.add(candidate_file)
+                targets.append(candidate_file)
+    for target in targets:
+        with suppress(OSError):
+            target.unlink(missing_ok=True)
+        with suppress(MVDError, OSError):
+            _delete_remote_storage_rel(project, project.rel(target))
+    if not keep_angles and orig_dir.is_dir() and not orig_dir.is_symlink():
+        with suppress(OSError):
+            orig_dir.rmdir()
+
+
+def _save_candidate_original_panels(
+    project: Project,
+    cand_path: Path,
+    merged_panels: Mapping[str, Image.Image],
+    panel_sources: Mapping[str, str],
+) -> list[Path]:
+    """Persist full-resolution original panels into ``<cand_stem>.originals/<angle>.png``."""
+    orig_dir = _candidate_originals_dir(project, cand_path)
+    if orig_dir is None:
+        return []
+    orig_angles = [
+        ang
+        for ang, src in panel_sources.items()
+        if src == "original" and ang in merged_panels and ang in _PANEL_SOURCE_ANGLES
+    ]
+    if not orig_angles:
+        _cleanup_candidate_originals_dir(project, cand_path)
+        return []
+    orig_dir.mkdir(parents=True, exist_ok=True)
+    if orig_dir.is_symlink():
+        return []
+    resolved_ref = project.reference_dir.resolve()
+    saved: list[Path] = []
+    for ang in orig_angles:
+        dst = orig_dir / f"{ang}.png"
+        if dst.is_symlink() or not dst.resolve().is_relative_to(resolved_ref):
+            continue
+        _atomic_save_pil(merged_panels[ang], dst)
+        saved.append(dst)
+    _cleanup_candidate_originals_dir(project, cand_path, keep_angles=frozenset(orig_angles))
+    return saved
+
+
+def promote_candidate_original_panels(
+    project: Project,
+    candidate_path: Path,
+    locked_panels: Mapping[str, Path],
+    panel_sources: Mapping[str, str],
+    *,
+    cleanup: bool = True,
+) -> list[str]:
+    """Promote saved full-resolution original panels onto locked panel paths and clean up."""
+    orig_dir = _candidate_originals_dir(project, candidate_path)
+    if orig_dir is None:
+        return []
+    resolved_ref = project.reference_dir.resolve()
+    pull_file = getattr(project.storage, "pull_file", None)
+    promoted_rels: list[str] = []
+    pushed_paths: list[Path] = []
+    original_angles: list[str] = []
+
+    for angle, raw_dst in locked_panels.items():
+        if angle not in _PANEL_SOURCE_ANGLES or panel_sources.get(angle) != "original":
+            continue
+        original_angles.append(angle)
+        if raw_dst.is_symlink() or raw_dst.parent.is_symlink():
+            continue
+        dst_path = _contained_reference_path(project, raw_dst)
+        if dst_path is None:
+            continue
+        src_file = orig_dir / f"{angle}.png"
+        if orig_dir.is_symlink() or src_file.is_symlink():
+            continue
+        if not src_file.is_file() and callable(pull_file):
+            with suppress(Exception):
+                pull_file(project.rel(src_file))
+        if orig_dir.is_symlink() or src_file.is_symlink() or not src_file.is_file():
+            continue
+        resolved_src = src_file.resolve()
+        if not resolved_src.is_relative_to(resolved_ref):
+            continue
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_copy_file(resolved_src, dst_path)
+        pushed_paths.append(dst_path)
+        promoted_rels.append(project.rel(dst_path))
+
+    if pushed_paths:
+        _push_storage_paths(project, pushed_paths)
+    if cleanup:
+        _cleanup_candidate_originals_dir(project, candidate_path, extra_angles=original_angles)
+    return promoted_rels
+
+
+def invalidate_candidate_original_panel(
+    project: Project,
+    candidate_path: Path,
+    panel_name: str,
+) -> None:
+    """Remove a saved candidate original panel locally & remotely and mark it ``ai_generated``."""
+    clean_panel = panel_name.strip().lower() if isinstance(panel_name, str) else ""
+    if clean_panel not in _PANEL_SOURCE_ANGLES:
+        raise ValueError(f"Unsupported turnaround panel name {panel_name!r}.")
+    cand = _contained_reference_path(project, candidate_path)
+    orig_dir = _candidate_originals_dir(project, candidate_path)
+    if cand is None or orig_dir is None:
+        return
+    resolved_ref = project.reference_dir.resolve()
+    panel_file = orig_dir / f"{clean_panel}.png"
+    if not panel_file.is_symlink() and panel_file.resolve().is_relative_to(resolved_ref):
+        with suppress(OSError):
+            panel_file.unlink(missing_ok=True)
+        with suppress(MVDError, OSError):
+            _delete_remote_storage_rel(project, project.rel(panel_file))
+    if orig_dir.is_dir() and not orig_dir.is_symlink():
+        with suppress(OSError):
+            orig_dir.rmdir()
+
+    sidecar = _safe_ref_sidecar(project, cand, _panel_sources_sidecar_path(cand))
+    if sidecar is None:
+        return
+    if not sidecar.is_file():
+        pull_file = getattr(project.storage, "pull_file", None)
+        if callable(pull_file):
+            with suppress(Exception):
+                pull_file(project.rel(sidecar))
+    if not sidecar.is_file() or sidecar.is_symlink():
+        return
+    cand_rel = project.rel(cand)
+    payload = _read_panel_sources_sidecar_payload(project, cand_rel)
+    if payload is None:
+        return
+    raw_sources = payload.get("panel_sources")
+    sources = _sanitize_panel_sources(raw_sources if isinstance(raw_sources, Mapping) else payload)
+    warnings = _sanitize_turnaround_warnings(payload.get("warnings"))
+    sources[clean_panel] = "ai_generated"
+    if updated_sc := _write_panel_sources_sidecar(project, cand, sources, warnings=warnings):
+        _push_storage_paths(project, [updated_sc])
+
+
 def _finalize_unlocked_turnaround_candidates(
     project: Project,
     candidates: Sequence[Path],
@@ -15736,7 +15936,12 @@ def _finalize_unlocked_turnaround_candidates(
     state_id: str | None = None,
     audit_judge: Any | None = None,
 ) -> list[Path]:
-    """Preserve verbatim panels, SF-135 post-paste QC, and sidecars on unlocked candidates."""
+    """Preserve verbatim panels, full-res originals, post-paste QC, and sidecars on lock=False.
+
+    Note: when ``len(candidates) > 1`` with ``preserve_originals=True`` and
+    ``project.config.qc.vision_identity=True``, each preserved candidate triggers one single-pass
+    post-composition Vision check (bounded to 1 call per candidate, zero retries).
+    """
     synced: list[Path] = []
     seen: set[Path] = set()
     uploaded_ids = {id(im) for im in uploaded_by_angle.values()}
@@ -15786,6 +15991,7 @@ def _finalize_unlocked_turnaround_candidates(
                     split_panels = {
                         slot: rebound.get(slot, raw_panels[slot]) for slot in slot_names
                     }
+                    # Derive "face" from full-resolution front BEFORE letterboxing into the sheet.
                     merged_panels, panel_sources, owned_derived = (
                         _apply_verbatim_originals_to_panels(
                             split_panels,
@@ -15795,6 +16001,9 @@ def _finalize_unlocked_turnaround_candidates(
                     )
                     for derived in owned_derived:
                         _track(derived)
+                    synced.extend(
+                        _save_candidate_original_panels(project, cand, merged_panels, panel_sources)
+                    )
                     recomposed = _compose_turnaround_sheet_from_panels(
                         merged_panels,
                         layout=cand_layout,
@@ -15834,6 +16043,7 @@ def _finalize_unlocked_turnaround_candidates(
                         img.close()
 
         if panel_sources is None:
+            _cleanup_candidate_originals_dir(project, cand)
             panel_sources = {
                 ang: "ai_generated" for ang in slot_names if ang in _PANEL_SOURCE_ANGLES
             }
@@ -16105,6 +16315,14 @@ def lock_reference_sheet(
                 else:
                     push_sidecars.extend(_collect_layout_sidecars([sheet_dst]))
                 src_rel = project.rel(resolved_img)
+                src_ps_sc = _safe_ref_sidecar(
+                    project, resolved_img, _panel_sources_sidecar_path(resolved_img)
+                )
+                if src_ps_sc is not None and not src_ps_sc.is_file():
+                    pull_file = getattr(project.storage, "pull_file", None)
+                    if callable(pull_file):
+                        with suppress(Exception):
+                            pull_file(project.rel(src_ps_sc))
                 raw_sources = _read_panel_sources_sidecar(project, src_rel)
                 sources: dict[str, TurnaroundPanelSource]
                 if raw_sources and locked_ref.panels:
@@ -16122,6 +16340,22 @@ def lock_reference_sheet(
                         if ang in _PANEL_SOURCE_ANGLES
                     }
                 src_warnings = _read_turnaround_warnings_sidecar(project, src_rel)
+                if (
+                    not single
+                    and locked_ref.panels
+                    and sources
+                    and resolved_img != sheet_dst.resolve()
+                ):
+                    locked_panel_paths = {
+                        ang: project.path(prel) for ang, prel in locked_ref.panels.items() if prel
+                    }
+                    promote_candidate_original_panels(
+                        project,
+                        resolved_img,
+                        locked_panel_paths,
+                        sources,
+                        cleanup=True,
+                    )
                 if sources or src_warnings:
                     if ps_path := _write_panel_sources_sidecar(
                         project, sheet_dst, sources, warnings=src_warnings
@@ -17718,7 +17952,7 @@ def upload_multi_reference_photos(
                         scoped.storage.push()
                     else:
                         if seed_candidates:
-                            _finalize_unlocked_turnaround_candidates(
+                            finalized_paths = _finalize_unlocked_turnaround_candidates(
                                 scoped,
                                 seed_candidates,
                                 manifest=loaded_manifest,
@@ -17731,7 +17965,20 @@ def upload_multi_reference_photos(
                                 state_id=clean_state,
                                 audit_judge=None,
                             )
-                        scoped.storage.push()
+                            _push_storage_paths(
+                                scoped,
+                                list(
+                                    dict.fromkeys(
+                                        [
+                                            *seed_candidates,
+                                            *finalized_paths,
+                                            *_collect_layout_sidecars(seed_candidates),
+                                        ]
+                                    )
+                                ),
+                            )
+                        else:
+                            scoped.storage.push()
     finally:
         for c_im in cutout_images:
             if c_im is not None:
