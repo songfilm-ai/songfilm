@@ -15864,6 +15864,19 @@ def promote_candidate_original_panels(
         resolved_src = src_file.resolve()
         if not resolved_src.is_relative_to(resolved_ref):
             continue
+        try:
+            st = os.lstat(resolved_src)
+            if not stat.S_ISREG(st.st_mode) or not (
+                0 < st.st_size <= get_settings().max_upload_bytes
+            ):
+                continue
+            with Image.open(resolved_src) as probe:
+                if (probe.format or "").upper() != "PNG":
+                    continue
+                probe.verify()
+        except (OSError, ValueError):
+            logger.warning("Skipping corrupt or unreadable candidate original panel %s", src_file)
+            continue
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_copy_file(resolved_src, dst_path)
         pushed_paths.append(dst_path)
@@ -16001,9 +16014,6 @@ def _finalize_unlocked_turnaround_candidates(
                     )
                     for derived in owned_derived:
                         _track(derived)
-                    synced.extend(
-                        _save_candidate_original_panels(project, cand, merged_panels, panel_sources)
-                    )
                     recomposed = _compose_turnaround_sheet_from_panels(
                         merged_panels,
                         layout=cand_layout,
@@ -16014,6 +16024,9 @@ def _finalize_unlocked_turnaround_candidates(
                     _track(recomposed)
                     _atomic_save_pil(recomposed, cand)
                     synced.append(cand)
+                    synced.extend(
+                        _save_candidate_original_panels(project, cand, merged_panels, panel_sources)
+                    )
                     if layout_sc := _write_reference_layout_sidecar(
                         project, cand, cand_layout, panel_names=slot_names
                     ):
@@ -16043,7 +16056,7 @@ def _finalize_unlocked_turnaround_candidates(
                         img.close()
 
         if panel_sources is None:
-            _cleanup_candidate_originals_dir(project, cand)
+            _cleanup_candidate_originals_dir(project, cand, extra_angles=slot_names)
             panel_sources = {
                 ang: "ai_generated" for ang in slot_names if ang in _PANEL_SOURCE_ANGLES
             }

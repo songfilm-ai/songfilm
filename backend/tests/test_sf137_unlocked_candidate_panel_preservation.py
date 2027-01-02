@@ -982,3 +982,49 @@ def test_invalidate_stateless_promote_and_symlink_fail_closed_for_candidate_orig
             == []
         )
         assert _is_blue(_center_rgb(outside_target))
+
+        # 5) Corrupt / 0-byte / non-PNG candidate original MUST NOT clobber a valid locked panel!
+        cand_corrupt = _write_solid_grid(proj.reference_dir / "lead_cand_corrupt.png")
+        corrupt_orig_dir = proj.reference_dir / "lead_cand_corrupt.originals"
+        corrupt_orig_dir.mkdir(parents=True, exist_ok=True)
+        (corrupt_orig_dir / "front.png").write_bytes(b"TRUNCATED_NOT_A_PNG")
+        (corrupt_orig_dir / "face.png").write_bytes(b"")
+        dst_valid_front = _write_solid_grid(
+            proj.reference_dir / "lead_base" / "valid_front.png", size=(512, 512), color=_BLUE
+        )
+        dst_valid_face = _write_solid_grid(
+            proj.reference_dir / "lead_base" / "valid_face.png", size=(512, 512), color=_BLUE
+        )
+        assert (
+            service.promote_candidate_original_panels(
+                proj,
+                cand_corrupt,
+                {"front": dst_valid_front, "face": dst_valid_face},
+                {"front": "original", "face": "original"},
+                cleanup=True,
+            )
+            == []
+        )
+        assert _is_blue(_center_rgb(dst_valid_front))
+        assert _is_blue(_center_rgb(dst_valid_face))
+        assert not corrupt_orig_dir.exists()
+
+        # 6) Stateless pod: effective_preserve=False deletes stale remote *.originals/*.png even
+        #    when local *.originals/ directory is absent on the current worker.
+        cand_stateless = _write_solid_grid(proj.reference_dir / "lead_cand_stateless.png")
+        stale_remote_front = proj.rel(
+            proj.reference_dir / "lead_cand_stateless.originals" / "front.png"
+        )
+        remote_blobs[stale_remote_front] = portrait_bytes
+        deleted.clear()
+        service._finalize_unlocked_turnaround_candidates(
+            proj,
+            [cand_stateless],
+            manifest=None,
+            layout="grid",
+            include_back=False,
+            uploaded_by_angle={},
+            preserve_originals=False,
+        )
+        assert stale_remote_front in deleted
+        assert stale_remote_front not in remote_blobs
