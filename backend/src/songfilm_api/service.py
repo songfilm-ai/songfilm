@@ -295,6 +295,7 @@ _MAX_TURNAROUND_QC_BYTES = 256 * 1024  # 256 KiB
 _MAX_TURNAROUND_QC_ISSUES = 20
 _MAX_TURNAROUND_QC_ISSUE_CHARS = 300
 _MAX_TURNAROUND_QC_REASON_CHARS = 400
+_MAX_TURNAROUND_WARNING_CHARS = 300
 _VALID_SOURCE_PHOTO_AUDIT_STATES: frozenset[str] = frozenset(
     {"applied", "skipped_identity_disabled", "not_applicable"}
 )
@@ -5754,7 +5755,7 @@ def _sanitize_turnaround_warnings(raw: Any) -> list[str]:
     for item in raw:
         if not isinstance(item, str):
             continue
-        cleaned = " ".join(item.split()).strip()[:300]
+        cleaned = " ".join(item.split()).strip()[:_MAX_TURNAROUND_WARNING_CHARS]
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             out.append(cleaned)
@@ -14890,6 +14891,24 @@ def _existing_qc_sidecar_path(image_path: Path) -> Path | None:
     return None
 
 
+def _replace_qc_sidecar_reason(
+    project: Project, sheet_path: Path, sidecar_path: Path, reason: str
+) -> None:
+    """Safely overwrite ``reason`` and ``warnings`` in a bounded reference QC sidecar."""
+    safe_sc = _safe_ref_sidecar(project, sheet_path, sidecar_path)
+    if safe_sc is None or not safe_sc.is_file():
+        return
+    with suppress(OSError, ValueError):
+        if safe_sc.stat().st_size > _MAX_TURNAROUND_QC_BYTES:
+            return
+        raw = json.loads(safe_sc.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        raw["reason"] = reason
+        raw["warnings"] = [reason]
+        atomic_write(safe_sc, json.dumps(raw, indent=2) + "\n")
+
+
 def _record_post_paste_qc_provenance(
     project: Project,
     manifest: Manifest | None,
@@ -14975,8 +14994,15 @@ def _record_post_paste_qc_provenance(
 
         audit_post = getattr(mvd_reference, "audit_post_composition_reference_sheet", None)
         mark_replaced = getattr(mvd_reference, "mark_reference_sheet_panels_replaced", None)
-        has_post_audit = judge is not None and callable(
-            getattr(judge, "audit_post_composition_sheet", None)
+        # Gate post-paste Vision audit behind qc.vision_identity (SF-53 biometric consent):
+        # recomposed sheets embed verbatim creator photos and score cross-panel face identity.
+        vision_identity_enabled = bool(
+            getattr(getattr(project.config, "qc", None), "vision_identity", False)
+        )
+        has_post_audit = (
+            vision_identity_enabled
+            and judge is not None
+            and callable(getattr(judge, "audit_post_composition_sheet", None))
         )
         if has_post_audit and manifest is not None and callable(audit_post):
             res = audit_post(
@@ -14991,6 +15017,14 @@ def _record_post_paste_qc_provenance(
                 write_sidecar=True,
             )
             _clear_legacy_remote()
+            if getattr(res, "post_composition_audit", None) == "skipped":
+                generic = (
+                    f"Panels ({', '.join(clean_panels)}) were replaced verbatim after candidate "
+                    "Vision QC; the post-composition consistency check could not run, so the "
+                    "recomposed sheet is unverified."
+                )
+                _replace_qc_sidecar_reason(project, sheet_path, canonical_sc, generic)
+                return [generic]
             return (
                 list(getattr(res, "warnings", ()) or ())
                 if not getattr(res, "passed", False)
@@ -15020,6 +15054,31 @@ def _record_post_paste_qc_provenance(
         return []
 
 
+def _upload_domain_warning_text(domain_check: Any) -> str:
+    """Return a concise, bounded domain-mismatch sentence (never mid-word truncated)."""
+    raw_warn = getattr(domain_check, "warning", None)
+    text = " ".join(raw_warn.split()).strip() if isinstance(raw_warn, str) else ""
+    raw_suffix = getattr(mvd_reference, "_RESTYLE_RECOMMENDATION_SUFFIX", "")
+    norm_suffix = " ".join(raw_suffix.split()).strip() if isinstance(raw_suffix, str) else ""
+    if norm_suffix and text.endswith(norm_suffix):
+        text = text[: -len(norm_suffix)].strip()
+    if text and len(text) <= _MAX_TURNAROUND_WARNING_CHARS:
+        return text
+    uploaded_medium = getattr(domain_check, "uploaded_medium", "unknown")
+    target_is_realistic = bool(getattr(domain_check, "target_is_realistic", True))
+    if uploaded_medium == "stylized":
+        looks = "stylized or non-photographic"
+    elif uploaded_medium == "photorealistic":
+        looks = "photorealistic"
+    else:
+        looks = "visually different"
+    target = "realistic live-action" if target_is_realistic else "stylized"
+    return (
+        f"Your uploaded character portrait looks {looks}, "
+        f"which does not match this project's {target} visual style."
+    )
+
+
 def _resolve_preserve_uploaded_angles(
     *,
     requested: bool | None,
@@ -15034,8 +15093,6 @@ def _resolve_preserve_uploaded_angles(
     )
     is_stylized = not is_realistic_visual_style(*style_texts, is_realistic_style=is_realistic_style)
     domain_mismatch = bool(getattr(domain_check, "mismatch_detected", False))
-    raw_domain_warn = getattr(domain_check, "warning", None)
-    clean_domain_warn = raw_domain_warn.strip() if isinstance(raw_domain_warn, str) else ""
     reasons = [
         *(["a non-base wardrobe change was requested"] if has_wardrobe else []),
         *(
@@ -15063,16 +15120,12 @@ def _resolve_preserve_uploaded_angles(
                 "Switch to full restyling if you want all 4 angles rendered in the same look."
             )
     if domain_mismatch:
-        base_msg = (
-            clean_domain_warn
-            or "Your uploaded character portrait uses a different rendering style from this "
-            "project's visual style."
-        )
-        warnings_out.append(base_msg)
+        warnings_out.append(_upload_domain_warning_text(domain_check))
         if requested is None:
             warnings_out.append(
                 "All 4 turnaround angles were restyled automatically so every panel shares the "
-                "same rendering look."
+                "same rendering look. Choose the option to keep uploaded photos as-is if the "
+                "original look is intended."
             )
         else:
             warnings_out.append(
@@ -17882,11 +17935,14 @@ def synthesize_character_turnaround(
                                 ang for ang, src in panel_sources_out.items() if src == "original"
                             ]
                             if replaced_preplan:
+                                cand_qc_sidecar = _existing_qc_sidecar_path(best_cand)
+                                if cand_qc_sidecar is None:
+                                    _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)
                                 post_paste_preplan_ctx = (
                                     sheet_dst,
                                     replaced_preplan,
                                     seed_res.layout,
-                                    _existing_qc_sidecar_path(best_cand),
+                                    cand_qc_sidecar,
                                 )
                             else:
                                 _copy_reference_qc_sidecar(scoped, best_cand, sheet_dst)

@@ -655,3 +655,286 @@ def test_preplan_post_paste_audit_runs_outside_run_lock_and_gpu_lease(
         )
         assert res.status_code == 200, res.text
         assert observed == {"gpu_lease_held": False, "run_lock_reacquired": True}
+
+
+def test_post_paste_vision_audit_gated_off_when_vision_identity_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SF-53 compliance: qc.vision_identity=False skips post-paste vision audit (0 calls)."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(service, "_comfy_provider", lambda *_a, **_kw: _FakeProvider())
+    monkeypatch.setattr(service, "_fresh_candidate_seeds", lambda _p: nullcontext())
+    monkeypatch.setattr(
+        service, "load_templates", lambda *_a, **_kw: {"still": _make_ref_still_template()}
+    )
+    monkeypatch.setattr(service, "_demo_qc_context", lambda _d: nullcontext())
+
+    def _fake_seed(
+        project: Any, _manifest: Manifest, _photos: Any, **kwargs: Any
+    ) -> mvd_reference.SeedReferenceResult:
+        layout = kwargs.get("layout") or "grid"
+        cand = _write_grid_png(project.reference_dir / "vi_gate_cand.png", size=(1024, 1024))
+        mvd_reference.sheet_metadata_sidecar_path(cand).write_text(
+            json.dumps({"layout": layout}), encoding="utf-8"
+        )
+        return mvd_reference.SeedReferenceResult(
+            reference=None,
+            sheet=None,
+            panels={},
+            candidates=[cand],
+            mode="generate",
+            layout=layout,
+        )
+
+    monkeypatch.setattr(mvd_reference, "seed_from_photos", _fake_seed)
+
+    with TestClient(app) as tc:
+        pid = tc.post(
+            "/api/projects",
+            json={
+                "title": "Consent Gate Realistic",
+                "demo_mode": False,
+                "music_style": "35mm live-action concert",
+                "is_realistic_style": True,
+            },
+        ).json()["id"]
+        upd = tc.patch(f"/api/projects/{pid}/settings", json={"vision_identity": False})
+        assert upd.status_code == 200, upd.text
+        assert upd.json()["pipeline_settings"]["vision_identity"] is False
+
+        judge = _FakeVisionJudge(
+            medium_by_photo=_make_medium_from_top_pixel,
+            post_comp_verdict=VisionVerdict(
+                spec_match=0.95, artifact_free=0.95, character_match=0.95, issues=[], fix=""
+            ),
+        )
+        monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: judge)
+
+        res = tc.post(
+            f"/api/projects/{pid}/references/synthesize-turnaround",
+            data={"character": "lead", "mode": "generate", "layout": "grid", "lock": "true"},
+            files=[("files", ("real.png", _png_bytes((256, 256), (40, 210, 80)), "image/png"))],
+        )
+        assert res.status_code == 200, res.text
+        assert judge.sheet_calls == 1
+        assert judge.post_comp_calls == 0
+        pre = res.json()["preplan_turnarounds"]["lead:base"]
+        assert pre["panel_sources"]["front"] == "original"
+        assert pre["qc"]["passed"] is False
+        assert pre["qc"]["score"] == 0.0
+        assert pre["qc"]["panels_replaced_post_audit"] is True
+        assert pre["qc"]["post_composition_audit"] == "unverified"
+        assert pre["qc"]["post_composition_passed"] is None
+        assert pre["qc"]["source_photo_audit"] == "skipped_identity_disabled"
+        assert set(pre["qc"]["replaced_panels"]) == {"front", "face"}
+
+
+def test_domain_mismatch_warnings_never_truncate_mid_word_and_keep_opt_in_guidance() -> None:
+    """Long model style_summary falls back cleanly <= 300 chars and retains opt-in guidance."""
+    long_summary = (
+        "glossy non-photographic stylized 3D animated character sculpt with exaggerated iris "
+        "proportions, cel-like rim highlights, painterly subsurface shading, smooth matte clay "
+        "textures, simplified hand-painted garment folds, and illustrative studio key lighting"
+    )
+    suffix = getattr(mvd_reference, "_RESTYLE_RECOMMENDATION_SUFFIX", "")
+    long_check = mvd_reference.UploadStyleDomainCheckResult(
+        uploaded_medium="stylized",
+        confidence=0.95,
+        style_summary=long_summary,
+        target_is_realistic=True,
+        mismatch_detected=True,
+        recommendation="restyle_all_angles",
+        recommended_preserve_uploaded_angles=False,
+        warning=(
+            f"Uploaded character portrait appears stylized/non-photographic ({long_summary}), "
+            f"while this project targets a realistic live-action visual style. {suffix}"
+        ),
+    )
+    preserve, warnings = service._resolve_preserve_uploaded_angles(
+        requested=None,
+        clean_state=None,
+        clean_wardrobe="",
+        style_texts=["35mm live-action concert"],
+        is_realistic_style=True,
+        domain_check=long_check,
+    )
+    assert preserve is False
+    sanitized = service._sanitize_turnaround_warnings(warnings)
+    assert sanitized == warnings
+    assert len(sanitized) == 2
+    assert all(len(w) <= service._MAX_TURNAROUND_WARNING_CHARS for w in sanitized)
+    assert all(w.endswith(".") for w in sanitized)
+    assert sanitized[0] == (
+        "Your uploaded character portrait looks stylized or non-photographic, "
+        "which does not match this project's realistic live-action visual style."
+    )
+    assert (
+        "Choose the option to keep uploaded photos as-is if the original look is intended."
+        in (sanitized[1])
+    )
+
+    # Short style_summary strips mvdirector's long recommendation suffix cleanly without clipping.
+    short_check = mvd_reference.UploadStyleDomainCheckResult(
+        uploaded_medium="stylized",
+        confidence=0.93,
+        style_summary="stylized 3D CG render",
+        target_is_realistic=True,
+        mismatch_detected=True,
+        recommendation="restyle_all_angles",
+        recommended_preserve_uploaded_angles=False,
+        warning=(
+            "Uploaded character portrait appears stylized/non-photographic "
+            "(stylized 3D CG render), while this project targets a realistic live-action "
+            f"visual style. {suffix}"
+        ),
+    )
+    _, short_warnings = service._resolve_preserve_uploaded_angles(
+        requested=None,
+        clean_state=None,
+        clean_wardrobe="",
+        style_texts=["35mm live-action concert"],
+        is_realistic_style=True,
+        domain_check=short_check,
+    )
+    assert service._sanitize_turnaround_warnings(short_warnings) == short_warnings
+    assert all(len(w) <= service._MAX_TURNAROUND_WARNING_CHARS for w in short_warnings)
+    assert short_warnings[0].endswith("realistic live-action visual style.")
+
+
+def test_preplan_rerun_without_qc_clears_previous_sheet_stale_failure_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fresh unaudited pre-plan pasted sheet must never inherit prior sheet's stale QC failure."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(service, "_comfy_provider", lambda *_a, **_kw: _FakeProvider())
+    monkeypatch.setattr(service, "_fresh_candidate_seeds", lambda _p: nullcontext())
+    monkeypatch.setattr(
+        service, "load_templates", lambda *_a, **_kw: {"still": _make_ref_still_template()}
+    )
+    monkeypatch.setattr(service, "_demo_qc_context", lambda _d: nullcontext())
+    monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: None)
+
+    def _fake_seed(
+        project: Any, _manifest: Manifest, _photos: Any, **kwargs: Any
+    ) -> mvd_reference.SeedReferenceResult:
+        layout = kwargs.get("layout") or "grid"
+        cand = _write_grid_png(project.reference_dir / "unaudited_preplan.png", size=(1024, 1024))
+        mvd_reference.sheet_metadata_sidecar_path(cand).write_text(
+            json.dumps({"layout": layout}), encoding="utf-8"
+        )
+        return mvd_reference.SeedReferenceResult(
+            reference=None,
+            sheet=None,
+            panels={},
+            candidates=[cand],
+            mode="generate",
+            layout=layout,
+        )
+
+    monkeypatch.setattr(mvd_reference, "seed_from_photos", _fake_seed)
+
+    with TestClient(app) as tc:
+        pid = tc.post(
+            "/api/projects",
+            json={
+                "title": "Preplan Stale QC Reset",
+                "demo_mode": False,
+                "music_style": "35mm live-action concert",
+                "is_realistic_style": True,
+            },
+        ).json()["id"]
+        proj = service.open_project(pid)
+        prev_sheet = _write_grid_png(proj.reference_dir / "preplan" / "lead" / "base_sheet.png")
+        prev_canonical = prev_sheet.with_name(f"{prev_sheet.name}.qc.json")
+        prev_legacy = prev_sheet.with_suffix(".qc.json")
+        stale_payload = json.dumps(
+            {"passed": False, "score": 0.2, "reason": "PREVIOUS SHEET failed identity"}
+        )
+        prev_canonical.write_text(stale_payload, encoding="utf-8")
+        prev_legacy.write_text(stale_payload, encoding="utf-8")
+
+        res = tc.post(
+            f"/api/projects/{pid}/references/synthesize-turnaround",
+            data={"character": "lead", "mode": "generate", "layout": "grid", "lock": "true"},
+            files=[("files", ("real.png", _png_bytes((256, 256), (40, 210, 80)), "image/png"))],
+        )
+        assert res.status_code == 200, res.text
+        pre = res.json()["preplan_turnarounds"]["lead:base"]
+        assert pre["panel_sources"]["front"] == "original"
+        assert pre["qc"] is None
+        assert not prev_canonical.exists()
+        assert not prev_legacy.exists()
+        assert "PREVIOUS SHEET" not in res.text
+
+
+def test_post_paste_skipped_audit_hides_internal_llm_error_urls_in_warnings_and_qc_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skipped post-paste audit must never leak internal LLMError URLs/IPs to warnings or QC."""
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(service, "_comfy_provider", lambda *_a, **_kw: _FakeProvider())
+    monkeypatch.setattr(service, "_fresh_candidate_seeds", lambda _p: nullcontext())
+    monkeypatch.setattr(
+        service, "load_templates", lambda *_a, **_kw: {"still": _make_ref_still_template()}
+    )
+    monkeypatch.setattr(service, "_demo_qc_context", lambda _d: nullcontext())
+
+    def _fake_seed(
+        project: Any, _manifest: Manifest, _photos: Any, **kwargs: Any
+    ) -> mvd_reference.SeedReferenceResult:
+        layout = kwargs.get("layout") or "grid"
+        cand = _write_grid_png(project.reference_dir / "skip_err_cand.png", size=(1024, 1024))
+        mvd_reference.sheet_metadata_sidecar_path(cand).write_text(
+            json.dumps({"layout": layout}), encoding="utf-8"
+        )
+        return mvd_reference.SeedReferenceResult(
+            reference=None,
+            sheet=None,
+            panels={},
+            candidates=[cand],
+            mode="generate",
+            layout=layout,
+        )
+
+    monkeypatch.setattr(mvd_reference, "seed_from_photos", _fake_seed)
+
+    secret_err = "Could not reach http://10.1.2.3:11434/api/chat: connection refused"
+    judge = _FakeVisionJudge(
+        medium_by_photo=_make_medium_from_top_pixel,
+        post_comp_error=LLMError(secret_err),
+    )
+    monkeypatch.setattr(service, "_build_reference_audit_judge", lambda _p: judge)
+
+    with TestClient(app) as tc:
+        pid = tc.post(
+            "/api/projects",
+            json={
+                "title": "Internal URL Sanitization",
+                "demo_mode": False,
+                "music_style": "35mm live-action concert",
+                "is_realistic_style": True,
+            },
+        ).json()["id"]
+        res = tc.post(
+            f"/api/projects/{pid}/references/synthesize-turnaround",
+            data={"character": "lead", "mode": "generate", "layout": "grid", "lock": "true"},
+            files=[("files", ("real.png", _png_bytes((256, 256), (40, 210, 80)), "image/png"))],
+        )
+        assert res.status_code == 200, res.text
+        pre = res.json()["preplan_turnarounds"]["lead:base"]
+        assert pre["qc"]["passed"] is False
+        assert pre["qc"]["post_composition_audit"] == "skipped"
+        assert pre["qc"]["post_composition_passed"] is None
+        assert "the post-composition consistency check could not run" in pre["qc"]["reason"]
+        assert any(
+            "the post-composition consistency check could not run" in w for w in pre["warnings"]
+        )
+        for leak in ("10.1.2.3", "11434", "http://", "connection refused"):
+            assert leak not in pre["qc"]["reason"]
+            assert all(leak not in w for w in pre["warnings"])
+
+        proj = service.open_project(pid)
+        raw_sc = proj.path(pre["sheet"]).with_name(f"{Path(pre['sheet']).name}.qc.json")
+        raw_text = raw_sc.read_text(encoding="utf-8")
+        for leak in ("10.1.2.3", "11434", "http://", "connection refused"):
+            assert leak not in raw_text
