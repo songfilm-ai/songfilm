@@ -26,7 +26,7 @@ jobs:
           git clone --depth 1 --branch "${MVDIRECTOR_TAG}" https://github.com/songfilm-ai/mvdirector.git mvdirector
           echo "Installed mvdirector commit: $(git -C mvdirector rev-parse HEAD)"
           # Pinned weaveshift release tag (bump deliberately when SongFilm needs a newer weaveshift).
-          WEAVESHIFT_TAG="v1.1.0"
+          WEAVESHIFT_TAG="v1.2.0"
           git clone --depth 1 --branch "${WEAVESHIFT_TAG}" https://github.com/songfilm-ai/weaveshift.git weaveshift
           echo "Installed weaveshift ${WEAVESHIFT_TAG} commit: $(git -C weaveshift rev-parse HEAD)"
 
