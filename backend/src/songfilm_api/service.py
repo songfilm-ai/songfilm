@@ -2076,6 +2076,7 @@ def get_project_progress(project_id: str) -> LiveProgressOut:
 
 def _publish_run_event(project_id: str, event: dict[str, Any], ctx: RequestContext) -> None:
     _update_live_progress_from_event(project_id, event)
+    _update_autopilot_progress_from_event(project_id, event)
     try:
         get_extensions().event_publisher.publish_run_event(project_id, event, ctx)
     except Exception:
@@ -23234,6 +23235,150 @@ def _compute_stills_qc_stats(
     return (round(passed_count / total, 4), failed_ids)
 
 
+_AUTOPILOT_PASSED_EVENT_KINDS = frozenset({"asset_passed", "pass", "passed", "cached"})
+_AUTOPILOT_FAILED_EVENT_KINDS = frozenset({"asset_exhausted", "exhausted"})
+
+
+@dataclass
+class _AutopilotStageTracker:
+    job: AutopilotJob
+    asset_kind: AssetKind
+    completed_ids: set[str]
+    total_shots: int
+    pause_event: threading.Event
+    ctx: RequestContext
+
+
+_AUTOPILOT_STAGE_TRACKERS: dict[str, _AutopilotStageTracker] = {}
+
+
+def _completed_still_shot_ids(
+    manifest: Manifest,
+    still_approvals: Mapping[str, str] | None = None,
+) -> set[str]:
+    approvals = still_approvals or {}
+    return {s.id for s in manifest.shots if _still_passed_qc(s, approvals)}
+
+
+def _video_passed_qc(shot: Shot, video_approvals: Mapping[str, str]) -> bool:
+    approval = (video_approvals.get(shot.id) or "").strip().lower()
+    if approval == "rejected":
+        return False
+    if shot.video.selected is None or shot.video.status is AssetStatus.PENDING:
+        return False
+    if approval == "approved" or shot.video.accepted_by_reviewer:
+        return True
+    return shot.video.status is AssetStatus.PASSED
+
+
+def _completed_video_shot_ids(
+    manifest: Manifest,
+    video_approvals: Mapping[str, str] | None = None,
+) -> set[str]:
+    approvals = video_approvals or {}
+    return {s.id for s in manifest.shots if _video_passed_qc(s, approvals)}
+
+
+@contextmanager
+def _track_autopilot_stage_shots(
+    project_id: str,
+    job: AutopilotJob,
+    *,
+    asset_kind: AssetKind,
+    initial_completed: set[str],
+    total_shots: int,
+    pause_event: threading.Event,
+) -> Iterator[None]:
+    """Track per-shot ``completed_shots`` updates for an active Autopilot stills/videos stage."""
+    tracker = _AutopilotStageTracker(
+        job=job,
+        asset_kind=asset_kind,
+        completed_ids=set(initial_completed),
+        total_shots=max(0, int(total_shots)),
+        pause_event=pause_event,
+        ctx=current_request_context(),
+    )
+    with _AUTOPILOT_LOCK:
+        prev = _AUTOPILOT_STAGE_TRACKERS.get(project_id)
+        _AUTOPILOT_STAGE_TRACKERS[project_id] = tracker
+    try:
+        yield
+    finally:
+        with _AUTOPILOT_LOCK:
+            if _AUTOPILOT_STAGE_TRACKERS.get(project_id) is tracker:
+                if prev is not None:
+                    _AUTOPILOT_STAGE_TRACKERS[project_id] = prev
+                else:
+                    _AUTOPILOT_STAGE_TRACKERS.pop(project_id, None)
+
+
+def _autopilot_row_superseded(project_id: str, job: AutopilotJob) -> bool:
+    """True when the persisted Autopilot row no longer belongs to this active run.
+
+    A pause (or a newer run) may be written by another process (for example an API process
+    pausing a run executing on a separate worker) before this process's in-memory pause event
+    is set. Per-shot progress saves must never overwrite that row with ``status='running'``.
+    """
+    persisted = get_project_row(project_id).get("autopilot")
+    if not isinstance(persisted, Mapping):
+        return False
+    if persisted.get("status") not in ("queued", "running"):
+        return True
+    persisted_started = persisted.get("started_at")
+    return bool(persisted_started) and persisted_started != job.started_at
+
+
+def _update_autopilot_progress_from_event(project_id: str, event: Mapping[str, Any]) -> None:
+    """Increment active Autopilot ``completed_shots`` as individual stills/videos pass."""
+    with _AUTOPILOT_LOCK:
+        tracker = _AUTOPILOT_STAGE_TRACKERS.get(project_id)
+        if tracker is None or tracker.pause_event.is_set() or tracker.job.status != "running":
+            return
+        raw_asset = event.get("asset")
+        if isinstance(raw_asset, str) and raw_asset and raw_asset != tracker.asset_kind.value:
+            return
+        kind = str(event.get("kind") or "")
+        raw_shot = event.get("shot_id")
+        shot_id = raw_shot if isinstance(raw_shot, str) and raw_shot else None
+        changed = False
+        if kind == "attempt_started" and shot_id is not None:
+            if tracker.job.current_shot_id != shot_id:
+                tracker.job.current_shot_id = shot_id
+                changed = True
+        elif kind in _AUTOPILOT_PASSED_EVENT_KINDS:
+            key = shot_id if shot_id is not None else f"#{len(tracker.completed_ids)}"
+            tracker.completed_ids.add(key)
+            done = len(tracker.completed_ids)
+            if tracker.total_shots > 0:
+                done = min(done, tracker.total_shots)
+            done = max(tracker.job.completed_shots, done)
+            if done != tracker.job.completed_shots:
+                tracker.job.completed_shots = done
+                changed = True
+            if shot_id is not None and tracker.job.current_shot_id == shot_id:
+                tracker.job.current_shot_id = None
+                changed = True
+        elif (
+            kind in _AUTOPILOT_FAILED_EVENT_KINDS
+            and shot_id is not None
+            and tracker.job.current_shot_id == shot_id
+        ):
+            tracker.job.current_shot_id = None
+            changed = True
+        if not changed:
+            return
+        try:
+            with use_request_context(tracker.ctx):
+                if _autopilot_row_superseded(project_id, tracker.job):
+                    return
+                _save_autopilot_job(project_id, tracker.job)
+        except Exception:
+            logger.warning(
+                "Autopilot shot-progress save failed for project %s",
+                _sanitize_log_value(project_id),
+            )
+
+
 def _get_pause_event(project_id: str, *, reset: bool = False) -> threading.Event:
     with _AUTOPILOT_LOCK:
         ev = _AUTOPILOT_PAUSE_EVENTS.get(project_id)
@@ -23417,7 +23562,14 @@ def _run_checkpoint_autopilot_job(
         resolved_section, hero_shot_ids, hero_chapters = _resolve_hero_section_targets(
             project, manifest, job.hero_section_name
         )
+        hero_total_shots = len(manifest.shots)
+        initial_hero_stills = _completed_still_shot_ids(
+            manifest, get_project_row(project_id)["still_approvals"]
+        )
         job.hero_section_name = resolved_section
+        job.total_shots = hero_total_shots
+        job.completed_shots = min(len(initial_hero_stills), hero_total_shots)
+        job.current_shot_id = None
         save_fn()
 
         if hero_shot_ids:
@@ -23432,13 +23584,21 @@ def _run_checkpoint_autopilot_job(
                     if (hero_chapters and len(pending_hero_stills) == len(hero_shot_ids))
                     else None
                 )
-                detail = generate_project_stills(
+                with _track_autopilot_stage_shots(
                     project_id,
-                    shot_ids=pending_hero_stills,
-                    chapters=stills_chapters,
-                    skip_preflight=True,
-                    draft=job.draft,
-                )
+                    job,
+                    asset_kind=AssetKind.STILL,
+                    initial_completed=initial_hero_stills,
+                    total_shots=hero_total_shots,
+                    pause_event=pause_event,
+                ):
+                    detail = generate_project_stills(
+                        project_id,
+                        shot_ids=pending_hero_stills,
+                        chapters=stills_chapters,
+                        skip_preflight=True,
+                        draft=job.draft,
+                    )
 
         if check_paused_fn():
             return
@@ -23496,6 +23656,13 @@ def _run_checkpoint_autopilot_job(
                 and manifest.shot(sid).video.status is AssetStatus.PENDING
             ]
             if pending_hero_videos:
+                initial_hero_videos = _completed_video_shot_ids(
+                    manifest, get_project_row(project_id)["video_approvals"]
+                )
+                job.total_shots = len(manifest.shots)
+                job.completed_shots = min(len(initial_hero_videos), job.total_shots)
+                job.current_shot_id = None
+                save_fn()
                 video_kwargs: dict[str, Any] = {
                     "shot_ids": pending_hero_videos,
                     "draft": job.draft,
@@ -23504,7 +23671,15 @@ def _run_checkpoint_autopilot_job(
                     video_kwargs["chapters"] = hero_chapters
                 if _mvd_target_accepts(generate_project_videos, "auto_draft_assemble"):
                     video_kwargs["auto_draft_assemble"] = False
-                detail = generate_project_videos(project_id, **video_kwargs)
+                with _track_autopilot_stage_shots(
+                    project_id,
+                    job,
+                    asset_kind=AssetKind.VIDEO,
+                    initial_completed=initial_hero_videos,
+                    total_shots=job.total_shots,
+                    pause_event=pause_event,
+                ):
+                    detail = generate_project_videos(project_id, **video_kwargs)
 
         if check_paused_fn():
             return
@@ -23526,9 +23701,14 @@ def _run_checkpoint_autopilot_job(
             detail = build_project_detail(project_id)
         if detail.manifest:
             job.total_shots = len(detail.manifest.shots)
-            job.completed_shots = sum(
-                1 for s in detail.manifest.shots if s.video.selected is not None
+            completed_hero = (
+                _completed_still_shot_ids(detail.manifest, still_approvals)
+                if stills_only
+                else _completed_video_shot_ids(
+                    detail.manifest, get_project_row(project_id)["video_approvals"]
+                )
             )
+            job.completed_shots = min(len(completed_hero), job.total_shots)
         _pause_at_checkpoint(
             "hero_section",
             step_name="hero_section",
@@ -23544,12 +23724,18 @@ def _run_checkpoint_autopilot_job(
     if check_paused_fn():
         return
 
-    job.step_index = 3
-    job.current_step = "stills"
-    save_fn()
-
+    meta = get_project_row(project_id)
     project = open_project(project_id, read_only=True)
     manifest = project.load_manifest()
+    stills_total = len(manifest.shots)
+    initial_stills = _completed_still_shot_ids(manifest, meta["still_approvals"])
+    job.step_index = 3
+    job.current_step = "stills"
+    job.total_shots = stills_total
+    job.completed_shots = min(len(initial_stills), stills_total)
+    job.current_shot_id = None
+    save_fn()
+
     pending_still_ids = [s.id for s in manifest.shots if s.still.status is AssetStatus.PENDING]
     if pending_still_ids:
         still_kwargs: dict[str, Any] = {
@@ -23560,7 +23746,15 @@ def _run_checkpoint_autopilot_job(
             still_kwargs["pending_only"] = True
         else:
             still_kwargs["shot_ids"] = pending_still_ids
-        detail = generate_project_stills(project_id, **still_kwargs)
+        with _track_autopilot_stage_shots(
+            project_id,
+            job,
+            asset_kind=AssetKind.STILL,
+            initial_completed=initial_stills,
+            total_shots=stills_total,
+            pause_event=pause_event,
+        ):
+            detail = generate_project_stills(project_id, **still_kwargs)
 
     if check_paused_fn():
         return
@@ -23573,6 +23767,7 @@ def _run_checkpoint_autopilot_job(
     )
     job.total_shots = len(manifest.shots)
     job.completed_shots = len(manifest.shots) - len(failed_shot_ids)
+    job.current_shot_id = None
     job.qc_pass_rate = stills_qc_pass_rate
     job.stills_qc_pass_rate = stills_qc_pass_rate
     job.failed_shot_ids = failed_shot_ids
@@ -23595,8 +23790,15 @@ def _run_checkpoint_autopilot_job(
     manifest = project.load_manifest()
     stills_only = uses_stills_only(manifest, project.config)
     if not stills_only:
+        videos_total = len(manifest.shots)
+        initial_videos = _completed_video_shot_ids(
+            manifest, get_project_row(project_id)["video_approvals"]
+        )
         job.step_index = 4
         job.current_step = "videos"
+        job.total_shots = videos_total
+        job.completed_shots = min(len(initial_videos), videos_total)
+        job.current_shot_id = None
         save_fn()
         if not detail.video_prompts_approved:
             try:
@@ -23616,11 +23818,26 @@ def _run_checkpoint_autopilot_job(
                 video_kwargs["shot_ids"] = pending_video_ids
             if _mvd_target_accepts(generate_project_videos, "auto_draft_assemble"):
                 video_kwargs["auto_draft_assemble"] = False
-            detail = generate_project_videos(project_id, **video_kwargs)
+            with _track_autopilot_stage_shots(
+                project_id,
+                job,
+                asset_kind=AssetKind.VIDEO,
+                initial_completed=initial_videos,
+                total_shots=videos_total,
+                pause_event=pause_event,
+            ):
+                detail = generate_project_videos(project_id, **video_kwargs)
             if detail.manifest:
-                job.completed_shots = sum(
-                    1 for s in detail.manifest.shots if s.video.selected is not None
+                job.total_shots = len(detail.manifest.shots)
+                job.completed_shots = min(
+                    len(
+                        _completed_video_shot_ids(
+                            detail.manifest, get_project_row(project_id)["video_approvals"]
+                        )
+                    ),
+                    job.total_shots,
                 )
+                job.current_shot_id = None
                 save_fn()
 
     if check_paused_fn():
@@ -23759,15 +23976,42 @@ def _run_autopilot_job(
             if _check_paused():
                 return
 
+            legacy_stills_manifest = (
+                detail.manifest
+                if detail.manifest is not None
+                else open_project(project_id, read_only=True).load_manifest()
+            )
+            legacy_still_approvals = get_project_row(project_id)["still_approvals"]
+            legacy_stills_total = len(legacy_stills_manifest.shots)
+            legacy_initial_stills = _completed_still_shot_ids(
+                legacy_stills_manifest, legacy_still_approvals
+            )
             job.step_index = 3
             job.current_step = "stills"
+            job.total_shots = legacy_stills_total
+            job.completed_shots = min(len(legacy_initial_stills), legacy_stills_total)
+            job.current_shot_id = None
             _save()
-            detail = generate_project_stills(project_id, skip_preflight=True, draft=job.draft)
+            with _track_autopilot_stage_shots(
+                project_id,
+                job,
+                asset_kind=AssetKind.STILL,
+                initial_completed=legacy_initial_stills,
+                total_shots=legacy_stills_total,
+                pause_event=pause_event,
+            ):
+                detail = generate_project_stills(project_id, skip_preflight=True, draft=job.draft)
             if detail.manifest:
                 job.total_shots = len(detail.manifest.shots)
-                job.completed_shots = sum(
-                    1 for s in detail.manifest.shots if s.still.selected is not None
+                job.completed_shots = min(
+                    len(
+                        _completed_still_shot_ids(
+                            detail.manifest, get_project_row(project_id)["still_approvals"]
+                        )
+                    ),
+                    job.total_shots,
                 )
+                job.current_shot_id = None
                 _save()
 
             if _check_paused():
@@ -23783,16 +24027,43 @@ def _run_autopilot_job(
                 and detail.pipeline_settings.mix_visual_source == "stills"
             )
             if not stills_only_mix:
+                legacy_videos_manifest = (
+                    detail.manifest
+                    if detail.manifest is not None
+                    else open_project(project_id, read_only=True).load_manifest()
+                )
+                legacy_videos_total = len(legacy_videos_manifest.shots)
+                legacy_initial_videos = _completed_video_shot_ids(
+                    legacy_videos_manifest, get_project_row(project_id)["video_approvals"]
+                )
                 job.step_index = 4
                 job.current_step = "videos"
+                job.total_shots = legacy_videos_total
+                job.completed_shots = min(len(legacy_initial_videos), legacy_videos_total)
+                job.current_shot_id = None
                 _save()
                 if not detail.video_prompts_approved:
                     approve_video_prompts(project_id)
-                detail = generate_project_videos(project_id, draft=job.draft)
+                with _track_autopilot_stage_shots(
+                    project_id,
+                    job,
+                    asset_kind=AssetKind.VIDEO,
+                    initial_completed=legacy_initial_videos,
+                    total_shots=legacy_videos_total,
+                    pause_event=pause_event,
+                ):
+                    detail = generate_project_videos(project_id, draft=job.draft)
                 if detail.manifest:
-                    job.completed_shots = sum(
-                        1 for s in detail.manifest.shots if s.video.selected is not None
+                    job.total_shots = len(detail.manifest.shots)
+                    job.completed_shots = min(
+                        len(
+                            _completed_video_shot_ids(
+                                detail.manifest, get_project_row(project_id)["video_approvals"]
+                            )
+                        ),
+                        job.total_shots,
                     )
+                    job.current_shot_id = None
                     _save()
 
                 if _check_paused():
