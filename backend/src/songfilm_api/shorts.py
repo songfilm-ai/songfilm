@@ -27,6 +27,7 @@ Universal cut rules enforced automatically:
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -81,10 +82,13 @@ ShortsCategory = Literal[
 
 SHORTS_META_FILENAME = "shorts.json"
 SHORTS_OUTPUT_SUBDIR = "output/shorts"
+_PRE_TITLE_CARD_SUFFIX = ".pre_title_card.mp4"
 _FFMPEG_CLIP_TIMEOUT_SECONDS = 240
 _FFPROBE_TIMEOUT_SECONDS = 30
 _MIN_RENDERABLE_SECONDS = 2.0
 MAX_SHORT_SECONDS = 59.0  # Stay strictly under 60s for Content ID safety
+
+logger = logging.getLogger(__name__)
 
 CATEGORY_LABELS: dict[ShortsCategory, str] = {
     "drop": "Zero-Latency Drop",
@@ -2434,8 +2438,99 @@ def render_shorts(
     return rendered_items
 
 
+def _short_artifact_names(safe_id: str) -> tuple[str, ...]:
+    """Return local/remote filenames owned by one generated short clip."""
+    return (
+        f"{safe_id}.mp4",
+        f"{safe_id}.jpg",
+        f".{safe_id}{_PRE_TITLE_CARD_SUFFIX}",
+    )
+
+
+def _has_symlink_ancestor(path: Path, boundary: Path) -> bool:
+    """Return True if ``path`` or any ancestor strictly below ``boundary`` is a symlink.
+
+    ``boundary`` itself (the project root) may legitimately be a symlink, e.g. a workspace
+    directory mounted via a symlink; containment is enforced separately against its resolved
+    path, so only components inside the project fail closed.
+    """
+    cur = path
+    while True:
+        if cur == boundary or cur.parent == cur:
+            return False
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+        cur = cur.parent
+
+
+def _unlink_safe_short_artifact(
+    path: Path,
+    *,
+    resolved_root: Path,
+    resolved_out_dir: Path,
+) -> str | None:
+    """Unlink ``path`` if it is a safe regular file inside ``resolved_out_dir``.
+
+    Returns its POSIX path relative to ``resolved_root`` when safe (including when absent
+    locally so stateless workers still purge remote storage), or ``None`` if unsafe (symlink,
+    directory, or path escape).
+    """
+    try:
+        if path.is_symlink() or path.is_dir():
+            return None
+        resolved = path.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(resolved_out_dir) or not resolved.is_relative_to(resolved_root):
+        return None
+    try:
+        if path.is_file():
+            path.unlink(missing_ok=True)
+    except OSError:
+        return None
+    return resolved.relative_to(resolved_root).as_posix()
+
+
+def _delete_remote_short_artifacts(project: Project, rel_paths: list[str]) -> None:
+    """Best-effort delete of removed short artifacts from remote project storage."""
+    if not rel_paths:
+        return
+    storage = getattr(project, "storage", None)
+    if storage is None:
+        return
+    deduped = list(dict.fromkeys(rel_paths))
+    delete_objects = getattr(storage, "delete_objects", None)
+    if callable(delete_objects):
+        try:
+            delete_objects(deduped)
+        except Exception:
+            logger.warning(
+                "Could not delete remote short artifacts %s for project %s",
+                deduped,
+                project.root.name,
+                exc_info=True,
+            )
+        return
+    delete_single = getattr(storage, "delete_object", None) or getattr(storage, "delete_file", None)
+    if not callable(delete_single):
+        return
+    for rel in deduped:
+        try:
+            delete_single(rel)
+        except Exception:
+            logger.warning(
+                "Could not delete remote short artifact %s for project %s",
+                rel,
+                project.root.name,
+                exc_info=True,
+            )
+
+
 def delete_short_clip(project: Project, short_id: str) -> list[dict[str, Any]]:
-    """Delete one generated short clip and update ``shorts.json``."""
+    """Delete one generated short clip, its backups, and update ``shorts.json``."""
     safe_id = validate_safe_id(short_id, "short id")
     meta = load_shorts_metadata(project)
     if not meta or not isinstance(meta.get("clips"), list):
@@ -2459,10 +2554,22 @@ def delete_short_clip(project: Project, short_id: str) -> list[dict[str, Any]]:
         )
 
     out_dir = shorts_output_dir(project)
-    for ext in (".mp4", ".jpg"):
-        candidate = out_dir / f"{safe_id}{ext}"
-        if candidate.is_file() and not candidate.is_symlink():
-            candidate.unlink(missing_ok=True)
+    resolved_root = project.root.resolve()
+    remote_rel_paths: list[str] = []
+    if not _has_symlink_ancestor(out_dir, project.root):
+        try:
+            resolved_out_dir = out_dir.resolve()
+        except OSError:
+            resolved_out_dir = None
+        if resolved_out_dir is not None and resolved_out_dir.is_relative_to(resolved_root):
+            for filename in _short_artifact_names(safe_id):
+                rel = _unlink_safe_short_artifact(
+                    out_dir / filename,
+                    resolved_root=resolved_root,
+                    resolved_out_dir=resolved_out_dir,
+                )
+                if rel is not None:
+                    remote_rel_paths.append(rel)
 
     meta["clips"] = remaining
     had_clip_framing = any(
@@ -2480,18 +2587,96 @@ def delete_short_clip(project: Project, short_id: str) -> list[dict[str, Any]]:
         meta.update(refreshed)
 
     atomic_write(shorts_meta_path(project), json.dumps(meta, indent=2))
+    _delete_remote_short_artifacts(project, remote_rel_paths)
     return remaining
 
 
 def clear_all_shorts(project: Project) -> None:
-    """Remove all generated short clips and ``shorts.json``."""
+    """Remove all generated short clips, backups, and ``shorts.json`` (local + remote)."""
+    meta = load_shorts_metadata(project)
+    known_clip_ids: list[str] = []
+    if isinstance(meta, dict) and isinstance(meta.get("clips"), list):
+        for item in meta["clips"]:
+            raw_id = item.get("id") if isinstance(item, dict) else None
+            if isinstance(raw_id, str) and raw_id.strip():
+                try:
+                    known_clip_ids.append(validate_safe_id(raw_id, "short id"))
+                except ValueError:
+                    continue
+
     out_dir = shorts_output_dir(project)
-    if out_dir.is_dir() and not out_dir.is_symlink():
-        for child in out_dir.iterdir():
-            if (
-                child.is_file()
-                and not child.is_symlink()
-                and child.suffix.lower() in {".mp4", ".jpg"}
-            ):
-                child.unlink(missing_ok=True)
-    shorts_meta_path(project).unlink(missing_ok=True)
+    resolved_root = project.root.resolve()
+    remote_rel_paths: list[str] = []
+    shorts_prefix = f"{SHORTS_OUTPUT_SUBDIR}/"
+    skipped_symlink_rels: set[str] = set()
+    out_dir_safe = False
+    if not _has_symlink_ancestor(out_dir, project.root):
+        try:
+            resolved_out_dir = out_dir.resolve()
+        except OSError:
+            resolved_out_dir = None
+        if resolved_out_dir is not None and resolved_out_dir.is_relative_to(resolved_root):
+            out_dir_safe = True
+            if out_dir.is_dir():
+                for child in out_dir.iterdir():
+                    if child.suffix.lower() in {".mp4", ".jpg"}:
+                        if child.is_symlink():
+                            skipped_symlink_rels.add(f"{shorts_prefix}{child.name}")
+                            continue
+                        rel = _unlink_safe_short_artifact(
+                            child,
+                            resolved_root=resolved_root,
+                            resolved_out_dir=resolved_out_dir,
+                        )
+                        if rel is not None:
+                            remote_rel_paths.append(rel)
+            for clip_id in known_clip_ids:
+                for filename in _short_artifact_names(clip_id):
+                    rel = _unlink_safe_short_artifact(
+                        out_dir / filename,
+                        resolved_root=resolved_root,
+                        resolved_out_dir=resolved_out_dir,
+                    )
+                    if rel is not None:
+                        remote_rel_paths.append(rel)
+
+    storage = getattr(project, "storage", None)
+    list_remote = getattr(storage, "list_relative_paths", None)
+    if out_dir_safe and callable(list_remote):
+        try:
+            for raw_rel in list_remote(SHORTS_OUTPUT_SUBDIR):
+                rel_str = str(raw_rel).strip()
+                if (
+                    not rel_str.startswith(shorts_prefix)
+                    or "\\" in rel_str
+                    or "\x00" in rel_str
+                    or rel_str in skipped_symlink_rels
+                ):
+                    continue
+                rel_tail = rel_str[len(shorts_prefix) :]
+                if (
+                    not rel_tail
+                    or "/" in rel_tail
+                    or rel_tail in (".", "..")
+                    or Path(rel_tail).suffix.lower() not in {".mp4", ".jpg"}
+                ):
+                    continue
+                remote_rel_paths.append(rel_str)
+        except Exception:
+            logger.warning(
+                "Could not list remote short artifacts for project %s",
+                project.root.name,
+                exc_info=True,
+            )
+
+    meta_path = shorts_meta_path(project)
+    if not meta_path.is_symlink() and not meta_path.is_dir():
+        try:
+            resolved_meta = meta_path.resolve()
+        except OSError:
+            resolved_meta = None
+        if resolved_meta is not None and resolved_meta.is_relative_to(resolved_root):
+            meta_path.unlink(missing_ok=True)
+            remote_rel_paths.append(SHORTS_META_FILENAME)
+
+    _delete_remote_short_artifacts(project, remote_rel_paths)
