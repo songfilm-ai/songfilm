@@ -2044,16 +2044,21 @@ def _short_artifact_names(safe_id: str) -> tuple[str, ...]:
 
 
 def _has_symlink_ancestor(path: Path, boundary: Path) -> bool:
-    """Return True if ``path`` or any ancestor below ``boundary`` is a symlink (fail-closed)."""
+    """Return True if ``path`` or any ancestor strictly below ``boundary`` is a symlink.
+
+    ``boundary`` itself (the project root) may legitimately be a symlink, e.g. a workspace
+    directory mounted via a symlink; containment is enforced separately against its resolved
+    path, so only components inside the project fail closed.
+    """
     cur = path
     while True:
+        if cur == boundary or cur.parent == cur:
+            return False
         try:
             if cur.is_symlink():
                 return True
         except OSError:
             return True
-        if cur == boundary or cur.parent == cur:
-            return False
         cur = cur.parent
 
 

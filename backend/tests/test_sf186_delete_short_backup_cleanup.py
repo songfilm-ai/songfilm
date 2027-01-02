@@ -311,3 +311,49 @@ def test_symlinked_output_ancestor_stateless_worker_and_symlinked_meta_guards(
     assert outside_meta.is_file()
     assert (proj_sym_meta.root / shorts.SHORTS_META_FILENAME).is_symlink()
     assert deleted_meta == []
+
+
+def test_delete_and_clear_still_clean_up_when_project_root_itself_is_a_symlink(
+    tmp_path: Path,
+) -> None:
+    """A symlinked project root must not silently disable cleanup (regression vs main)."""
+    deleted: list[str] = []
+    storage = SimpleNamespace(delete_objects=lambda rels: deleted.extend(rels))
+    real = _make_fake_project(tmp_path / "real")
+    out_dir = _seed_shorts(real, ["short_01", "short_02"], with_backups={"short_01"})
+    link_root = tmp_path / "linked_proj"
+    link_root.symlink_to(real.root, target_is_directory=True)
+    project: Any = SimpleNamespace(root=link_root, storage=storage)
+
+    remaining = shorts.delete_short_clip(project, "short_01")
+
+    assert [c["id"] for c in remaining] == ["short_02"]
+    assert not (out_dir / "short_01.mp4").exists()
+    assert not (out_dir / "short_01.jpg").exists()
+    assert not (out_dir / ".short_01.pre_title_card.mp4").exists()
+    assert "output/shorts/.short_01.pre_title_card.mp4" in deleted
+
+    shorts.clear_all_shorts(project)
+
+    assert not any(out_dir.iterdir())
+    assert not (real.root / shorts.SHORTS_META_FILENAME).exists()
+
+
+def test_symlinked_output_dir_under_symlinked_root_still_fails_closed(tmp_path: Path) -> None:
+    real = _make_fake_project(tmp_path / "real")
+    external = tmp_path / "external_shorts"
+    external.mkdir()
+    (external / "short_01.mp4").write_bytes(b"outside")
+    (real.root / "output").mkdir()
+    (real.root / shorts.SHORTS_OUTPUT_SUBDIR).symlink_to(external, target_is_directory=True)
+    (real.root / shorts.SHORTS_META_FILENAME).write_text(
+        json.dumps({"clips": [{"id": "short_01"}]}), encoding="utf-8"
+    )
+    link_root = tmp_path / "linked_proj"
+    link_root.symlink_to(real.root, target_is_directory=True)
+    project: Any = SimpleNamespace(root=link_root, storage=None)
+
+    shorts.delete_short_clip(project, "short_01")
+    shorts.clear_all_shorts(project)
+
+    assert (external / "short_01.mp4").read_bytes() == b"outside"
