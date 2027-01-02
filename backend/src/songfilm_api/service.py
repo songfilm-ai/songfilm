@@ -25466,7 +25466,7 @@ def _parse_safe_zone_warnings(raw: Any) -> list[SafeZoneWarningOut]:
         return []
     parsed: list[SafeZoneWarningOut] = []
     for item in raw:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or isinstance(item.get("inset_pct"), bool):
             continue
         try:
             warning = SafeZoneWarningOut.model_validate(item)

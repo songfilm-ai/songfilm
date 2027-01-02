@@ -500,6 +500,13 @@ def test_legacy_and_malformed_shorts_json_reload_gracefully(client: TestClient) 
     noisy_payload["crop_center_x"] = 4.2  # out-of-range -> ignored
     noisy_payload["safe_zone_warnings"] = [
         {"platform": "tiktok", "bad_key": True},
+        {
+            "platform": "tiktok",
+            "platform_name": "TikTok",
+            "edge": "right",
+            "inset_pct": True,
+            "message": "Boolean inset_pct must be rejected.",
+        },
         "not-a-dict",
         {
             "platform": "youtube_shorts",
@@ -568,6 +575,7 @@ def test_render_plan_validation_and_post_render_failure_cleanup(
         shorts.ShortClipRenderPlan(filter_complex="[0:v]null[wrong]"),
         shorts.ShortClipRenderPlan(overlay_image_path=bad_symlink),
         shorts.ShortClipRenderPlan(overlay_image_path=tmp_path / "missing.png"),
+        shorts.ShortClipRenderPlan(overlay_image_path=Path("bad\noverlay.png")),
         shorts.ShortClipRenderPlan(crop_center_x=float("nan")),
         shorts.ShortClipRenderPlan(crop_center_x=1.25),
     ]
@@ -589,8 +597,50 @@ def test_render_plan_validation_and_post_render_failure_cleanup(
             )
     assert ffmpeg_invoked is False
 
+    # Medley clip with filter_complex must raise ValueError instead of silently ignoring it.
+    medley_req = schemas.GenerateShortsRequest(
+        aspect_ratio="9:16",
+        reframe_mode="crop",
+        clips=[
+            schemas.CustomShortClipSpec(
+                start=0.5,
+                end=6.0,
+                title="Invalid Medley Filter Complex",
+                category="mini_medley",
+                segments=[
+                    schemas.ShortSegmentSpec(start=0.5, end=3.0, label="A"),
+                    schemas.ShortSegmentSpec(start=3.5, end=6.0, label="B"),
+                ],
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="filter_complex is not supported"):
+        service.generate_project_shorts(
+            project_id,
+            medley_req,
+            clip_render_hook=_return_plan(
+                shorts.ShortClipRenderPlan(filter_complex="[0:v]null[vout]")
+            ),
+        )
+    assert ffmpeg_invoked is False
+
     # Post-render failure cleans up the rendered MP4/JPG and does not publish shorts.json.
     monkeypatch.undo()
+
+    # Trailing semicolon in filter_complex + overlay_image_path still renders cleanly.
+    semi_state = service.generate_project_shorts(
+        project_id,
+        req,
+        clip_render_hook=lambda _ctx: shorts.ShortClipRenderPlan(
+            filter_complex=(
+                "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+                "crop=1080:1920:0:0,setsar=1[vout];"
+            ),
+            overlay_image_path=target_png,
+        ),
+    )
+    assert len(semi_state.clips) == 1
+    shorts.clear_all_shorts(service.open_project(project_id))
 
     def _failing_post_render(_mp4: Path, _jpg: Path | None, _clip_id: str) -> None:
         raise RuntimeError("simulated post-render failure")

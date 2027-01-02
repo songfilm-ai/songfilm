@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -1803,9 +1804,15 @@ def _validate_overlay_path(path: Path | None) -> Path | None:
         return None
     if not isinstance(path, Path):
         raise ValueError("overlay_image_path must be a pathlib.Path.")
-    if "\x00" in str(path):
-        raise ValueError("overlay_image_path contains an invalid NUL byte.")
-    if path.is_symlink() or not path.is_file():
+    if any(ch in str(path) for ch in ("\x00", "\r", "\n")):
+        raise ValueError("overlay_image_path contains invalid control characters.")
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(
+            f"overlay_image_path must point to an existing regular file: {path}"
+        ) from exc
+    if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"overlay_image_path must point to an existing regular file: {path}")
     return path.resolve()
 
@@ -2031,7 +2038,7 @@ def _render_single_clip(
         args.extend(["-i", str(overlay_path)])
 
     if render_plan is not None and render_plan.filter_complex is not None:
-        fc = _validate_filter_expr(render_plan.filter_complex, "filter_complex")
+        fc = _validate_filter_expr(render_plan.filter_complex, "filter_complex").rstrip(";").strip()
         if overlay_path is not None:
             args.extend(
                 [
@@ -2137,6 +2144,11 @@ def _render_medley_clip(
     post_vf: str | None = None
     if render_plan is not None:
         overlay_path, seg_filters = _validate_render_plan(render_plan)
+        if render_plan.filter_complex is not None:
+            raise ValueError(
+                "filter_complex is not supported for multi-segment medley clips; "
+                "use segment_video_filters and/or post_concat_video_filter."
+            )
         if render_plan.video_filter is not None:
             plan_vf = _validate_filter_expr(render_plan.video_filter, "video_filter")
         if render_plan.post_concat_video_filter is not None:
