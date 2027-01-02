@@ -234,6 +234,15 @@ SongFilm combines synchronous stage endpoints with three asynchronous background
 | **Offline Final Render** (full-res re-render + assembly) | `POST /api/projects/{id}/final-render` | Async via `JobRunner` (`ThreadJobRunner` by default, propagating `RequestContext`) | Persisted in `projects.final_render_json`; `App.tsx` polls every 3s and fires browser tab title + chime notification on completion. |
 | **Audio Mix Studio jobs** (WeaveShift plan / preview / render) | `POST /api/mix/jobs/*` | Async local worker threads (`mix_service.py`) | Persisted in SQLite `mix_jobs` table; polled by `useMixJob.ts`. |
 
+**Checkpoint Autopilot:** `StartAutopilotRequest.checkpoints` (`treatment`, `casting`, `hero_section`, `stills`, `screening_room`) makes Autopilot pause (`status: "paused_at_checkpoint"`, `active_checkpoint`) at each requested step; an empty list runs the legacy 1-click pipeline. Resuming drops the checkpoints already passed. The optional `auto_prepare_cast_after_plan` flag (on both `/autopilot` and `/autopilot/resume`) controls cast and set preview preparation after planning:
+
+- `true` prepares them (in Mix Mode too, where chapter set previews are prepared); `false` skips preparation.
+- Omitted, standard projects keep the earlier rules, and Mix Mode prepares sets only when `casting` is a remaining checkpoint.
+- In Mix Mode with `treatment` requested and the flag not `true`, Autopilot pauses at `treatment` after planning, or when the plan has sets but none has a preview yet.
+- In either mode, when preparation was skipped and no character reference or set preview is prepared, Autopilot pauses at `treatment` instead of showing an empty `casting` checkpoint, even if `treatment` was not requested. Resuming from there with `auto_prepare_cast_after_plan: false` continues to stills without pausing at `casting`.
+
+While the hero-section, stills and videos steps run, `_update_autopilot_progress_from_event()` updates the job's `completed_shots` and `current_shot_id` from `RunEvent`s as each still or clip passes. `total_shots` and `completed_shots` are reset at the start of each step. A shot counts as complete when its still or clip passed QC, was approved in `still_approvals` / `video_approvals`, or was accepted by the reviewer; a `rejected` approval never counts. A progress save is skipped once the stored job is paused or replaced by a newer run (`_autopilot_row_superseded()`), so a pause from another process is never overwritten with `running`.
+
 **Crash / Restart Recovery:** On startup (`db.init_db()`), `_fail_interrupted_renders()` and `_fail_interrupted_mix_jobs()` mark any `queued`/`running`/`analyzing`/`scoring`/`rendering` jobs left over from a previous server process as `failed` with a clear restart message so the UI never hangs indefinitely.
 
 ---

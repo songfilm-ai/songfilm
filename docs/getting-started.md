@@ -121,7 +121,7 @@ py -3.12 -m venv .venv
 ```
 
 Verify the backend is up:
-- Health check: `http://127.0.0.1:8000/api/health` → `{"status":"ok","version":"2.17.0","engine":"mvdirector","mix_engine":"weaveshift"}`
+- Health check: `http://127.0.0.1:8000/api/health` → `{"status":"ok","version":"2.18.0","engine":"mvdirector","mix_engine":"weaveshift"}`
 - Environment diagnostics: `http://127.0.0.1:8000/api/environment`
 - Interactive Swagger / OpenAPI docs: `http://127.0.0.1:8000/docs`
 
@@ -387,6 +387,8 @@ flowchart TD
 Switch to **Audio Mix** in the top header to upload and order WAV/MP3 tracks, pick a scoring profile (`edm`, `smooth`, `vocal_trance`, `vocal_trance_strict`, `lounge`, `jazz`, `heart`, `cinematic`, or custom TOML), audition transition previews, render a continuous mix + CSV video cue sheet, and under **Turn This Mix Into a Music Video (SongFilm Bridge)** click **Create New Video Project** (and then **Open in Music Video Studio**) to launch a pre-populated Long-Form Mix project.
 
 In a Long-Form Mix project, **Visual Pacing** (in the Finish stage) chooses how clips are spread across the mix: **Visual Acts** (cohesive chapters grouped into 3–4 Acts that share a world), **Living Scene** (one locked-camera loop per track), **Unified Mix Pool** (clips shuffled across the whole mix) or **Per-Track Loops** (each chapter cycles only its own clips). Switching between Visual Acts, Unified Mix Pool and Per-Track Loops re-renders chapters on CPU without regenerating clips. **Loop Blend** (`xfade` or `smoothstep`) sets how a clip loops back into itself; Living Scene always uses `smoothstep`. Mix clips default to 8 seconds (4–8 allowed). These settings need mvdirector 2.19.0 or later.
+
+When Autopilot runs a Long-Form Mix project with a Shot Plan (`treatment`) checkpoint, it pauses there after planning so you can review the chapters before any set previews are made. Pass `auto_prepare_cast_after_plan: true` to `POST /api/projects/{id}/autopilot` (or `/autopilot/resume`) to prepare chapter set previews right after planning instead. While Autopilot generates stills and clips, its shot counter goes up as each one passes or is approved; rejected shots are not counted.
 
 ---
 
