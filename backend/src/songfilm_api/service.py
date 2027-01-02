@@ -12297,6 +12297,13 @@ def _run_plan_stages(
                 )
             _issue_plan_token(scoped)
             _clear_still_choices(scoped)
+            if phase != "shots":
+                cached_realism = _read_cached_style_realism_entry(scoped, pull_if_missing=True)
+                if (
+                    cached_realism is not None
+                    and cached_realism.get("has_planner_snapshot") is True
+                ):
+                    _clear_cached_style_realism(scoped)
             if had_prior_manifest:
                 did_replan = True
                 wipe_stale_plan_assets(scoped, phase=phase, preserve_staged_portraits=True)
@@ -14567,9 +14574,10 @@ def _read_cached_style_realism_entry(
     cache_path = _style_realism_cache_path(project)
     if (cache_path is None or not cache_path.is_file()) and pull_if_missing:
         refs_dir = project.root / "refs"
+        raw_cache = refs_dir / "style_realism.json"
         pull_file = getattr(project.storage, "pull_file", None)
         with suppress(OSError):
-            if not refs_dir.is_symlink() and callable(pull_file):
+            if not refs_dir.is_symlink() and not raw_cache.is_symlink() and callable(pull_file):
                 with suppress(Exception):
                     pull_file("refs/style_realism.json")
         cache_path = _style_realism_cache_path(project)
@@ -14792,9 +14800,10 @@ def _sync_project_style_realism(
                     manifest.visual_bible.is_realistic_style = flag
                     _push_storage_paths(project, [project.path("manifest.json")])
             return flag
-        # Clearing back to Auto: restore the original planner realism flag if snapshotted before
-        # a post-plan override, then remove the explicit cache entry locally & remotely.
-        _clear_cached_style_realism(project)
+        # Clearing back to Auto: restore the original planner realism flag FIRST if snapshotted
+        # before a post-plan override, then remove the explicit cache entry locally & remotely so
+        # a transient manifest write failure never loses the snapshot before retry.
+        restored_ok = True
         if (
             manifest is not None
             and existing_entry is not None
@@ -14803,11 +14812,15 @@ def _sync_project_style_realism(
             raw_restored = existing_entry.get("planner_is_realistic_style")
             restored: bool | None = raw_restored if isinstance(raw_restored, bool) else None
             if manifest.visual_bible.is_realistic_style != restored:
-                with suppress(MVDError, OSError):
+                try:
                     with project.edit_manifest() as live_m:
                         live_m.visual_bible.is_realistic_style = restored
                     manifest.visual_bible.is_realistic_style = restored
                     _push_storage_paths(project, [project.path("manifest.json")])
+                except (MVDError, OSError):
+                    restored_ok = False
+        if restored_ok:
+            _clear_cached_style_realism(project)
     return _resolve_project_is_realistic_style(
         project_id, project, meta, manifest, allow_llm=allow_llm
     )
@@ -14895,7 +14908,9 @@ def _build_preplan_visual_bible_style(
         )
     )
     # 1) Prefer typed LLM style_directive (medium/look only, excluding narrative plot).
-    cached_directive = _read_cached_style_directive(project, fp, pull_if_missing=False)
+    cached_directive = _read_cached_style_directive(
+        project, fp, pull_if_missing=(explicit_is_realistic_style is not None)
+    )
     if cached_directive:
         return cached_directive, typed_is_realistic
 

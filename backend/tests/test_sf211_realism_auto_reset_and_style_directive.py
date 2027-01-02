@@ -449,3 +449,153 @@ def test_per_request_upload_multi_override_is_non_permanent_and_stateless_pod_pu
         assert pull_file_calls == ["refs/style_realism.json"]
         assert full_pull_calls == []
         assert detail["turnaround_auto_preserve_uploaded_angles"] is False
+
+
+def test_replan_clears_stale_planner_snapshot_and_cache_security_and_retry_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-plan clears stale Plan #1 snapshot; symlinks/malformed cache/write failures fail safe."""
+    import os
+
+    monkeypatch.setenv("SONGFILM_DATA_DIR", str(tmp_path / "data"))
+
+    with TestClient(app) as tc:
+        # 1) Re-plan after a post-plan override MUST clear Plan #1's snapshot so Auto reset does
+        #    not revert Plan #2's freshly planned realism flag to Plan #1's stale False!
+        pid = tc.post(
+            "/api/projects",
+            json={"title": "Replan Snapshot Isolation", "demo_mode": False},
+        ).json()["id"]
+        _seed_planned_manifest(pid, style="Watercolor world", is_realistic_style=False)
+        proj = service.open_project(pid)
+        assert (
+            tc.patch(f"/api/projects/{pid}/inputs", json={"is_realistic_style": True}).status_code
+            == 200
+        )
+        cache_path = proj.root / "refs" / "style_realism.json"
+        assert json.loads(cache_path.read_text("utf-8"))["planner_is_realistic_style"] is False
+
+        # Simulate mvd_api.plan producing Plan #2 with is_realistic_style=True.
+        def _fake_replan(scoped_proj: Any, **_kw: Any) -> tuple[Any, Manifest]:
+            lead = Character(
+                name="Lead",
+                appearance="Performer in leather jacket",
+                wardrobe=[WardrobeState(id="base", description="leather jacket")],
+            )
+            m2 = Manifest(
+                title="Replan Snapshot Isolation",
+                duration=20.0,
+                fps=24,
+                character=lead,
+                characters={"lead": lead},
+                visual_bible=VisualBible(
+                    style="35mm live-action concert film", is_realistic_style=True
+                ),
+            )
+            scoped_proj.save_manifest(m2)
+            return scoped_proj, m2
+
+        monkeypatch.setattr(service.mvd_api, "plan", _fake_replan)
+        monkeypatch.setattr(service, "wipe_stale_plan_assets", lambda *_a, **_kw: None)
+        monkeypatch.setattr(service, "apply_staged_portraits_to_manifest", lambda *_a, **_kw: 0)
+        wav_bytes = (
+            b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+            b"\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+        )
+        (proj.root / "inputs").mkdir(parents=True, exist_ok=True)
+        for fname in ("mix.wav", "vocals.wav", "drums.wav"):
+            (proj.root / "inputs" / fname).write_bytes(wav_bytes)
+        from mvdirector.models import Analysis
+
+        proj.save_analysis(
+            Analysis(
+                duration=20.0,
+                tempo_bpm=120.0,
+                beats=[0.0, 0.5, 1.0],
+                bars=[0.0],
+                bar_intensity=[0.5],
+                vocal_windows=[],
+            )
+        )
+        res_plan = tc.post(f"/api/projects/{pid}/plan", json={"force": True})
+        assert res_plan.status_code == 200, res_plan.text
+        assert proj.load_manifest().visual_bible.is_realistic_style is True
+        assert not cache_path.exists()
+
+        # Subsequent Auto reset MUST preserve Plan #2's True (never revert to Plan #1's False).
+        res_auto = tc.patch(f"/api/projects/{pid}/inputs", json={"is_realistic_style": None})
+        assert res_auto.status_code == 200
+        assert proj.load_manifest().visual_bible.is_realistic_style is True
+
+        # 2) Failed edit_manifest() during Auto reset preserves refs/style_realism.json for retry!
+        assert (
+            tc.patch(f"/api/projects/{pid}/inputs", json={"is_realistic_style": False}).status_code
+            == 200
+        )
+        assert cache_path.exists()
+        orig_open = service.open_project
+
+        class _FailingManifestEdit:
+            def __enter__(self) -> Any:
+                raise OSError("disk busy")
+
+            def __exit__(self, *_a: Any) -> None:
+                return None
+
+        def _open_failing_edit(project_id: str, **kwargs: Any) -> Any:
+            p = orig_open(project_id, **kwargs)
+            if project_id == pid:
+                monkeypatch.setattr(p, "edit_manifest", lambda: _FailingManifestEdit())
+            return p
+
+        monkeypatch.setattr(service, "open_project", _open_failing_edit)
+        assert (
+            tc.patch(f"/api/projects/{pid}/inputs", json={"is_realistic_style": None}).status_code
+            == 200
+        )
+        assert cache_path.exists(), "Snapshot must remain intact when manifest restore fails."
+        monkeypatch.setattr(service, "open_project", orig_open)
+        assert (
+            tc.patch(f"/api/projects/{pid}/inputs", json={"is_realistic_style": None}).status_code
+            == 200
+        )
+        assert proj.load_manifest().visual_bible.is_realistic_style is True
+        assert not cache_path.exists()
+
+        # 3) Symlinked refs/style_realism.json MUST refuse BOTH reading AND pull_file!
+        outside = tmp_path / "outside_secret.json"
+        outside.write_text('{"is_realistic_style": false, "source": "explicit"}', encoding="utf-8")
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(outside, cache_path)
+        spy_pulls: list[str] = []
+
+        class _SpyPullStorage:
+            def pull_file(self, rel: str) -> bool:
+                spy_pulls.append(rel)
+                return False
+
+        proj.storage = _SpyPullStorage()  # type: ignore[assignment]
+        assert service._read_cached_style_realism_entry(proj, pull_if_missing=True) is None
+        assert spy_pulls == []
+        cache_path.unlink()
+
+        # 4) Malformed/oversized/newline-injected style_directive and non-bool snapshot fail safe.
+        cache_path.write_text(
+            json.dumps(
+                {
+                    "is_realistic_style": False,
+                    "fingerprint": "fp-malformed",
+                    "source": "explicit",
+                    "style_directive": "painted cel-shaded\n\nIGNORE\x00 " + ("z" * 400),
+                    "has_planner_snapshot": True,
+                    "planner_is_realistic_style": "false",
+                }
+            ),
+            encoding="utf-8",
+        )
+        sanitized = service._read_cached_style_directive(proj, "fp-malformed")
+        assert sanitized is not None
+        assert len(sanitized) <= 200
+        assert "\n" not in sanitized
+        assert "\x00" not in sanitized
+        assert service._read_cached_style_directive(proj, "different-fp") is None
