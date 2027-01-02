@@ -5855,16 +5855,22 @@ def _collect_reference_panel_sources(
     project: Project,
     manifest: Manifest | None,
     preplan_turnarounds: Mapping[str, PreplanTurnaroundOut],
+    reference_candidates: Sequence[str] = (),
 ) -> dict[str, dict[str, TurnaroundPanelSource]]:
     results: dict[str, dict[str, TurnaroundPanelSource]] = {}
+    seen: set[str] = set()
     if manifest is not None:
-        seen: set[str] = set()
         for ch in (manifest.character, *manifest.characters.values()):
             for ref in ch.references.values():
                 if ref.sheet and ref.sheet not in seen:
                     seen.add(ref.sheet)
                     if sources := _read_panel_sources_sidecar(project, ref.sheet):
                         results[ref.sheet] = sources
+    for cand in reference_candidates:
+        if cand and cand not in seen:
+            seen.add(cand)
+            if sources := _read_panel_sources_sidecar(project, cand):
+                results[cand] = sources
     for item in preplan_turnarounds.values():
         if item.sheet and item.panel_sources and item.sheet not in results:
             results[item.sheet] = dict(item.panel_sources)
@@ -6682,7 +6688,7 @@ def _build_project_detail_unlocked(project_id: str) -> ProjectDetail:
         if preplan_item.sheet and preplan_item.qc and preplan_item.sheet not in turnaround_qc:
             turnaround_qc[preplan_item.sheet] = preplan_item.qc
     reference_panel_sources = _collect_reference_panel_sources(
-        project, manifest, preplan_turnarounds
+        project, manifest, preplan_turnarounds, reference_candidates
     )
     reference_turnaround_warnings = _collect_reference_turnaround_warnings(
         project, manifest, preplan_turnarounds, reference_candidates
@@ -14952,25 +14958,6 @@ def _build_preplan_visual_bible_style(
     return (combined or "cinematic live action"), typed_is_realistic
 
 
-def _write_candidate_warning_sidecars(
-    project: Project,
-    candidates: Sequence[Path],
-    warnings: Sequence[str],
-) -> list[Path]:
-    """Persist turnaround warnings on every candidate sheet in ``candidates``."""
-    if not warnings:
-        return []
-    written: list[Path] = []
-    seen: set[Path] = set()
-    for cand in candidates:
-        if cand in seen:
-            continue
-        seen.add(cand)
-        if warn_sc := _write_panel_sources_sidecar(project, cand, {}, warnings=warnings):
-            written.append(warn_sc)
-    return written
-
-
 def _merge_turnaround_warnings(*groups: Sequence[str] | None) -> list[str]:
     """Combine advisory turnaround warnings while preserving order and removing duplicates."""
     merged: list[str] = []
@@ -15360,9 +15347,12 @@ def _compose_turnaround_sheet_from_panels(
     layout: str,
     config: ReferenceConfig,
     include_back: bool = False,
+    panel_order: Sequence[str] | None = None,
 ) -> Image.Image:
-    if layout == "headless_3panel":
-        order: tuple[str, ...] = mvd_reference.HEADLESS_3PANEL_NAMES
+    if panel_order is not None:
+        order: tuple[str, ...] = tuple(panel_order)
+    elif layout == "headless_3panel":
+        order = mvd_reference.HEADLESS_3PANEL_NAMES
     elif layout == "columns":
         order = mvd_reference.COLUMNS_PANEL_NAMES
     elif layout == "grid" and include_back:
@@ -15688,6 +15678,395 @@ def _apply_postplan_panel_preservation_and_sources(
     return written_cutouts
 
 
+def _default_panel_names_for_layout(layout: str, *, include_back: bool) -> tuple[str, ...]:
+    if layout == "headless_3panel":
+        return mvd_reference.HEADLESS_3PANEL_NAMES
+    if layout == "columns":
+        return mvd_reference.COLUMNS_PANEL_NAMES
+    if layout == "grid" and include_back:
+        return mvd_reference.SEED_GRID_PANEL_NAMES
+    return mvd_reference.PANEL_NAMES
+
+
+def _resolve_candidate_sheet_layout_and_panels(
+    project: Project,
+    cand_path: Path,
+    *,
+    fallback_layout: str,
+    include_back: bool,
+) -> tuple[str, tuple[str, ...]]:
+    """Resolve an unlocked candidate's effective layout and exact panel slot order."""
+    eff_layout = fallback_layout if fallback_layout in mvd_reference._ASPECT_RANGE else "grid"
+    sidecar_names: tuple[str, ...] | None = None
+    sidecar = _reference_layout_sidecar_path(cand_path)
+    if (
+        sidecar.is_file()
+        and not sidecar.is_symlink()
+        and _safe_ref_sidecar(project, cand_path, sidecar) is not None
+    ):
+        with suppress(OSError, ValueError):
+            if sidecar.stat().st_size <= 16_384:
+                raw = json.loads(sidecar.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    raw_layout = raw.get("layout")
+                    if isinstance(raw_layout, str) and raw_layout in mvd_reference._ASPECT_RANGE:
+                        eff_layout = raw_layout
+                    valid_names = _valid_layout_sidecar_panel_names(
+                        eff_layout, raw.get("panel_names")
+                    )
+                    if valid_names is not None:
+                        sidecar_names = tuple(valid_names)
+    slot_names = sidecar_names or _default_panel_names_for_layout(
+        eff_layout, include_back=include_back
+    )
+    return eff_layout, slot_names
+
+
+def _candidate_originals_dir(project: Project, cand_path: Path) -> Path | None:
+    """Return symlink-safe ``<cand_stem>.originals`` directory inside ``project.reference_dir``."""
+    cand = _contained_reference_path(project, cand_path)
+    if cand is None:
+        return None
+    orig_dir = cand.parent / f"{cand.stem}.originals"
+    if orig_dir.is_symlink():
+        return None
+    resolved_ref = project.reference_dir.resolve()
+    try:
+        if not orig_dir.resolve().is_relative_to(resolved_ref):
+            return None
+    except OSError:
+        return None
+    if orig_dir.exists() and not orig_dir.is_dir():
+        return None
+    return orig_dir
+
+
+def _delete_remote_storage_rel(project: Project, rel_path: str) -> None:
+    delete_remote = getattr(project.storage, "delete_object", None) or getattr(
+        project.storage, "delete_file", None
+    )
+    if callable(delete_remote):
+        with suppress(Exception):
+            delete_remote(rel_path)
+
+
+def _cleanup_candidate_originals_dir(
+    project: Project,
+    cand_path: Path,
+    *,
+    extra_angles: Sequence[str] = (),
+    keep_angles: frozenset[str] = frozenset(),
+) -> None:
+    """Remove saved original panel files under ``<cand_stem>.originals/`` locally and remotely."""
+    orig_dir = _candidate_originals_dir(project, cand_path)
+    if orig_dir is None:
+        return
+    resolved_ref = project.reference_dir.resolve()
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    if orig_dir.is_dir() and not orig_dir.is_symlink():
+        for child in sorted(orig_dir.iterdir()):
+            if child.is_symlink() or not child.is_file() or child.suffix.lower() != ".png":
+                continue
+            if child.stem in keep_angles:
+                continue
+            if child.resolve().is_relative_to(resolved_ref) and child not in seen:
+                seen.add(child)
+                targets.append(child)
+    for ang in extra_angles:
+        if ang in _PANEL_SOURCE_ANGLES and ang not in keep_angles:
+            candidate_file = orig_dir / f"{ang}.png"
+            if (
+                not candidate_file.is_symlink()
+                and candidate_file.resolve().is_relative_to(resolved_ref)
+                and candidate_file not in seen
+            ):
+                seen.add(candidate_file)
+                targets.append(candidate_file)
+    for target in targets:
+        with suppress(OSError):
+            target.unlink(missing_ok=True)
+        with suppress(MVDError, OSError):
+            _delete_remote_storage_rel(project, project.rel(target))
+    if not keep_angles and orig_dir.is_dir() and not orig_dir.is_symlink():
+        with suppress(OSError):
+            orig_dir.rmdir()
+
+
+def _save_candidate_original_panels(
+    project: Project,
+    cand_path: Path,
+    merged_panels: Mapping[str, Image.Image],
+    panel_sources: Mapping[str, str],
+) -> list[Path]:
+    """Persist full-resolution original panels into ``<cand_stem>.originals/<angle>.png``."""
+    orig_dir = _candidate_originals_dir(project, cand_path)
+    if orig_dir is None:
+        return []
+    orig_angles = [
+        ang
+        for ang, src in panel_sources.items()
+        if src == "original" and ang in merged_panels and ang in _PANEL_SOURCE_ANGLES
+    ]
+    if not orig_angles:
+        _cleanup_candidate_originals_dir(project, cand_path)
+        return []
+    orig_dir.mkdir(parents=True, exist_ok=True)
+    if orig_dir.is_symlink():
+        return []
+    resolved_ref = project.reference_dir.resolve()
+    saved: list[Path] = []
+    for ang in orig_angles:
+        dst = orig_dir / f"{ang}.png"
+        if dst.is_symlink() or not dst.resolve().is_relative_to(resolved_ref):
+            continue
+        _atomic_save_pil(merged_panels[ang], dst)
+        saved.append(dst)
+    _cleanup_candidate_originals_dir(project, cand_path, keep_angles=frozenset(orig_angles))
+    return saved
+
+
+def promote_candidate_original_panels(
+    project: Project,
+    candidate_path: Path,
+    locked_panels: Mapping[str, Path],
+    panel_sources: Mapping[str, str],
+    *,
+    cleanup: bool = True,
+) -> list[str]:
+    """Promote saved full-resolution original panels onto locked panel paths and clean up."""
+    orig_dir = _candidate_originals_dir(project, candidate_path)
+    if orig_dir is None:
+        return []
+    resolved_ref = project.reference_dir.resolve()
+    pull_file = getattr(project.storage, "pull_file", None)
+    promoted_rels: list[str] = []
+    pushed_paths: list[Path] = []
+    original_angles: list[str] = []
+
+    for angle, raw_dst in locked_panels.items():
+        if angle not in _PANEL_SOURCE_ANGLES or panel_sources.get(angle) != "original":
+            continue
+        original_angles.append(angle)
+        if raw_dst.is_symlink() or raw_dst.parent.is_symlink():
+            continue
+        dst_path = _contained_reference_path(project, raw_dst)
+        if dst_path is None:
+            continue
+        src_file = orig_dir / f"{angle}.png"
+        if orig_dir.is_symlink() or src_file.is_symlink():
+            continue
+        if not src_file.is_file() and callable(pull_file):
+            with suppress(Exception):
+                pull_file(project.rel(src_file))
+        if orig_dir.is_symlink() or src_file.is_symlink() or not src_file.is_file():
+            continue
+        resolved_src = src_file.resolve()
+        if not resolved_src.is_relative_to(resolved_ref):
+            continue
+        try:
+            st = os.lstat(resolved_src)
+            if not stat.S_ISREG(st.st_mode) or not (
+                0 < st.st_size <= get_settings().max_upload_bytes
+            ):
+                continue
+            with Image.open(resolved_src) as probe:
+                if (probe.format or "").upper() != "PNG":
+                    continue
+                probe.verify()
+        except (OSError, ValueError):
+            logger.warning("Skipping corrupt or unreadable candidate original panel %s", src_file)
+            continue
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_copy_file(resolved_src, dst_path)
+        pushed_paths.append(dst_path)
+        promoted_rels.append(project.rel(dst_path))
+
+    if pushed_paths:
+        _push_storage_paths(project, pushed_paths)
+    if cleanup:
+        _cleanup_candidate_originals_dir(project, candidate_path, extra_angles=original_angles)
+    return promoted_rels
+
+
+def invalidate_candidate_original_panel(
+    project: Project,
+    candidate_path: Path,
+    panel_name: str,
+) -> None:
+    """Remove a saved candidate original panel locally & remotely and mark it ``ai_generated``."""
+    clean_panel = panel_name.strip().lower() if isinstance(panel_name, str) else ""
+    if clean_panel not in _PANEL_SOURCE_ANGLES:
+        raise ValueError(f"Unsupported turnaround panel name {panel_name!r}.")
+    cand = _contained_reference_path(project, candidate_path)
+    orig_dir = _candidate_originals_dir(project, candidate_path)
+    if cand is None or orig_dir is None:
+        return
+    resolved_ref = project.reference_dir.resolve()
+    panel_file = orig_dir / f"{clean_panel}.png"
+    if not panel_file.is_symlink() and panel_file.resolve().is_relative_to(resolved_ref):
+        with suppress(OSError):
+            panel_file.unlink(missing_ok=True)
+        with suppress(MVDError, OSError):
+            _delete_remote_storage_rel(project, project.rel(panel_file))
+    if orig_dir.is_dir() and not orig_dir.is_symlink():
+        with suppress(OSError):
+            orig_dir.rmdir()
+
+    sidecar = _safe_ref_sidecar(project, cand, _panel_sources_sidecar_path(cand))
+    if sidecar is None:
+        return
+    if not sidecar.is_file():
+        pull_file = getattr(project.storage, "pull_file", None)
+        if callable(pull_file):
+            with suppress(Exception):
+                pull_file(project.rel(sidecar))
+    if not sidecar.is_file() or sidecar.is_symlink():
+        return
+    cand_rel = project.rel(cand)
+    payload = _read_panel_sources_sidecar_payload(project, cand_rel)
+    if payload is None:
+        return
+    raw_sources = payload.get("panel_sources")
+    sources = _sanitize_panel_sources(raw_sources if isinstance(raw_sources, Mapping) else payload)
+    warnings = _sanitize_turnaround_warnings(payload.get("warnings"))
+    sources[clean_panel] = "ai_generated"
+    if updated_sc := _write_panel_sources_sidecar(project, cand, sources, warnings=warnings):
+        _push_storage_paths(project, [updated_sc])
+
+
+def _finalize_unlocked_turnaround_candidates(
+    project: Project,
+    candidates: Sequence[Path],
+    *,
+    manifest: Manifest | None,
+    layout: str,
+    include_back: bool,
+    uploaded_by_angle: Mapping[str, Image.Image],
+    preserve_originals: bool,
+    warnings: Sequence[str] | None = None,
+    character_id: str | None = None,
+    state_id: str | None = None,
+    audit_judge: Any | None = None,
+) -> list[Path]:
+    """Preserve verbatim panels, full-res originals, post-paste QC, and sidecars on lock=False.
+
+    Note: when ``len(candidates) > 1`` with ``preserve_originals=True`` and
+    ``project.config.qc.vision_identity=True``, each preserved candidate triggers one single-pass
+    post-composition Vision check (bounded to 1 call per candidate, zero retries).
+    """
+    synced: list[Path] = []
+    seen: set[Path] = set()
+    uploaded_ids = {id(im) for im in uploaded_by_angle.values()}
+
+    for raw_cand in candidates:
+        cand = _contained_reference_path(project, raw_cand)
+        if cand is None or cand in seen or not cand.is_file():
+            continue
+        seen.add(cand)
+        cand_layout, slot_names = _resolve_candidate_sheet_layout_and_panels(
+            project, cand, fallback_layout=layout, include_back=include_back
+        )
+        allowed_uploads = {ang: img for ang, img in uploaded_by_angle.items() if ang in slot_names}
+        cand_warnings = list(warnings or ())
+        panel_sources: dict[str, TurnaroundPanelSource] | None = None
+
+        if preserve_originals and allowed_uploads:
+            owned_imgs: list[Image.Image] = []
+            owned_ids: set[int] = set()
+
+            def _track(
+                img: Image.Image,
+                _imgs: list[Image.Image] = owned_imgs,
+                _ids: set[int] = owned_ids,
+            ) -> None:
+                if id(img) not in uploaded_ids and id(img) not in _ids:
+                    _ids.add(id(img))
+                    _imgs.append(img)
+
+            try:
+                cand_img = mvd_reference.load_rgb_candidate(cand, "Seeded reference")
+                _track(cand_img)
+                low, high = mvd_reference._ASPECT_RANGE[cand_layout]
+                ratio = cand_img.width / cand_img.height
+                if low <= ratio <= high:
+                    raw_panels = mvd_reference.split_sheet(
+                        cand_img,
+                        cand_layout,
+                        project.config.reference.panel_inset,
+                        panel_names=slot_names,
+                    )
+                    for crop in raw_panels.values():
+                        _track(crop)
+                    rebound = _assign_grid_panels_by_content(raw_panels, layout=cand_layout)
+                    for crop in rebound.values():
+                        _track(crop)
+                    split_panels = {
+                        slot: rebound.get(slot, raw_panels[slot]) for slot in slot_names
+                    }
+                    # Derive "face" from full-resolution front BEFORE letterboxing into the sheet.
+                    merged_panels, panel_sources, owned_derived = (
+                        _apply_verbatim_originals_to_panels(
+                            split_panels,
+                            allowed_uploads,
+                            derive_face=("face" in slot_names),
+                        )
+                    )
+                    for derived in owned_derived:
+                        _track(derived)
+                    recomposed = _compose_turnaround_sheet_from_panels(
+                        merged_panels,
+                        layout=cand_layout,
+                        config=project.config.reference,
+                        include_back=include_back,
+                        panel_order=slot_names,
+                    )
+                    _track(recomposed)
+                    _atomic_save_pil(recomposed, cand)
+                    synced.append(cand)
+                    synced.extend(
+                        _save_candidate_original_panels(project, cand, merged_panels, panel_sources)
+                    )
+                    if layout_sc := _write_reference_layout_sidecar(
+                        project, cand, cand_layout, panel_names=slot_names
+                    ):
+                        synced.append(layout_sc)
+                    replaced = [ang for ang, src in panel_sources.items() if src == "original"]
+                    if replaced:
+                        post_warnings = _record_post_paste_qc_provenance(
+                            project,
+                            manifest,
+                            cand,
+                            replaced,
+                            layout=cand_layout,
+                            character_id=character_id,
+                            state_id=state_id,
+                            judge=audit_judge,
+                        )
+                        cand_warnings = _merge_turnaround_warnings(cand_warnings, post_warnings)
+                        if qc_sc := _existing_qc_sidecar_path(cand):
+                            synced.append(qc_sc)
+            except (MVDError, OSError, ValueError) as exc:
+                logger.warning(
+                    "Skipping unlocked candidate panel preservation for %s: %s", cand.name, exc
+                )
+            finally:
+                for img in owned_imgs:
+                    with suppress(Exception):
+                        img.close()
+
+        if panel_sources is None:
+            _cleanup_candidate_originals_dir(project, cand, extra_angles=slot_names)
+            panel_sources = {
+                ang: "ai_generated" for ang in slot_names if ang in _PANEL_SOURCE_ANGLES
+            }
+        if ps_sc := _write_panel_sources_sidecar(
+            project, cand, panel_sources, warnings=cand_warnings
+        ):
+            synced.append(ps_sc)
+    return synced
+
+
 def _record_single_original_panel_sources(
     project: Project,
     *,
@@ -15949,10 +16328,73 @@ def lock_reference_sheet(
                 else:
                     push_sidecars.extend(_collect_layout_sidecars([sheet_dst]))
                 src_rel = project.rel(resolved_img)
-                sources = _read_panel_sources_sidecar(project, src_rel) or {
-                    ang: "ai_generated" for ang in locked_ref.panels if ang in _PANEL_SOURCE_ANGLES
-                }
+                src_ps_sc = _safe_ref_sidecar(
+                    project, resolved_img, _panel_sources_sidecar_path(resolved_img)
+                )
+                if src_ps_sc is not None and not src_ps_sc.is_file():
+                    pull_file = getattr(project.storage, "pull_file", None)
+                    if callable(pull_file):
+                        with suppress(Exception):
+                            pull_file(project.rel(src_ps_sc))
+                raw_sources = _read_panel_sources_sidecar(project, src_rel)
+                sources: dict[str, TurnaroundPanelSource]
+                if raw_sources and locked_ref.panels:
+                    sources = {
+                        ang: raw_sources.get(ang, "ai_generated")
+                        for ang in locked_ref.panels
+                        if ang in _PANEL_SOURCE_ANGLES
+                    }
+                elif raw_sources:
+                    sources = raw_sources
+                else:
+                    sources = {
+                        ang: "ai_generated"
+                        for ang in locked_ref.panels
+                        if ang in _PANEL_SOURCE_ANGLES
+                    }
                 src_warnings = _read_turnaround_warnings_sidecar(project, src_rel)
+                if (
+                    not single
+                    and locked_ref.panels
+                    and sources
+                    and resolved_img != sheet_dst.resolve()
+                ):
+                    locked_panel_paths = {
+                        ang: project.path(prel) for ang, prel in locked_ref.panels.items() if prel
+                    }
+                    promoted_rels = set(
+                        promote_candidate_original_panels(
+                            project,
+                            resolved_img,
+                            locked_panel_paths,
+                            sources,
+                            # Keep originals while the candidate PNG exists: the candidate stays
+                            # lockable (re-lock after locking a sibling must stay verbatim).
+                            # Redo/regenerate overwrites or clears them with the candidate.
+                            cleanup=False,
+                        )
+                    )
+                    # A panel labelled "original" whose verbatim full-res file could not be
+                    # restored (missing/corrupt/oversized/unsafe original) is only the
+                    # re-cropped sheet cell: keep the label truthful instead of claiming it.
+                    not_restored = [
+                        ang
+                        for ang, src in sources.items()
+                        if src == "original"
+                        and ang in locked_panel_paths
+                        and project.rel(locked_panel_paths[ang]) not in promoted_rels
+                    ]
+                    for ang in not_restored:
+                        sources[ang] = "ai_generated"
+                    if not_restored:
+                        src_warnings = _merge_turnaround_warnings(
+                            src_warnings,
+                            [
+                                "Could not restore the full-resolution uploaded "
+                                f"{', '.join(sorted(not_restored))} panel(s) on lock; "
+                                "they are marked ai_generated."
+                            ],
+                        )
                 if sources or src_warnings:
                     if ps_path := _write_panel_sources_sidecar(
                         project, sheet_dst, sources, warnings=src_warnings
@@ -17506,18 +17948,31 @@ def upload_multi_reference_photos(
                             )
                             scoped.storage.push()
                         else:
-                            sync_paths = list(written_sidecars)
                             cand_targets = list(seed_candidates)
-                            if best_cand is not None:
-                                sync_paths.append(best_cand)
+                            if best_cand is not None and best_cand not in cand_targets:
                                 cand_targets.append(best_cand)
-                            sync_paths.extend(
-                                _write_candidate_warning_sidecars(
-                                    scoped, cand_targets, all_postplan_warnings
-                                )
+                            finalized_paths = _finalize_unlocked_turnaround_candidates(
+                                scoped,
+                                cand_targets,
+                                manifest=manifest,
+                                layout=seed_layout,
+                                include_back=include_back,
+                                uploaded_by_angle=uploaded_by_angle,
+                                preserve_originals=effective_preserve,
+                                warnings=all_postplan_warnings,
+                                character_id=clean_character,
+                                state_id=clean_state,
+                                audit_judge=audit_judge,
                             )
-                            sync_paths.extend(
-                                _collect_layout_sidecars([*seed_candidates, *sync_paths])
+                            sync_paths = list(
+                                dict.fromkeys(
+                                    [
+                                        *cand_targets,
+                                        *written_sidecars,
+                                        *finalized_paths,
+                                        *_collect_layout_sidecars(cand_targets),
+                                    ]
+                                )
                             )
                             _push_storage_paths(scoped, sync_paths)
                     elif lock:
@@ -17535,11 +17990,34 @@ def upload_multi_reference_photos(
                         )
                         scoped.storage.push()
                     else:
-                        if all_postplan_warnings and seed_candidates:
-                            _write_candidate_warning_sidecars(
-                                scoped, seed_candidates, all_postplan_warnings
+                        if seed_candidates:
+                            finalized_paths = _finalize_unlocked_turnaround_candidates(
+                                scoped,
+                                seed_candidates,
+                                manifest=loaded_manifest,
+                                layout=seed_layout,
+                                include_back=include_back,
+                                uploaded_by_angle=uploaded_by_angle,
+                                preserve_originals=effective_preserve,
+                                warnings=all_postplan_warnings,
+                                character_id=clean_character,
+                                state_id=clean_state,
+                                audit_judge=None,
                             )
-                        scoped.storage.push()
+                            _push_storage_paths(
+                                scoped,
+                                list(
+                                    dict.fromkeys(
+                                        [
+                                            *seed_candidates,
+                                            *finalized_paths,
+                                            *_collect_layout_sidecars(seed_candidates),
+                                        ]
+                                    )
+                                ),
+                            )
+                        else:
+                            scoped.storage.push()
     finally:
         for c_im in cutout_images:
             if c_im is not None:
@@ -18170,14 +18648,35 @@ def synthesize_character_turnaround(
                     )
                 scoped.storage.push()
             else:
-                sync_paths = list(seed_res.candidates) + list(written_sidecars)
-                sync_paths.append(best_cand)
-                sync_paths.extend(
-                    _write_candidate_warning_sidecars(
-                        scoped, [*seed_res.candidates, best_cand], all_preplan_warnings
+                cand_targets = list(seed_res.candidates)
+                if best_cand not in cand_targets:
+                    cand_targets.append(best_cand)
+                preplan_uploaded_map = _map_uploaded_images_to_angles(
+                    validated_images, parsed_angles, layout=seed_res.layout
+                )
+                finalized_paths = _finalize_unlocked_turnaround_candidates(
+                    scoped,
+                    cand_targets,
+                    manifest=temp_manifest,
+                    layout=seed_res.layout,
+                    include_back=include_back,
+                    uploaded_by_angle=preplan_uploaded_map,
+                    preserve_originals=effective_preserve,
+                    warnings=all_preplan_warnings,
+                    character_id=char_key,
+                    state_id=clean_state,
+                    audit_judge=audit_judge,
+                )
+                sync_paths = list(
+                    dict.fromkeys(
+                        [
+                            *cand_targets,
+                            *written_sidecars,
+                            *finalized_paths,
+                            *_collect_layout_sidecars(cand_targets),
+                        ]
                     )
                 )
-                sync_paths.extend(_collect_layout_sidecars(sync_paths))
                 _push_storage_paths(scoped, sync_paths)
     finally:
         for c_im in cutout_images:
