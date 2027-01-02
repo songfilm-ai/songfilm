@@ -74,7 +74,7 @@ Each project workspace contains an `mvdirector` `project.yaml`. SongFilm writes 
 | `vision_spec` / `vision_artifacts` / `vision_character` | *(mvdirector defaults)* | Per-project hard-minimum Vision QC shorthands applied to both image and video gates. |
 | `mode` | `"standard"` or `"mix"` | Selects single-song lip-sync/narrative pipeline vs. 30–90+ minute long-form mix pipeline (`mix` config section). |
 | `auto_tune` | `true` | Automatically adapts `project.yaml` settings to the detected `TrackProfile` during `mvd analyze` / `mvd tune`. |
-| `video.max_clip_seconds` | `4.0` (`6.0` in Mix Mode) | Shorter clips make each review iteration faster (`STUDIO_MAX_CLIP_SECONDS` in `service.py`). |
+| `video.max_clip_seconds` | `4.0` (in Mix Mode, the larger of `4.0` and `mix.clip_seconds`, which defaults to `8.0`) | Shorter clips make each review iteration faster (`STUDIO_MAX_CLIP_SECONDS` in `service.py`). |
 | `video.broll_min_clip_seconds` | *(optional)* | Allows faster high-intensity instrumental B-roll cuts while sung lip-sync shots stay readable. |
 | `video.assembly_intercut` / `encoder` / `assembly_workers` | `false` / `"libx264"` / `1` | Beat-locked assembly intercutting, HW H.264 encoders (`auto`, `h264_videotoolbox`, `h264_nvenc`), and parallel FFmpeg workers (1–8). |
 | `planning.max_props` | `3` (`0..30`) | Controls maximum Visual Bible hero props and N-slot prop reference binding. |
