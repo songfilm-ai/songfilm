@@ -1197,7 +1197,15 @@ class StartAutopilotRequest(StrictSchema):
     auto_continue_if_qc_pass_rate_gte: float = Field(
         default=0.85, ge=0.0, le=1.0, allow_inf_nan=False
     )
-    auto_prepare_cast_after_plan: bool | None = None
+    auto_prepare_cast_after_plan: bool | None = Field(
+        default=None,
+        description=(
+            "Whether to auto-prepare cast and set previews right after planning. When False "
+            "(or omitted on Mix Mode) and 0 cast/set previews are prepared, Autopilot falls back "
+            "to pausing at the 'treatment' checkpoint (even if 'treatment' was omitted from "
+            "checkpoints) instead of displaying an unprepared 'casting' checkpoint."
+        ),
+    )
 
     @field_validator("hero_section_name", mode="before")
     @classmethod
@@ -1217,7 +1225,14 @@ class ResumeAutopilotRequest(StrictSchema):
         default=None, ge=0.0, le=1.0, allow_inf_nan=False
     )
     draft: bool | None = None
-    auto_prepare_cast_after_plan: bool | None = None
+    auto_prepare_cast_after_plan: bool | None = Field(
+        default=None,
+        description=(
+            "Optional override for auto-preparing cast and set previews when resuming. "
+            "When False while resuming from 'treatment' with 0 cast/set previews prepared, "
+            "Autopilot skips the unprepared 'casting' checkpoint and continues without looping."
+        ),
+    )
 
     @field_validator("hero_section_name", mode="before")
     @classmethod

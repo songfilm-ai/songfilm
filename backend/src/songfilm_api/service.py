@@ -23239,21 +23239,57 @@ def _save_autopilot_job(project_id: str, job: AutopilotJob) -> None:
     _publish_project_event(project_id, "autopilot_updated", job_dict, ctx)
 
 
-def _has_prepared_mix_sets(project: Project, manifest: Manifest) -> bool:
-    """Return True when a Mix Mode manifest has no sets or at least one prepared/locked set."""
+def _has_prepared_casting_assets(project: Project, manifest: Manifest) -> bool:
+    """Return True when the manifest has no cast/sets to prepare, or >= 1 prepared/locked asset."""
     settings = manifest.visual_bible.settings
-    if not settings:
-        return True
-    existing_plate_stems = {
-        Path(p).stem for p in _list_candidate_files(project, project.plates_dir)
-    }
-    for scene in settings:
-        if scene.plate or scene.sheet or scene.panels:
-            return True
-        slug = mvd_plates.plate_slug(scene.name)
-        if any(stem.startswith(f"{slug}_candidate_") for stem in existing_plate_stems):
-            return True
-    return False
+    has_expected_assets = bool(settings)
+    if settings:
+        existing_plate_stems = {
+            Path(p).stem for p in _list_candidate_files(project, project.plates_dir)
+        }
+        for scene in settings:
+            if scene.plate or scene.sheet or scene.panels:
+                return True
+            slug = mvd_plates.plate_slug(scene.name)
+            if any(stem.startswith(f"{slug}_candidate_") for stem in existing_plate_stems):
+                return True
+
+    if (
+        project.config.mode is not ProjectMode.MIX
+        and project.config.planning.video_style is not VideoStyle.VISUAL
+    ):
+        entries: list[tuple[str | None, Character, bool]] = (
+            [
+                (cid, char, len(manifest.characters) == 1)
+                for cid, char in manifest.characters.items()
+            ]
+            if manifest.characters
+            else [(None, manifest.character, True)]
+        )
+        eligible = [
+            (cid, char, is_solo) for cid, char, is_solo in entries if char.appearance.strip()
+        ]
+        if eligible:
+            has_expected_assets = True
+            existing_ref_stems = {
+                Path(p).stem for p in _list_candidate_files(project, project.reference_dir)
+            }
+            for char_id, char, is_solo in eligible:
+                if char.default_reference is not None or any(
+                    ref.sheet or ref.panels for ref in char.references.values()
+                ):
+                    return True
+                keys = [char.reference_key(None), *(w.id for w in char.wardrobe[1:])]
+                for key in keys:
+                    prefix = f"{char_id}_{key}" if char_id else key
+                    if any(stem.startswith(f"{prefix}_candidate_") for stem in existing_ref_stems):
+                        return True
+                    if is_solo and any(
+                        stem.startswith(f"{key}_candidate_") for stem in existing_ref_stems
+                    ):
+                        return True
+
+    return not has_expected_assets
 
 
 def _run_checkpoint_autopilot_job(
@@ -23391,7 +23427,9 @@ def _run_checkpoint_autopilot_job(
         and (
             needs_full_or_treatment
             or detail.manifest is None
-            or not _has_prepared_mix_sets(open_project(project_id, read_only=True), detail.manifest)
+            or not _has_prepared_casting_assets(
+                open_project(project_id, read_only=True), detail.manifest
+            )
         )
     ):
         _pause_at_checkpoint("treatment", step_name="treatment", stage_name=detail.stage)
@@ -23424,17 +23462,19 @@ def _run_checkpoint_autopilot_job(
         return
 
     if "casting" in job.checkpoints:
-        mix_lacks_prepared_sets = (
-            detail.mode is ProjectMode.MIX
+        # Across both standard and Mix modes, when casting auto-preparation was skipped and
+        # 0 characters and 0 sets are prepared, fall back to pausing at "treatment" (even if
+        # "treatment" was omitted from checkpoints) so clients never show an unprepared "casting"
+        # checkpoint. If the user already resumed from "treatment" with casting disabled, skip
+        # straight into Wave 2/3 without looping.
+        lacks_prepared_casting = (
+            not should_prepare_casting
             and detail.manifest is not None
-            and not _has_prepared_mix_sets(
+            and not _has_prepared_casting_assets(
                 open_project(project_id, read_only=True), detail.manifest
             )
         )
-        if mix_lacks_prepared_sets:
-            # Never pause as "CAST & WORLD READY" when 0 of N chapter sets were prepared.
-            # Pause at "treatment" (Shot Plan / World Brief review) on initial plan, or continue
-            # into Wave 2/3 when the user already resumed from "treatment" with casting disabled.
+        if lacks_prepared_casting:
             if not resumed_from_treatment:
                 _pause_at_checkpoint("treatment", step_name="treatment", stage_name=detail.stage)
                 return
@@ -24044,7 +24084,13 @@ def start_autopilot(
     auto_continue_if_qc_pass_rate_gte: float = 0.85,
     auto_prepare_cast_after_plan: bool | None = None,
 ) -> ProjectDetail:
-    """Start a background Autopilot run (legacy 1-click when ``checkpoints`` is empty)."""
+    """Start a background Autopilot run (legacy 1-click when ``checkpoints`` is empty).
+
+    When ``auto_prepare_cast_after_plan`` is ``False`` (or omitted on Mix Mode) and 0 cast/set
+    previews are prepared, Checkpoint Autopilot falls back to pausing at ``"treatment"`` (even
+    if ``"treatment"`` was omitted from ``checkpoints``) instead of pausing at an unprepared
+    ``"casting"`` checkpoint.
+    """
     ctx = current_request_context()
     _check_autopilot_start_conflicts(project_id, get_project_row(project_id), resume=False)
     with get_extensions().lock_provider.acquire(project_id, ctx):

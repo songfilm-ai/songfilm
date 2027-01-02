@@ -266,3 +266,119 @@ def test_mix_legacy_full_autopilot_and_standard_mode_regression(client: TestClie
     assert std_cast["autopilot"]["active_checkpoint"] == "casting"
     assert len(std_cast["manifest"]["shots"]) > 0
     assert len(std_cast["plate_candidates"]) > 0
+
+
+def _create_prepared_standard_project(client: TestClient, title: str) -> str:
+    created = client.post(
+        "/api/projects",
+        json={
+            "title": title,
+            "music_style": "Acoustic indie",
+            "director_guidance": "Sunlit studio performance with warm wood tones",
+            "demo_mode": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    pid = str(created.json()["id"])
+    prep = client.post(
+        f"/api/projects/{pid}/prepare",
+        files={"file": ("track.wav", _wav_bytes(8.0), "audio/wav")},
+    )
+    assert prep.status_code == 200, prep.text
+    return pid
+
+
+def test_standard_mode_casting_only_auto_prepare_false_falls_back_to_treatment_and_resumes_cleanly(
+    client: TestClient,
+) -> None:
+    """Option A: Standard mode with auto_prepare=False & 0 prepared assets pauses at 'treatment'."""
+    pid = _create_prepared_standard_project(client, "Standard Casting Only Fallback")
+
+    # Wave 1: checkpoints=["casting", "screening_room"] with auto_prepare_cast_after_plan=False
+    # plans shots, skips casting prep (0 cast & 0 sets prepared), and falls back to "treatment".
+    start_res = client.post(
+        f"/api/projects/{pid}/autopilot",
+        json={
+            "draft": True,
+            "checkpoints": ["casting", "screening_room"],
+            "auto_prepare_cast_after_plan": False,
+        },
+    )
+    assert start_res.status_code == 202, start_res.text
+
+    wave1 = _wait_for_autopilot(client, pid, ("paused_at_checkpoint", "failed"))
+    assert wave1["autopilot"]["status"] == "paused_at_checkpoint"
+    assert wave1["autopilot"]["active_checkpoint"] == "treatment"
+    assert wave1["autopilot"]["current_step"] == "treatment"
+    assert wave1["manifest"] is not None
+    assert len(wave1["manifest"]["shots"]) > 0
+    assert wave1["plate_candidates"] == []
+    assert wave1["reference_candidates"] == []
+
+    # Wave 2: Resume from "treatment" prepares cast & sets and advances cleanly to "casting"
+    # without looping back to "treatment".
+    res_wave2 = client.post(f"/api/projects/{pid}/autopilot/resume", json={})
+    assert res_wave2.status_code == 202, res_wave2.text
+
+    wave2 = _wait_for_autopilot(client, pid, ("paused_at_checkpoint", "failed"))
+    assert wave2["autopilot"]["status"] == "paused_at_checkpoint"
+    assert wave2["autopilot"]["active_checkpoint"] == "casting"
+    assert len(wave2["plate_candidates"]) > 0 or len(wave2["reference_candidates"]) > 0
+
+    # Wave 3: Resume from "casting" completes cleanly at "screening_room".
+    res_wave3 = client.post(f"/api/projects/{pid}/autopilot/resume", json={})
+    assert res_wave3.status_code == 202, res_wave3.text
+
+    wave3 = _wait_for_autopilot(client, pid, ("completed", "failed"))
+    assert wave3["autopilot"]["status"] == "completed"
+    assert wave3["autopilot"]["active_checkpoint"] == "screening_room"
+    assert wave3["assembled_video_path"] is not None
+
+
+def test_standard_mode_default_casting_only_and_resume_with_auto_prepare_false(
+    client: TestClient,
+) -> None:
+    """Standard defaults stay intact; resuming fallback with auto_prepare=False completes."""
+    # 1. Default auto_prepare_cast_after_plan=None + checkpoints=["casting", "screening_room"]
+    #    prepares cast & sets immediately and pauses directly at "casting" (100% unchanged).
+    pid_default = _create_prepared_standard_project(client, "Standard Default Casting Only")
+    res_default = client.post(
+        f"/api/projects/{pid_default}/autopilot",
+        json={"draft": True, "checkpoints": ["casting", "screening_room"]},
+    )
+    assert res_default.status_code == 202, res_default.text
+    paused_default = _wait_for_autopilot(client, pid_default, ("paused_at_checkpoint", "failed"))
+    assert paused_default["autopilot"]["status"] == "paused_at_checkpoint"
+    assert paused_default["autopilot"]["active_checkpoint"] == "casting"
+    assert (
+        len(paused_default["plate_candidates"]) > 0
+        or len(paused_default["reference_candidates"]) > 0
+    )
+
+    # 2. Resuming from the "treatment" fallback with auto_prepare_cast_after_plan=False skips the
+    #    unprepared "casting" checkpoint and completes without looping back to "treatment".
+    pid_skip = _create_prepared_standard_project(client, "Standard Skip Casting On Resume")
+    start_skip = client.post(
+        f"/api/projects/{pid_skip}/autopilot",
+        json={
+            "draft": True,
+            "checkpoints": ["casting", "screening_room"],
+            "auto_prepare_cast_after_plan": False,
+        },
+    )
+    assert start_skip.status_code == 202, start_skip.text
+    wave1 = _wait_for_autopilot(client, pid_skip, ("paused_at_checkpoint", "failed"))
+    assert wave1["autopilot"]["active_checkpoint"] == "treatment"
+    assert wave1["plate_candidates"] == []
+    assert wave1["reference_candidates"] == []
+
+    res_skip = client.post(
+        f"/api/projects/{pid_skip}/autopilot/resume",
+        json={"auto_prepare_cast_after_plan": False},
+    )
+    assert res_skip.status_code == 202, res_skip.text
+    done = _wait_for_autopilot(client, pid_skip, ("completed", "failed"))
+    assert done["autopilot"]["status"] == "completed"
+    assert done["autopilot"]["active_checkpoint"] == "screening_room"
+    assert done["plate_candidates"] == []
+    assert done["assembled_video_path"] is not None
